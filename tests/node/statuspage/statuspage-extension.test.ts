@@ -416,10 +416,7 @@ describe("extensions/statuspage", () => {
     assert.equal(isInsideTempDir("/workspace/real-project"), false);
     assert.equal(isInsideTempDir("/tmp-other/real-project"), false);
     assert.equal(isInsideTempDir("/tmp/ephemeral-project"), true);
-    assert.deepEqual(defaultTempRoots("win32", "C:\\Users\\dev\\AppData\\Local\\Temp"), [
-      "C:\\Users\\dev\\AppData\\Local\\Temp",
-    ]);
-    assert.deepEqual(defaultTempRoots("linux", "/var/tmp/custom"), ["/var/tmp/custom", "/tmp"]);
+    assert.deepEqual(defaultTempRoots("/var/tmp/custom"), ["/var/tmp/custom", "/tmp"]);
 
     const fakeRepo = fs.mkdtempSync(path.join(os.tmpdir(), "statuspage-fake-git-"));
     const base = fs.mkdtempSync(path.join(os.tmpdir(), "statuspage-wt-test-"));

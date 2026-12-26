@@ -2,8 +2,8 @@
 /**
  * Portable postbuild cleanup for @myk-org/pi-sidecar.
  *
- * tsc and uv build share dist/. Strip Unix-only leftovers so npm pack never
- * ships Python wheels/sdists and so tests can run postbuild on Windows.
+ * tsc and uv build share dist/. Strip the leftovers so npm pack never
+ * ships Python wheels/sdists.
  */
 import { randomBytes } from "node:crypto";
 import { appendFileSync, chmodSync, existsSync, lstatSync, mkdirSync, readdirSync, realpathSync, rmSync } from "node:fs";
@@ -68,9 +68,7 @@ function resolvePostbuildLogDir(name) {
     }
     const testRoot = join(parentDir, `pi-config-test-logs-${process.pid}-${randomBytes(8).toString("hex")}`);
     mkdirSync(testRoot, { mode: 0o700 });
-    if (process.platform !== "win32") {
-      try { chmodSync(testRoot, 0o700); } catch { /* best effort */ }
-    }
+    try { chmodSync(testRoot, 0o700); } catch { /* best effort */ }
     const cleanup = () => {
       try { rmSync(testRoot, { recursive: true, force: true }); } catch { /* ignore */ }
     };

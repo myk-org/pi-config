@@ -168,15 +168,9 @@ export function startSidecar(options?: {
     const stripped = parts.length - kept.length;
     if (stripped > 0) {
       // Only strip if `pi` is still reachable on the remaining PATH.
-      // Check for platform-appropriate executable names (pi, pi.cmd, pi.exe).
-      const piNames = process.platform === "win32"
-        ? ["pi.cmd", "pi.exe", "pi"]
-        : ["pi"];
       const piReachable = kept.some((dir) => {
         if (!dir || !isAbsolute(dir)) return false;
-        return piNames.some((name) => {
-          try { return statSync(join(dir, name)).isFile(); } catch { return false; }
-        });
+        try { return statSync(join(dir, "pi")).isFile(); } catch { return false; }
       });
       if (piReachable) {
         process.env.PATH = kept.join(delimiter);

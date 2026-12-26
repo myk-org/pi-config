@@ -581,7 +581,6 @@ async function checkSessionTools(ctx: any): Promise<void> {
     ctx.ui.notify(
       "⚡ uv is not installed. Install it for better Python support and auto-fix for python/pip commands:\n" +
       "  • macOS/Linux: curl -LsSf https://astral.sh/uv/install.sh | sh\n" +
-      "  • Windows: powershell -ExecutionPolicy ByPass -c \"irm https://astral.sh/uv/install.ps1 | iex\"\n" +
       "  • Docs: https://docs.astral.sh/uv/",
       "warning",
     );

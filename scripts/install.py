@@ -20,6 +20,7 @@ Options:
 from __future__ import annotations
 
 import argparse
+import fcntl
 import glob
 import hashlib
 import hmac
@@ -522,20 +523,9 @@ def _ensure_writable_npm_prefix() -> Path:
 def _publication_lock(lock_path: Path) -> Generator[None]:
     lock_id = hashlib.sha256(os.fsencode(lock_path)).hexdigest()[:12]
     with lock_path.open("a+b") as lock:
-        if lock.tell() == 0:
-            lock.write(b"\0")
-            lock.flush()
-        lock.seek(0)
         log.debug("trail publication lock event=acquire platform=%s lock_id=%s", SYSTEM, lock_id)
         try:
-            if SYSTEM == "Windows":
-                import msvcrt
-
-                msvcrt.locking(lock.fileno(), msvcrt.LK_LOCK, 1)  # type: ignore[attr-defined]
-            else:
-                import fcntl
-
-                fcntl.flock(lock, fcntl.LOCK_EX)
+            fcntl.flock(lock, fcntl.LOCK_EX)
         except Exception:
             log.error("trail publication lock event=failure phase=acquire platform=%s lock_id=%s", SYSTEM, lock_id)
             raise
@@ -545,11 +535,7 @@ def _publication_lock(lock_path: Path) -> Generator[None]:
         finally:
             log.debug("trail publication lock event=release platform=%s lock_id=%s", SYSTEM, lock_id)
             try:
-                if SYSTEM == "Windows":
-                    lock.seek(0)
-                    msvcrt.locking(lock.fileno(), msvcrt.LK_UNLCK, 1)  # type: ignore[attr-defined]
-                else:
-                    fcntl.flock(lock, fcntl.LOCK_UN)
+                fcntl.flock(lock, fcntl.LOCK_UN)
             except Exception:
                 log.error("trail publication lock event=failure phase=release platform=%s lock_id=%s", SYSTEM, lock_id)
                 raise
@@ -925,7 +911,6 @@ def _find_qodo_bin() -> str | None:
     found = shutil.which("qodo")
     if found:
         return found
-    bin_name = "qodo.cmd" if SYSTEM == "Windows" else "qodo"
     raw_dirs: list[str | Path] = []
     env_qodo_home = os.environ.get("QODO_HOME", "").strip()
     if env_qodo_home:
@@ -936,7 +921,7 @@ def _find_qodo_bin() -> str | None:
         safe_dir = _validate_safe_tool_bin_dir(raw_dir)
         if safe_dir is None:
             continue
-        candidate = safe_dir / bin_name
+        candidate = safe_dir / "qodo"
         if candidate.is_file() and os.access(candidate, os.X_OK):
             return str(candidate)
     return None
@@ -1632,19 +1617,6 @@ def _run_pi_installer_with_pty(
                     pass
 
 
-def _run_pi_installer(script_path: Path, env: dict[str, str]) -> subprocess.CompletedProcess[str]:
-    if os.name == "posix":
-        return _run_pi_installer_with_pty(script_path, env)
-    return subprocess.run(
-        ["sh", str(script_path)],
-        stdin=subprocess.DEVNULL,
-        capture_output=True,
-        text=True,
-        timeout=300,
-        env=env,
-    )
-
-
 def install_pi() -> None:
     if SYSTEM not in {"Linux", "Darwin"}:
         raise RuntimeError(f"pi automatic installation is unsupported on {SYSTEM}")
@@ -1659,7 +1631,7 @@ def install_pi() -> None:
         script_path = Path(tmp_raw) / "install.sh"
         script_path.write_bytes(script_bytes)
         script_path.chmod(0o700)
-        result = _run_pi_installer(script_path, env)
+        result = _run_pi_installer_with_pty(script_path, env)
     if result.returncode != 0:
         raise _CommandFailedError("pi installer failed", result.stderr or result.stdout)
 
@@ -2066,7 +2038,7 @@ def build_steps(prereqs: dict[str, bool]) -> list[Step]:
 
 
 def print_step_header(num: int, icon: str, title: str, description: str) -> None:
-    os.system("clear" if os.name != "nt" else "cls")
+    os.system("clear")
     print()
     print("  ╭─────────────────────────────────────────╮")
     print(f"  │  Step {num} of {TOTAL_STEPS} — {icon} {title:<25s}  │")

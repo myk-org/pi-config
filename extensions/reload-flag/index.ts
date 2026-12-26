@@ -67,7 +67,6 @@ import { isLiveExtensionCtx } from "../shared/live-ctx.js";
 import { waitForMcpSettled } from "../shared/mcp-settle.js";
 import { resolveProcessStartToken } from "../orchestrator/cron-store.js";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
-import { execFileSync } from "node:child_process";
 import fs, { existsSync, linkSync, mkdirSync, readFileSync, readdirSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import { randomUUID } from "node:crypto";
@@ -169,7 +168,6 @@ export interface ReloadPending {
 function currentProcessStartToken(pid = process.pid): string | null {
   return resolveProcessStartToken(pid, {
     readFileSync: (file, encoding) => fs.readFileSync(file, encoding),
-    execFileSync,
     platform: process.platform,
   });
 }

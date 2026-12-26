@@ -125,7 +125,6 @@ describe("resolveHostGlobalGitignore (#1566)", () => {
   });
 
   it("returns null without blocking when configured core.excludesfile points to a FIFO", () => {
-    if (process.platform === "win32") return;
     const tmp = makeTempDir("pidiff-gi-fifo-");
     try {
       const fifoPath = join(tmp, "ignore.fifo");
@@ -182,7 +181,6 @@ describe("resolveHostGlobalGitignore (#1566)", () => {
   });
 
   it("ignores stale async lookup completions after resetHostGlobalGitignoreCache", async () => {
-    if (process.platform === "win32") return;
     const tmp = makeTempDir("pidiff-gi-async-race-");
     try {
       const oldIgnore = join(tmp, "old.ignore");

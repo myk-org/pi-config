@@ -1106,9 +1106,7 @@ export async function startPiWsServer(opts: StartPiWsServerOptions = {}): Promis
       const localFile = path.join(tmpDir, WS_HUB_ENDPOINT_OVERRIDE_FILENAME);
       try {
         fs.writeFileSync(localFile, `${JSON.stringify(payload, null, 2)}\n`, { encoding: "utf8", mode: 0o600 });
-        if (process.platform !== "win32") {
-          try { fs.chmodSync(localFile, 0o600); } catch { /* ignore */ }
-        }
+        try { fs.chmodSync(localFile, 0o600); } catch { /* ignore */ }
         const remoteFile = `${remoteAgentDir.replace(/\/+$/, "")}/${WS_HUB_ENDPOINT_OVERRIDE_FILENAME}`;
         const cpRes = await rexCopyToRemote(
           machine,

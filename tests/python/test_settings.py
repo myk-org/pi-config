@@ -1643,8 +1643,6 @@ def test_posix_temp_stop_matches_node_os_tmpdir_precedence(
     _nested_settings: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    if os.name == "nt":
-        pytest.skip("POSIX-only temp precedence parity test")
     parent = _nested_settings / "parent"
     _init_repo(parent)
     _write_project_settings(parent, {"dco": True})

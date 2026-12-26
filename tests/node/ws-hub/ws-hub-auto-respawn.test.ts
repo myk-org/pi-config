@@ -240,9 +240,7 @@ describe("extensions/ws-hub mid-session auto-respawn (#1889)", () => {
     await first.stop();
     await piA.commands.get("pi-ws")?.handler("stop", ctxA);
     assert.equal(fs.existsSync(stoppedMarkerPath), true);
-    if (process.platform !== "win32") {
-      assert.equal(fs.statSync(stoppedMarkerPath).mode & 0o777, 0o600);
-    }
+    assert.equal(fs.statSync(stoppedMarkerPath).mode & 0o777, 0o600);
 
     await new Promise((r) => setTimeout(r, 200));
     assert.equal(spawnCountA, 0);

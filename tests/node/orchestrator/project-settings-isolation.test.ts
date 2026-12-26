@@ -486,9 +486,7 @@ describe("test temp-tree repo-root ceiling (issue #1659)", () => {
         assert.ok(runtimeDirDuringRun.startsWith(`${isoRoot}${path.sep}`), `expected XDG_RUNTIME_DIR inside ${isoRoot}`);
         assert.notEqual(runtimeDirDuringRun, "/run/user/99999");
         assert.equal(existsSync(runtimeDirDuringRun), true);
-        if (process.platform !== "win32") {
-          assert.equal(statSync(runtimeDirDuringRun).mode & 0o777, 0o700, "XDG_RUNTIME_DIR must be 0o700");
-        }
+        assert.equal(statSync(runtimeDirDuringRun).mode & 0o777, 0o700, "XDG_RUNTIME_DIR must be 0o700");
         return { status: 0 } as any;
       },
     });

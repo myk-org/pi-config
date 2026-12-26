@@ -832,7 +832,6 @@ describe("ws-hub tasks handler & cross-session task RPC (#1890)", { concurrency:
   });
 
   it("routes coms_tasks_create over pi-ws-server RPC without direct local-disk access", async (t) => {
-    if (process.platform === "win32") return t.skip("unix sockets only");
     const { targetStore, senderPeer } = await setupComsRpcFixture();
 
     const created = await senderPeer.fakePi.tools.get("coms_tasks_create").execute("c1", {
@@ -848,7 +847,6 @@ describe("ws-hub tasks handler & cross-session task RPC (#1890)", { concurrency:
   });
 
   it("routes coms_task_list over pi-ws-server RPC without direct local-disk access", async (t) => {
-    if (process.platform === "win32") return t.skip("unix sockets only");
     const { senderPeer } = await setupComsRpcFixture();
 
     await senderPeer.fakePi.tools.get("coms_tasks_create").execute("c1", {
@@ -866,7 +864,6 @@ describe("ws-hub tasks handler & cross-session task RPC (#1890)", { concurrency:
   });
 
   it("routes coms_task_get over pi-ws-server RPC without direct local-disk access", async (t) => {
-    if (process.platform === "win32") return t.skip("unix sockets only");
     const { senderPeer } = await setupComsRpcFixture();
 
     await senderPeer.fakePi.tools.get("coms_tasks_create").execute("c1", {
@@ -886,7 +883,6 @@ describe("ws-hub tasks handler & cross-session task RPC (#1890)", { concurrency:
   });
 
   it("routes coms_task_update over pi-ws-server RPC without direct local-disk access", async (t) => {
-    if (process.platform === "win32") return t.skip("unix sockets only");
     const { targetStore, senderPeer } = await setupComsRpcFixture();
 
     await senderPeer.fakePi.tools.get("coms_tasks_create").execute("c1", {
@@ -904,7 +900,6 @@ describe("ws-hub tasks handler & cross-session task RPC (#1890)", { concurrency:
   });
 
   it("blocks coms_task_update over pi-ws-server RPC while a task is in_progress", async (t) => {
-    if (process.platform === "win32") return t.skip("unix sockets only");
     const { targetStore, senderPeer } = await setupComsRpcFixture();
 
     await senderPeer.fakePi.tools.get("coms_tasks_create").execute("c1", {
@@ -922,7 +917,6 @@ describe("ws-hub tasks handler & cross-session task RPC (#1890)", { concurrency:
   });
 
   it("denies coms_task_delete over pi-ws-server RPC for tasks owned by another creator", async (t) => {
-    if (process.platform === "win32") return t.skip("unix sockets only");
     const { targetStore, senderPeer } = await setupComsRpcFixture();
 
     const foreignTask = targetStore.create("Peer local task", "not from sender", {
@@ -941,7 +935,6 @@ describe("ws-hub tasks handler & cross-session task RPC (#1890)", { concurrency:
   });
 
   it("routes coms_task_delete over pi-ws-server RPC without direct local-disk access", async (t) => {
-    if (process.platform === "win32") return t.skip("unix sockets only");
     const { targetStore, senderPeer } = await setupComsRpcFixture();
 
     await senderPeer.fakePi.tools.get("coms_tasks_create").execute("c1", {
@@ -1035,7 +1028,6 @@ describe("ws-hub tasks handler & cross-session task RPC (#1890)", { concurrency:
   });
 
   it("includes rollback failure details when coms_tasks_create rollback delete fails", async (t) => {
-    if (process.platform === "win32") return t.skip("unix sockets only");
     const { server, targetStore, senderPeer } = await setupComsRpcFixture();
 
     // Replace target peer with a peer whose 2nd task.create (report task) fails AND task.delete fails.

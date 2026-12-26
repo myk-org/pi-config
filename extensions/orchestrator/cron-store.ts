@@ -1,7 +1,7 @@
 /** Durable cron storage and local-filesystem leader locks. Delivery is at-least-once. */
 import * as fs from "node:fs";
 import * as path from "node:path";
-import { execFileSync, spawnSync } from "node:child_process";
+import { spawnSync } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { parseProcStartTime } from "./utils.js";
 import { parseModelOverride } from "./parse-model-override.js";
@@ -147,8 +147,8 @@ export type DurableCronReadOutcome =
   | { status: "read_error"; reason: string };
 export interface CronLockOwner { pid: number; process_start_token: string; instance_id: string; heartbeat_at: string; pid_namespace?: string; fd?: number; }
 
-type StartTokenDeps = { readFileSync: (path: string, encoding: BufferEncoding) => string; execFileSync: (file: string, args: readonly string[], options: { encoding: BufferEncoding; windowsHide: boolean }) => string; platform: NodeJS.Platform };
-const startTokenDeps: StartTokenDeps = { readFileSync: fs.readFileSync, execFileSync, platform: process.platform };
+type StartTokenDeps = { readFileSync: (path: string, encoding: BufferEncoding) => string; platform: NodeJS.Platform };
+const startTokenDeps: StartTokenDeps = { readFileSync: fs.readFileSync, platform: process.platform };
 const log = createLogger("cron_store");
 const STALE_LOCK_MS = 30_000;
 const leaderOwners = new Map<string, CronLockOwner>();
@@ -159,13 +159,8 @@ export function resolveProcessStartToken(pid: number, deps: StartTokenDeps = sta
     const procToken = parseProcStartTime(deps.readFileSync(`/proc/${pid}/stat`, "utf8"));
     if (procToken) { log.debug("cron_process_token", { pid, platform: deps.platform, source: "proc" }); return `proc:${procToken}`; }
   } catch (error: any) { log.debug("cron_process_token_proc_failed", { pid, platform: deps.platform, code: error?.code }); }
-  if (deps.platform !== "win32") { log.warn("cron_process_token_unavailable", { pid, platform: deps.platform }); return null; }
-  try {
-    const output = deps.execFileSync("powershell.exe", ["-NoProfile", "-NonInteractive", "-Command", `(Get-Process -Id ${pid}).StartTime.ToFileTimeUtc()`], { encoding: "utf8", windowsHide: true }).trim();
-    const token = /^\d{17,}$/.test(output) ? `win:${output}` : null;
-    log.debug("cron_process_token_windows", { pid, valid: !!token });
-    return token;
-  } catch (error: any) { log.warn("cron_process_token_windows_failed", { pid, code: error?.code }); return null; }
+  log.warn("cron_process_token_unavailable", { pid, platform: deps.platform });
+  return null;
 }
 export function processStartToken(pid = process.pid): string { return resolveProcessStartToken(pid) || "unknown"; }
 export function durableCronSupported(): boolean { const supported = resolveProcessStartToken(process.pid) !== null; log.debug("durable_cron_supported", { platform: process.platform, supported }); return supported; }

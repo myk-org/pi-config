@@ -102,7 +102,7 @@ describe("coms-shared & coms-peers pure helpers", () => {
     for (const badName of ["a b", "x;rm -rf /", "../escape", "-leading"]) {
       assert.equal(buildPeerSpawn(sup, { cname: badName }).ok, false, badName);
     }
-    for (const badProj of ["../etc", "a/b", "..", "a\\b", ".", "...", "CON", "nul.txt", "lpt9", "a:b"]) {
+    for (const badProj of ["../etc", "a/b", "..", "a\\b", ".", "...", "a:b"]) {
       assert.notEqual(projectProblem(badProj), null, badProj);
     }
     assert.equal(buildPeerSpawn(sup, { cname: "peer", project: "work__My Projects" }).ok, true);

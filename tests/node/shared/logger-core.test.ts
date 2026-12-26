@@ -117,10 +117,8 @@ it("appendGuardedLogLine creates a private 0o700 test root and writes lines (#16
     mod.appendGuardedLogLine(logPath, "line-1\n");
     mod.appendGuardedLogLine(logPath, "line-2\n");
     assert.equal(readFileSync(logPath, "utf8"), "line-1\nline-2\n");
-    if (process.platform !== "win32") {
-      const testRoot = dirname(dirname(logPath));
-      assert.equal(statSync(testRoot).mode & 0o777, 0o700);
-    }
+    const testRoot = dirname(dirname(logPath));
+    assert.equal(statSync(testRoot).mode & 0o777, 0o700);
   } finally {
     if (savedBase === undefined) delete process.env.PI_TEST_TMP_BASE;
     else process.env.PI_TEST_TMP_BASE = savedBase;
@@ -152,7 +150,6 @@ it("appendGuardedLogLine recovers on ENOENT after external deletion of the test 
 });
 
 it("appendGuardedLogLine refuses a symlinked test root or symlinked parent base (#1626)", async () => {
-  if (process.platform === "win32") return;
   const dir = makeTempDir("pi-install-log-symlink-");
   const targetDir = join(dir, "real-target");
   const symlinkBase = join(dir, "symlink-base");

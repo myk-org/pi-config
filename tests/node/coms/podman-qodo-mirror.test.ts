@@ -125,15 +125,13 @@ describe("resolveHostQodoDir, buildPodmanRunArgs & Containerfile (#1590)", () =>
       const resolvedBin = resolveHostQodoDir(binHome);
       assert.deepEqual(resolveHostQodoLauncher(resolvedBin), { kind: "bin", relPath: "bin/qodo" });
 
-      if (process.platform !== "win32") {
-        const symHome = join(tmp, "sym");
-        const relDir = join(symHome, ".qodo", "releases", "v1");
-        mkdirSync(relDir, { recursive: true });
-        mkdirSync(join(symHome, ".qodo", "bin"), { recursive: true });
-        writeFileSync(join(relDir, "qodo.mjs"), "console.log('v1');\n");
-        symlinkSync(join(relDir, "qodo.mjs"), join(symHome, ".qodo", "bin", "qodo.mjs"));
-        assert.deepEqual(resolveHostQodoLauncher(resolveHostQodoDir(symHome)), { kind: "mjs", relPath: "releases/v1/qodo.mjs" });
-      }
+      const symHome = join(tmp, "sym");
+      const relDir = join(symHome, ".qodo", "releases", "v1");
+      mkdirSync(relDir, { recursive: true });
+      mkdirSync(join(symHome, ".qodo", "bin"), { recursive: true });
+      writeFileSync(join(relDir, "qodo.mjs"), "console.log('v1');\n");
+      symlinkSync(join(relDir, "qodo.mjs"), join(symHome, ".qodo", "bin", "qodo.mjs"));
+      assert.deepEqual(resolveHostQodoLauncher(resolveHostQodoDir(symHome)), { kind: "mjs", relPath: "releases/v1/qodo.mjs" });
     } finally {
       rmSync(tmp, { recursive: true, force: true });
     }
@@ -148,28 +146,26 @@ describe("resolveHostQodoDir, buildPodmanRunArgs & Containerfile (#1590)", () =>
       mkdirSync(join(emptyHome, ".qodo", "bin"), { recursive: true });
       assert.equal(resolveHostQodoDir(emptyHome), null);
 
-      if (process.platform !== "win32") {
-        const colonHome = join(tmp, "home:colon");
-        mkdirSync(join(colonHome, ".qodo", "bin"), { recursive: true });
-        writeFileSync(join(colonHome, ".qodo", "bin", "qodo.mjs"), "ok\n");
-        assert.equal(resolveHostQodoDir(colonHome), null);
-        assert.equal(isMountableHostQodoDir(join(colonHome, ".qodo")), false);
+      const colonHome = join(tmp, "home:colon");
+      mkdirSync(join(colonHome, ".qodo", "bin"), { recursive: true });
+      writeFileSync(join(colonHome, ".qodo", "bin", "qodo.mjs"), "ok\n");
+      assert.equal(resolveHostQodoDir(colonHome), null);
+      assert.equal(isMountableHostQodoDir(join(colonHome, ".qodo")), false);
 
-        const escHome = join(tmp, "esc");
-        const ext = join(tmp, "external-qodo.mjs");
-        writeFileSync(ext, "ok\n");
-        mkdirSync(join(escHome, ".qodo", "bin"), { recursive: true });
-        symlinkSync(ext, join(escHome, ".qodo", "bin", "qodo.mjs"));
-        assert.equal(resolveHostQodoDir(escHome), null);
+      const escHome = join(tmp, "esc");
+      const ext = join(tmp, "external-qodo.mjs");
+      writeFileSync(ext, "ok\n");
+      mkdirSync(join(escHome, ".qodo", "bin"), { recursive: true });
+      symlinkSync(ext, join(escHome, ".qodo", "bin", "qodo.mjs"));
+      assert.equal(resolveHostQodoDir(escHome), null);
 
-        const symColonHome = join(tmp, "clean");
-        const target = join(tmp, "real:qodo");
-        mkdirSync(join(target, "bin"), { recursive: true });
-        writeFileSync(join(target, "bin", "qodo.mjs"), "ok\n");
-        mkdirSync(symColonHome, { recursive: true });
-        symlinkSync(target, join(symColonHome, ".qodo"));
-        assert.equal(resolveHostQodoDir(symColonHome), null);
-      }
+      const symColonHome = join(tmp, "clean");
+      const target = join(tmp, "real:qodo");
+      mkdirSync(join(target, "bin"), { recursive: true });
+      writeFileSync(join(target, "bin", "qodo.mjs"), "ok\n");
+      mkdirSync(symColonHome, { recursive: true });
+      symlinkSync(target, join(symColonHome, ".qodo"));
+      assert.equal(resolveHostQodoDir(symColonHome), null);
     } finally {
       rmSync(tmp, { recursive: true, force: true });
     }
@@ -275,7 +271,6 @@ describe("podman-peer-entrypoint.sh Qodo seeding (#1590)", () => {
   });
 
   it("executes in-tree absolute host bin/qodo.mjs symlink across a relocated container mount", () => {
-    if (process.platform === "win32") return;
     const tmp = makeTempDir("podman-ep-qodo-relocated-");
     try {
       const hostHome = join(tmp, "host-home");

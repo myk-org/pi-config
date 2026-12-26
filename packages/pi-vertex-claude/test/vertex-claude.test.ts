@@ -656,9 +656,7 @@ describe("package-local logger", () => {
 
 			const localLog = createLogger("pi-vertex-claude");
 			localLog.info("guarded-root-write");
-			if (process.platform !== "win32") {
-				expect(statSync(dirname(guardedDir)).mode & 0o777).toBe(0o700);
-			}
+			expect(statSync(dirname(guardedDir)).mode & 0o777).toBe(0o700);
 
 			process.env.HOME = tmpHome;
 			process.env.USERPROFILE = tmpHome;

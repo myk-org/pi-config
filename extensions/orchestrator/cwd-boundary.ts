@@ -2440,9 +2440,7 @@ const EXEC_HIJACK_ENV_VARS = new Set([
   "PERL5OPT", "PERL5LIB", "RUBYOPT", "RUBYLIB", "UV_PYTHON",
 ]);
 
-const IS_WIN32 = sep === "\\";
-const PATH_SEP_SPLIT_RE = IS_WIN32 ? /[/\\]+/ : /\/+/;
-const HAS_DOTDOT_SEGMENT_RE = IS_WIN32 ? /(?:^|[/\\])\.\.(?:$|[/\\])/ : /(?:^|\/)\.\.(?:$|\/)/;
+const HAS_DOTDOT_SEGMENT_RE = /(?:^|\/)\.\.(?:$|\/)/;
 
 const TRUSTED_SYSTEM_BIN_DIRS = [
   "/usr/bin",
@@ -2456,22 +2454,22 @@ const TRUSTED_SYSTEM_BIN_DIRS = [
 /**
  * Walk path components in OS kernel order so `symlink/..` resolves `symlink`
  * before ascending `..` (unlike Node's lexical `path.resolve()`).
- * Uses `/` only on POSIX so literal backslashes in filenames are never split as separators.
+ * Splits on `/` only, so literal backslashes in filenames are never split as separators.
  */
 function resolvePathThroughSymlinks(rawPath: string, baseCwd: string, homeDir: string): string {
   // Expand leading `~` without `path.join()` because `path.join()` lexically collapses `..`
   // before we can resolve symlinked ancestors in OS kernel order (#1780).
   const normalized = normalizeToolPath(rawPath);
-  const hasHomePrefix = normalized.startsWith("~/") || (IS_WIN32 && normalized.startsWith("~\\"));
-  const strippedHome = homeDir.replace(IS_WIN32 ? /[/\\]+$/ : /\/+$/, "");
+  const hasHomePrefix = normalized.startsWith("~/");
+  const strippedHome = homeDir.replace(/\/+$/, "");
   const expanded =
     normalized === "~"
       ? homeDir
       : hasHomePrefix
         ? `${strippedHome}${sep}${normalized.slice(2)}`
         : normalized;
-  const rawParts = expanded.split(PATH_SEP_SPLIT_RE);
-  let cur = expanded.startsWith("/") || (IS_WIN32 && expanded.startsWith("\\")) ? sep : resolve(baseCwd);
+  const rawParts = expanded.split(/\/+/);
+  let cur = expanded.startsWith("/") ? sep : resolve(baseCwd);
   for (const part of rawParts) {
     if (!part || part === ".") continue;
     if (part === "..") {
@@ -2686,7 +2684,7 @@ function isTrustedCommandInvocation(
   activeCwd: string,
 ): boolean {
   if (!unqArgv0) return false;
-  if (!unqArgv0.includes("/") && !(IS_WIN32 && unqArgv0.includes("\\"))) return true;
+  if (!unqArgv0.includes("/")) return true;
   const expanded = expandHomePath(unqArgv0, homeDir);
   if (!expanded.startsWith("/")) return false;
   const effective = HAS_DOTDOT_SEGMENT_RE.test(expanded)

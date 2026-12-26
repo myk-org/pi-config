@@ -664,9 +664,7 @@ describe("pi-ws-server", () => {
 
     const diskRaw = fs.readFileSync(expectedTokensPath, "utf8");
     assert.equal(diskRaw.includes(token), false, "raw bearer token must never be persisted");
-    if (process.platform !== "win32") {
-      assert.equal(fs.statSync(expectedTokensPath).mode & 0o777, 0o600);
-    }
+    assert.equal(fs.statSync(expectedTokensPath).mode & 0o777, 0o600);
 
     await first.stop();
     const second = await startServer({ port, lockfilePath, isLocalClient: () => false });

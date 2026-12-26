@@ -13,7 +13,6 @@ import stat
 import subprocess
 import sys
 import tempfile
-import threading
 import time
 from collections.abc import Sequence
 from pathlib import Path
@@ -776,7 +775,7 @@ def test_publication_lock_emits_structured_failure_diagnostic(
         def flock(_lock: Any, _mode: int) -> None:
             raise OSError("lock failed")
 
-    monkeypatch.setitem(sys.modules, "fcntl", Fcntl)
+    monkeypatch.setattr(install, "fcntl", Fcntl)
     monkeypatch.setattr(install, "SYSTEM", "Linux")
     caplog.set_level("DEBUG", logger="install")
     lock_path = tmp_path / "secret-lock-path"
@@ -790,89 +789,6 @@ def test_publication_lock_emits_structured_failure_diagnostic(
     assert "platform=Linux" in message
     assert "lock_id=" in message
     assert str(lock_path) not in message
-
-
-def test_windows_lock_serializes_contention_and_releases(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
-    _stub_questionary()
-    install = importlib.import_module("install")
-    locked = threading.Lock()
-    calls: list[int] = []
-
-    class Msvcrt:
-        LK_LOCK = 1
-        LK_UNLCK = 2
-
-        @staticmethod
-        def locking(_fd: int, mode: int, _size: int) -> None:
-            calls.append(mode)
-            (locked.acquire if mode == Msvcrt.LK_LOCK else locked.release)()
-
-    monkeypatch.setitem(sys.modules, "msvcrt", Msvcrt)
-    monkeypatch.setattr(install, "SYSTEM", "Windows")
-    first_inside = threading.Event()
-    release_first = threading.Event()
-    second_inside = threading.Event()
-
-    def hold(inside: threading.Event, release: threading.Event | None) -> None:
-        with install._publication_lock(tmp_path / "lock"):
-            inside.set()
-            if release is not None:
-                assert release.wait(5)
-
-    first = threading.Thread(target=hold, args=(first_inside, release_first))
-    second = threading.Thread(target=hold, args=(second_inside, None))
-    first.start()
-    assert first_inside.wait(5)
-    second.start()
-    time.sleep(0.1)
-    assert not second_inside.is_set()
-    release_first.set()
-    first.join(5)
-    second.join(5)
-
-    assert second_inside.is_set()
-    # Every acquisition is paired with a release: two locks, two unlocks.
-    assert calls.count(Msvcrt.LK_LOCK) == calls.count(Msvcrt.LK_UNLCK) == 2
-
-
-def test_trail_publication_rolls_back_with_windows_lock(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    _stub_questionary()
-    install = importlib.import_module("install")
-    prefix = tmp_path / "global"
-    trail_prefix = prefix / "lib/trail-prefix"
-    trail_bin = prefix / "bin/trail"
-    trail_prefix.mkdir(parents=True)
-    (trail_prefix / "marker").write_text("old")
-    trail_bin.parent.mkdir(parents=True)
-    monkeypatch.setattr(Path, "symlink_to", lambda _self, _target: None)
-    stage = trail_prefix.parent / ".trail-prefix-new"
-    stage.mkdir()
-    (stage / "marker").write_text("new")
-    replace = install.os.replace
-
-    class Msvcrt:
-        LK_LOCK = 1
-        LK_UNLCK = 2
-
-        @staticmethod
-        def locking(_fd: int, _mode: int, _size: int) -> None:
-            pass
-
-    def fail_link_replace(source: Path, destination: Path) -> None:
-        if destination == trail_bin:
-            raise OSError("link publication failed")
-        replace(source, destination)
-
-    monkeypatch.setitem(sys.modules, "msvcrt", Msvcrt)
-    monkeypatch.setattr(install, "SYSTEM", "Windows")
-    monkeypatch.setattr(install.os, "replace", fail_link_replace)
-
-    with pytest.raises(OSError, match="link publication failed"):
-        install._publish_trail(stage, trail_prefix, trail_bin, prefix / ".trail-install.lock")
-
-    assert (trail_prefix / "marker").read_text() == "old"
-    assert not stage.exists()
-    assert not stage.with_name(f"{stage.name}.previous").exists()
 
 
 def test_trail_native_install_checks_node_gyp_prerequisites(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -2286,9 +2202,6 @@ def test_install_browser_skips_which_shim_when_unneeded(
 
 
 def test_linux_which_shim_posix_behavior(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    if os.name != "posix":
-        pytest.skip("POSIX /bin/sh required")
-
     install = importlib.import_module("install")
     decoy_dir = tmp_path / "decoy"
     first_dir = tmp_path / "first"
@@ -2483,7 +2396,7 @@ def test_install_pi_downloads_official_installer_and_verifies_version(
         return subprocess.CompletedProcess(cmd, 0, stdout="1.2.3\n", stderr="")
 
     monkeypatch.setattr(install, "_https_get", fake_https_get)
-    monkeypatch.setattr(install, "_run_pi_installer", fake_run_installer)
+    monkeypatch.setattr(install, "_run_pi_installer_with_pty", fake_run_installer)
     monkeypatch.setattr(install.subprocess, "run", fake_run)
 
     install.install_pi()
@@ -2526,7 +2439,7 @@ def test_install_pi_prepends_agent_bin_and_standalone_node_dir(monkeypatch: pyte
             binary.chmod(0o755)
         return subprocess.CompletedProcess(["sh", str(script_path)], 0, stdout="", stderr="")
 
-    monkeypatch.setattr(install, "_run_pi_installer", fake_run_installer)
+    monkeypatch.setattr(install, "_run_pi_installer_with_pty", fake_run_installer)
     monkeypatch.setattr(
         install.subprocess,
         "run",
@@ -2544,7 +2457,6 @@ def test_install_pi_prepends_agent_bin_and_standalone_node_dir(monkeypatch: pyte
     assert path_parts.index(node_bin_str) < path_parts.index("/usr/bin")
 
 
-@pytest.mark.skipif(os.name != "posix", reason="POSIX PTY required")
 def test_run_pi_installer_with_pty_auto_confirms_prompts(tmp_path: Path) -> None:
     _stub_questionary()
     install = importlib.import_module("install")
@@ -2571,39 +2483,6 @@ def test_run_pi_installer_with_pty_auto_confirms_prompts(tmp_path: Path) -> None
     assert result.stdout.splitlines() == ["ans1=y", "ans2=y", "ans3=y"]
 
 
-def test_run_pi_installer_uses_pty_on_posix(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
-    _stub_questionary()
-    install = importlib.import_module("install")
-    script = tmp_path / "install.sh"
-    env = {"HOME": str(tmp_path)}
-    expected = subprocess.CompletedProcess(["sh", str(script)], 0, stdout="ok", stderr="")
-    calls: list[tuple[Path, dict[str, str]]] = []
-
-    monkeypatch.setattr(install.os, "name", "posix")
-    monkeypatch.setattr(
-        install.shutil,
-        "which",
-        lambda name: f"/usr/bin/{name}" if name in {"node", "npm"} else None,
-    )
-
-    def fake_pty_run(script_path: Path, passed_env: dict[str, str]) -> subprocess.CompletedProcess[str]:
-        calls.append((script_path, passed_env))
-        return expected
-
-    monkeypatch.setattr(install, "_run_pi_installer_with_pty", fake_pty_run)
-    monkeypatch.setattr(
-        install.subprocess,
-        "run",
-        lambda *_args, **_kwargs: pytest.fail("subprocess.run should not be called on POSIX"),
-    )
-
-    result = install._run_pi_installer(script, env)
-
-    assert result is expected
-    assert calls == [(script, env)]
-
-
-@pytest.mark.skipif(os.name != "posix", reason="POSIX PTY required")
 def test_run_pi_installer_with_pty_declines_start_pi_prompt(tmp_path: Path) -> None:
     _stub_questionary()
     install = importlib.import_module("install")
@@ -2623,7 +2502,6 @@ def test_run_pi_installer_with_pty_declines_start_pi_prompt(tmp_path: Path) -> N
     assert result.stdout.strip() == "start=n"
 
 
-@pytest.mark.skipif(os.name != "posix", reason="POSIX PTY required")
 def test_run_pi_installer_with_pty_kills_process_group_on_timeout(tmp_path: Path) -> None:
     _stub_questionary()
     install = importlib.import_module("install")

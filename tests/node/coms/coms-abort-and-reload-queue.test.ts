@@ -331,7 +331,7 @@ describe("COMS reload queue persistence (#1430)", () => {
 		await receiver1.shutdown({ reason: "reload" });
 		const handoffPath = new ComsRegistry(comsDir).reloadQueuePath(project, receiverSessionId);
 		assert.equal(existsSync(handoffPath), true);
-		if (process.platform !== "win32") assert.equal(statSync(handoffPath).mode & 0o777, 0o600);
+		assert.equal(statSync(handoffPath).mode & 0o777, 0o600);
 		const persisted = JSON.parse(readFileSync(handoffPath, "utf-8"));
 		assert.deepEqual(persisted.items.map((i: any) => i.msg_id), [m1, m3, m2]);
 		assert.equal(persisted.items[0].conversation_id, "conv-1");
@@ -501,7 +501,6 @@ describe("COMS reload queue persistence (#1430)", () => {
 	});
 
 	it("terminates on SIGTERM during reload handoff and defers to external SIGTERM listener", async () => {
-		if (process.platform === "win32") return;
 		const { workspace, comsDir } = makeWorkspace();
 		const project = "p-1430-sigterm";
 		const sender = await startPeer({ name: "sender", sessionId: "s-sig", project, cwd: workspace, comsDir });

@@ -14,6 +14,7 @@ sets the URL that ``SidecarClient()`` reads at construction.
 from __future__ import annotations
 
 import asyncio
+import fcntl
 import logging
 import os
 import shutil
@@ -23,11 +24,6 @@ import subprocess
 import time
 from collections.abc import AsyncIterator, Iterator
 from pathlib import Path
-
-try:
-    import fcntl
-except ImportError:  # Windows / non-Unix
-    fcntl = None  # type: ignore[assignment]
 
 import httpx
 import pytest
@@ -91,21 +87,11 @@ _NPM_BUILD_TIMEOUT_S = 300
 
 
 def _kill_build_process_tree(proc: subprocess.Popen[bytes]) -> None:
-    """Kill npm + descendants (Unix killpg; Windows taskkill /T)."""
+    """Kill npm + descendants with killpg."""
     if proc.poll() is not None or proc.pid is None:
         return
     try:
-        if hasattr(os, "killpg"):
-            os.killpg(proc.pid, signal.SIGKILL)
-        elif os.name == "nt":
-            # /T terminates the whole tree; proc.kill() alone leaves node/tsc orphans.
-            subprocess.run(
-                ["taskkill", "/F", "/T", "/PID", str(proc.pid)],
-                check=False,
-                capture_output=True,
-            )
-        else:
-            proc.kill()
+        os.killpg(proc.pid, signal.SIGKILL)
     except (ProcessLookupError, OSError):
         logger.warning("failed to kill npm build process tree pid=%s", proc.pid, exc_info=True)
     try:
@@ -172,27 +158,14 @@ def _run_npm_build_if_missing(dist_server: Path) -> None:
 
 
 def _ensure_dist_built() -> None:
-    """Ensure dist/server.js exists; on Unix serialize npm build via exclusive flock.
+    """Ensure dist/server.js exists; serialize npm build via exclusive flock.
 
-    On Unix, take LOCK_EX on dist/.npm-build.lock before trusting dist/server.js so
-    concurrent xdist workers cannot race npm run build. On non-Unix (no fcntl), skip
-    flock — serial e2e only; parallel xdist is rejected at call time.
+    Take LOCK_EX on dist/.npm-build.lock before trusting dist/server.js so
+    concurrent xdist workers cannot race npm run build.
     """
     dist_dir = REPO_ROOT / "dist"
     dist_dir.mkdir(parents=True, exist_ok=True)
     dist_server = dist_dir / "server.js"
-
-    if fcntl is None:
-        if os.environ.get("PYTEST_XDIST_WORKER"):
-            pytest.fail(
-                "live e2e under pytest-xdist requires Unix fcntl for cross-process "
-                "npm build locking; on Windows run e2e serially (omit -n auto)"
-            )
-        logger.warning(
-            "cross-process build locking unavailable (fcntl is Unix-only); ensuring dist/server.js without flock"
-        )
-        _run_npm_build_if_missing(dist_server)
-        return
 
     lock_path = dist_dir / ".npm-build.lock"
     with lock_path.open("a+", encoding="utf-8") as lock_file:
