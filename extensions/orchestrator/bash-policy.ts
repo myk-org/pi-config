@@ -9,7 +9,7 @@
 import { formatDecisionModelAttribution } from "../shared/decision-model.js";
 import { createLogger } from "../shared/logger.js";
 import { createHash } from "node:crypto";
-import { lstatSync, readdirSync, readFileSync, realpathSync, statSync } from "node:fs";
+import { existsSync, lstatSync, readdirSync, readFileSync, realpathSync, statSync } from "node:fs";
 import { homedir } from "node:os";
 import { execFileSync, spawnSync } from "node:child_process";
 import * as path from "node:path";
@@ -1900,6 +1900,14 @@ export function isShellVarSetOnce(command: string, name: string): boolean {
   return sites?.length === 1;
 }
 
+/** Match `NAME=$(mktemp [-dq] <literal template>)` at `start`: group 1 is the name, 4 the template. */
+function matchMktempAssignment(script: string, start: number): RegExpExecArray | null {
+  const re =
+    /\s*([A-Za-z_]\w*)=("?)\$\(\s*mktemp(?:\s+-[dq]+)*\s+(["']?)([\w./~@%+,:][\w./~@%+,:-]*X{3,}[\w.-]*)\3\s*\)\2(?=[ \t]*(?:[\n;]|&&|$))/y;
+  re.lastIndex = start;
+  return re.exec(script);
+}
+
 /**
  * `NAME=$(mktemp [-d] dir/name-XXXXXX.md)` with a literal template. The real name differs from the
  * template only in the X's, which mktemp fills with letters and digits, so checking where the template
@@ -1911,10 +1919,7 @@ export function isShellVarSetOnce(command: string, name: string): boolean {
  * change anywhere gives null, as the template may be relative.
  */
 export function mktempAssignment(script: string, start: number): { name: string; template: string; text: string } | null {
-  const re =
-    /\s*([A-Za-z_]\w*)=("?)\$\(\s*mktemp(?:\s+-[dq]+)*\s+(["']?)([\w./~@%+,:][\w./~@%+,:-]*X{3,}[\w.-]*)\3\s*\)\2(?=[ \t]*(?:[\n;]|&&|$))/y;
-  re.lastIndex = start;
-  const m = re.exec(script);
+  const m = matchMktempAssignment(script, start);
   if (!m || /(?:^|\/)\.\.(?:\/|$)/.test(m[4]!)) return null;
   const name = m[1]!;
   if (process.env[name] !== undefined) return null;
@@ -3396,6 +3401,8 @@ const REMOTE_PROCSUB_SRC_RE = /\bsource\s+<\((?:"[^"]*"|'[^']*'|[^)"'])*\b(curl|
 const REMOTE_PROCSUB_DOT_RE = /(?:^|[\s;&|])\.\s+<\((?:"[^"]*"|'[^']*'|[^)"'])*\b(curl|wget)\b/;
 const REMOTE_HEREDOC_TAIL_RE = /(?<!<)<<(?!<)-?\s*['"]?(\w+)['"]?[\s\S]*/m;
 
+/** Where an assignment can start a statement, also as the first one in a loop or a branch. */
+const ASSIGN_START_SRC = String.raw`(?:^|(?<=[;&|\n({]\s*(?:do|then|else)\s)\s*|(?<=[;&|\n({])\s*)(?:export\s+|declare\s+|local\s+|readonly\s+|typeset\s+)?`;
 const REMOTE_SAFE_ASSIGN_SRC = (() => {
   const qDouble = /"(?:(?!\$\()[^"`])*"/.source;
   const qSingle = /'(?:(?!\$\()[^'`])*'/.source;
@@ -3403,7 +3410,7 @@ const REMOTE_SAFE_ASSIGN_SRC = (() => {
   const backtickSub = "`(?:(?!\\$\\()[^`])*`";
   const captureValue = `(?:${dollarSub}|${backtickSub})`;
   return (
-    String.raw`(?:^|(?<=[;&|\n({])\s*)(?:export\s+|declare\s+|local\s+|readonly\s+|typeset\s+)?([a-z_]\w*)=(` +
+    ASSIGN_START_SRC + String.raw`([a-z_]\w*)=(` +
     captureValue + String.raw`)(?=\s*(?:$|[;&|#\n)}]))`
   );
 })();
@@ -3447,7 +3454,75 @@ const {
 const REMOTE_BARE_SUB_DOLLAR_RE = /\$\(\s*\b(curl|wget)\b/;
 const REMOTE_BARE_SUB_BACKTICK_RE = /`\s*\b(curl|wget)\b/;
 const REMOTE_ENV_VAR_SUB_RE = /\benv\s+.*[a-z_]\w*=(?:\$\(|`).*\b(curl|wget)\b/;
-const REMOTE_SAFE_ASSIGN_BARE_RE = /(?:^|(?<=[;&|\n({])\s*)(?:export\s+|declare\s+|local\s+|readonly\s+|typeset\s+)?[a-z_]\w*=(?:\$\((?:"[^"]*"|'[^']*'|(?!\$\()(?!`)[^)])*\)|`(?:(?!\$\()[^`])*`)(?=\s*(?:$|[;&|#\n)}]))/gi;
+const REMOTE_SAFE_ASSIGN_BARE_RE = new RegExp(
+  ASSIGN_START_SRC +
+    String.raw`[a-z_]\w*=(?:\$\((?:"[^"]*"|'[^']*'|(?!\$\()(?!` + "`" + String.raw`)[^)])*\)|` +
+    "`(?:(?!\\$\\()[^`])*`" +
+    String.raw`)(?=\s*(?:$|[;&|#\n)}]))`,
+  "gi",
+);
+/** What could run or store printed text, including a redefined `echo` and a pipe behind a group. */
+const RUNS_TEXT_RE = /\b(?:eval|source|exec|env|xargs|bash|sh|zsh|dash|ksh|fish|python[\d.]*|node|perl|ruby|php|awk|tee|read|mapfile|readarray|alias|function|coproc|trap)\b|(?:^|[\s;&|(])\.\s|>|\bprintf\s+[\"'\\]*-|\w\s*\(\s*\)|(?:[)}]|\b(?:done|fi|esac))\s*\|(?!\|)/;
+
+/** `$NAME` as the command itself, for one of `names` or any variable. */
+function runsVariable(command: string, names?: Set<string>): boolean {
+  return unquotedSegments(command).some((seg) => {
+    const words = tokenize(seg.text);
+    const at = skipToCommandWord(words);
+    const name = /^\$\{?([a-z_]\w*)/.exec(words[at] ?? "")?.[1];
+    // `x=$(echo "$NAME")` splits into words inside the substitution.
+    return name !== undefined && (names?.has(name) ?? true) && !words.slice(0, at).some((word) => /=.*(?:\$\(|`)/.test(word));
+  });
+}
+
+/** The quotes, groups and substitutions that are open at the end of `text`. */
+function openContexts(text: string): string[] {
+  const open: string[] = [];
+  for (let i = 0; i < text.length; i++) {
+    const ch = text[i]!;
+    const top = open.at(-1);
+    if (ch === "\\" && top !== "'") i++;
+    else if (top === "'") {
+      if (ch === "'") open.pop();
+    } else if (ch === top || (ch === ")" && top === "(")) open.pop();
+    else if (ch === "`" || (ch === "(" && (top !== '"' || text[i - 1] === "$"))) open.push(ch);
+    else if (top !== '"' && (ch === "'" || ch === '"')) open.push(ch);
+  }
+  return open;
+}
+
+/**
+ * Every download in a command is only printed or compared: `echo "status: $(curl …)"`. One inside another
+ * substitution can be its command, and bash runs code in arithmetic (`$((…))`, `[[ … -eq … ]]`).
+ */
+function onlyPrintsDownloads(command: string): boolean {
+  const withoutUrls = command.replace(/\bhttps?:\/\/[^\s"'`)]+/g, "url");
+  if (RUNS_TEXT_RE.test(withoutUrls.replace(/\d?>\s*(?:\/dev\/null|&\d)/g, "")) || runsVariable(command)) return false;
+  for (const m of command.matchAll(/(?:\$\(|`)\s*(?:curl|wget)\b/g)) {
+    if (openContexts(command.slice(0, m.index)).some((context) => context !== '"')) return false;
+  }
+  return unquotedSegments(command, { preserveCommandSubstitutions: true })
+    .filter((seg) => REMOTE_BARE_SUB_DOLLAR_RE.test(seg.text) || REMOTE_BARE_SUB_BACKTICK_RE.test(seg.text))
+    .every((seg) => {
+      const words = tokenize(seg.text);
+      const piped = /^\s*\|(?!\|)/.test(command.slice(seg.start + seg.text.length));
+      return !piped && !/\s-(?:eq|ne|lt|le|gt|ge|v)\s/.test(seg.text) && /^(?:echo|printf|test|\[)$/.test(words[skipToCommandWord(words)] ?? "");
+    });
+}
+
+/** Add the variables that get their value from one of `names`: `d=$c`, `for d in $c`. */
+function withCopies(command: string, names: Set<string>): Set<string> {
+  const all = new Set(names);
+  const assignments = [...command.matchAll(/(?<![\w$-])([a-z_]\w*)\+?=("[^"]*"|\([^)]*\)|[^\s;&|]*)|\bfor\s+([a-z_]\w*)\s+in\s([^;\n]*)/gi)];
+  for (let before = -1; before !== all.size; ) {
+    before = all.size;
+    for (const [, name = "", value = "", loopName = "", loopValue = ""] of assignments) {
+      const used = [...`${value}${loopValue}`.matchAll(/\$\{?([a-z_]\w*)/gi)].map((m) => m[1]!);
+      if (used.some((variable) => all.has(variable))) all.add(name || loopName);
+    }
+  }
+  return all;
+}
 const REMOTE_WORD_RE = /\b(curl|wget)\b/;
 
 const SAFE_PIPE_INTERPRETERS = new Set([
@@ -4656,7 +4731,8 @@ function checkRemoteExecBlockInner(cmdLower: string, depth: number): Enforcement
     if (curlVars.size > 0) {
       if (VAR_FLOW_EVAL_RE.test(cmdForExecCheck) ||
           VAR_FLOW_SHELL_RE.test(cmdForExecCheck) ||
-          VAR_FLOW_INTERP_RE.test(cmdForExecCheck)) {
+          VAR_FLOW_INTERP_RE.test(cmdForExecCheck) ||
+          runsVariable(cmdForExecCheck, withCopies(cmdForExecCheck, curlVars))) {
         enfLog.debug("remote_exec_block", "var-flow");
         return { block: true, reason: REMOTE_EXEC_REASON };
       }
@@ -4672,8 +4748,17 @@ function checkRemoteExecBlockInner(cmdLower: string, depth: number): Enforcement
       enfLog.debug("remote_exec_block", "env-var-sub");
       return { block: true, reason: REMOTE_EXEC_REASON };
     }
-    const stripped = cmdNoSingleQuotes.replace(REMOTE_SAFE_ASSIGN_BARE_RE, " ");
-    if (REMOTE_BARE_SUB_DOLLAR_RE.test(stripped) || REMOTE_BARE_SUB_BACKTICK_RE.test(stripped)) {
+    const captured = new Set<string>();
+    const stripped = cmdNoSingleQuotes.replace(REMOTE_SAFE_ASSIGN_BARE_RE, (assignment) => {
+      const name = /([a-z_]\w*)=/i.exec(assignment)?.[1];
+      if (name && REMOTE_WORD_RE.test(assignment)) captured.add(name);
+      return " ";
+    });
+    if (captured.size > 0 && runsVariable(cmdNoSingleQuotes, withCopies(cmdNoSingleQuotes, captured))) {
+      enfLog.debug("remote_exec_block", "captured-var-command");
+      return { block: true, reason: REMOTE_EXEC_REASON };
+    }
+    if ((REMOTE_BARE_SUB_DOLLAR_RE.test(stripped) || REMOTE_BARE_SUB_BACKTICK_RE.test(stripped)) && !onlyPrintsDownloads(stripped)) {
       enfLog.debug("remote_exec_block", "bare-sub");
       return { block: true, reason: REMOTE_EXEC_REASON };
     }
@@ -4698,21 +4783,99 @@ export function checkRemoteExecBlock(cmdLower: string): EnforcementResult {
   return checkRemoteExecBlockInner(cmdLower, 0);
 }
 
+/** Is the character at `index` part of a single-quoted text? */
+function insideSingleQuotes(command: string, index: number): boolean {
+  let quote = "";
+  for (let i = 0; i < index; i++) {
+    const ch = command[i]!;
+    if (ch === "\\" && quote !== "'") i++;
+    else if (quote ? ch === quote : ch === "'" || ch === '"') quote = quote ? "" : ch;
+  }
+  return quote === "'";
+}
+
+/** The `mktemp` calls the shell makes itself: not a mention, and not one in the quotes of `ssh`, `bash -c` or a heredoc, which may run elsewhere. */
+function mktempCalls(command: string): Array<{ start: number; end: number; args: string }> {
+  if (!command.includes("mktemp")) return [];
+  const blankBody = (body: string) => body.replace(/\n[\s\S]*/, (text) => text.replace(/[^\n]/g, " "));
+  const masked = maskQuotedProse(
+    replaceHeredocBodies(command, blankBody)
+      .replace(/\beval\b/g, "xxxx")
+      .replace(/(\s-[a-zA-Z]*)c(?=\s)/g, "$1x"),
+  );
+  const call =
+    /(?<=(?:^|[\n;&|(`{!]|\b(?:then|do|else|if|while)\s)\s*(?:[A-Za-z_]\w*=[^\s;&|()`]*\s+)*)(?<!\\\$\(\s*)mktemp(?![\w.-]|\s*\()[^\n;&|)`\0]*/g;
+  return [...masked.matchAll(call)]
+    .filter((m) => !insideSingleQuotes(command, m.index))
+    .map((m) => {
+      const args = command.slice(m.index + "mktemp".length, m.index + m[0].length).trimEnd();
+      return { start: m.index, end: m.index + "mktemp".length + args.length, args };
+    });
+}
+
+const MKTEMP_REDEFINED_RE = /\bmktemp\s*\(\s*\)|\bfunction\s+mktemp\b|\balias\s[^\n;&|]*\bmktemp=/;
+const REMOTE_RUNNERS = new Set(["ssh", "rex", "podman", "docker", "docker-safe", "kubectl", "oc"]);
+
+/** How many `mktemp` calls run on this machine, also behind `sudo`, `env` or `eval`, and in a nested shell. */
+function countLocalMktempCalls(command: string): number {
+  if (!command.includes("mktemp")) return 0;
+  let count = 0;
+  for (const m of command.matchAll(/(?:^|[\n;&|(])\s*(?:ba|z|da|k)?sh\b[^\n;&|]*<<-?\s*(['"]?)(\w[\w.-]*)\1[^\n]*\n([\s\S]*?)\n\s*\2(?=\n|$)/g)) {
+    count += countLocalMktempCalls(m[3]!);
+  }
+  const local = unquotedSegments(command, { preserveCommandSubstitutions: true })
+    .map((seg) => seg.text)
+    .filter((text) => {
+      const words = tokenize(text);
+      return !REMOTE_RUNNERS.has(path.basename(words[skipToCommandWord(words)] ?? ""));
+    });
+  for (const segment of executableText(local.join("\n")).split(/[\n;&|()`]+/)) {
+    const words = tokenize(segment.trim());
+    const at = skipToCommandWord(words);
+    const head = path.basename(words[at] ?? "");
+    const lookup = head === "command" && /^-[vV]$/.test(words[at + 1] ?? "");
+    const isCall = (word: string) => path.basename(word) === "mktemp";
+    if (isCall(head) || (GIT_EXECUTORS.has(head) && !lookup && words.slice(at + 1).some(isCall))) count++;
+  }
+  return count;
+}
+
+/**
+ * `mktemp` without a path, or with one directly in the system's temp folder, as a file in the project's `.pi/tmp`.
+ * The checks after this one and the shell both get this form.
+ */
+export function withProjectMktemp(command: string, cwd: string, tmpDirExists: (dir: string) => boolean = existsSync): string {
+  if (!command.includes("mktemp") || MKTEMP_REDEFINED_RE.test(command)) return command;
+  const dir = path.join(cwd, ".pi", "tmp");
+  if (!/^\/[^'\0\n]+$/.test(dir)) return command;
+  let result = command;
+  for (const { start, end, args } of mktempCalls(command).reverse()) {
+    const m = /^((?:\s+-[dq]+)*)(?:\s+(["']?)(?:\/tmp|\$TMPDIR|\$\{TMPDIR(?::-\/tmp)?\})\/(?:[\w.-]+\/)*([\w.-]*X{3,}[\w.-]*)\2)?$/.exec(args);
+    if (!m || /\.pi\/tmp|\/\.\.?\//.test(args) || !tmpDirExists(dir)) continue;
+    const file = `${dir}/${m[3] ?? "tmp.XXXXXXXXXX"}`;
+    result = `${result.slice(0, start)}mktemp${m[1]} ${/^[\w.@%+,:/-]+$/.test(file) ? file : `'${file}'`}${result.slice(end)}`;
+  }
+  return result;
+}
+
 /** Enforce temp files go to .pi/tmp/ — not bare /tmp/ */
 export function checkTempFileEnforcement(command: string, cwd: string): EnforcementResult {
-  if (/(?:^|[;&|$( \t])mktemp\b/.test(command)) {
-    const expectedTmpDir = path.join(cwd, ".pi", "tmp");
-    const usesEnvVar = /\$\{?PROJECT_TMP_DIR\}?/.test(command);
-    const usesExpectedPath = command.includes(expectedTmpDir);
-    const usesRelativePath = /(?:^|[\s"'=])\.pi\/tmp(?:\/|[\s"']|$)/.test(command);
-    if (!usesEnvVar && !usesExpectedPath && !usesRelativePath) {
-      return {
-        block: true,
-        reason: `\u26d4 mktemp must use project temp dir. Use: mktemp \${PROJECT_TMP_DIR}/XXXXXX (resolves to ${expectedTmpDir}/)`,
-      };
-    }
-  }
-  return undefined;
+  const expectedTmpDir = path.join(cwd, ".pi", "tmp");
+  const count = countLocalMktempCalls(command);
+  if (count === 0) return undefined;
+  const usesProjectTmp = (text: string): boolean =>
+    /\$\{?PROJECT_TMP_DIR\}?/.test(text) || text.includes(expectedTmpDir) || /(?:^|[\s"'=])\.pi\/tmp(?:[/\s"';&]|$)/.test(text);
+  const calls = mktempCalls(command);
+  const allowed =
+    !MKTEMP_REDEFINED_RE.test(command) &&
+    usesProjectTmp(command) &&
+    // A variable can hold the project path that the command names.
+    calls.every(({ args }) => usesProjectTmp(args) || args.includes("$"));
+  if (allowed) return undefined;
+  return {
+    block: true,
+    reason: `\u26d4 mktemp must use project temp dir. Use: mktemp \${PROJECT_TMP_DIR}/XXXXXX (resolves to ${expectedTmpDir}/)`,
+  };
 }
 
 // ── Specialist Agent Routing Delegation Gate (#1648) ────────────────────────
@@ -13272,9 +13435,9 @@ export async function handleDecisionFlaggedDangerousBash(opts: {
  *   write guard, external issue rules pre-flight gate, and temp file enforcement.
  */
 export async function evaluateBashStageA(input: BashPolicyInput): Promise<BashStageAResult> {
-  const command = input.command;
+  const command = withProjectMktemp(input.command, input.cwd);
   const cmdLower = command.trim().toLowerCase();
-  const cmdRef: MutableCommand = { current: command, modified: false };
+  const cmdRef: MutableCommand = { current: command, modified: command !== input.command };
   let stripTimeout = false;
 
   const isSubagentChild = input.isSubagentChild ?? process.env.PI_SUBAGENT_CHILD === "1";
@@ -13517,7 +13680,8 @@ export async function evaluateBashStageA(input: BashPolicyInput): Promise<BashSt
     const dynamicPiAgentAccessRe =
       /(?:~|\$HOME|\$\{HOME\}|\/[^\s"'`;|&)]*)\/\.pi\/agent\/[^\s"'`;|&)]*["']?(?:\$|[*?{`])/i;
     const dynamicPiAgentAccessGlobalRe = new RegExp(dynamicPiAgentAccessRe.source, "gi");
-    const SAFE_PI_AGENT_SUBDIR_PATTERN = "(?:sessions|logs|skills|prompts|themes)";
+    // Folders the key does not lie in. What a glob in them matches is checked on disk, also where a symlink leads.
+    const SAFE_PI_AGENT_SUBDIR_PATTERN = "(?:sessions|logs|skills|prompts|themes|agents|async|extensions|git|install|npm)";
     const SAFE_PI_AGENT_PREFIX_PATTERN = "(?:~|\\$HOME|\\$\\{HOME\\}|\\/[A-Za-z0-9_.@/-]*)";
     const SAFE_PI_AGENT_SEG_PATTERN = "[A-Za-z0-9_@:*?+-][A-Za-z0-9_.@:*?+-]*";
     const SAFE_PI_AGENT_GLOB_PATH_RE = new RegExp(
@@ -14053,10 +14217,9 @@ export async function evaluateBashStageA(input: BashPolicyInput): Promise<BashSt
     };
 
     const isSafePiAgentSubdirOnDisk = (rawPath: string, allowBareSubdir: boolean): boolean => {
-      const m =
-        /^(~|\$HOME|\$\{HOME\}|\/[A-Za-z0-9_.@/-]*|\.?)\/?\.pi\/agent\/(sessions|logs|skills|prompts|themes)(?:\/(.*))?$/.exec(
-          rawPath,
-        );
+      const m = new RegExp(
+        `^(~|\\$HOME|\\$\\{HOME\\}|\\/[A-Za-z0-9_.@/-]*|\\.?)\\/?\\.pi\\/agent\\/(${SAFE_PI_AGENT_SUBDIR_PATTERN})(?:\\/(.*))?$`,
+      ).exec(rawPath);
       if (!m) return false;
       const rawPrefix = m[1]!;
       const subdir = m[2]!;
@@ -14210,8 +14373,7 @@ export async function evaluateBashStageA(input: BashPolicyInput): Promise<BashSt
 
     /**
      * Check every dynamic `.pi/agent/` token in `text`. Returns true (block) if ANY match
-     * is outside the strict literal safe subdirectories (`sessions/`, `logs/`, `skills/`,
-     * `prompts/`, `themes/`) or contains `..`, `**`, leading-dot segments, variables,
+     * is outside the subdirectories of SAFE_PI_AGENT_SUBDIR_PATTERN or contains `..`, `**`, leading-dot segments, variables,
      * backticks, or character-class/brace globs.
      */
     const hasDynamicPiAgentAccess = (text: string): boolean => {
@@ -14914,6 +15076,9 @@ export async function evaluateBashStageA(input: BashPolicyInput): Promise<BashSt
       let sawStateDbFragmentVar = [...parentVars.values()].some((v) =>
         /\.pi\/(?:data|run)|state\.db|restricted_folder_approvals|tool_host_approvals/i.test(v),
       );
+      const plainText = withoutQuotedHeredocs.replace(/\\\r?\n|["'\\]/g, "");
+      const mktempIsRedefined = /\bmktemp\s*\(|\bfunction\s+mktemp\b|\b(?:alias|hash|enable|PATH)\b/.test(plainText);
+      const walksUp = /(?<![\w.])\.\.(?![\w.])/.test(plainText);
       let pipeBuffer: string[] = [];
       const priorFileWriteTexts: string[] = [];
 
@@ -14928,7 +15093,10 @@ export async function evaluateBashStageA(input: BashPolicyInput): Promise<BashSt
           .map((h) => h.body);
 
         const tempFile = mktempAssignment(withoutQuotedHeredocs, seg.start);
-        const rawTokens = tempFile ? [`${tempFile.name}=${tempFile.template}`] : tokenize(seg.text);
+        // The settings check may use the template as the value for every use of the variable: an empty one
+        // can't lead into `.pi/`.
+        const tempPath = mktempIsRedefined ? null : matchMktempAssignment(withoutQuotedHeredocs, seg.start);
+        const rawTokens = tempPath ? [`${tempPath[1]}=${tempPath[4]}`] : tokenize(seg.text);
         if (rawTokens.length === 0) {
           if (
             hmacKeyRe.test(collapseFragments(seg.text)) ||
@@ -14967,6 +15135,27 @@ export async function evaluateBashStageA(input: BashPolicyInput): Promise<BashSt
           }
         }
 
+        const isPlainTopLevelAssignment =
+          tempFile !== null ||
+          // The segment ends inside the `$(` of the assignment, one level down.
+          (seg.depth === (tempPath ? 1 : 0) &&
+            !seg.conditional &&
+            !seg.backgrounded &&
+            rawTokens.every((tok) => /^[A-Za-z_][A-Za-z0-9_]*=/.test(tok)) &&
+            !/\b(?:if|case|while|until|for|select)\b|[{]|[&|\\]\s*$/.test(prefixBeforeSeg));
+        // `T=.pi/tmp/x` can't be the settings file. `$T/..` and `${T%…}` as a target stay refused below.
+        const isProvenTempPath = (name: string, rhs: string): boolean => {
+          const val = expandShellVars(rhs, provenVars).replace(/^(?:\$PWD|\$\{PWD\}|\$\(pwd\))(?=\/)/, "");
+          return (
+            isPlainTopLevelAssignment &&
+            !walksUp &&
+            isStaticPath(val) &&
+            /^(?:[^:=,]*\/)?\.pi\/tmp\/[^:=,]+$/.test(val) &&
+            !/pi-config-settings|settings\.json/i.test(val) &&
+            val.match(/\.pi\b/gi)?.length === 1 &&
+            isShellVarSetOnce(withoutQuotedHeredocs, name)
+          );
+        };
         for (const tok of rawTokens) {
           if (tok === "export" || tok === "local" || tok === "readonly" || tok === "declare" || tok === "typeset") {
             continue;
@@ -14993,19 +15182,15 @@ export async function evaluateBashStageA(input: BashPolicyInput): Promise<BashSt
           vars.set(am[1]!, val);
           if (hmacKeyRe.test(val)) return "hmac";
           if (/\.pi\b/i.test(val)) sawPiPathVar = true;
-          if (isPiSettingsFragmentVal(val) || (sawPiPathVar && paramTransformRe.test(rawRhs))) {
+          if (
+            (isPiSettingsFragmentVal(val) && !isProvenTempPath(am[1]!, rawRhs)) ||
+            (sawPiPathVar && paramTransformRe.test(rawRhs))
+          ) {
             sawPiFragmentVar = true;
           }
           if (/\.pi\/(?:data|run)|state\.db|restricted_folder_approvals|tool_host_approvals/i.test(val)) sawStateDbFragmentVar = true;
         }
 
-        const isPlainTopLevelAssignment =
-          tempFile !== null ||
-          (seg.depth === 0 &&
-            !seg.conditional &&
-            !seg.backgrounded &&
-            rawTokens.every((tok) => /^[A-Za-z_][A-Za-z0-9_]*=/.test(tok)) &&
-            !/\b(?:if|case|while|until|for|select)\b|[{]|[&|\\]\s*$/.test(prefixBeforeSeg));
         // A quoted heredoc body is data: it can't set a variable of this shell without `source` or
         // `eval` outside of it.
         if (isPlainTopLevelAssignment) {
@@ -15630,8 +15815,8 @@ export async function evaluateBashStageBStatic(
   }
 
   const dangerCheck = await checkDangerousCommands(
-    // Stage A already put this form into the command that runs.
-    withMktempPaths(withAbsoluteRmTargets(input.command, input.cwd), input.cwd),
+    // Stage A already put these forms into the command that runs.
+    withMktempPaths(withAbsoluteRmTargets(withProjectMktemp(input.command, input.cwd), input.cwd), input.cwd),
     input.cwd,
     stageA.sessionId,
     input.ui,
