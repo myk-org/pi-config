@@ -541,15 +541,8 @@ export function registerRepoWithStatuspage(
   });
 }
 
-/** Default OS temp roots: `osTmpDir` plus `/tmp`. */
-export function defaultTempRoots(
-  osTmpDir: string = os.tmpdir(),
-): string[] {
-  return [osTmpDir, "/tmp"];
-}
-
 function collectTempRoots(extraRoots?: readonly string[]): string[] {
-  const source = extraRoots ?? defaultTempRoots();
+  const source = extraRoots ?? [os.tmpdir(), "/tmp"];
   const roots = new Set<string>();
   for (const candidate of source) {
     if (!candidate) continue;
