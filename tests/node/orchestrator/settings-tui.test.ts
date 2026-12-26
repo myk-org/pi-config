@@ -24,7 +24,6 @@ import {
   registerSettingsTuiCommand,
   isSecretNoChange,
   resolveSecretPrefill,
-  sourceGlyph,
   filterModelsByProvider,
   resolveModelPickerProvider,
   resolveModelPickerItems,
@@ -136,7 +135,7 @@ describe("Setting source & CATEGORIES schema integrity", () => {
 
 describe("formatValue, parseRawValue, and secret prefill", () => {
   it("formats, parses, and round-trips every non-secret setting type", () => {
-    assert.equal(formatValue("dangerous_command_allowlist", ["a", "b"], SETTINGS_KEYS.dangerous_command_allowlist), "2 pattern(s)");
+    assert.equal(formatValue("dangerous_command_allowlist", ["a", "b"], SETTINGS_KEYS.dangerous_command_allowlist), "2 entries");
     assert.equal(formatValue("dangerous_command_allowlist", [], SETTINGS_KEYS.dangerous_command_allowlist), "(empty)");
     assert.equal(formatValue("agent_overrides", { w: { model: "m" } }, SETTINGS_KEYS.agent_overrides), "1 override(s)");
     assert.equal(formatValue("agent_overrides", {}, SETTINGS_KEYS.agent_overrides), "(none)");
@@ -150,8 +149,6 @@ describe("formatValue, parseRawValue, and secret prefill", () => {
     assert.equal(parseRawValue("pidash_port", "", SETTINGS_KEYS.pidash_port), undefined);
 
     const mockTheme = { fg: (color: string, text: string) => `[${color}:${text}]` };
-    assert.equal(sourceGlyph("P", mockTheme), "[success:P]");
-    assert.equal(sourceGlyph("X" as any, mockTheme), "[dim:?]");
 
     const samples: Record<string, unknown> = {
       bool: true, bool_enable: false, bool_or_string: "custom-trailer",
@@ -558,9 +555,9 @@ describe("command guard, model pickers, submenus, and lazy metadata (#1267, #149
     try {
       const comsIdx = CATEGORIES.findIndex((c) => c.keys.includes("coms_peer_sandbox"));
       const projRow = buildCategoryItems(comsIdx, projectDir, "project", recordingTheme).find((i) => i.id === "coms_peer_sandbox")!;
-      assert.match(projRow.label, /global-only/);
+      assert.equal(projRow.globalOnly, true);
       const globRow = buildCategoryItems(comsIdx, projectDir, "global", recordingTheme).find((i) => i.id === "coms_peer_sandbox")!;
-      assert.doesNotMatch(globRow.label, /global-only/);
+      assert.equal(globRow.globalOnly, false);
 
       const notifications: string[] = [];
       const overlay = new SettingsOverlay(
@@ -577,18 +574,18 @@ describe("command guard, model pickers, submenus, and lazy metadata (#1267, #149
 
       // Blocked Enter and Delete surface inline warning without toast notification
       overlay.handleInput("\r");
-      assert.match(stripAnsi(overlay.render(120).join("\n")), /is global-only — press Tab to switch to Global scope/);
+      assert.match(stripAnsi(overlay.render(120).join("\n")), /can only be set globally — press Tab/);
       assert.equal(notifications.length, 0);
 
       // Arrow navigation clears warning; Delete triggers warning again; Tab clears and switches to Global
       overlay.handleInput("\x1b[B");
-      assert.doesNotMatch(stripAnsi(overlay.render(120).join("\n")), /is global-only — press Tab/);
+      assert.doesNotMatch(stripAnsi(overlay.render(120).join("\n")), /can only be set globally/);
       overlay.handleInput("\x1b[3~");
-      assert.match(stripAnsi(overlay.render(120).join("\n")), /is global-only — press Tab/);
+      assert.match(stripAnsi(overlay.render(120).join("\n")), /can only be set globally/);
       overlay.handleInput("\t");
       const afterTab = stripAnsi(overlay.render(120).join("\n"));
-      assert.match(afterTab, /\[Global\]/);
-      assert.doesNotMatch(afterTab, /is global-only — press Tab/);
+      assert.match(afterTab, /<muted>global<\/muted>/);
+      assert.doesNotMatch(afterTab, /can only be set globally/);
     } finally {
       setGlobalSettingsPath(null);
       clearSettingsCache();
@@ -622,11 +619,7 @@ describe("settings TUI union P+G display (#1866)", () => {
     rmSync(globalDir, { recursive: true, force: true });
   });
 
-  it("renders the P+G source glyph in accent", () => {
-    assert.equal(sourceGlyph("P+G", mockTheme), "[accent:P+G]");
-  });
-
-  it("shows P+G glyph and unioned count in project scope while global scope stays strictly isolated", () => {
+  it("shows both sources and the unioned count in project scope while global scope stays strictly isolated", () => {
     writeFileSync(join(globalDir, "pi-config-settings.json"), JSON.stringify({ outside_cwd_allowlist: ["/srv/global-a"] }));
     writeFileSync(join(projectDir, ".pi", "pi-config-settings.json"), JSON.stringify({ outside_cwd_allowlist: ["/srv/project-x"] }));
     clearSettingsCache();
@@ -637,14 +630,12 @@ describe("settings TUI union P+G display (#1866)", () => {
     const projItem = buildCategoryItems(idx, projectDir, "project", mockTheme).find(
       (i) => i.id === "outside_cwd_allowlist",
     )!;
-    assert.match(projItem.label, /\[accent:P\+G\]/);
-    assert.equal(projItem.currentValue, "2 pattern(s)");
+    assert.deepEqual([projItem.source, projItem.currentValue], ["P+G", "2 entries"]);
 
     const globItem = buildCategoryItems(idx, projectDir, "global", mockTheme).find(
       (i) => i.id === "outside_cwd_allowlist",
     )!;
-    assert.match(globItem.label, /\[accent:G\]/);
-    assert.equal(globItem.currentValue, "1 pattern(s)");
+    assert.deepEqual([globItem.source, globItem.currentValue], ["G", "1 entry"]);
   });
 
   it("buildSettingRowTooltip shows the P+G unioned effective line in project scope only", () => {
@@ -654,15 +645,13 @@ describe("settings TUI union P+G display (#1866)", () => {
 
     const projTip = buildSettingRowTooltip("restricted_folders", projectDir, mockTheme, { editScope: "project" })!;
     const projText = projTip.lines.join("\n");
-    assert.match(projText, /\[accent:P\+G\]/);
-    assert.match(projText, /\[accent:P\+G\].*2 pattern\(s\)/);
+    assert.match(projText, /project \+ global:.*2 entries/);
     assert.match(projText, /active \(unioned\)/);
 
     const globTip = buildSettingRowTooltip("restricted_folders", projectDir, mockTheme, { editScope: "global" })!;
     const globText = globTip.lines.join("\n");
-    assert.doesNotMatch(globText, /P\+G/);
+    assert.doesNotMatch(globText, /project \+ global/);
     assert.doesNotMatch(globText, /unioned/);
-    assert.match(globText, /\[accent:G\]/);
   });
 });
 
@@ -1077,7 +1066,7 @@ describe("remote_machines settings TUI submenu (#1895)", () => {
     });
     assert.equal(openCount, 1);
     assert.equal(hasEmbeddedAfterEnter, false);
-    assert.match(renderedBanner, /✖.*Hub authentication failed/);
+    assert.match(renderedBanner, /✗.*Hub authentication failed/);
   });
 
   it("refreshAfterExternalChange calls refresh on an open embedded Remote Machines view", async () => {

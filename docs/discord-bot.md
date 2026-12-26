@@ -226,7 +226,7 @@ Any prompt can be dismissed with `/cancel`. Multi-line approval prompts (includi
 | `/coms [action] [peer] [message] [project]` | Manage COMS peers: `list` (default, live + revivable stopped peers), `queue` (inbound + outbound pending), `send` (message a peer), `kill` (stop a peer), or `revive` (respawn a stopped supervised peer) |
 | `/memory [action] [query] [text] [category] [dream_action]` | Manage project memory: `status` (default), `search`, `add` (with secret/guardrail validation), `forget` (by query or entry ID), or `dream` (`status` or `run`) |
 | `/mcp [action] [server]` | Manage MCP servers: `list` (default, with one-tap Reconnect buttons), live-session `reconnect` (single server or `all`), `login`, or `logout` |
-| `/settings [key] [category]` | **Read-only** view of effective `pi-config` settings (`[P]`/`[G]`/`[E]`/`[D]` source badges, filtered by key or category with autocomplete, masking secret values and redacting inline credentials; never mutates settings from Discord; guarded in `#ask-user` and `#pr-ready`) |
+| `/settings [key] [category]` | **Read-only** view of effective `pi-config` settings (with where each value comes from: project, global, environment or default, filtered by key or category with autocomplete, masking secret values and redacting inline credentials; never mutates settings from Discord; guarded in `#ask-user` and `#pr-ready`) |
 | `/diff` | Link to the session's diff viewer |
 | `/file path:<rel>` | Send a file from the session's working directory (ephemeral reply, 8MB max) |
 

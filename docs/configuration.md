@@ -46,7 +46,7 @@ nearest project file -> ancestor project files -> environment variable -> global
 
 | Parameter | Type | Default | Description | Effect |
 |---|---|---|---|---|
-| `/pi-config-settings` | slash command | none | Opens an interactive settings TUI with a scrollable left category sidebar, cross-category search, and strict Project/Global scope isolation (`Tab`). | Global scope shows and edits strictly Global values (`G` when differing from default, `D` when unset or equal to default — never leaking Project overrides); Project scope shows Project overrides (`P`) plus inherited `E`/`G`/`D` values. |
+| `/pi-config-settings` | slash command | none | Opens an interactive settings TUI with a scrollable left category sidebar, cross-category search, and strict Project/Global scope isolation (`Tab`). | Every row shows the name in words, the value, and where the value comes from (`default`, `global`, `project`, `environment`); the key, the default and the environment variable of the selected setting are below the list. The category **Changed** lists everything that does not have its default. Global scope shows and edits only Global values, never a Project override; Project scope shows Project overrides plus the inherited values. |
 | `settings_get` | LLM tool (`codemode`, `runtime` namespace) | read-only | Query a single `key`, filter by `category`, or set `only_overrides: true`. | Returns exact effective value, per-scope (`project`/`env`/`global`/`default`) values, active `source` (`P`/`E`/`G`/`D`, or `P+G` for the unioned security list keys — `outside_cwd_allowlist`, `outside_symlinks_cwd_allowlist`, `dangerous_command_allowlist` (project entries trust-gated), `restricted_folders` — whose effective value is the global+project union when both contribute; default-matching global values report `D` and are omitted when `only_overrides: true`), `global_only`, and description. |
 | `settings_set` | LLM tool (`model-only`, `destructiveHint: true`) | approval-gated | Update (`action: "set"`) or unset (`action: "reset"`) a setting in `global` or `project` scope. | Validates against `settings-keys.json`, enforces `global_only`, prompts in the local interactive terminal via `ctx.ui.select(..., { blockedKind: "permission" })` (never bridged over unauthenticated browser WebSockets) with a complete un-truncated diff and security banner on protected keys, verifies no concurrent edit occurred before writing, clears paired model keys when providers change, and fails closed in headless/browser/subagent sessions. Direct file edits to `pi-config-settings.json` remain hard-blocked. |
 
@@ -54,7 +54,7 @@ nearest project file -> ancestor project files -> environment variable -> global
 /pi-config-settings
 ```
 
-Use `/pi-config-settings` (or PiDash's **Settings** drawer tab) when you would rather not guess an env var name or a numeric range — typing immediately searches across all categories. For the internals — source indicators, smart pickers, and how writes are performed — see [Project Settings Internals](project-settings.html).
+Use `/pi-config-settings` (or PiDash's **Settings** drawer tab) when you would rather not guess an env var name or a numeric range — typing immediately searches across all categories, by key or by the words of the name. For the internals — source indicators, smart pickers, and how writes are performed — see [Project Settings Internals](project-settings.html).
 
 ### Unified settings-mutation authority
 

@@ -41,19 +41,19 @@ const HOST_RESOURCES_HINT_KEYS = new Set([
 function sourceBadgeMeta(source: SettingsKey["source"]): { label: string; className: string; title: string } {
   switch (source) {
     case "P":
-      return { label: "P", className: "bg-green-500/20 text-green-400 border-green-500/40", title: "Project override" };
+      return { label: "project", className: "bg-green-500/20 text-green-400 border-green-500/40", title: "Project override" };
     case "G":
-      return { label: "G", className: "bg-blue-500/20 text-blue-400 border-blue-500/40", title: "Global setting" };
+      return { label: "global", className: "bg-blue-500/20 text-blue-400 border-blue-500/40", title: "Global setting" };
     case "P+G":
       return {
-        label: "P+G",
+        label: "project + global",
         className: "bg-cyan-500/20 text-cyan-400 border-cyan-500/40",
         title: "Unioned project + global setting",
       };
     case "E":
-      return { label: "E", className: "bg-amber-500/20 text-amber-400 border-amber-500/40", title: "Environment variable" };
+      return { label: "environment", className: "bg-amber-500/20 text-amber-400 border-amber-500/40", title: "Environment variable" };
     default:
-      return { label: "D", className: "bg-muted/60 text-muted-foreground border-border", title: "Default value" };
+      return { label: "default", className: "bg-muted/60 text-muted-foreground border-border", title: "Default value" };
   }
 }
 

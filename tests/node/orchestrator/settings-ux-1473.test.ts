@@ -7,13 +7,14 @@ import assert from "node:assert/strict";
 import { mkdirSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { initTheme } from "@earendil-works/pi-coding-agent";
+import { visibleWidth } from "@earendil-works/pi-tui";
 import {
   SETTINGS_KEYS,
   clearSettingsCache,
   resolveSettingForScope,
   setGlobalSettingsPath,
 } from "../../../extensions/orchestrator/project-settings.js";
-import { testMutateSetting as updateSetting } from "../helpers/settings-auth.js";
+import { testMutateSetting as updateSetting, testTuiSettingsProof } from "../helpers/settings-auth.js";
 import {
   CATEGORIES,
   SettingsOverlay,
@@ -22,6 +23,8 @@ import {
   filterSettingsAcrossCategories,
   refreshItem,
 } from "../../../extensions/orchestrator/settings-tui.js";
+import { readableName } from "../../../extensions/orchestrator/settings-tui-helpers.js";
+import type { SettingRow } from "../../../extensions/orchestrator/settings-tui-view.js";
 import { AgentOverridesSubmenu } from "../../../extensions/orchestrator/settings-tui-submenus.js";
 import { makeTempDir } from "../helpers/temp-dirs.js";
 
@@ -31,6 +34,7 @@ const stubTheme = { fg: (_color: string, text: string) => text, bold: (text: str
 const TAB = "\t";
 const LEFT = "\x1b[D";
 const RIGHT = "\x1b[C";
+const UP = "\x1b[A";
 const DOWN = "\x1b[B";
 const ESC = "\x1b";
 const stripAnsi = (s: string) => s.replace(/\x1b\[[0-9;]*m/g, "");
@@ -77,7 +81,7 @@ describe("scope-aware settings display, sidebar, and cross-category search (#147
     clearSettingsCache();
 
     const enfIdx = CATEGORIES.findIndex((c) => c.keys.includes("dangerous_command_allowlist"));
-    assert.equal(buildCategoryItems(enfIdx, projectDir, "project", stubTheme).find((i) => i.id === "dangerous_command_allowlist")!.label, "P dangerous_command_allowlist");
+    assert.equal(buildCategoryItems(enfIdx, projectDir, "project", stubTheme).find((i) => i.id === "dangerous_command_allowlist")!.source, "P");
     assert.equal(buildCategoryItems(enfIdx, projectDir, "global", stubTheme).find((i) => i.id === "dangerous_command_allowlist")!.currentValue, "(empty)");
 
     // Project scope inherits global when unset in project
@@ -86,10 +90,9 @@ describe("scope-aware settings display, sidebar, and cross-category search (#147
     assert.equal(inherited?.source, "G");
 
     // refreshItem respects global scope without leaking project overrides
-    const item = { id: "dco", label: "P dco", currentValue: "true" };
-    refreshItem(item, projectDir, "global", stubTheme);
-    assert.equal(item.label, "D dco");
-    assert.equal(item.currentValue, "false");
+    const item: SettingRow = { id: "dco", label: "DCO", currentValue: "true", source: "P", globalOnly: false };
+    refreshItem(item, projectDir, "global");
+    assert.deepEqual([item.source, item.currentValue], ["D", "false"]);
 
     // AgentOverridesSubmenu reads strictly from active scope and cancels cleanly on Esc
     const provIdx = CATEGORIES.findIndex((c) => c.keys.includes("agent_overrides"));
@@ -111,12 +114,12 @@ describe("scope-aware settings display, sidebar, and cross-category search (#147
     let closed = false;
     const overlay = new SettingsOverlay(makeFakeTui(30), stubTheme, projectDir, undefined, "project", () => { closed = true; }, () => {});
     for (const ch of "dangerous_command_allowlist") overlay.handleInput(ch);
-    assert.match(stripAnsi(overlay.render(120).join("\n")), /2 pattern\(s\)/);
+    assert.match(stripAnsi(overlay.render(120).join("\n")), /2 entries/);
 
     overlay.handleInput(TAB);
     const afterTab = stripAnsi(overlay.render(120).join("\n"));
-    assert.match(afterTab, /\[Global\]/);
-    assert.doesNotMatch(afterTab, /2 pattern\(s\)/);
+    assert.match(afterTab, / global ─╮/);
+    assert.doesNotMatch(afterTab, /2 entries/);
 
     overlay.handleInput(ESC);
     assert.equal(closed, false);
@@ -131,21 +134,66 @@ describe("scope-aware settings display, sidebar, and cross-category search (#147
     overlay.handleInput(LEFT);
     overlay.handleInput(DOWN);
     overlay.handleInput(RIGHT);
-    assert.match(stripAnsi(overlay.render(120).join("\n")), /review_loop_enforcement/);
+    assert.match(stripAnsi(overlay.render(120).join("\n")), /Review loop enforcement/);
 
     // Scroll to tail category on short terminal
     const shortOverlay = new SettingsOverlay(makeFakeTui(16), stubTheme, projectDir, undefined, "project", () => {}, () => {});
     shortOverlay.handleInput(LEFT);
-    for (let i = 0; i < CATEGORIES.length - 1; i++) shortOverlay.handleInput(DOWN);
-    assert.match(stripAnsi(shortOverlay.render(100).join("\n")), /Session/);
+    for (let i = 0; i < CATEGORIES.length; i++) shortOverlay.handleInput(DOWN);
+    assert.match(stripAnsi(shortOverlay.render(100).join("\n")), /❯ Changed/);
 
     // Cross-category search helper + live typing
     const allItems = Object.entries(SETTINGS_KEYS).map(([id, def]) => ({ id, description: def.description }));
     assert.ok(filterSettingsAcrossCategories(allItems, "trail").some((m) => m.id === "trail_enable"));
 
+    for (const [query, key] of [["cron log level", "log_cron"], ["hub token", "pi_ws_hub_token"]] as const) {
+      assert.equal(filterSettingsAcrossCategories(allItems, query)[0]?.id, key);
+    }
+
     const searchOverlay = new SettingsOverlay(makeFakeTui(30), stubTheme, projectDir, undefined, "project", () => {}, () => {});
-    for (const ch of "turn_snapshots") searchOverlay.handleInput(ch);
-    assert.match(stripAnsi(searchOverlay.render(120).join("\n")), /turn_snapshots \[Session\]/);
+    for (const ch of "turn snap") searchOverlay.handleInput(ch);
+    assert.match(stripAnsi(searchOverlay.render(120).join("\n")), /❯ Session › Turn snapshots +on +default/);
+  });
+
+  it("lists under Changed what does not have its default, and counts a new change at once", () => {
+    writeFileSync(join(projectDir, ".pi", "pi-config-settings.json"), JSON.stringify({ use_worktrees: true, commit_trailer: SETTINGS_KEYS.commit_trailer!.default }), "utf8");
+    clearSettingsCache();
+    const categories = CATEGORIES.filter((category) => category.label === "Git");
+    const authProof = testTuiSettingsProof("settings-tui-changed-test");
+    const overlay = new SettingsOverlay(makeFakeTui(30), stubTheme, projectDir, undefined, "project", () => {}, () => {}, undefined, { categories, authProof });
+    const screen = () => stripAnsi(overlay.render(120).join("\n"));
+    assert.match(screen(), /Changed +1/);
+    overlay.handleInput(" "); // DCO
+    assert.match(screen(), /❯ DCO +on +project/);
+    assert.match(screen(), /Changed +2/);
+    overlay.handleInput(LEFT);
+    overlay.handleInput(UP);
+    assert.match(screen(), /Git › Use worktrees +on +project/);
+    assert.doesNotMatch(screen(), /Commit trailer/);
+    overlay.handleInput(RIGHT);
+    overlay.handleInput(" "); // DCO is back at its default
+    assert.match(screen(), /Changed +1/);
+    assert.doesNotMatch(screen(), /DCO/);
+    assert.match(screen(), /❯ .*Use worktrees/);
+  });
+
+  it("fits the terminal, however small it is", () => {
+    for (const [width, rows] of [[120, 40], [80, 24], [52, 24], [48, 12], [34, 24]] as const) {
+      const overlay = new SettingsOverlay(makeFakeTui(rows), stubTheme, projectDir, undefined, "project", () => {}, () => {});
+      const lines = overlay.render(width);
+      assert.ok(lines.length <= rows, `${lines.length} rows of ${rows}`);
+      assert.deepEqual([...new Set(lines.map((line) => visibleWidth(line)))], [width]);
+      assert.match(stripAnsi(lines.join("\n")), /❯ DCO/);
+    }
+  });
+
+  it("names every setting in words, each differently", () => {
+    const names = Object.keys(SETTINGS_KEYS).map(readableName);
+    assert.equal(new Set(names).size, names.length);
+    assert.deepEqual(
+      ["backup_model_failover_cooldown_minutes", "claude_sdk_enabled", "log_cron", "logs_max_size"].map(readableName),
+      ["Backup model failover cooldown (minutes)", "Claude SDK", "Cron log level", "Logs max size"],
+    );
   });
 
   it("blocks writing global_only key to project scope in updateSetting", () => {

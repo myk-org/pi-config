@@ -50,6 +50,7 @@ pi-config/
 │   │   ├── cron-store.ts            # Durable cron envelopes, atomic mutation, and leader locks
 │   │   ├── settings-tui.ts          # /pi-config-settings TUI overlay (scrollable left category sidebar, cross-category search, strict scope isolation)
 │   │   ├── settings-tui-helpers.ts  # Pure TUI presentation, sidebar window, cross-category search, secret masking & model-picker helpers
+│   │   ├── settings-tui-view.ts     # How a setting is shown: name in words, value, source, details
 │   │   ├── settings-tui-submenus.ts # Submenu components (input, number, picker, select, string-list, overrides)
 │   │   ├── settings-tools.ts        # Structured LLM settings tools: settings_get (codemode, runtime) and approval-gated settings_set (model-only)
 │   │   ├── settings-authority.ts    # Unified authorized settings-mutation interface (non-forgeable proofs + pi-ws-server HMAC gate) (#1941)

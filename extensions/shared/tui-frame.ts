@@ -17,13 +17,15 @@ export interface FrameOptions {
   title: string;
   /** Short summary at the right end of the top border. */
   summary?: string;
-  /** Key hints separated by " · ", each starting with its key. */
+  /** Key hints separated by " · ", each starting with its key. Empty when the body shows its own. */
   hints: string;
   /** One line above the hints. */
   notice?: string;
   /** Label at the right end of the bottom border, e.g. the scroll position. */
   position?: string;
   sideWidth?: number;
+  /** Inner columns of further dividers that the body draws itself. */
+  dividers?: readonly number[];
 }
 
 /** The widths of the list and the side panel; no side panel on narrow terminals. */
@@ -47,6 +49,7 @@ export function styleKeyHints(theme: Theme, line: string): string {
 }
 
 function hintLines(theme: Theme, hints: string, width: number): string[] {
+  if (!hints) return [];
   return wrapFooterHints(hints, Math.max(1, width - 2), {
     indent: " ",
     style: (line) => styleKeyHints(theme, line),
@@ -71,14 +74,16 @@ export function sideLines(theme: Theme, title: string, lines: readonly string[],
   return wrapped.length <= max ? wrapped : [...wrapped.slice(0, max - 1), theme.fg("dim", "… Enter shows all")];
 }
 
-function topBorder(theme: Theme, inner: number, title: string, summary: string | undefined, side: number): string {
-  const line = (count: number) => theme.fg("border", "─".repeat(Math.max(0, count)));
+/** A border line that joins the dividers below or above it. */
+function joined(count: number, from: number, dividers: readonly number[], joint: string): string {
+  return Array.from({ length: Math.max(0, count) }, (_, i) => (dividers.includes(from + i) ? joint : "─")).join("");
+}
+
+function topBorder(theme: Theme, inner: number, title: string, summary: string | undefined, dividers: readonly number[]): string {
   const right = summary ? ` ${theme.fg("muted", truncateToWidth(summary, Math.floor(inner / 2)))} ` : "";
   const left = ` ${truncateToWidth(title, Math.max(0, inner - visibleWidth(right) - 5))} `;
   const gap = inner - 2 - visibleWidth(left) - visibleWidth(right);
-  // Join the panel's divider to the border where the border is a plain line.
-  const joint = side > 0 ? inner - side - 1 - 1 - visibleWidth(left) : -1;
-  const middle = joint >= 0 && joint < gap ? line(joint) + theme.fg("border", "┬") + line(gap - joint - 1) : line(gap);
+  const middle = theme.fg("border", joined(gap, 1 + visibleWidth(left), dividers, "┬"));
   return theme.fg("border", "╭─") + left + middle + right + theme.fg("border", "─╮");
 }
 
@@ -94,18 +99,19 @@ export function renderFrame(
   const sideWidth = options.sideWidth ?? 0;
   const mainWidth = sideWidth > 0 ? inner - sideWidth - 1 : inner;
   const bar = theme.fg("border", "│");
-  const out = [topBorder(theme, inner, options.title, options.summary, sideWidth)];
+  const dividers = [...(options.dividers ?? []), ...(sideWidth > 0 ? [mainWidth] : [])];
+  const out = [topBorder(theme, inner, options.title, options.summary, dividers)];
   for (let i = 0; i < bodyRows; i++) {
     const right = sideWidth > 0 ? `${bar}${padAnsi(` ${side[i] ?? ""}`, sideWidth)}` : "";
     out.push(`${bar}${padAnsi(body[i] ?? "", mainWidth)}${right}${bar}`);
   }
-  const joint = sideWidth > 0 ? `${"─".repeat(mainWidth)}┴${"─".repeat(sideWidth)}` : "─".repeat(inner);
-  out.push(theme.fg("border", `├${joint}┤`));
+  const below = options.notice !== undefined || options.hints !== "";
+  if (below) out.push(theme.fg("border", `├${joined(inner, 0, dividers, "┴")}┤`));
   if (options.notice) out.push(`${bar}${padAnsi(` ${options.notice}`, inner)}${bar}`);
   for (const line of hintLines(theme, options.hints, width)) out.push(`${bar}${padAnsi(line, inner)}${bar}`);
   const position = options.position ? ` ${options.position} ` : "";
   out.push(
-    theme.fg("border", `╰${"─".repeat(Math.max(0, inner - visibleWidth(position) - 1))}`) +
+    theme.fg("border", `╰${joined(inner - visibleWidth(position) - 1, 0, below ? [] : dividers, "┴")}`) +
       theme.fg("muted", position) +
       theme.fg("border", "─╯"),
   );

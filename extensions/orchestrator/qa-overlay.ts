@@ -25,23 +25,20 @@ import {
   isKeyRelease,
   matchesKey,
   truncateToWidth,
-  visibleWidth,
 } from "@earendil-works/pi-tui";
 import { hasInteractiveTui, isBrowserDispatch, isLiveExtensionCtx } from "../shared/live-ctx.js";
 import { createLogger } from "../shared/logger.js";
 import { resolveBridgeSessionKey } from "../shared/session-bridge.js";
 import { SYSTEM_NOTE_MARKER } from "../shared/system-note.js";
+import { bodyRowsFor, maxBodyRows, renderFrame, type FrameOptions } from "../shared/tui-frame.js";
 import { normalizeShortcut } from "../shared/widget-visibility.js";
 import {
   OVERLAY_OPTS,
   OverlayScrollDetail,
-  borderSegment,
   matchesOverlayKey,
   normalizeOverlayKey,
-  padAnsi,
   reconcileSelection,
   splitRow,
-  wrapFooterHints,
   type OverlaySelection,
 } from "./overlay-dashboard.js";
 import { getSetting } from "./project-settings.js";
@@ -967,6 +964,7 @@ export class QaListOverlay implements Component {
   private readonly canNavigateTree: boolean;
   private cachedWidth: number | undefined;
   private cachedLines: string[] | undefined;
+  private bodyRows = 0;
 
   constructor(
     private tui: TUI,
@@ -1173,9 +1171,9 @@ export class QaListOverlay implements Component {
 
     let footer: string;
     if (this.filtering) {
-      footer = "Type to filter · ↑↓ select · Enter open · Backspace erase · Esc clear";
+      footer = "Type to filter · ↑↓ move · Enter open · Backspace erase · Esc clear";
     } else {
-      const parts = ["↑↓/jk select"];
+      const parts = ["↑↓ move"];
       parts.push(this.filterQuery ? "/ edit filter" : "/ filter");
       if (this.hasOtherBranches) {
         parts.push(this.scope === "all" ? "b active branch" : "b all branches");
@@ -1186,18 +1184,6 @@ export class QaListOverlay implements Component {
       parts.push(this.filterQuery ? "Esc clear filter" : "Esc close");
       footer = parts.join(" · ");
     }
-    const footerLines = wrapFooterHints(footer, width, {
-      indent: "  ",
-      continuationIndent: "  ",
-      style: (s) => theme.fg("dim", s),
-    });
-
-    const rows = this.tui.terminal.rows || 30;
-    const bodyHeight = Math.max(5, rows - (4 + footerLines.length));
-    const innerWidth = Math.max(0, width - 2);
-    const lines: string[] = [];
-
-    const headerLeft = theme.fg("accent", theme.bold("Human Q&A"));
     let countText: string;
     if (this.filterQuery) {
       countText = `${items.length}/${scoped.length} matching`;
@@ -1208,44 +1194,18 @@ export class QaListOverlay implements Component {
     } else {
       countText = `${items.length} ${items.length === 1 ? "answer" : "answers"}`;
     }
-    const headerRight = theme.fg("muted", countText);
-    const headerPad = Math.max(
-      1,
-      width - visibleWidth(headerLeft) - visibleWidth(headerRight) - 4,
-    );
-    lines.push(
-      truncateToWidth(`  ${headerLeft}${" ".repeat(headerPad)}${headerRight}  `, width),
-    );
-
-    const borderTitle = this.filtering
-      ? `Filter: /${this.filterQuery}▌`
-      : this.filterQuery
-        ? `Filter: /${this.filterQuery}`
-        : this.scope === "all" && this.hasOtherBranches
-          ? "All Branches · Newest First"
-          : this.hasOtherBranches
-            ? "Active Branch · Newest First"
-            : "Newest First";
-    lines.push(
-      theme.fg("border", "╭") +
-        borderSegment(theme, innerWidth, borderTitle) +
-        theme.fg("border", "╮"),
-    );
-
-    const divider = theme.fg("border", "│");
-    const rowLines = this.renderRows(items, innerWidth, bodyHeight);
-    for (let i = 0; i < bodyHeight; i++) {
-      lines.push(divider + padAnsi(rowLines[i] ?? "", innerWidth) + divider);
-    }
-
-    lines.push(
-      theme.fg("border", "╰") +
-        theme.fg("border", "─".repeat(innerWidth)) +
-        theme.fg("border", "╯"),
-    );
-
-    lines.push(...footerLines);
-
+    const branches = this.scope === "all" && this.hasOtherBranches ? " › all branches" : "";
+    const filter = this.filtering || this.filterQuery ? ` › /${this.filterQuery}${this.filtering ? "▌" : ""}` : "";
+    const options: FrameOptions = {
+      title: theme.bold(theme.fg("accent", `Questions and answers${branches}${filter}`)),
+      summary: countText,
+      hints: footer,
+      position: items.length > 0 ? `${this.selection.index + 1}/${items.length}` : undefined,
+    };
+    const maxRows = maxBodyRows(theme, width, this.tui.terminal.rows || 30, options);
+    const body = this.renderRows(items, Math.max(0, width - 2), maxRows).slice(0, maxRows);
+    this.bodyRows = bodyRowsFor(body.length, maxRows, this.bodyRows);
+    const lines = renderFrame(theme, width, body, [], this.bodyRows, options);
     this.cachedLines = lines;
     this.cachedWidth = width;
     return lines;
@@ -1526,10 +1486,10 @@ export async function openQaOverlay(
               const labelPart = pair.label ? t.fg("warning", ` · [${pair.label}]`) : "";
               const branchPart = pair.onActiveBranch === false ? t.fg("dim", " · [branch]") : "";
               return (
-                t.fg("accent", t.bold("Q&A Reader")) +
+                t.fg("accent", t.bold("Questions and answers")) +
                 labelPart +
                 branchPart +
-                t.fg("dim", ` · ${pair.questionPreview}`)
+                t.fg("dim", ` › ${pair.questionPreview}`)
               );
             },
             getBodyLines,

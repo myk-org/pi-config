@@ -12,7 +12,7 @@ import * as path from "node:path";
 import { createLogger } from "../shared/logger.ts";
 import type { GlobalAfkPresence } from "../shared/afk-presence.ts";
 import { WATCH_OPTION_NAME, type AutocompleteChoice } from "../shared/chat/chat-sessions.ts";
-import { SETTINGS_KEYS, getEffectiveSettingsLayers } from "../orchestrator/project-settings.ts";
+import { SETTINGS_KEYS, SOURCE_WORDS, getEffectiveSettingsLayers } from "../orchestrator/project-settings.ts";
 import {
   CATEGORIES,
   buildSettingBreakdown,
@@ -1962,18 +1962,7 @@ function formatSettingDisplayValue(value: unknown, maxLen = 80): string {
 }
 
 function sourceBadge(source: SettingBreakdown["source"]): string {
-  switch (source) {
-    case "P":
-      return "[P]";
-    case "G":
-      return "[G]";
-    case "P+G":
-      return "[P+G]";
-    case "E":
-      return "[E]";
-    default:
-      return "[D]";
-  }
+  return `[${SOURCE_WORDS[source]}]`;
 }
 
 /**

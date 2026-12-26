@@ -591,7 +591,7 @@ describe("Part 2 — Hover tooltips across ALL 4 fullscreen overlays", () => {
         },
       });
       assert.ok(globalOnlyTip);
-      assert.ok(globalOnlyTip.title.includes("(global-only)"));
+      assert.ok(globalOnlyTip.title.includes("(global only)"));
       assert.ok(globalOnlyTip.lines.join("\n").includes("(n/a — global-only)"));
       assert.ok(globalOnlyTip.lines.join("\n").includes("global:  off"));
 

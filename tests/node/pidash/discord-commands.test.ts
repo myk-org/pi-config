@@ -997,7 +997,7 @@ describe("response formatters (#1843)", () => {
     }
   });
 
-  it("renders [P+G] and unioned effective entries when global + untracked project define outside_cwd_allowlist (#1866)", () => {
+  it("names both sources and unioned effective entries when global + untracked project define outside_cwd_allowlist (#1866)", () => {
     const projDir = makeTempDir("discord-settings-union-proj-");
     const globalDir = makeTempDir("discord-settings-union-global-");
     try {
@@ -1017,11 +1017,11 @@ describe("response formatters (#1843)", () => {
       clearSettingsCache();
 
       const keyView = formatSettingsResponse(projDir, { key: "outside_cwd_allowlist", sessionName: "demo" });
-      assert.match(keyView, /\[P\+G\]/);
+      assert.match(keyView, /\[project \+ global\]/);
       assert.match(keyView, /\["\/srv\/global-a","\/srv\/project-x"\]/);
 
       const summaryView = formatSettingsResponse(projDir, { sessionName: "demo" });
-      assert.match(summaryView, /\*\*\[P\+G\]\*\* `outside_cwd_allowlist`/);
+      assert.match(summaryView, /\*\*\[project \+ global\]\*\* `outside_cwd_allowlist`/);
       assert.match(summaryView, /\["\/srv\/global-a","\/srv\/project-x"\]/);
     } finally {
       setGlobalSettingsPath(null);

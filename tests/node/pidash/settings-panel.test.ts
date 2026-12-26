@@ -1326,8 +1326,8 @@ describe("PiDash SettingsPanel global_only parity (#1491)", () => {
     });
 
     const view = await mountWithPayload(unionPayload("project"));
-    const badge = elements(view.container, "span").find((el) => el.textContent?.trim() === "P+G");
-    assert.ok(badge, "P+G source badge must render");
+    const badge = elements(view.container, "span").find((el) => el.textContent?.trim() === "project + global");
+    assert.ok(badge, "the source badge must render");
     assert.equal(badge!.getAttribute("title"), "Unioned project + global setting");
     const summary = elements(view.container, "span").find(
       (el) => el.getAttribute("data-testid") === "effective-union-outside_cwd_allowlist",
@@ -1343,7 +1343,7 @@ describe("PiDash SettingsPanel global_only parity (#1491)", () => {
     });
     await view.emit(unionPayload("global"));
     assert.equal(
-      elements(view.container, "span").some((el) => el.textContent?.trim() === "P+G"),
+      elements(view.container, "span").some((el) => el.textContent?.trim() === "project + global"),
       false,
       "global scope must not render the P+G badge",
     );

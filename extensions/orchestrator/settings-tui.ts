@@ -3,11 +3,11 @@
  *
  * /pi-config-settings opens a fullscreen overlay with a scrollable left
  * category sidebar, cross-category search, strict Global/Project scope
- * isolation, themed header/footer, colored source glyphs, and fuzzy pickers.
+ * isolation, and fuzzy pickers. The rows are drawn by `settings-tui-view.ts`.
  */
 
 import { createLogger } from "../shared/logger.js";
-import { wrapFooterHints } from "../shared/tui-overlay-primitives.js";
+import { bodyRowsFor, type FrameOptions, maxBodyRows, renderFrame } from "../shared/tui-frame.js";
 import {
   DEFAULT_BRIDGE_SESSION_KEY,
   publishedWsHubClient,
@@ -26,7 +26,6 @@ import { getSettingsListTheme } from "@earendil-works/pi-coding-agent";
 import {
   Input,
   type SelectItem,
-  type SettingItem,
   SettingsList,
   matchesKey,
   Key,
@@ -45,6 +44,7 @@ import {
   type SettingsSourceSnapshot,
   clearSettingsCache,
   cloneDefaultValue,
+  isDefaultSettingValue,
   getSettingEnvValue,
   isRemoteMachinesEnabled,
   loadSettingsSourceSnapshot,
@@ -87,12 +87,10 @@ import {
   resolveSecretPrefill,
   resolveUnionedSecurityList,
   shouldShowHostResourcesHint,
-  sourceGlyph,
   type ModelSelectItem,
 } from "./settings-tui-helpers.js";
 import {
   OVERLAY_OPTS,
-  borderSegment,
   padAnsi,
   type OverlayStackComponent,
 } from "./overlay-dashboard.js";
@@ -105,6 +103,8 @@ import {
   ModelListSubmenu,
   SelectSubmenu,
 } from "./settings-tui-submenus.js";
+import { readableName } from "./settings-tui-helpers.js";
+import { listWindow, renderSettingDetails, renderSettingRows, type SettingRow } from "./settings-tui-view.js";
 
 // Re-export helpers for external consumers
 const log = createLogger("settings_tui");
@@ -162,7 +162,6 @@ export {
   registerSettingsTuiCommand,
   isSecretNoChange,
   resolveSecretPrefill,
-  sourceGlyph,
   filterModelsByProvider,
   resolveModelPickerProvider,
   resolveModelPickerItems,
@@ -256,36 +255,7 @@ function getAvailableAgentNames(cwd: string): string[] {
   return agents.map((a) => a.name).sort();
 }
 
-// ── Label + in-place refresh (strictly scope-aware) ─────────────────
-
-function formatItemLabel(
-  key: string,
-  source: SettingSource,
-  theme: Theme,
-  showCategoryTag: boolean,
-  categoryLabel?: string,
-  isGlobalOnlyInProject = false,
-): string {
-  if (isGlobalOnlyInProject) {
-    const catSuffix = showCategoryTag ? ` [${categoryLabel ?? getCategoryLabelForKey(key)}]` : "";
-    return theme.fg("dim", `${source} ${key}${catSuffix} (global-only)`);
-  }
-  const glyph = sourceGlyph(source, theme);
-  if (!showCategoryTag) return `${glyph} ${key}`;
-  const cat = categoryLabel ?? getCategoryLabelForKey(key);
-  return `${glyph} ${key} ${theme.fg("dim", `[${cat}]`)}`;
-}
-
-function formatItemValue(
-  key: string,
-  value: unknown,
-  def: SettingsKeyDef,
-  theme: Theme,
-  isGlobalOnlyInProject: boolean,
-): string {
-  const displayValue = formatValue(key, value, def);
-  return isGlobalOnlyInProject ? theme.fg("dim", displayValue) : displayValue;
-}
+// ── In-place refresh (strictly scope-aware) ─────────────────────────
 
 function resolveTuiScopeSetting(
   cwd: string,
@@ -360,6 +330,7 @@ export function buildSettingRowTooltip(
   }
 
   const metaParts: string[] = [
+    key,
     `type: ${def.type}`,
     `category: ${getCategoryLabelForKey(key)}`,
     ...(def.global_only ? [fg("warning", "global-only")] : []),
@@ -376,38 +347,37 @@ export function buildSettingRowTooltip(
       ? fg("warning", " (ignored — tracked)")
       : markActive("P");
   const envLabel = def.env ? `env (${def.env})` : "env";
-  lines.push(`${fg("success", "P")} ${fg("muted", "project:")} ${projectText}${projectNote}`);
-  lines.push(`${fg("warning", "E")} ${fg("muted", `${envLabel}:`)} ${fmtLayer(envVal)}${markActive("E")}`);
-  lines.push(`${fg("accent", "G")} ${fg("muted", "global:")}  ${fmtLayer(globalRaw)}${markActive("G")}`);
-  lines.push(`${fg("dim", "D")} ${fg("muted", "default:")} ${fmtLayer(defaultVal)}${markActive("D")}`);
+  lines.push(`${fg("muted", "project:")} ${projectText}${projectNote}`);
+  lines.push(`${fg("muted", `${envLabel}:`)} ${fmtLayer(envVal)}${markActive("E")}`);
+  lines.push(`${fg("muted", "global:")}  ${fmtLayer(globalRaw)}${markActive("G")}`);
+  lines.push(`${fg("muted", "default:")} ${fmtLayer(defaultVal)}${markActive("D")}`);
   if (unioned && effectiveSource === "P+G") {
-    lines.push(`${fg("accent", "P+G")} ${fg("muted", "effective:")} ${formatValue(key, unioned.value, def)}`);
+    lines.push(`${fg("muted", "project + global:")} ${formatValue(key, unioned.value, def)}`);
   }
 
   return {
-    title: def.global_only ? `${key} (global-only)` : key,
+    title: def.global_only ? `${readableName(key)} (global only)` : readableName(key),
     lines,
     maxLines: 14,
   };
 }
 
-export function refreshItem(
-  item: SettingItem,
-  cwd: string,
-  editScope: SettingsScope,
-  theme: Theme,
-  showCategoryTag = false,
-  categoryLabel?: string,
-): void {
+/** The parts of a row that change with the value and the scope. */
+function rowState(cwd: string, key: string, def: SettingsKeyDef, editScope: SettingsScope, snapshot?: SettingsSourceSnapshot) {
+  const resolved = resolveTuiScopeSetting(cwd, key, editScope, snapshot);
+  if (!resolved) return null;
+  return {
+    currentValue: formatValue(key, resolved.value, def),
+    source: resolved.source,
+    globalOnly: Boolean(def.global_only && editScope === "project"),
+  };
+}
+
+export function refreshItem(item: SettingRow, cwd: string, editScope: SettingsScope): void {
   const def = SETTINGS_KEYS[item.id];
-  if (!def) return;
-  const resolved = resolveTuiScopeSetting(cwd, item.id, editScope);
-  if (!resolved) return;
-  const isGlobalOnlyInProject = Boolean(def.global_only && editScope === "project");
-  const displayValue = formatItemValue(item.id, resolved.value, def, theme, isGlobalOnlyInProject);
+  const state = def && rowState(cwd, item.id, def, editScope);
   // Mutate in-place — SettingsList stores items array by reference (verified in pi-tui source)
-  item.label = formatItemLabel(item.id, resolved.source, theme, showCategoryTag, categoryLabel, isGlobalOnlyInProject);
-  item.currentValue = displayValue;
+  if (state) Object.assign(item, state);
 }
 
 // ── Build setting items for a single category ───────────────────────
@@ -417,7 +387,6 @@ export interface BuildCategoryItemsOptions {
   getProviderModelInfo?: () => Pick<ProviderModelInfo, "providers" | "models"> &
     Partial<Pick<ProviderModelInfo, "decisionProviders" | "decisionModels">>;
   getAvailableAgents?: () => string[];
-  showCategoryTag?: boolean;
   categories?: readonly CategoryDef[];
   onOpenRemoteMachines?: () => void;
 }
@@ -429,14 +398,13 @@ export function buildCategoryItems(
   theme: Theme,
   modelRegistry?: ModelRegistry,
   options?: BuildCategoryItemsOptions,
-): SettingItem[] {
+): SettingRow[] {
   const categories = options?.categories ?? CATEGORIES;
   const category = categories[categoryIndex];
   if (!category) return [];
 
-  const items: SettingItem[] = [];
+  const items: SettingRow[] = [];
   const snapshot = options?.snapshot ?? loadSettingsSourceSnapshot(cwd);
-  const showCategoryTag = options?.showCategoryTag === true;
   let pmInfoCache: ProviderModelInfo | undefined;
   const resolvePmInfo = (): ProviderModelInfo => {
     if (pmInfoCache === undefined) {
@@ -467,15 +435,13 @@ export function buildCategoryItems(
     if (!def) continue;
 
     // Strictly respect active editScope: Global never leaks Project overrides.
-    const resolved = resolveTuiScopeSetting(cwd, key, editScope, snapshot);
-    if (!resolved) continue;
-    const isGlobalOnlyInProject = Boolean(def.global_only && editScope === "project");
-    const displayValue = formatItemValue(key, resolved.value, def, theme, isGlobalOnlyInProject);
+    const state = rowState(cwd, key, def, editScope, snapshot);
+    if (!state) continue;
 
-    const item: SettingItem = {
+    const item: SettingRow = {
       id: key,
-      label: formatItemLabel(key, resolved.source, theme, showCategoryTag, category.label, isGlobalOnlyInProject),
-      currentValue: displayValue,
+      label: readableName(key),
+      ...state,
       description: [
         def.description,
         def.global_only ? "global-only" : "",
@@ -748,9 +714,9 @@ export function buildSettingItems(
   modelRegistry?: ModelRegistry,
   options?: Pick<
     BuildCategoryItemsOptions,
-    "showCategoryTag" | "categories" | "getAvailableAgents" | "getProviderModelInfo" | "onOpenRemoteMachines"
+    "categories" | "getAvailableAgents" | "getProviderModelInfo" | "onOpenRemoteMachines"
   >,
-): SettingItem[] {
+): SettingRow[] {
   const categories = options?.categories ?? CATEGORIES;
   const snapshot = loadSettingsSourceSnapshot(cwd);
   let pmInfoCache: ProviderModelInfo | undefined;
@@ -758,12 +724,11 @@ export function buildSettingItems(
   const sharedOptions: BuildCategoryItemsOptions = {
     snapshot,
     categories,
-    showCategoryTag: options?.showCategoryTag,
     getProviderModelInfo: options?.getProviderModelInfo ?? (() => (pmInfoCache ??= getProviderModelInfo(modelRegistry))),
     getAvailableAgents: options?.getAvailableAgents ?? (() => (agentsCache ??= getAvailableAgentNames(cwd))),
     onOpenRemoteMachines: options?.onOpenRemoteMachines,
   };
-  const all: SettingItem[] = [];
+  const all: SettingRow[] = [];
   for (let i = 0; i < categories.length; i++) {
     all.push(...buildCategoryItems(i, cwd, editScope, theme, modelRegistry, sharedOptions));
   }
@@ -780,14 +745,14 @@ export function getSettingsListState(list: SettingsList): {
   hasActiveSearch: boolean;
   hasActiveSubmenu: boolean;
   selectedIndex: number;
-  displayItems: SettingItem[];
+  displayItems: SettingRow[];
 } {
   const raw = list as any;
   const searchInput = raw.searchInput;
   const hasActiveSearch = !!(searchInput && searchInput.getValue && searchInput.getValue().length > 0);
   const hasActiveSubmenu = !!raw.submenuComponent;
   const selectedIndex: number = raw.selectedIndex ?? 0;
-  const displayItems: SettingItem[] = raw.searchEnabled ? (raw.filteredItems ?? raw.items) : (raw.items ?? []);
+  const displayItems: SettingRow[] = raw.searchEnabled ? (raw.filteredItems ?? raw.items) : (raw.items ?? []);
   return { hasActiveSearch, hasActiveSubmenu, selectedIndex, displayItems };
 }
 
@@ -827,6 +792,9 @@ export interface SettingsOverlayOptions {
   authProof?: SettingsMutationProof;
 }
 
+/** The last entry of the sidebar: everything that does not have its default. */
+const CHANGED_LABEL = "Changed";
+
 export class SettingsOverlay implements Component {
   private tui: TUI;
   private theme: Theme;
@@ -836,6 +804,9 @@ export class SettingsOverlay implements Component {
   private editScope: SettingsScope;
   private categoryIndex: number;
   private focusPane: "sidebar" | "items";
+  /** The categories of the settings, each key in one of them. */
+  private groups: readonly CategoryDef[];
+  /** What the sidebar shows: the groups and `Changed`. */
   private categories: readonly CategoryDef[];
   private done: (value: undefined) => void;
   private notify: (msg: string, level: "info" | "error") => void;
@@ -847,14 +818,15 @@ export class SettingsOverlay implements Component {
   private disposed = false;
   private searchInput: Input;
   private settingsList!: SettingsList;
-  private currentItems: SettingItem[];
-  private allSearchItemsCache: SettingItem[] | null;
+  private currentItems: SettingRow[];
+  private allSearchItemsCache: SettingRow[] | null;
   private cachedAvailableAgents?: string[];
   private statusBanner: { text: string; level: "warning" | "error" | "info" } | null = null;
   private pendingExternalRefresh = false;
   private cachedWidth?: number;
   private cachedLines?: string[];
-  private maxVisibleItems = 10;
+  /** The box does not get lower while the user moves through the categories. */
+  private bodyRows = 0;
   private tooltipSnapshot: SettingsSourceSnapshot | null = null;
   /** Maps overlay-local row `y` -> rendered setting key + right-pane column span for mouse hover tooltips. */
   private renderedSettingRows = new Map<number, { key: string; startCol: number; endCol: number }>();
@@ -876,7 +848,9 @@ export class SettingsOverlay implements Component {
     this.cwd = cwd;
     this.modelRegistry = modelRegistry;
     this.editScope = initialScope;
-    this.categories = options?.categories && options.categories.length > 0 ? options.categories : CATEGORIES;
+    this.groups = options?.categories && options.categories.length > 0 ? options.categories : CATEGORIES;
+    this.categories = this.groups;
+    this.findChanged();
     const rawIdx = options?.initialCategoryIndex ?? 0;
     this.categoryIndex = Math.max(0, Math.min(this.categories.length - 1, rawIdx));
     this.focusPane = "items";
@@ -969,7 +943,7 @@ export class SettingsOverlay implements Component {
       component.dispose?.();
     } catch { /* ignore */ }
     clearSettingsCache();
-    this.allSearchItemsCache = null;
+    this.reread();
     this.pendingExternalRefresh = false;
     const state = getSettingsListState(this.settingsList);
     const selectedId = state.displayItems[state.selectedIndex]?.id;
@@ -994,13 +968,44 @@ export class SettingsOverlay implements Component {
   }
 
   private getCategoryLabelFor(id: string): string {
-    for (const cat of this.categories) {
+    for (const cat of this.groups) {
       if (cat.keys.includes(id)) return cat.label;
     }
     return getCategoryLabelForKey(id);
   }
 
-  private getAllSearchItems(): SettingItem[] {
+  private findChanged(): void {
+    const snapshot = this.getTooltipSnapshot();
+    const keys = this.groups.flatMap((group) => group.keys)
+      .filter((key) => {
+        const resolved = resolveTuiScopeSetting(this.cwd, key, this.editScope, snapshot);
+        return resolved !== null && !isDefaultSettingValue(SETTINGS_KEYS[key]!, resolved.value);
+      });
+    this.categories = [...this.groups, { label: CHANGED_LABEL, keys }];
+  }
+
+  /** Resolving every setting reads files and may ask git, so it happens on a change, not on every key press. */
+  private reread(): void {
+    this.tooltipSnapshot = null;
+    this.allSearchItemsCache = null;
+    this.findChanged();
+  }
+
+  /** Values changed: forget what was read, and drop rows from an open Changed list that are back at their default. */
+  private valuesChanged(): void {
+    this.reread();
+    if (this.searchQuery || this.categories[this.categoryIndex]?.label !== CHANGED_LABEL) return;
+    const { displayItems, selectedIndex } = getSettingsListState(this.settingsList);
+    const keys = this.categories[this.categoryIndex]!.keys;
+    const left = displayItems.filter((item) => keys.includes(item.id));
+    if (left.length === displayItems.length && left.length === keys.length) return;
+    // Stay on the same setting, or on the one that took its place.
+    const next = displayItems.slice(selectedIndex).find((item) => keys.includes(item.id)) ?? left.at(-1);
+    this.rebuild();
+    if (next) this.settingsList.selectItem(next.id);
+  }
+
+  private getAllSearchItems(): SettingRow[] {
     if (!this.allSearchItemsCache) {
       this.allSearchItemsCache = buildSettingItems(
         this.cwd,
@@ -1008,8 +1013,7 @@ export class SettingsOverlay implements Component {
         this.theme,
         this.modelRegistry,
         {
-          categories: this.categories,
-          showCategoryTag: true,
+          categories: this.groups,
           getAvailableAgents: () => (this.cachedAvailableAgents ??= getAvailableAgentNames(this.cwd)),
           onOpenRemoteMachines: (this.createRemoteMachinesView || this.onOpenRemoteMachines)
             ? () => this.openEmbeddedRemoteMachines()
@@ -1031,7 +1035,7 @@ export class SettingsOverlay implements Component {
   /** Refresh rendered setting values after a background update (e.g. Rex auto-import) without disrupting the user. */
   public refreshAfterExternalChange(bannerText?: string, level: "warning" | "error" | "info" = "info"): void {
     clearSettingsCache();
-    this.allSearchItemsCache = null;
+    this.reread();
     if (bannerText) {
       this.setStatusBanner(bannerText, level);
     }
@@ -1053,10 +1057,9 @@ export class SettingsOverlay implements Component {
     this.tui.requestRender();
   }
 
-  private createSettingsList(items: SettingItem[], isSearchMode: boolean): SettingsList {
+  private createSettingsList(items: SettingRow[]): SettingsList {
     const rows = this.tui.terminal.rows || 30;
     const maxVisible = Math.max(5, Math.min(20, rows - 13));
-    this.maxVisibleItems = maxVisible;
 
     return new SettingsList(
       items,
@@ -1067,10 +1070,10 @@ export class SettingsOverlay implements Component {
         const item = this.currentItems.find((i) => i.id === id);
 
         if (SETTINGS_KEYS[id]?.global_only && this.editScope === "project") {
-          const msg = `${id} is global-only — press Tab to switch to Global scope`;
+          const msg = `${readableName(id)} can only be set globally — press Tab for the global settings`;
           log.debug("settings_global_only_blocked", { key: id, scope: this.editScope, action: "change" });
           this.setStatusBanner(msg, "warning");
-          if (item) refreshItem(item, this.cwd, this.editScope, this.theme, isSearchMode, this.getCategoryLabelFor(id));
+          if (item) refreshItem(item, this.cwd, this.editScope);
           this.invalidate();
           this.tui.requestRender();
           return;
@@ -1081,7 +1084,7 @@ export class SettingsOverlay implements Component {
           const msg = `Invalid value for ${id}: ${parsedResult.error}`;
           this.setStatusBanner(msg, "error");
           this.notify(msg, "error");
-          if (item) refreshItem(item, this.cwd, this.editScope, this.theme, isSearchMode, this.getCategoryLabelFor(id));
+          if (item) refreshItem(item, this.cwd, this.editScope);
           this.invalidate();
           this.tui.requestRender();
           return;
@@ -1113,7 +1116,7 @@ export class SettingsOverlay implements Component {
             : `Failed to write settings: ${result.error || "unknown error"}`;
           this.setStatusBanner(msg, "error");
           this.notify(msg, "error");
-          if (item) refreshItem(item, this.cwd, this.editScope, this.theme, isSearchMode, this.getCategoryLabelFor(id));
+          if (item) refreshItem(item, this.cwd, this.editScope);
           this.invalidate();
           this.tui.requestRender();
           return;
@@ -1132,23 +1135,14 @@ export class SettingsOverlay implements Component {
         if (result.clearedPairedKey) {
           const modelItem = this.currentItems.find((i) => i.id === result.clearedPairedKey);
           if (modelItem) {
-            refreshItem(
-              modelItem,
-              this.cwd,
-              this.editScope,
-              this.theme,
-              isSearchMode,
-              this.getCategoryLabelFor(result.clearedPairedKey),
-            );
+            refreshItem(modelItem, this.cwd, this.editScope);
           }
         }
 
         // Invalidate cached cross-category items & tooltip snapshot so hover/search reflect fresh values.
-        this.tooltipSnapshot = null;
-        if (!isSearchMode) this.allSearchItemsCache = null;
-
         // Update label + value in-place strictly for the active scope.
-        if (item) refreshItem(item, this.cwd, this.editScope, this.theme, isSearchMode, this.getCategoryLabelFor(id));
+        if (item) refreshItem(item, this.cwd, this.editScope);
+        this.valuesChanged();
         this.onSettingChanged?.(id);
         this.invalidate();
         this.tui.requestRender();
@@ -1159,7 +1153,6 @@ export class SettingsOverlay implements Component {
   }
 
   private rebuild(): void {
-    this.tooltipSnapshot = null;
     const query = this.searchQuery;
     if (query.length > 0) {
       const allItems = this.getAllSearchItems();
@@ -1168,7 +1161,7 @@ export class SettingsOverlay implements Component {
         query,
         (id) => this.getCategoryLabelFor(id),
       );
-      this.settingsList = this.createSettingsList(this.currentItems, true);
+      this.settingsList = this.createSettingsList(this.currentItems);
     } else {
       // Provider/model metadata is resolved lazily per rebuild (never pinned for the whole overlay
       // visit) so models discovered asynchronously while the overlay is open appear on switch.
@@ -1180,14 +1173,13 @@ export class SettingsOverlay implements Component {
         this.modelRegistry,
         {
           categories: this.categories,
-          showCategoryTag: false,
           getAvailableAgents: () => (this.cachedAvailableAgents ??= getAvailableAgentNames(this.cwd)),
           onOpenRemoteMachines: (this.createRemoteMachinesView || this.onOpenRemoteMachines)
             ? () => this.openEmbeddedRemoteMachines()
             : undefined,
         },
       );
-      this.settingsList = this.createSettingsList(this.currentItems, false);
+      this.settingsList = this.createSettingsList(this.currentItems);
     }
     this.invalidate();
   }
@@ -1307,7 +1299,7 @@ export class SettingsOverlay implements Component {
       if (this.pendingExternalRefresh && !afterState.hasActiveSubmenu) {
         const selectedId = afterState.displayItems[afterState.selectedIndex]?.id;
         this.pendingExternalRefresh = false;
-        this.allSearchItemsCache = null;
+        this.reread();
         this.rebuild();
         if (selectedId) {
           this.settingsList.selectItem(selectedId);
@@ -1321,7 +1313,7 @@ export class SettingsOverlay implements Component {
     // Tab switches scope (Project <-> Global) and refreshes all displayed items immediately.
     if (matchesKey(data, Key.tab)) {
       this.editScope = this.editScope === "project" ? "global" : "project";
-      this.allSearchItemsCache = null;
+      this.reread();
       this.clearStatusBanner();
       log.debug("settings_scope_toggled", { scope: this.editScope, query: this.searchQuery });
       this.rebuild();
@@ -1399,7 +1391,7 @@ export class SettingsOverlay implements Component {
         const selectedItem = state.displayItems[state.selectedIndex];
         if (selectedItem) {
           if (SETTINGS_KEYS[selectedItem.id]?.global_only && this.editScope === "project") {
-            const msg = `${selectedItem.id} is global-only — press Tab to switch to Global scope`;
+            const msg = `${readableName(selectedItem.id)} can only be set globally — press Tab for the global settings`;
             log.debug("settings_global_only_blocked", { key: selectedItem.id, scope: this.editScope, action: "delete" });
             this.setStatusBanner(msg, "warning");
             this.invalidate();
@@ -1415,19 +1407,11 @@ export class SettingsOverlay implements Component {
             this.setStatusBanner(msg, "error");
             this.notify(msg, "error");
           } else if (delResult.changed === false) {
-            this.notify(`${selectedItem.id} is not set in ${this.editScope} scope`, "info");
+            this.notify(`${readableName(selectedItem.id)} is not set in the ${this.editScope} settings`, "info");
           } else {
-            this.notify(`Deleted ${selectedItem.id} from ${this.editScope} scope`, "info");
-            this.tooltipSnapshot = null;
-            this.allSearchItemsCache = null;
-            refreshItem(
-              selectedItem,
-              this.cwd,
-              this.editScope,
-              this.theme,
-              false,
-              this.getCategoryLabelFor(selectedItem.id),
-            );
+            this.notify(`${readableName(selectedItem.id)} removed from the ${this.editScope} settings`, "info");
+            refreshItem(selectedItem, this.cwd, this.editScope);
+            this.valuesChanged();
             this.onSettingChanged?.(selectedItem.id);
           }
           this.invalidate();
@@ -1441,7 +1425,7 @@ export class SettingsOverlay implements Component {
     if (matchesKey(data, Key.enter) || (data === " " && !this.hasRawSearch)) {
       const selectedItem = state.displayItems[state.selectedIndex];
       if (selectedItem && SETTINGS_KEYS[selectedItem.id]?.global_only && this.editScope === "project") {
-        const msg = `${selectedItem.id} is global-only — press Tab to switch to Global scope`;
+        const msg = `${readableName(selectedItem.id)} can only be set globally — press Tab for the global settings`;
         log.debug("settings_global_only_blocked", { key: selectedItem.id, scope: this.editScope, action: "edit" });
         this.setStatusBanner(msg, "warning");
         this.invalidate();
@@ -1494,9 +1478,11 @@ export class SettingsOverlay implements Component {
 
     const matchCounts = new Map<string, number>();
     if (isSearchMode) {
+      const changed = new Set(this.categories.find((category) => category.label === CHANGED_LABEL)?.keys);
       for (const item of this.currentItems) {
         const cat = this.getCategoryLabelFor(item.id);
         matchCounts.set(cat, (matchCounts.get(cat) ?? 0) + 1);
+        if (changed.has(item.id)) matchCounts.set(CHANGED_LABEL, (matchCounts.get(CHANGED_LABEL) ?? 0) + 1);
       }
     }
 
@@ -1505,13 +1491,13 @@ export class SettingsOverlay implements Component {
       const cat = this.categories[i];
       const isSelected = i === this.categoryIndex;
       const count = isSearchMode ? (matchCounts.get(cat.label) ?? 0) : cat.keys.length;
-      const countText = `(${count})`;
+      const countText = isSearchMode && count === 0 ? "" : String(count);
       const cursor = isSelected
         ? (this.focusPane === "sidebar" ? theme.fg("accent", "❯") : theme.fg("dim", "▸"))
         : " ";
 
-      // Layout: " " + cursor(1) + " " + label + padding + countText + " "
-      const fixedWidth = 4 + countText.length;
+      // Layout: " " + cursor(1) + " " + label + padding(at least 1) + countText + " "
+      const fixedWidth = 5 + countText.length;
       const maxLabelW = Math.max(4, sidebarWidth - fixedWidth);
       const rawLabel = truncateToWidth(cat.label, maxLabelW, "…");
       const padSpaces = Math.max(1, sidebarWidth - 3 - visibleWidth(rawLabel) - countText.length - 1);
@@ -1550,69 +1536,39 @@ export class SettingsOverlay implements Component {
     return lines;
   }
 
-  private renderRightPaneLines(
-    rightWidth: number,
-    bodyHeight: number,
-    isSearchMode: boolean,
-    paneStartCol: number,
-    bodyStartY: number,
-  ): string[] {
+  /** The search line, the rows and what the selected setting does. `maxRows` is the height of the box. */
+  private renderItems(width: number, maxRows: number, isSearchMode: boolean, startCol: number): string[] {
     const theme = this.theme;
-    const lines: string[] = [];
-
-    // Cross-category search input bar
-    const searchPrefix = ` ${theme.fg("dim", "🔍")} `;
-    const inputWidth = Math.max(8, rightWidth - 4);
-    if (this.hasRawSearch) {
-      const inputLine = this.searchInput.render(inputWidth)[0] ?? "";
-      lines.push(truncateToWidth(`${searchPrefix}${inputLine}`, rightWidth));
-    } else {
-      const placeholder = this.focusPane === "items"
-        ? theme.fg("dim", "Type to search all categories…")
-        : theme.fg("dim", "Press → or / to search all categories…");
-      lines.push(truncateToWidth(`${searchPrefix}${placeholder}`, rightWidth));
+    const search = this.hasRawSearch
+      ? (this.searchInput.render(Math.max(8, width - 1))[0] ?? "")
+      : theme.fg("dim", this.focusPane === "items" ? "Type to search all settings" : "→ then type to search all settings");
+    const head = [truncateToWidth(` ${search}`, width, ""), theme.fg("border", "─".repeat(width))];
+    const category = this.categories[this.categoryIndex]?.label;
+    if (shouldShowHostResourcesHint(category, this.currentItems.map((item) => item.id), isSearchMode)) {
+      head.push(truncateToWidth(`   ${theme.fg("dim", formatHostResourcesHint())}`, width, "…"));
     }
-    lines.push(theme.fg("border", "─".repeat(rightWidth)));
-
-    const activeCategoryLabel = this.categories[this.categoryIndex]?.label;
-    if (shouldShowHostResourcesHint(activeCategoryLabel, this.currentItems.map((i) => i.id), isSearchMode)) {
-      lines.push(truncateToWidth(`  ${theme.fg("dim", formatHostResourcesHint())}`, rightWidth));
+    if (this.currentItems.length === 0) {
+      const text = isSearchMode ? `No setting matches "${this.searchQuery}"` : "Nothing is changed here. All settings have their default.";
+      return [...head, truncateToWidth(`   ${theme.fg("dim", text)}`, width, "…")];
     }
 
-    if (isSearchMode && this.currentItems.length === 0) {
-      lines.push(truncateToWidth(theme.fg("dim", `  No matching settings for "${this.searchQuery}"`), rightWidth));
-    } else {
-      const state = getSettingsListState(this.settingsList);
-      const settingsStartOffset = lines.length;
-      const settingsLines = this.settingsList.render(rightWidth);
-      for (const sl of settingsLines) {
-        if (lines.length >= bodyHeight) break;
-        lines.push(sl);
-      }
-      if (!state.hasActiveSubmenu && state.displayItems.length > 0) {
-        const displayItems = state.displayItems;
-        const maxVisible = Math.max(1, this.maxVisibleItems);
-        const startIndex = Math.max(
-          0,
-          Math.min(state.selectedIndex - Math.floor(maxVisible / 2), displayItems.length - maxVisible),
-        );
-        const endIndex = Math.min(startIndex + maxVisible, displayItems.length);
-        for (let i = startIndex; i < endIndex; i++) {
-          const offsetInBody = settingsStartOffset + (i - startIndex);
-          if (offsetInBody >= bodyHeight) break;
-          const item = displayItems[i];
-          if (item) {
-            this.renderedSettingRows.set(bodyStartY + offsetInBody, {
-              key: item.id,
-              startCol: paneStartCol,
-              endCol: paneStartCol + rightWidth,
-            });
-          }
-        }
-      }
-    }
-
-    return lines;
+    const { displayItems, selectedIndex } = getSettingsListState(this.settingsList);
+    const selected = displayItems[selectedIndex];
+    const details = selected ? renderSettingDetails(theme, selected, width) : [];
+    // On a very low screen the rows are more important than the description.
+    const showDetails = maxRows - head.length - details.length >= 3;
+    const listRows = Math.max(1, maxRows - head.length - (showDetails ? details.length : 0));
+    const window = listWindow(displayItems.length, selectedIndex, listRows);
+    const rows = renderSettingRows(theme, displayItems, window, {
+      width,
+      selected: selectedIndex,
+      focused: this.focusPane === "items",
+      categoryOf: isSearchMode || category === CHANGED_LABEL ? (key) => this.getCategoryLabelFor(key) : undefined,
+    });
+    rows.forEach((_, i) => {
+      this.renderedSettingRows.set(1 + head.length + i, { key: displayItems[window.start + i]!.id, startCol, endCol: startCol + width });
+    });
+    return [...head, ...rows, ...(showDetails ? details : [])];
   }
 
   render(width: number): string[] {
@@ -1624,131 +1580,53 @@ export class SettingsOverlay implements Component {
 
     this.renderedSettingRows.clear();
     const theme = this.theme;
-    const rows = this.tui.terminal.rows || 30;
-    const innerWidth = Math.max(0, width - 2);
-    const lines: string[] = [];
-
-    const currentCategory = this.categories[this.categoryIndex] ?? this.categories[0];
-    const scopeLabel = this.editScope === "project" ? "Project" : "Global";
-    const otherScope = this.editScope === "project" ? "Global" : "Project";
+    const inner = Math.max(0, width - 2);
     const isSearchMode = this.searchQuery.length > 0;
-    const state = getSettingsListState(this.settingsList);
-
-    // ── Header: Title + active scope + mode summary ──
-    const headerLeft = theme.fg("accent", theme.bold("Settings"));
-    const scopeBadge = this.editScope === "project"
-      ? theme.fg("success", theme.bold(`[${scopeLabel}]`))
-      : theme.fg("accent", theme.bold(`[${scopeLabel}]`));
-    const modeSummary = isSearchMode
-      ? theme.fg("dim", `Search "${this.searchQuery}" · ${this.currentItems.length} match${this.currentItems.length === 1 ? "" : "es"} across ${this.categories.length} categories`)
-      : theme.fg("dim", `${currentCategory?.label ?? ""} · Tab → ${otherScope}`);
-    lines.push(truncateToWidth(`  ${headerLeft}  ${scopeBadge}  ${modeSummary}`, width));
-
-    const divider = theme.fg("border", "│");
-    const legendContent = `${theme.fg("success", "P")}=${theme.fg("dim", "project")}  ${theme.fg("warning", "E")}=${theme.fg("dim", "env")}  ${theme.fg("accent", "G")}=${theme.fg("dim", "global")}  ${theme.fg("dim", "D")}=${theme.fg("dim", "default")}`;
-    const legendLines = wrapFooterHints(legendContent, width, {
-      indent: "  ",
-      continuationIndent: "  ",
-      separator: "  ",
-    });
-    const hintsText = this.focusPane === "sidebar"
-      ? `↑↓/jk category · →/l/Enter items · / search · Tab: ${otherScope} · Esc close`
-      : `← sidebar · ↑↓ navigate · Type to search all · Tab: ${otherScope} · Enter edit · Del remove · Esc close`;
-    const hintLines = wrapFooterHints(hintsText, width, {
-      indent: "  ",
-      continuationIndent: "  ",
-      style: (s) => theme.fg("dim", s),
-    });
-    const footerLineCount = legendLines.length + hintLines.length;
-    const bodyHeight = Math.max(6, rows - (4 + (this.statusBanner ? 1 : 0) + footerLineCount));
-
-    if (state.hasActiveSubmenu || innerWidth < 50) {
-      // Submenu open (or ultra-narrow terminal): full inner width for comfortable editing
-      const borderTitle = state.hasActiveSubmenu
-        ? `Editing (${scopeLabel})`
-        : isSearchMode
-          ? `Search: "${this.searchQuery}" · ${scopeLabel} · ${this.currentItems.length} matches`
-          : `${currentCategory?.label ?? "Settings"} · ${scopeLabel} · ${currentCategory?.keys.length ?? 0} keys`;
-      lines.push(
-        theme.fg("border", "╭") +
-        borderSegment(theme, innerWidth, borderTitle) +
-        theme.fg("border", "╮"),
-      );
-
-      const bodyStartY = lines.length;
-      const bodyLines = state.hasActiveSubmenu
-        ? fitSubmenuLines(this.settingsList.render(innerWidth), bodyHeight)
-        : this.renderRightPaneLines(innerWidth, bodyHeight, isSearchMode, 1, bodyStartY);
-
-      for (let i = 0; i < bodyHeight; i++) {
-        lines.push(divider + padAnsi(bodyLines[i] ?? "", innerWidth) + divider);
-      }
-
-      lines.push(
-        theme.fg("border", "╰") +
-        theme.fg("border", "─".repeat(innerWidth)) +
-        theme.fg("border", "╯"),
-      );
-    } else {
-      // Two-pane layout: scrollable left category sidebar + right settings/search pane
-      const sidebarWidth = Math.max(18, Math.min(24, Math.floor(innerWidth * 0.25)));
-      const rightWidth = Math.max(20, innerWidth - sidebarWidth - 1);
-
-      const leftTitle = `Categories (${this.categories.length})`;
-      const rightTitle = isSearchMode
-        ? `Search: "${this.searchQuery}" · ${scopeLabel} · ${this.currentItems.length} match${this.currentItems.length === 1 ? "" : "es"}`
-        : `${currentCategory?.label ?? "Settings"} · ${scopeLabel} · ${currentCategory?.keys.length ?? 0} keys`;
-
-      lines.push(
-        theme.fg("border", "╭") +
-        borderSegment(theme, sidebarWidth, leftTitle) +
-        theme.fg("border", "┬") +
-        borderSegment(theme, rightWidth, rightTitle) +
-        theme.fg("border", "╮"),
-      );
-
-      const bodyStartY = lines.length;
-      const rightPaneStartCol = 1 + sidebarWidth + 1;
-      const sidebarLines = this.renderSidebarLines(sidebarWidth, bodyHeight, isSearchMode);
-      const rightLines = this.renderRightPaneLines(rightWidth, bodyHeight, isSearchMode, rightPaneStartCol, bodyStartY);
-
-      for (let i = 0; i < bodyHeight; i++) {
-        const left = padAnsi(sidebarLines[i] ?? "", sidebarWidth);
-        const right = padAnsi(rightLines[i] ?? "", rightWidth);
-        lines.push(divider + left + divider + right + divider);
-      }
-
-      lines.push(
-        theme.fg("border", "╰") +
-        theme.fg("border", "─".repeat(sidebarWidth)) +
-        theme.fg("border", "┴") +
-        theme.fg("border", "─".repeat(rightWidth)) +
-        theme.fg("border", "╯"),
-      );
-    }
-
-    // ── Inline transient warning/status banner ──
+    const { hasActiveSubmenu, displayItems, selectedIndex } = getSettingsListState(this.settingsList);
+    const isProject = this.editScope === "project";
+    const otherScope = isProject ? "global" : "project";
+    const path = ["Settings", isSearchMode ? "Search" : this.categories[this.categoryIndex]?.label ?? ""];
+    const selected = displayItems[selectedIndex];
+    if (hasActiveSubmenu && selected) path.push(readableName(selected.id));
+    const options: FrameOptions = {
+      title: theme.bold(theme.fg("accent", path.join(" › "))),
+      summary: isProject ? "for this project" : "global",
+      hints: hasActiveSubmenu
+        ? "" // the form shows its own
+        : this.focusPane === "sidebar"
+          ? `↑↓ category · → settings · Tab ${otherScope} settings · Esc close`
+          : `↑↓ move · Enter change · Del remove · ← categories · Tab ${otherScope} settings · Esc ${this.hasRawSearch ? "end search" : "close"}`,
+      position: !hasActiveSubmenu && displayItems.length > 0 ? `${selectedIndex + 1}/${displayItems.length}` : undefined,
+    };
     if (this.statusBanner) {
-      const icon = this.statusBanner.level === "error"
-        ? "✖"
-        : this.statusBanner.level === "warning"
-          ? "⚠"
-          : "ℹ";
-      const color = this.statusBanner.level === "error"
-        ? "error"
-        : this.statusBanner.level === "warning"
-          ? "warning"
-          : "accent";
-      lines.push(truncateToWidth(`  ${theme.fg(color, `${icon} ${this.statusBanner.text}`)}`, width));
+      const { level, text } = this.statusBanner;
+      const mark = { error: "✗", warning: "⚠", info: "✓" }[level];
+      options.notice = theme.fg(level === "info" ? "accent" : level, `${mark} ${text}`);
     }
 
-    // ── Footer legend + context-aware hints ──
-    lines.push(...legendLines);
-    lines.push(...hintLines);
-
-    this.cachedLines = lines;
+    const maxRows = maxBodyRows(theme, width, this.tui.terminal.rows || 30, options);
+    let body: string[];
+    if (hasActiveSubmenu) {
+      body = [...fitSubmenuLines(this.settingsList.render(inner), maxRows)];
+    } else {
+      // The sidebar needs room of its own.
+      const sidebarWidth = inner < 50 ? 0 : Math.max(20, Math.min(24, Math.floor(inner * 0.25)));
+      const itemsStart = sidebarWidth > 0 ? sidebarWidth + 1 : 0;
+      const items = this.renderItems(inner - itemsStart, maxRows, isSearchMode, 1 + itemsStart);
+      if (sidebarWidth === 0) {
+        body = items;
+      } else {
+        const sidebar = this.renderSidebarLines(sidebarWidth, Math.min(maxRows, this.categories.length), isSearchMode);
+        options.dividers = [sidebarWidth];
+        const bar = theme.fg("border", "│");
+        const height = bodyRowsFor(Math.max(items.length, sidebar.length), maxRows, this.bodyRows);
+        body = Array.from({ length: height }, (_, i) => `${padAnsi(sidebar[i] ?? "", sidebarWidth)}${bar}${items[i] ?? ""}`);
+      }
+    }
+    this.bodyRows = bodyRowsFor(body.length, maxRows, this.bodyRows);
+    this.cachedLines = renderFrame(theme, width, body, [], this.bodyRows, options);
     this.cachedWidth = width;
-    return lines;
+    return this.cachedLines;
   }
 
   invalidate(): void {
