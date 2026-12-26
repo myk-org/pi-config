@@ -515,6 +515,13 @@ export async function startPidashServer(opts: StartPidashServerOptions = {}): Pr
   });
 
   function createHubPeerWsProxy(sessionId: string): { readyState: number; send(raw: string): void } {
+    const reportUndelivered = (what: string) =>
+      sendToWatchers(sessionId, {
+        type: "error",
+        code: "not_delivered",
+        sessionId,
+        message: `The session did not confirm the last ${what}, so it may not have received it.`,
+      });
     return {
       get readyState() {
         return hubClient.isConnected() ? 1 : 3;
@@ -543,6 +550,7 @@ export async function startPidashServer(opts: StartPidashServerOptions = {}): Pr
             )
             .catch((err: any) => {
               serverLog.warn("hub_prompt_rpc_failed", { sessionId, error: err?.message ?? String(err) });
+              reportUndelivered("message");
             });
           return;
         }
@@ -563,6 +571,7 @@ export async function startPidashServer(opts: StartPidashServerOptions = {}): Pr
             )
             .catch((err: any) => {
               serverLog.warn("hub_ui_response_rpc_failed", { sessionId, error: err?.message ?? String(err) });
+              reportUndelivered("answer");
             });
           return;
         }

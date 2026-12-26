@@ -319,6 +319,9 @@ export function handlePidashBrowserMessage(opts: {
       onLog?.(`prompt forwarded to ${parsed.sessionId}: ${(parsed.text || "").slice(0, 50)}${parsed.images ? ` [+${parsed.images.length} images]` : ""}`);
       return true;
     }
+    try {
+      ws.send(JSON.stringify({ type: "error", code: "not_delivered", sessionId: parsed.sessionId, message: "The message was not sent: this session is not connected." }));
+    } catch {}
     return false;
   }
 
