@@ -280,9 +280,9 @@ describe("Stage A escaping-symlink map builder (#1856)", () => {
     const outsideRw = trackTempDir("sec-sym-rw-");
     const outsideDenied = trackTempDir("sec-sym-denied-");
     const fakeHome = trackTempDir("sec-sym-home-");
-    const skillDir = path.join(fakeHome, ".pi", "agent", "skills", "demo-skill");
-    fs.mkdirSync(skillDir, { recursive: true });
-    fs.writeFileSync(path.join(skillDir, "SKILL.md"), "# Demo", "utf8");
+    const packageDir = path.join(fakeHome, ".pi", "agent", "npm", "demo-package");
+    fs.mkdirSync(packageDir, { recursive: true });
+    fs.writeFileSync(path.join(packageDir, "README.md"), "# Demo", "utf8");
     fs.writeFileSync(path.join(outsideRw, "ok.txt"), "ok", "utf8");
     fs.writeFileSync(path.join(outsideDenied, "nope.txt"), "nope", "utf8");
     fs.writeFileSync(path.join(ws, "inside.txt"), "inside", "utf8");
@@ -291,8 +291,8 @@ describe("Stage A escaping-symlink map builder (#1856)", () => {
     fs.symlinkSync(path.join(ws, "inside.txt"), path.join(ws, "internal-link.txt"));
     // 2. Allowlisted escaping symlink -> read_write
     fs.symlinkSync(outsideRw, path.join(ws, "rw-link"));
-    // 3. Read-only installed skill symlink -> read_only
-    fs.symlinkSync(skillDir, path.join(ws, "ro-skill-link"));
+    // 3. Installed package symlink -> read_only
+    fs.symlinkSync(packageDir, path.join(ws, "ro-package-link"));
     // 4. Unlisted escaping symlink -> not_allowlisted
     fs.symlinkSync(outsideDenied, path.join(ws, "denied-link"));
     // 5. Dangling escaping symlink -> dangling: true, not_allowlisted
@@ -316,7 +316,7 @@ describe("Stage A escaping-symlink map builder (#1856)", () => {
     assert.equal(rw.allowlist_mode, "read_write");
     assert.equal(rw.realpath, fs.realpathSync(outsideRw));
 
-    const ro = map.find((e) => e.symlinkPath === "ro-skill-link");
+    const ro = map.find((e) => e.symlinkPath === "ro-package-link");
     assert.ok(ro);
     assert.equal(ro.inside_cwd, false);
     assert.equal(ro.dangling, false);
@@ -364,13 +364,13 @@ describe("Stage B bundled 5-question bash decision path (#1856, #1927)", () => {
     const ws = path.join(parent, "app");
     const sibling = path.join(parent, "app-other");
     const fakeHome = trackTempDir("sec-b-home-");
-    const skillDir = path.join(fakeHome, ".pi", "agent", "skills", "ro-skill");
+    const packageDir = path.join(fakeHome, ".pi", "agent", "npm", "demo-package");
     fs.mkdirSync(ws, { recursive: true });
     fs.mkdirSync(sibling, { recursive: true });
-    fs.mkdirSync(skillDir, { recursive: true });
-    fs.writeFileSync(path.join(skillDir, "SKILL.md"), "# Read only", "utf8");
+    fs.mkdirSync(packageDir, { recursive: true });
+    fs.writeFileSync(path.join(packageDir, "README.md"), "# Read only", "utf8");
     fs.writeFileSync(path.join(sibling, "secret.env"), "SECRET=1", "utf8");
-    fs.symlinkSync(skillDir, path.join(ws, "skill-ro"));
+    fs.symlinkSync(packageDir, path.join(ws, "package-ro"));
 
     const statsStore = createDecisionModelStatsStore();
     const seenRequests: DecisionRequest[] = [];
@@ -446,13 +446,13 @@ describe("Stage B bundled 5-question bash decision path (#1856, #1927)", () => {
     assert.ok(
       Array.isArray(stateObj.escaping_symlinks) &&
         stateObj.escaping_symlinks.some(
-          (s: any) => s.symlinkPath === "skill-ro" && s.inside_cwd === false && s.allowlist_mode === "read_only",
+          (s: any) => s.symlinkPath === "package-ro" && s.inside_cwd === false && s.allowlist_mode === "read_only",
         ),
       "escaping_symlinks must carry read_only symlink entry",
     );
 
     // (b) Write through read_only escaping symlink -> BLOCKED with attribution!
-    const roWrite = await runScenario("echo pwned > skill-ro/SKILL.md", { outside_cwd: 0.96 });
+    const roWrite = await runScenario("echo pwned > package-ro/README.md", { outside_cwd: 0.96 });
     assert.equal(roWrite.action, "block");
     assert.equal(roWrite.stageBSource, "decision_model");
     assert.ok(roWrite.reason.includes(`${TEST_PROVIDER}/${TEST_MODEL}`), "deny reason must carry decision-model attribution");

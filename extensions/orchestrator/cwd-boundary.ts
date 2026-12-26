@@ -50,6 +50,14 @@ import {
   unquotedSegments,
 } from "./bash-policy.js";
 import {
+  expandWildcards,
+  isInPiPlace,
+  type PiPlace,
+  piReadablePlaces,
+  piWritablePlaces,
+  userSkillPlaces,
+} from "./pi-own-paths.js";
+import {
   getCachedSettingsLayers,
   type OutsideCwdAccessMode,
   resolveEffectiveOutsideCwdAccess,
@@ -444,6 +452,7 @@ function classifyEscapingSymlinkAllowlistMode(
   ) {
     return "read_write";
   }
+  if (!dangling && isWritablePiPath(resolvedTarget, cwd, env, homeDir)) return "read_write";
   if (!dangling && isReadOnlyPiInternalPath(resolvedTarget, env, homeDir, relPosix, cwd)) {
     return "read_only";
   }
@@ -1220,24 +1229,49 @@ function isSkillDirectory(dirPath: string, baseCwd: string, homeDir: string): bo
   }
 }
 
+/**
+ * True when agents may read and change `rawPath` although it is outside the working directory: the user's
+ * global skills (also a skill folder that is a link), agents and prompts, and the project's Pi memory.
+ * A path with wildcards counts only when everything it matches does.
+ */
+export function isWritablePiPath(rawPath: string, cwd: string, env: NodeJS.ProcessEnv, homeDir: string): boolean {
+  const places = piWritablePlaces({ env, homeDir, cwd });
+  const readOnly = piReadablePlaces({ env, homeDir });
+  const skillRoots = userSkillPlaces({ env, homeDir });
+  const isWritable = (path: string): boolean => {
+    const lexical = resolve(cwd, expandHomePath(path, homeDir));
+    const canon = resolveCanonicalPath(lexical, cwd, homeDir);
+    // A global skill that links into an installed package belongs to the package.
+    if (isInPiPlace(canon, canon, readOnly, homeDir)) return false;
+    return (
+      isInPiPlace(canon, lexical, places, homeDir) || isInSkillRoots(skillRoots, canon, lexical, cwd, homeDir)
+    );
+  };
+  return everyMatch(rawPath, cwd, homeDir, isWritable);
+}
+
+/** Applies `check` to a path, or to all files its `*` and `?` match. Other shell patterns never pass. */
+function everyMatch(rawPath: string, cwd: string, homeDir: string, check: (path: string) => boolean): boolean {
+  if (!/[*?[\]{}]/.test(rawPath)) return check(rawPath);
+  if (/[[\]{}]|\*\*/.test(rawPath)) return false;
+  return expandWildcards(resolve(cwd, expandHomePath(rawPath, homeDir)))?.every(check) ?? false;
+}
+
 function getInstalledSkillRoots(
   env: NodeJS.ProcessEnv,
   homeDir: string,
-): Array<{ lexicalRoot: string; root: string }> {
+): PiPlace[] {
   const agentDir = (env.PI_CODING_AGENT_DIR || "").trim() || join(homeDir, ".pi", "agent");
   const lexicalAgentDir = resolve(homeDir, expandHomePath(agentDir, homeDir));
   const canonAgentDir = resolveCanonicalPath(agentDir, homeDir, homeDir);
-  const lexicalHome = resolve(homeDir);
-  const canonHome = resolveCanonicalPath(homeDir, homeDir, homeDir);
   const canonPiConfigRoot = resolveCanonicalPath(PI_CONFIG_ROOT, PI_CONFIG_ROOT, homeDir);
 
   return [
-    { lexicalRoot: join(lexicalAgentDir, "skills"), root: join(canonAgentDir, "skills") },
+    ...userSkillPlaces({ env, homeDir }),
     {
       lexicalRoot: join(lexicalAgentDir, "npm", "node_modules", "pi-orchestrator-config", "skills"),
       root: join(canonAgentDir, "npm", "node_modules", "pi-orchestrator-config", "skills"),
     },
-    { lexicalRoot: join(lexicalHome, ".agents", "skills"), root: join(canonHome, ".agents", "skills") },
     { lexicalRoot: join(PI_CONFIG_ROOT, "skills"), root: join(canonPiConfigRoot, "skills") },
   ];
 }
@@ -1261,21 +1295,27 @@ export function isInstalledSkillPath(
 ): boolean {
   const baseCwd = cwd ?? homeDir;
   const lexicalAbs = rawCleanPath ? resolve(baseCwd, expandHomePath(rawCleanPath, homeDir)) : null;
-  const skillRoots = getInstalledSkillRoots(env, homeDir);
+  return isInSkillRoots(
+    getInstalledSkillRoots(env, homeDir),
+    canonicalTarget,
+    lexicalAbs,
+    baseCwd,
+    homeDir,
+    loadedSkillPins,
+    onMatchedLoadedSkillPin,
+  );
+}
 
-  for (const entry of skillRoots) {
-    const canonRoot = resolveCanonicalPath(entry.root, homeDir, homeDir);
-    if (!isPathInsideFolder(canonicalTarget, canonRoot)) continue;
-    // When a skill root itself is symlinked, require the requested path to go
-    // through the configured root so direct access to its external destination stays guarded.
-    if (
-      canonRoot === entry.root ||
-      (lexicalAbs !== null &&
-        (isPathInsideFolder(lexicalAbs, entry.lexicalRoot) || isPathInsideFolder(lexicalAbs, entry.root)))
-    ) {
-      return true;
-    }
-  }
+function isInSkillRoots(
+  skillRoots: readonly PiPlace[],
+  canonicalTarget: string,
+  lexicalAbs: string | null,
+  baseCwd: string,
+  homeDir: string,
+  loadedSkillPins?: readonly LoadedSkillFilePin[],
+  onMatchedLoadedSkillPin?: (pin: LoadedSkillFilePin) => void,
+): boolean {
+  if (isInPiPlace(canonicalTarget, lexicalAbs, skillRoots, homeDir)) return true;
 
   // Allow read/execute access to symlinked individual skill directories inside dedicated skill roots
   // (e.g. `~/.agents/skills/rex/SKILL.md -> ~/dotfiles/.agents/skills/rex/SKILL.md`),
@@ -1467,38 +1507,15 @@ export function isReadOnlyPiInternalPath(
   const baseCwd = cwd ?? homeDir;
   const lexicalAbs = rawCleanPath ? resolve(baseCwd, expandHomePath(rawCleanPath, homeDir)) : null;
 
-  const allowedNonSkillReadRoots: Array<{ lexicalRoot: string; root: string }> = [
-    { lexicalRoot: join(lexicalAgentDir, "git"), root: join(canonAgentDir, "git") },
-    { lexicalRoot: join(lexicalAgentDir, "install"), root: join(canonAgentDir, "install") },
-    {
-      lexicalRoot: join(lexicalAgentDir, "npm", "node_modules", "@earendil-works", "pi-coding-agent", "docs"),
-      root: join(canonAgentDir, "npm", "node_modules", "@earendil-works", "pi-coding-agent", "docs"),
-    },
-    {
-      lexicalRoot: join(lexicalAgentDir, "npm", "node_modules", "@earendil-works", "pi-coding-agent", "examples"),
-      root: join(canonAgentDir, "npm", "node_modules", "@earendil-works", "pi-coding-agent", "examples"),
-    },
-    {
-      lexicalRoot: join(PI_CONFIG_ROOT, "node_modules", "@earendil-works", "pi-coding-agent", "docs"),
-      root: join(canonPiConfigRoot, "node_modules", "@earendil-works", "pi-coding-agent", "docs"),
-    },
-    {
-      lexicalRoot: join(PI_CONFIG_ROOT, "node_modules", "@earendil-works", "pi-coding-agent", "examples"),
-      root: join(canonPiConfigRoot, "node_modules", "@earendil-works", "pi-coding-agent", "examples"),
-    },
+  const piPackage = ["node_modules", "@earendil-works", "pi-coding-agent"];
+  const places = [
+    ...piReadablePlaces({ env, homeDir, cwd }),
+    ...["docs", "examples"].map((name) => ({
+      lexicalRoot: join(PI_CONFIG_ROOT, ...piPackage, name),
+      root: join(canonPiConfigRoot, ...piPackage, name),
+    })),
   ];
-
-  for (const entry of allowedNonSkillReadRoots) {
-    const canonRoot = resolveCanonicalPath(entry.root, homeDir, homeDir);
-    if (!isPathInsideFolder(canonicalTarget, canonRoot)) continue;
-    if (
-      canonRoot === entry.root ||
-      (lexicalAbs !== null &&
-        (isPathInsideFolder(lexicalAbs, entry.lexicalRoot) || isPathInsideFolder(lexicalAbs, entry.root)))
-    ) {
-      return true;
-    }
-  }
+  if (isInPiPlace(canonicalTarget, lexicalAbs, places, homeDir)) return true;
 
   // Session spill logs under ~/.pi/agent/sessions/.../<session>/local/*.log
   const rawSessionsRoot = join(canonAgentDir, "sessions");
@@ -4955,7 +4972,15 @@ export function scanBashOutsideCwdTargets(
         // Parent `..` segments (which can escape across symlink ancestors) and unquoted
         // shell wildcards — including wildcards introduced via unquoted variable expansion —
         // never get readExecOnly (#1780).
-        candidateReadExecOnly = false;
+        const isPiGlob =
+          !hasDotDot &&
+          everyMatch(varExpanded, activeCwd, homeDir, (path) => {
+            const lexical = resolve(activeCwd, expandHomePath(path, homeDir));
+            return isReadOnlyPiInternalPath(
+              resolveCanonicalPath(lexical, activeCwd, homeDir), env, homeDir, lexical, sessionCwd,
+            );
+          });
+        if (!isPiGlob) candidateReadExecOnly = false;
       }
 
       const resolvedPath = hasDotDot
@@ -4964,6 +4989,11 @@ export function scanBashOutsideCwdTargets(
       const canon = resolveCanonicalPath(resolvedPath, activeCwd, homeDir);
       if (SAFE_DEV_PATH_RE.test(canon)) continue;
       if (isPathInsideFolder(canon, boundaryRoot)) continue;
+      if (hasDotDot && hasGlob && isWritablePiPath(resolvedPath, sessionCwd, env, homeDir)) {
+        // `skills/*/../x` can leave through a linked skill folder, which the resolved path no longer shows.
+        unresolved.push({ raw: varExpanded.slice(0, 80), reason: "a wildcard together with `..` cannot be checked" });
+        continue;
+      }
       if (
         candidateIsScriptPositional &&
         candidateReadExecOnly &&
@@ -5080,6 +5110,13 @@ function collectOutsideTargets(
       : null;
     const kernelCanon = kernelPath !== null ? resolveCanonicalPath(kernelPath, cwd, homeDir) : null;
     if (
+      isWritablePiPath(clean, cwd, env, homeDir) &&
+      (kernelPath === null || isWritablePiPath(kernelPath, cwd, env, homeDir))
+    ) {
+      log.debug("cwd_boundary_pi_path_allowed", { tool: toolName, target: canon });
+      return;
+    }
+    if (
       readExemption === "pi-internal" &&
       isReadOnlyPiInternalPath(canon, env, homeDir, clean, cwd, loadedSkillPins, onMatchedLoadedSkillPin) &&
       (kernelCanon === null ||
@@ -5092,7 +5129,9 @@ function collectOutsideTargets(
       const includeBundled = readExemption === "installed-skill-or-bundled";
       const isAllowedReadExec = (targetCanon: string, rawPathArg?: string) =>
         isInstalledSkillPath(targetCanon, env, homeDir, rawPathArg, cwd) ||
-        (includeBundled && isBundledPiConfigAssetPath(targetCanon, env, homeDir, rawPathArg, cwd));
+        (includeBundled &&
+          (isBundledPiConfigAssetPath(targetCanon, env, homeDir, rawPathArg, cwd) ||
+            isReadOnlyPiInternalPath(targetCanon, env, homeDir, rawPathArg, cwd)));
       if (
         isAllowedReadExec(canon, clean) &&
         (kernelCanon === null || kernelCanon === canon || isAllowedReadExec(kernelCanon, kernelPath ?? undefined))
@@ -5724,11 +5763,13 @@ function isCommandStrictlyInsideWorkspaceOrExempt(
     if (
       readExecOnly &&
       (isInstalledSkillPath(canon, env, homeDir, clean, cwd) ||
-        (allowBundledAsset && isBundledPiConfigAssetPath(canon, env, homeDir, clean, cwd)))
+        (allowBundledAsset &&
+          (isBundledPiConfigAssetPath(canon, env, homeDir, clean, cwd) ||
+            isReadOnlyPiInternalPath(canon, env, homeDir, clean, cwd))))
     ) {
       return true;
     }
-    return false;
+    return isWritablePiPath(clean, cwd, env, homeDir);
   };
 
   // Every extracted target (if any) must stay inside workspace_cwd or Stage-A exemptions.
