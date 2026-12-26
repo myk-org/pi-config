@@ -40,7 +40,7 @@ import {
   getPrMergeStatus,
   getProtectedBranches,
   isBranchAhead,
-  isBranchMerged,
+  branchMergedInto,
   isGitRepo,
   isInsideGitWorkTree,
   listUnmergedFiles,
@@ -1363,8 +1363,6 @@ const DANGEROUS_RULE_BY_PATTERN = new Map<RegExp, DangerousRule>(
 
 /** Derived views from DANGEROUS_RULES — index alignment is guaranteed by construction. */
 export const DANGEROUS: RegExp[] = DANGEROUS_RULES.map((r) => r.pattern);
-export const DANGEROUS_LABELS: string[] = DANGEROUS_RULES.map((r) => r.label);
-export const DANGEROUS_EXPLANATIONS: DangerousExplanation[] = DANGEROUS_RULES.map((r) => r.explanation);
 
 /** Label for a DANGEROUS pattern object (O(1) lookup against DANGEROUS_RULES). */
 export function dangerousPatternLabel(pattern: RegExp): string {
@@ -1412,38 +1410,6 @@ export type EnforcementResult = { block: true; reason: string } | { autofix: tru
 let uvAvailable = true;
 export function setUvAvailable(val: boolean): void { uvAvailable = val; }
 export function isUvAvailable(): boolean { return uvAvailable; }
-
-/** Escape a string for safe inclusion in double-quoted shell strings */
-export function escapeForDoubleQuote(s: string): string {
-  return s.replace(/[\\"`$!]/g, "\\$&");
-}
-
-/** Escape a string for safe inclusion in single-quoted shell strings */
-export function escapeForSingleQuote(s: string): string {
-  return s.replace(/'/g, "'\\\''");
-}
-
-/**
- * Detect whether a commit command already contains a trailer with the given
- * NAME (e.g. `Assisted-by:`). A commit message must only ever have ONE such
- * trailer, so we match by name — not by the full identity string — to avoid
- * appending a duplicate when the committer (e.g. git-expert) already added one
- * with a DIFFERENT model/identity string (or an unexpanded `$PI_MODEL`).
- *
- * The command embeds the message inside a quoted string where line breaks may
- * appear as REAL newline characters OR as the two-character escaped `\n`
- * sequence (echo -e / printf style). We therefore accept, immediately before
- * the trailer name: start-of-string, a real newline, a literal `\n` two-char
- * sequence, or a quote/whitespace character.
- */
-export function commandHasTrailerByName(command: string, trailerName: string): boolean {
-  const escName = escapeRegExp(trailerName);
-  // (^|\n real newline|\\n literal backslash-n|quote/space) + name + ":" + space
-  const trailerNameRe = new RegExp(String.raw`(^|\n|\\n|["'\s])` + escName + String.raw`:\s`);
-  const result = trailerNameRe.test(command);
-  enfLog.debug("commandHasTrailerByName", trailerName, "match", result);
-  return result;
-}
 
 /** Consume heredoc bodies (preserving body + terminator verbatim) after the opener line's `\n`. */
 function consumeShellHeredocBodies(
@@ -1682,8 +1648,6 @@ function scanUnquotedShellComments(
 /**
  * Strip unquoted shell `#` comments while preserving single/double/`$'...'`
  * quotes, backslash escapes, and heredoc bodies (including inside `$(...)`).
- * Used before `commandHasTrailerByName` so trailing `# Assisted-by:` shell
- * comments never satisfy the commit-trailer check.
  */
 export function stripUnquotedShellComments(command: string): string {
   return scanUnquotedShellComments(command, 0, false).text;
@@ -9088,7 +9052,7 @@ export function isRmInProjectTmp(
 /**
  * ── Real git-invocation detection (single source of truth) ─────────────────
  *
- * Shared by isRealGitCommitOrPush (git-expert-only guard), injectSignoff (DCO),
+ * Shared by isRealGitCommitOrPush (git-expert-only guard), addCommitOptions (trailer, DCO),
  * and checkGitProtection's sub-detection in enforcement.ts. The constructions
  * must never drift: a divergence is either a guard bypass or a corrupted
  * injection.
@@ -9277,18 +9241,16 @@ function getStrippedAndMasked(command: string): { stripped: string; masked: stri
 }
 
 /** Regex matching a REAL `git <sub>` invocation at a shell command position. */
-export function realGitSubRegex(sub: string, capture = false): RegExp {
-  const key = `${sub}\0${capture ? "1" : "0"}`;
-  const cached = realGitSubRegexCache.get(key);
+export function realGitSubRegex(sub: string): RegExp {
+  const cached = realGitSubRegexCache.get(sub);
   if (cached) return cached;
-  const body = `${GIT_BOUNDARY_SRC}${GIT_PREFIX_SRC}${GIT_EXE_SRC}${GIT_FLAGS_SRC}\\s+${sub}\\b`;
-  const re = new RegExp(capture ? `(${body})` : body);
+  const re = new RegExp(`${GIT_BOUNDARY_SRC}${GIT_PREFIX_SRC}${GIT_EXE_SRC}${GIT_FLAGS_SRC}\\s+${sub}\\b`);
   if (realGitSubRegexCache.size >= 32) {
     const oldest = realGitSubRegexCache.keys().next().value;
     if (oldest !== undefined) realGitSubRegexCache.delete(oldest);
   }
-  realGitSubRegexCache.set(key, re);
-  enfLog.debug("realGitSubRegex built", sub, `capture=${capture}`);
+  realGitSubRegexCache.set(sub, re);
+  enfLog.debug("realGitSubRegex built", sub);
   return re;
 }
 
@@ -9467,124 +9429,6 @@ export function gitAddPathspecs(command: string): string[] | null {
   }
   enfLog.debug("gitAddPathspecs", `paths=${paths.length}`);
   return paths;
-}
-
-export type CommitMessageSpec =
-  | { kind: "file"; path: string; rawOperand: string; cwd: string }
-  | { kind: "opaque-file"; raw: string }
-  | { kind: "inline" };
-
-/**
- * Classify EVERY real `git commit` in the command into its message source:
- * - `{ kind: "file", path, rawOperand, cwd }` for a resolved `-F`/`--file` path
- * - `{ kind: "opaque-file", raw }` when `-F`/`--file` was given (and not `-`),
- *   but the operand (or a relative operand's directory wrapper) is unresolvable
- *   (line continuation, `$VAR`, backtick, glob, `~`, redirect, or missing operand)
- *   — must block directly, never fall back
- * - `{ kind: "inline" }` for stdin (`-F -`, `--file=-`), `-m`, or no `-F`
- */
-export function commitMessageSpecs(command: string, sessionCwd: string): CommitMessageSpec[] {
-  const specs: CommitMessageSpec[] = subArgSpans(command, "commit").map((span) => {
-    const words = rawShellWords(span.text);
-    // git records the LAST `-F` of an invocation, so the earlier ones are not
-    // files it opens: keep scanning instead of returning the first (#1131).
-    let sawFileFlag = false;
-    let operand: string | null = null;
-    for (let i = 0; i < words.length; i++) {
-      const word = words[i]!;
-      if (word.startsWith("#")) break; // shell comment runs to end of line
-      if (word === "--") break; // after this, paths only
-      if (word === "--file") {
-        sawFileFlag = true;
-        const next = words[i + 1];
-        if (next && !next.startsWith("#")) {
-          operand = next;
-          i++;
-        } else {
-          enfLog.debug("commitMessageSpecs missing operand", word);
-          operand = null;
-        }
-      } else if (word.startsWith("--file=")) {
-        sawFileFlag = true;
-        operand = word.slice("--file=".length);
-      // An inline message wins: `git commit --message='--file=good.txt'` records
-      // that literal text, so its operand is a MESSAGE and the commit is opaque
-      // (Qodo, PR #1139).
-      } else if (/^--message(?:=|$)/.test(tokenize(word)[0] ?? "")) {
-        enfLog.debug("commitMessageSpecs inline message wins", word);
-        sawFileFlag = false;
-        operand = null;
-        break;
-      } else if (word.startsWith("-") && !word.startsWith("--") && word.length > 1) {
-        // Scan single-dash short option cluster left-to-right so `-aFmsg.txt`,
-        // `-aF msg.txt`, `-sFmsg.txt` resolve the file while `-am`, `-ammsg`,
-        // `-mFgood.txt` let the inline `-m` win.
-        let inlineBreak = false;
-        for (let k = 1; k < word.length; k++) {
-          const ch = word[k]!;
-          if (ch === "m") {
-            enfLog.debug("commitMessageSpecs inline cluster wins", word);
-            sawFileFlag = false;
-            operand = null;
-            inlineBreak = true;
-            break;
-          }
-          if (ch === "F") {
-            sawFileFlag = true;
-            if (k + 1 < word.length) {
-              operand = word.slice(k + 1);
-            } else {
-              const next = words[i + 1];
-              if (next && !next.startsWith("#")) {
-                operand = next;
-                i++;
-              } else {
-                enfLog.debug("commitMessageSpecs missing operand", word);
-                operand = null;
-              }
-            }
-            break;
-          }
-          if (!/[a-zA-Z]/.test(ch)) break;
-        }
-        if (inlineBreak) break;
-      } else if ((word.startsWith("'") || word.startsWith('"')) && /^-[a-zA-Z]*m/.test(tokenize(word)[0] ?? "")) {
-        enfLog.debug("commitMessageSpecs quoted inline cluster wins", word);
-        sawFileFlag = false;
-        operand = null;
-        break;
-      }
-    }
-    if (!sawFileFlag) return { kind: "inline" };
-    const value = operand === null ? "" : operandBeforeShellSyntax(operand);
-    if (value === "-") return { kind: "inline" };
-    if (value === "") return { kind: "opaque-file", raw: operand ?? "" };
-    const invocationCwd = cwdAt(span.stripped, span.start, sessionCwd);
-    if (path.isAbsolute(value)) {
-      return { kind: "file", path: value, rawOperand: value, cwd: invocationCwd ?? sessionCwd };
-    }
-    if (invocationCwd === null) {
-      enfLog.debug("commitMessageSpecs opaque cwd for relative operand", value);
-      return { kind: "opaque-file", raw: value };
-    }
-    return { kind: "file", path: join(invocationCwd, value), rawOperand: value, cwd: invocationCwd };
-  });
-  enfLog.debug(
-    "commitMessageSpecs",
-    `segments=${specs.length} files=${specs.filter((s) => s.kind === "file").length} opaqueFiles=${specs.filter((s) => s.kind === "opaque-file").length}`,
-  );
-  return specs;
-}
-
-/**
- * The message source of EVERY real `git commit` in the command — one entry per
- * commit segment, already resolved against the directory THAT invocation runs
- * in: the `-F <file>` path, or null when that segment's message is not a file
- * the hook can read (`-F -` is stdin, a `-m` message is inline, or an opaque
- * `-F` operand cannot be resolved).
- */
-export function commitMessageFiles(command: string, sessionCwd: string): Array<string | null> {
-  return commitMessageSpecs(command, sessionCwd).map((s) => (s.kind === "file" ? s.path : null));
 }
 
 function hasDynamicExpansion(raw: string): boolean {
@@ -9787,45 +9631,6 @@ function segmentDirShifts(segment: string): { envDirs: string[]; gitDirs: string
   return { envDirs, gitDirs, opaque: false };
 }
 
-/** The directory the `git` invocation ending at `anchorStart` runs in: the
- *  shell's own `cd` chain up to it, then any `env -C`/`--chdir` and `git -C`
- *  overrides on that invocation. Same rules as resolveEffectiveCwd, anchored per
- *  invocation — returns null when an unresolvable wrapper/git `-C` expansion
- *  appears so relative `-F` files fail closed as opaque. */
-function cwdAt(command: string, anchorStart: number, sessionCwd: string): string | null {
-  const segments = unquotedSegments(command.slice(0, anchorStart));
-  const anchor = segments[segments.length - 1];
-  if (!anchor) {
-    enfLog.debug("cwdAt missing anchor, using sessionCwd", sessionCwd);
-    return sessionCwd;
-  }
-  const running: string[] = [sessionCwd];
-  for (const seg of segments) {
-    // A segment deeper than the invocation runs in a subshell that has already
-    // closed by the time it starts, so it cannot have moved this shell.
-    if (seg.depth > anchor.depth) {
-      enfLog.debug("cwdAt skip deeper subshell segment", seg.depth, anchor.depth);
-      continue;
-    }
-    while (running.length <= seg.depth) running.push(running[running.length - 1]!);
-    const target = cdTargetIn(seg.text);
-    if (!target || target === "~popd") continue;
-    running[seg.depth] = applyCd(running[seg.depth]!, target);
-  }
-  while (running.length <= anchor.depth) running.push(running[running.length - 1]!);
-  let dir = running[anchor.depth]!;
-  const shifts = segmentDirShifts(anchor.text);
-  if (shifts.opaque) {
-    enfLog.debug("cwdAt opaque dir shift", anchor.text.trim().slice(0, 64));
-    return null;
-  }
-  for (const target of shifts.envDirs) dir = applyCd(dir, target);
-  // Git applies each -C in turn, each relative to the previous one.
-  for (const target of shifts.gitDirs) dir = applyCd(dir, target, process.env.HOME ?? "~", false);
-  enfLog.debug("cwdAt resolved", dir, `envC=${shifts.envDirs.length}`, `gitC=${shifts.gitDirs.length}`);
-  return dir;
-}
-
 /** Split an argument region into shell words, keeping each word's quotes: a
  *  later cut at shell punctuation must tell a quoted value from syntax, and
  *  stripping the quotes first turned `-F 'msg;bad.txt'` into `msg`. */
@@ -9854,96 +9659,6 @@ function rawShellWords(region: string): string[] {
     words.push(region.slice(start, i));
   }
   return words;
-}
-
-/** A raw operand word as a path: cut at the first UNQUOTED `;|&)<>\n` — the region
- *  of a subshell runs through its closing paren — never inside quotes. Returns
- *  `""` for fd/empty redirects (`2>out`, `>out`), unclosed quotes, unquoted or
- *  double-quoted POSIX line continuations (`\\\r?\n`), or operands with
- *  unescaped shell expansions (`$VAR`, `` `...` ``, unquoted leading `~`,
- *  unquoted globs `*`, `?`, `[`). */
-function operandBeforeShellSyntax(raw: string): string {
-  let i = 0;
-  let quote: "'" | '"' | null = null;
-  let out = "";
-  while (i < raw.length) {
-    const ch = raw[i]!;
-    if (quote === "'") {
-      if (ch === "'") quote = null;
-      else out += ch;
-      i++;
-      continue;
-    }
-    if (quote === '"') {
-      if (ch === "\\") {
-        if (i + 1 >= raw.length) {
-          enfLog.debug("operandBeforeShellSyntax trailing backslash in double quotes");
-          return "";
-        }
-        const next = raw[i + 1]!;
-        // Fail closed on POSIX line continuations (`\<newline>` or CRLF variant).
-        if (next === "\n" || (next === "\r" && raw[i + 2] === "\n")) {
-          enfLog.debug("operandBeforeShellSyntax line continuation in double quotes");
-          return "";
-        }
-        // In POSIX double quotes, backslash only escapes $, `, ", \.
-        out += next === "$" || next === "`" || next === '"' || next === "\\" ? next : ch + next;
-        i += 2;
-        continue;
-      }
-      if (ch === "$" || ch === "`") {
-        enfLog.debug("operandBeforeShellSyntax expansion in double quotes", ch);
-        return "";
-      }
-      if (ch === '"') quote = null;
-      else out += ch;
-      i++;
-      continue;
-    }
-    if (ch === "'" || ch === '"') {
-      quote = ch;
-      i++;
-      continue;
-    }
-    if (ch === "\\") {
-      if (i + 1 >= raw.length) {
-        enfLog.debug("operandBeforeShellSyntax trailing backslash");
-        return "";
-      }
-      const next = raw[i + 1]!;
-      if (next === "\n" || (next === "\r" && raw[i + 2] === "\n")) {
-        enfLog.debug("operandBeforeShellSyntax line continuation");
-        return "";
-      }
-      out += next;
-      i += 2;
-      continue;
-    }
-    if (/[)|&;\n<>]/.test(ch)) {
-      enfLog.debug("operandBeforeShellSyntax cut at shell syntax", ch);
-      break;
-    }
-    if (ch === "$" || ch === "`" || ch === "*" || ch === "?" || ch === "[") {
-      enfLog.debug("operandBeforeShellSyntax expansion or glob", ch);
-      return "";
-    }
-    if (i === 0 && ch === "~") {
-      enfLog.debug("operandBeforeShellSyntax leading tilde");
-      return "";
-    }
-    out += ch;
-    i++;
-  }
-  if (quote !== null) {
-    enfLog.debug("operandBeforeShellSyntax unclosed quote", quote);
-    return "";
-  }
-  if ((raw[i] === "<" || raw[i] === ">") && /^\d+$/.test(raw.slice(0, i))) {
-    enfLog.debug("operandBeforeShellSyntax fd redirect", raw.slice(0, i));
-    return "";
-  }
-  if (out === "") enfLog.debug("operandBeforeShellSyntax empty operand", raw);
-  return out;
 }
 
 /**
@@ -9976,117 +9691,6 @@ export function isRealGitCommitOrPush(command: string): boolean {
     }
   }
   return false;
-}
-
-/**
- * Inject `--signoff` into the REAL git-commit invocation only (DCO enforcement).
- *
- * BUG THIS FIXES: a naive `command.replace(/\bgit\b...commit\b/, ...)` injects
- * `--signoff` into the FIRST `git ... commit` substring anywhere in the command —
- * including a `git commit` mention INSIDE an echo/printf message body before a pipe
- * (e.g. `echo -e "...sudo -u root git commit..." | git commit -F -`), corrupting the
- * commit MESSAGE instead of the real invocation. This mirrors the trailer-injection
- * scoping in handleCommitTrailer.
- *
- * Behavior:
- *   - Pattern A (echo/printf "..." | git commit -F -): the real invocation is AFTER
- *     the last pipe. Inject into the gitPart only; never touch the echo/message body.
- *   - Pattern B (bare `git commit ...`, `git commit -m/-F ...` with no commit pipe):
- *     inject `--signoff` right after the `commit` token of the real invocation, using
- *     the same command-position/prefix boundary logic as isRealGitCommitOrPush so a
- *     `git commit` substring inside a quoted arg is never matched.
- *   - If the real invocation already has `--signoff` or `-s` -> return unchanged.
- *   - If there is no real git-commit invocation -> return unchanged.
- */
-export function injectSignoff(command: string): string {
-  const SIGNOFF_RE = /(?:^|\s)--signoff(?:\s|$)/;
-  const SHORT_S_RE = /(?:^|\s)-s(?:\s|$)/;
-  // Reuse the exact command-position/prefix construction from isRealGitCommitOrPush,
-  // capturing everything up to and including the `commit` token so we can insert
-  // ` --signoff` immediately after it via a NON-global replace (first real match only).
-  // Shared command-position matcher (rtk/wrapper aware) — must stay in lockstep
-  // with isRealGitCommitOrPush so a guarded invocation is always an injectable one.
-  const commitRe = realGitSubRegex("commit", true);
-
-  // Pattern A: echo/printf "..." | git commit -F -  (real invocation after last pipe).
-  // Matching runs on PROSE-MASKED text so a `git commit` mention inside the
-  // echoed string cannot absorb the signoff (Qodo round 3, PR #916); the
-  // splice uses the masked match's index, valid on the raw string because
-  // masking is length-preserving.
-  const pipeIdx = command.lastIndexOf("|");
-  if (pipeIdx !== -1) {
-    const gitPart = command.slice(pipeIdx);
-    const maskedGit = maskQuotedProse(gitPart);
-    if (/git\s+commit\s+.*-F\s*-/.test(maskedGit)) {
-      if (SIGNOFF_RE.test(gitPart) || SHORT_S_RE.test(gitPart)) return command;
-      const mA = commitRe.exec(maskedGit);
-      if (!mA) return command;
-      enfLog.debug("injectSignoff", "pattern A (piped git commit -F -)");
-      const cutA = pipeIdx + mA.index + mA[1]!.length;
-      return command.slice(0, cutA) + " --signoff" + command.slice(cutA);
-    }
-  }
-
-  // Pattern B: bare / inline git commit (no message pipe) — matched on the
-  // masked text so prose mentions (echo "if git commit" && git commit -m x)
-  // cannot take the injection; spliced at the masked index (length-preserving).
-  const masked = maskQuotedProse(command);
-  const m = commitRe.exec(masked);
-  if (!m) return command;
-  // Scope the "already signed" check to the MATCHED real invocation ONLY, not the
-  // whole command. The invocation region runs from the start of the match to the
-  // next UNQUOTED statement boundary (; && || | & newline) or end-of-string.
-  const regionStart = m.index;
-  let regionEnd = command.length;
-  {
-    // Escape-aware quote-state scan. In POSIX sh, backslash escapes the next char
-    // ONLY inside double quotes (and unquoted); inside single quotes a backslash is
-    // literal and only a `'` ends the string. A `\"` inside a double-quoted string is
-    // an escaped quote (stays inside), and `\\` is an escaped backslash (does not
-    // escape the following quote). Getting this right prevents a `\"` from wrongly
-    // toggling quote state — which would let an inner `;`/`&`/`|` be seen as a real
-    // statement boundary (or hide a real one) and miscompute the invocation region.
-    let inSingle = false;
-    let inDouble = false;
-    for (let i = regionStart; i < command.length; i++) {
-      const c = command[i];
-      if (inSingle) {
-        // Single quotes: no backslash processing; only `'` terminates.
-        if (c === "'") inSingle = false;
-        continue;
-      }
-      if (inDouble) {
-        // Double quotes: `\` escapes the next char (e.g. \" or \\) — skip it.
-        if (c === "\\") { i++; continue; }
-        if (c === '"') inDouble = false;
-        continue;
-      }
-      // Unquoted: `\` escapes the next char so an escaped quote does not open a string.
-      if (c === "\\") { i++; continue; }
-      if (c === "'") { inSingle = true; continue; }
-      if (c === '"') { inDouble = true; continue; }
-      if (c === "\n" || c === ";" || c === "&" || c === "|") { regionEnd = i; break; }
-    }
-  }
-  // Strip quoted substrings from the region so a `-s`/`--signoff` INSIDE the
-  // -m/-F message value (e.g. `-m "fix -s bug"`) is NOT treated as already-signed.
-  // Escape-aware: a `\"` inside a double-quoted span does NOT terminate it, so an
-  // inner `-s`/`--signoff` fenced by escaped quotes (`-m "a \" -s \" b"`) is still
-  // stripped away — otherwise it would leak out as an unquoted flag and suppress
-  // injection on an unsigned real commit (DCO bypass). Double-quoted spans are
-  // stripped FIRST so the single-quote regex cannot misfire on an apostrophe that
-  // lives literally inside a double-quoted string. Single quotes do NOT process
-  // backslashes in POSIX sh, so their regex stays escape-agnostic.
-  const region = command
-    .slice(regionStart, regionEnd)
-    .replace(/"(?:\\.|[^"\\])*"/g, '""')
-    .replace(/'[^']*'/g, "''");
-  if (SIGNOFF_RE.test(region) || SHORT_S_RE.test(region)) return command;
-  enfLog.debug("injectSignoff", "pattern B (inline git commit)");
-  // Splice at the masked match position — a raw replace could pick a prose
-  // mention instead of the real invocation (Qodo round 3, PR #916).
-  const cut = m.index + m[1]!.length;
-  return command.slice(0, cut) + " --signoff" + command.slice(cut);
 }
 
 /** Detect git add --force / -f (including combined short options like -fn).
@@ -10168,7 +9772,7 @@ function bodyAlreadySigned(text: string): boolean {
 // command start), then a PI trailer identity that is a PLACEHOLDER rather than a model
 // id. Detection only — the hook refuses such a commit instead of rewriting text it may
 // have misparsed (Qodo, PR #1004).
-const placeholderTrailerLine = /(^|\n|\\n|-m\s+['"])([ \t]*[A-Za-z][A-Za-z0-9-]*:[ \t]*)PI \(\$?\{?PI_MODEL\}?|MODEL\)/g;
+const placeholderTrailerLine = /(^|\n|\\n|-m\s+['"])([ \t]*[A-Za-z][A-Za-z0-9-]*:[ \t]*)PI \((?:\$?\{?PI_MODEL\}?|MODEL)\)/g;
 
 /** The trailer line carrying an unresolved placeholder, or null when the command has none.
  *  A `Token:` anchor keeps prose that merely mentions the placeholder out of the result. */
@@ -10186,561 +9790,18 @@ export function findPlaceholderTrailer(command: string): string | null {
 	return line;
 }
 
-/** Trailers where git itself needs an address: `Co-authored-by` credits a person. */
-const TRAILERS_REQUIRING_EMAIL = new Set(["co-authored-by"]);
+/** `Co-authored-by` credits a person, so it needs an address and may be there several times. */
+function isCoAuthorTrailer(trailerName: string): boolean {
+	return trailerName.trim().toLowerCase() === "co-authored-by";
+}
 
 /** The value appended after `<Trailer>:`. `Assisted-by` needs no address, `Co-authored-by`
  *  does — hosting integrations only credit a co-author through `Name <email>`. */
 export function commitTrailerIdentity(trailerName: string, modelId: string): string {
-	const needsEmail = TRAILERS_REQUIRING_EMAIL.has(trailerName.trim().toLowerCase());
+	const needsEmail = isCoAuthorTrailer(trailerName);
 	const identity = needsEmail ? `PI (${modelId}) <noreply@pi.dev>` : `PI (${modelId})`;
 	enfLog.debug("commit_trailer_identity", trailerName, needsEmail);
 	return identity;
-}
-
-/** Does a `-F <file>` commit message already carry the trailer?
- *  The caller injects the reader so the decision is testable without touching disk —
- *  the hook reads the file, it does not guess from the command text (Qodo, PR #1004). */
-export function messageFileTrailerState(
-	filePath: string,
-	trailerName: string,
-	read: (path: string) => string,
-): "has" | "missing" | "unreadable" {
-	try {
-		const state = commandHasTrailerByName(read(filePath).slice(0, 64_000), trailerName) ? "has" : "missing";
-		enfLog.debug("message_file_trailer", filePath, state);
-		return state;
-	} catch (error: any) {
-		// warn, not debug: trailer verification could not inspect the message, which is a
-		// degraded guarantee an operator needs to see (Qodo, PR #1004).
-		enfLog.warn("message_file_trailer unreadable", filePath, String(error?.message ?? error));
-		return "unreadable";
-	}
-}
-
-/** Harmless fd/null redirections allowed after the closing quote of a piped message producer. */
-const HARMLESS_PRODUCER_REDIRECT_RE =
-	/^(?:(?:\s+[12]|\s*&?)>>?\s*\/dev\/null(?=\s|$|[>&])|(?:\s+[12]|\s*)>&[12](?=\s|$|[>&]))*\s*$/;
-
-const PIPE_SEGMENT_HEAD_KEYWORDS = new Set(["!", "then", "do", "else", "elif", "time", "nohup"]);
-const PIPE_SUDO_NICE_VALUE_OPTIONS = new Set([...WRAPPER_VALUE_OPTIONS, "-D", "-n", "--adjustment"]);
-const PIPE_ENV_VALUE_OPTIONS = new Set(["-u", "--unset", "-C", "--chdir"]);
-const PIPE_TIMEOUT_VALUE_OPTIONS = new Set(["-s", "--signal", "-k", "--kill-after"]);
-const GIT_GLOBAL_SEP_VALUE_OPTS = new Set([
-	"-C",
-	"-c",
-	"--git-dir",
-	"--work-tree",
-	"--namespace",
-	"--exec-path",
-	"--config-env",
-]);
-const GIT_COMMIT_SEP_VALUE_OPTS = new Set([
-	"--author",
-	"--date",
-	"--cleanup",
-	"--pathspec-from-file",
-	"--trailer",
-	"--unified",
-	"--inter-hunk-context",
-	"-U",
-	"-t",
-	"--template",
-	"--fixup",
-	"--squash",
-]);
-
-interface PipeSegmentToken {
-	value: string;
-	unquoted: boolean;
-	assignmentPrefix: boolean;
-	hasExpansion: boolean;
-	unquotedExpansion: boolean;
-}
-
-interface ParsedPipeSegment {
-	tokens: PipeSegmentToken[];
-	sawInputRedirect: boolean;
-	sawStdoutRedirect: boolean;
-}
-
-/** Tokenize a single pipeline segment into shell words, tracking whether each token is
- *  strictly unquoted literal text and stripping redirections while recording fd direction. */
-function tokenizePipeSegment(segment: string): ParsedPipeSegment | null {
-	const tokens: PipeSegmentToken[] = [];
-	let sawInputRedirect = false;
-	let sawStdoutRedirect = false;
-	let i = 0;
-
-	const skipSpace = (): void => {
-		while (i < segment.length) {
-			const cont = skipLineContinuation(segment, i);
-			if (cont > 0) { i += cont; continue; }
-			if (segment[i] === " " || segment[i] === "\t" || segment[i] === "\r") { i++; continue; }
-			break;
-		}
-	};
-
-	const readWord = (): PipeSegmentToken | null => {
-		let value = "";
-		let unquoted = true;
-		let rawPrefix = "";
-		let sawNonLiteral = false;
-		let hasExpansion = false;
-		let unquotedExpansion = false;
-		let has = false;
-		while (i < segment.length) {
-			const cont = skipLineContinuation(segment, i);
-			if (cont > 0) { i += cont; continue; }
-			const ch = segment[i]!;
-			if (ch === " " || ch === "\t" || ch === "\r" || ch === "<" || ch === ">") break;
-			if (ch === "&" && segment[i + 1] === ">") break;
-			has = true;
-			if (ch === "$" && segment[i + 1] === "'") {
-				unquoted = false;
-				sawNonLiteral = true;
-				const close = scanAnsiCQuoteEnd(segment, i + 1);
-				if (close === null) return null;
-				value += segment.slice(i + 2, close);
-				i = close + 1;
-				continue;
-			}
-			if (ch === "'" || ch === '"') {
-				const close = matchingQuoteIndex(segment, i);
-				if (close === null) return null;
-				if (ch === '"') {
-					for (let q = i + 1; q < close; q++) {
-						if (segment[q] === "\\") { q++; continue; }
-						if ((segment[q] === "$" && q + 1 < close) || segment[q] === "`") {
-							hasExpansion = true;
-							break;
-						}
-					}
-				}
-				unquoted = false;
-				sawNonLiteral = true;
-				value += segment.slice(i + 1, close);
-				i = close + 1;
-				continue;
-			}
-			if (ch === "`") {
-				unquoted = false;
-				sawNonLiteral = true;
-				hasExpansion = true;
-				unquotedExpansion = true;
-				const close = scanBacktickEnd(segment, i);
-				if (close === null) return null;
-				value += segment.slice(i, close + 1);
-				i = close + 1;
-				continue;
-			}
-			if (ch === "$" && segment[i + 1] === "(") {
-				const close = matchingSubstParenIndex(segment, i + 1);
-				if (close === null) return null;
-				unquoted = false;
-				sawNonLiteral = true;
-				hasExpansion = true;
-				unquotedExpansion = true;
-				value += segment.slice(i, close + 1);
-				i = close + 1;
-				continue;
-			}
-			if (ch === "$") {
-				unquoted = false;
-				sawNonLiteral = true;
-				hasExpansion = true;
-				unquotedExpansion = true;
-				value += "$";
-				i++;
-				continue;
-			}
-			if (ch === "\\") {
-				if (i + 1 >= segment.length) return null;
-				unquoted = false;
-				sawNonLiteral = true;
-				value += segment[i + 1]!;
-				i += 2;
-				continue;
-			}
-			value += ch;
-			if (!sawNonLiteral) rawPrefix += ch;
-			i++;
-		}
-		if (!has) return null;
-		return {
-			value,
-			unquoted,
-			assignmentPrefix: /^[A-Za-z_]\w*=/.test(rawPrefix),
-			hasExpansion,
-			unquotedExpansion,
-		};
-	};
-
-	while (i < segment.length) {
-		skipSpace();
-		if (i >= segment.length || segment[i] === "#") break;
-		const redir = /^(?:\d*<<<|\d*<<-?|\d*<&|\d*<>|\d*<|&>>|&>|\d*>>|\d*>&|\d*>\|?)/.exec(segment.slice(i));
-		if (redir) {
-			const op = redir[0];
-			if (op.includes("<")) {
-				sawInputRedirect = true;
-			} else {
-				const fd = /^\d+/.exec(op)?.[0];
-				if (op.startsWith("&") || fd === undefined || fd === "1") sawStdoutRedirect = true;
-			}
-			i += op.length;
-			skipSpace();
-			if (readWord() === null) return null;
-			continue;
-		}
-		const word = readWord();
-		if (word === null) return null;
-		tokens.push(word);
-	}
-	return { tokens, sawInputRedirect, sawStdoutRedirect };
-}
-
-function skipPipeSegmentPrefixes(tokens: PipeSegmentToken[]): { idx: number; abortCommit: boolean } {
-	let idx = 0;
-	while (idx < tokens.length) {
-		const tok = tokens[idx]!;
-		if (tok.assignmentPrefix) { idx++; continue; }
-		if (!tok.unquoted) break;
-		if (PIPE_SEGMENT_HEAD_KEYWORDS.has(tok.value)) {
-			idx++;
-			if (tok.value === "time" && tokens[idx]?.unquoted && tokens[idx]!.value === "-p") idx++;
-			continue;
-		}
-		if (tok.value === "rtk") {
-			idx++;
-			let sawEndOfOpts = false;
-			while (idx < tokens.length && tokens[idx]!.value.startsWith("-") && tokens[idx]!.value !== "-") {
-				if (tokens[idx]!.value === "--") { sawEndOfOpts = true; idx++; break; }
-				idx += WRAPPER_VALUE_OPTIONS.has(tokens[idx]!.value) ? 2 : 1;
-			}
-			if (
-				!sawEndOfOpts &&
-				idx < tokens.length &&
-				tokens[idx]!.unquoted &&
-				(tokens[idx]!.value === "proxy" || tokens[idx]!.value === "bypass")
-			) {
-				idx++;
-				while (idx < tokens.length && tokens[idx]!.value.startsWith("-") && tokens[idx]!.value !== "-") {
-					if (tokens[idx]!.value === "--") { idx++; break; }
-					idx++;
-				}
-			}
-			continue;
-		}
-		if (tok.value === "command" || tok.value === "builtin" || tok.value === "exec") {
-			const w = tok.value;
-			idx++;
-			while (idx < tokens.length && tokens[idx]!.value.startsWith("-") && tokens[idx]!.value !== "-") {
-				const flag = tokens[idx]!.value;
-				if (flag === "--") { idx++; break; }
-				if (w === "command" && /^-[a-zA-Z]*[vV]/.test(flag)) {
-					return { idx: tokens.length, abortCommit: false };
-				}
-				idx += w === "exec" && flag === "-a" ? 2 : 1;
-			}
-			continue;
-		}
-		if (tok.value === "env") {
-			idx++;
-			while (idx < tokens.length) {
-				const cur = tokens[idx]!;
-				if (cur.assignmentPrefix || /^[A-Za-z_]\w*=/.test(cur.value)) { idx++; continue; }
-				if (!cur.value.startsWith("-") || cur.value === "-") break;
-				if (cur.value === "--") { idx++; break; }
-				if (cur.value.startsWith("-S") || cur.value === "--split-string" || cur.value.startsWith("--split-string=")) {
-					const restText = tokens.slice(idx).map((t) => t.value).join(" ");
-					return { idx: tokens.length, abortCommit: /\bgit\b[\s\S]*\bcommit\b/.test(restText) };
-				}
-				idx += PIPE_ENV_VALUE_OPTIONS.has(cur.value) ? 2 : 1;
-			}
-			continue;
-		}
-		if (tok.value === "sudo" || tok.value === "nice") {
-			idx++;
-			while (idx < tokens.length && tokens[idx]!.value.startsWith("-") && tokens[idx]!.value !== "-") {
-				const flag = tokens[idx]!.value;
-				if (flag === "--") { idx++; break; }
-				idx += PIPE_SUDO_NICE_VALUE_OPTIONS.has(flag) ? 2 : 1;
-			}
-			continue;
-		}
-		if (tok.value === "timeout") {
-			idx++;
-			while (idx < tokens.length && tokens[idx]!.value.startsWith("-") && tokens[idx]!.value !== "-") {
-				const flag = tokens[idx]!.value;
-				if (flag === "--") { idx++; break; }
-				idx += PIPE_TIMEOUT_VALUE_OPTIONS.has(flag) ? 2 : 1;
-			}
-			if (idx < tokens.length) idx++;
-			continue;
-		}
-		break;
-	}
-	return { idx, abortCommit: false };
-}
-
-/** True only when an intermediate pipeline segment is a `tee` stage that passes stdin to stdout unchanged. */
-function isPassthroughTeeSegment(segment: string): boolean {
-	const parsed = tokenizePipeSegment(segment);
-	if (!parsed || parsed.sawInputRedirect || parsed.sawStdoutRedirect) return false;
-	const { idx, abortCommit } = skipPipeSegmentPrefixes(parsed.tokens);
-	if (abortCommit) return false;
-	const cmdTok = parsed.tokens[idx];
-	if (!cmdTok || !cmdTok.unquoted || !(cmdTok.value === "tee" || cmdTok.value.endsWith("/tee"))) return false;
-	for (let k = idx + 1; k < parsed.tokens.length; k++) {
-		const tok = parsed.tokens[k]!;
-		if (tok.value === "-") return false;
-		if (tok.unquoted && (tok.value === "--help" || tok.value === "--version")) return false;
-	}
-	return true;
-}
-
-/** Classify a pipeline's final segment using unquoted command/option tokens only. */
-function classifyPipedFinalSegment(segment: string): "piped_stdin" | "unsafe_commit" | "not_commit" {
-	const parsed = tokenizePipeSegment(segment);
-	if (!parsed) return "unsafe_commit";
-	const { idx, abortCommit } = skipPipeSegmentPrefixes(parsed.tokens);
-	if (abortCommit) return "unsafe_commit";
-	const cmdTok = parsed.tokens[idx];
-	if (!cmdTok) return "not_commit";
-	if (!(cmdTok.value === "git" || cmdTok.value.endsWith("/git"))) {
-		return realGitSub(segment, "commit") ? "unsafe_commit" : "not_commit";
-	}
-	let k = idx + 1;
-	while (k < parsed.tokens.length && parsed.tokens[k]!.value.startsWith("-") && parsed.tokens[k]!.value !== "-") {
-		const optTok = parsed.tokens[k]!;
-		if (optTok.value === "--") { k++; break; }
-		if (GIT_GLOBAL_SEP_VALUE_OPTS.has(optTok.value)) {
-			if (!optTok.unquoted || !parsed.tokens[k + 1] || parsed.tokens[k + 1]!.unquotedExpansion) {
-				return "unsafe_commit";
-			}
-			k += 2;
-			continue;
-		}
-		if (optTok.hasExpansion) return "unsafe_commit";
-		k++;
-	}
-	const subTok = parsed.tokens[k];
-	if (!subTok) return "not_commit";
-	if (subTok.hasExpansion) return "unsafe_commit";
-	if (subTok.value !== "commit") return "not_commit";
-	if (!cmdTok.unquoted || !subTok.unquoted || parsed.sawInputRedirect) return "unsafe_commit";
-
-	let sawStdinFile = false;
-	for (let m = k + 1; m < parsed.tokens.length; m++) {
-		const tok = parsed.tokens[m]!;
-		if (tok.unquoted && tok.value === "--") break;
-		if (tok.value === "-F" || tok.value === "--file" || /^-[apzsnveioq]+F$/.test(tok.value)) {
-			const arg = parsed.tokens[m + 1];
-			if (!tok.unquoted || !arg || !arg.unquoted || arg.value !== "-" || sawStdinFile) return "unsafe_commit";
-			sawStdinFile = true;
-			m++;
-			continue;
-		}
-		if (tok.value === "-F-" || /^-[apzsnveioq]+F-$/.test(tok.value) || tok.value === "--file=-") {
-			if (!tok.unquoted || sawStdinFile) return "unsafe_commit";
-			sawStdinFile = true;
-			continue;
-		}
-		if (tok.value.startsWith("-F") || /^-[apzsnveioq]+F./.test(tok.value) || tok.value.startsWith("--file=")) {
-			return "unsafe_commit";
-		}
-		if (
-			tok.value === "-m" ||
-			tok.value === "--message" ||
-			/^-[apzsnveioq]*m/.test(tok.value) ||
-			tok.value.startsWith("--message=") ||
-			tok.value === "-C" ||
-			tok.value === "--reuse-message" ||
-			tok.value.startsWith("-C") ||
-			tok.value.startsWith("--reuse-message=") ||
-			tok.value === "-c" ||
-			tok.value === "--reedit-message" ||
-			tok.value.startsWith("-c") ||
-			tok.value.startsWith("--reedit-message=")
-		) {
-			return "unsafe_commit";
-		}
-		if (GIT_COMMIT_SEP_VALUE_OPTS.has(tok.value)) {
-			if (!tok.unquoted || !parsed.tokens[m + 1] || parsed.tokens[m + 1]!.unquotedExpansion) return "unsafe_commit";
-			m++;
-			continue;
-		}
-		if (tok.hasExpansion) return "unsafe_commit";
-	}
-	return sawStdinFile ? "piped_stdin" : "unsafe_commit";
-}
-
-function segmentInvokesGitCommit(segment: string): boolean {
-	const parsed = tokenizePipeSegment(segment);
-	if (!parsed) return true;
-	const { idx, abortCommit } = skipPipeSegmentPrefixes(parsed.tokens);
-	if (abortCommit) return true;
-	const cmdTok = parsed.tokens[idx];
-	if (!cmdTok) return false;
-	if (!(cmdTok.value === "git" || cmdTok.value.endsWith("/git"))) {
-		return realGitSub(segment, "commit");
-	}
-	let k = idx + 1;
-	while (k < parsed.tokens.length && parsed.tokens[k]!.value.startsWith("-") && parsed.tokens[k]!.value !== "-") {
-		const flag = parsed.tokens[k]!.value;
-		if (flag === "--") { k++; break; }
-		k += GIT_GLOBAL_SEP_VALUE_OPTS.has(flag) ? 2 : 1;
-	}
-	const subTok = parsed.tokens[k];
-	return Boolean(subTok && (subTok.value === "commit" || subTok.hasExpansion));
-}
-
-interface PipedCommitSpan {
-	stmtStart: number;
-	firstPipeIdx: number;
-	lastPipeIdx: number;
-	stmtEnd: number;
-	lastQuoteIdx: number;
-}
-
-/** Locate every `… | git commit … -F -` pipeline in `command`, honoring quotes,
- *  substitutions, heredocs, comments, and statement boundaries. Returns `null` when
- *  a pipeline invokes `git commit` in a non-injectable shape or has broken quoting. */
-function findPipedCommitSpans(command: string): PipedCommitSpan[] | null {
-	let stmtStart = 0;
-	let pipeOps: Array<{ start: number; end: number }> = [];
-	let lastQuoteIdx = -1;
-	let nonPipedCommits = 0;
-	const spans: PipedCommitSpan[] = [];
-	const pendingHeredocs: Array<{ delim: string; stripTabs: boolean }> = [];
-
-	const finishStatement = (stmtEnd: number): boolean => {
-		if (pipeOps.length > 0) {
-			const lastPipe = pipeOps[pipeOps.length - 1]!;
-			const kind = classifyPipedFinalSegment(command.slice(lastPipe.end, stmtEnd));
-			if (kind === "unsafe_commit") return false;
-			if (kind === "piped_stdin") {
-				for (let p = 0; p < pipeOps.length - 1; p++) {
-					if (!isPassthroughTeeSegment(command.slice(pipeOps[p]!.end, pipeOps[p + 1]!.start))) {
-						return false;
-					}
-				}
-				spans.push({
-					stmtStart,
-					firstPipeIdx: pipeOps[0]!.start,
-					lastPipeIdx: lastPipe.start,
-					stmtEnd,
-					lastQuoteIdx,
-				});
-			}
-		} else if (segmentInvokesGitCommit(command.slice(stmtStart, stmtEnd))) {
-			nonPipedCommits++;
-		}
-		stmtStart = stmtEnd;
-		pipeOps = [];
-		lastQuoteIdx = -1;
-		return true;
-	};
-
-	for (let i = 0; i < command.length; i++) {
-		const ch = command[i]!;
-		if (ch === "#" && (i === 0 || /[\s(;&|]/.test(command[i - 1]!))) {
-			i = skipLineComment(command, i) - 1;
-			continue;
-		}
-		if (ch === "\\" && i + 1 < command.length) {
-			i++;
-			continue;
-		}
-		if (ch === "<" && command[i + 1] === "<" && command[i + 2] !== "<") {
-			const m = matchHeredocOpener(command.slice(i), "piped-commit");
-			if (m) {
-				pendingHeredocs.push({ delim: m.delim, stripTabs: m.stripTabs });
-				i += m.length - 1;
-				continue;
-			}
-		}
-		if (ch === "'" && i > 0 && command[i - 1] === "$") {
-			const close = scanAnsiCQuoteEnd(command, i);
-			if (close === null) return null;
-			i = close;
-			continue;
-		}
-		if (ch === "'" || ch === '"') {
-			const close = matchingQuoteIndex(command, i);
-			if (close === null) return null;
-			if (pipeOps.length === 0 && !(ch === '"' && i > 0 && command[i - 1] === "$") && !/[<>]\s*$/.test(command.slice(stmtStart, i))) {
-				lastQuoteIdx = close;
-			}
-			i = close;
-			continue;
-		}
-		if (ch === "`") {
-			const close = scanBacktickEnd(command, i);
-			if (close === null) return null;
-			i = close;
-			continue;
-		}
-		if (ch === "(" && i > 0 && (command[i - 1] === "$" || command[i - 1] === "<" || command[i - 1] === ">")) {
-			const close = matchingSubstParenIndex(command, i);
-			if (close === null) return null;
-			i = close;
-			continue;
-		}
-		const two = command.slice(i, i + 2);
-		if (two === "&&" || two === "||") {
-			if (!finishStatement(i)) return null;
-			i++;
-			stmtStart = i + 1;
-			continue;
-		}
-		if (two === "|&") {
-			pipeOps.push({ start: i, end: i + 2 });
-			i++;
-			continue;
-		}
-		if (ch === "\n") {
-			if (!finishStatement(i)) return null;
-			if (pendingHeredocs.length > 0) {
-				const { next, closed } = skipHeredocBody(command, i + 1, pendingHeredocs, { stripCr: true });
-				if (!closed) return null;
-				pendingHeredocs.length = 0;
-				stmtStart = next;
-				i = next - 1;
-				continue;
-			}
-			stmtStart = i + 1;
-			continue;
-		}
-		if (ch === ";" || ch === "(" || ch === ")") {
-			if (!finishStatement(i)) return null;
-			stmtStart = i + 1;
-			continue;
-		}
-		if (
-			(ch === "{" || ch === "}") &&
-			(i === 0 || /[\s;&|()]/.test(command[i - 1]!)) &&
-			(i + 1 >= command.length || /[\s;&|()]/.test(command[i + 1]!))
-		) {
-			if (!finishStatement(i)) return null;
-			stmtStart = i + 1;
-			continue;
-		}
-		if (ch === "&") {
-			if (command[i - 1] === ">" || command[i + 1] === ">" || command[i - 1] === "<") continue;
-			if (!finishStatement(i)) return null;
-			stmtStart = i + 1;
-			continue;
-		}
-		if (ch === "|") {
-			pipeOps.push({ start: i, end: i + 1 });
-		}
-	}
-	if (!finishStatement(command.length)) return null;
-	if (spans.length > 0 && nonPipedCommits > 0) return null;
-	if (spans.length === 0 && nonPipedCommits > 1) return null;
-	return spans;
 }
 
 /** End offsets of every real `git commit` subcommand token in `command` (length-preserving). */
@@ -10752,87 +9813,47 @@ function realCommitEndOffsets(command: string): number[] {
 	const heredocBlanked = replaceHeredocBodies(command, blankBodyOnly);
 	const masked = maskQuotedProse(heredocBlanked);
 	const re = new RegExp(realGitSubRegex("commit").source, "g");
-	return [...masked.matchAll(re)].map((m) => (m.index ?? 0) + m[0].length);
+	return [...masked.matchAll(re)]
+		.map((m) => (m.index ?? 0) + m[0].length)
+		// Not `git commit-tree` or `git commit-graph`.
+		.filter((end) => command[end] !== "-");
 }
 
-/** Append `<Trailer>: PI (<model>)` to the message of a real commit invocation.
- *  Covers the two shapes whose message the hook can see — `echo … | git commit -F -`
- *  and `git commit -m "…"` — and returns null when the trailer is already there or
- *  the shape is not covered. Pure so the injection path is testable without a hook. */
-export function injectCommitTrailer(command: string, trailerName: string, modelId: string): string | null {
-	const identity = commitTrailerIdentity(trailerName, modelId);
-	// Pattern A: echo "..." [| tee ...] | git commit -F -
-	const pipedSpans = findPipedCommitSpans(command);
-	if (pipedSpans === null) {
-		enfLog.debug("inject_commit_trailer", "unsafe piped commit", trailerName, command.trim().slice(0, 64));
-		return null;
+/** One shell word that also survives inside the quotes of a nested `bash -c "…"`: escaped, never quoted. */
+function unquotedShellWord(text: string): string {
+	return text.replace(/[\\"'`$\x00-\x1f]/g, "").replace(/[ !#&()*;<>?[\]^{|}~]/g, "\\$&");
+}
+
+export interface CommitTrailer {
+	name: string;
+	modelId: string;
+	/** The message has a placeholder instead of the model: put ours in its place. */
+	replace?: boolean;
+}
+
+/** Let Git itself sign off and write the trailer, for every real `git commit` of a command.
+ *  It works for every source of the message (`-m`, `-F`, stdin, an editor, `--amend`), so nothing here reads one.
+ *  Returns null when no commit was found that can take the options. */
+export function addCommitOptions(command: string, options: { trailer?: CommitTrailer | null; signoff?: boolean }): string | null {
+	const { trailer, signoff } = options;
+	let config = "";
+	let args = "";
+	if (trailer) {
+		// Co-authors are several people; any other trailer names one model and an existing one stays.
+		const whenPresent = trailer.replace ? "replace" : isCoAuthorTrailer(trailer.name) ? "addIfDifferent" : "doNothing";
+		// First in the block: Git recognises its own sign-off only as the last line when a commit is amended.
+		config = `-c trailer.where=start -c trailer.ifexists=${whenPresent} `;
+		args += ` --trailer ${unquotedShellWord(`${trailer.name}: ${commitTrailerIdentity(trailer.name, trailer.modelId)}`)}`;
 	}
-	const commitEnds = realCommitEndOffsets(command);
-	if (pipedSpans.length > 0) {
-		const hitsPerSpan = new Uint32Array(pipedSpans.length);
-		for (const end of commitEnds) {
-			const spanIdx = pipedSpans.findIndex((s) => s.lastPipeIdx < end && end <= s.stmtEnd);
-			if (spanIdx === -1 || ++hitsPerSpan[spanIdx]! > 1) {
-				enfLog.debug("inject_commit_trailer", "unaccounted commit", trailerName, command.trim().slice(0, 64));
-				return null;
-			}
-		}
-		const splices: Array<{ index: number; text: string }> = [];
-		for (const pipedSpan of pipedSpans) {
-			const producerPart = command.slice(pipedSpan.stmtStart, pipedSpan.firstPipeIdx);
-			const leadingAssignMatch = /^(?:\s*[A-Za-z_]\w*=(?:"(?:\\.|[^"\\])*"|'[^']*'|\S*)(?=\s|$))*/.exec(producerPart);
-			const producerCmdOffset = pipedSpan.stmtStart + (leadingAssignMatch?.[0].length ?? 0);
-			if (pipedSpan.lastQuoteIdx < producerCmdOffset) {
-				enfLog.debug("inject_commit_trailer", "no quoted operand", trailerName, producerPart.trim().slice(0, 64));
-				return null;
-			}
-			const trailing = command.slice(pipedSpan.lastQuoteIdx + 1, pipedSpan.firstPipeIdx);
-			if (!HARMLESS_PRODUCER_REDIRECT_RE.test(trailing.replace(/\\\r?\n/g, " "))) {
-				enfLog.debug("inject_commit_trailer", "unquoted trailing operand", trailerName, trailing.trim().slice(0, 64));
-				return null;
-			}
-			if (commandHasTrailerByName(command.slice(producerCmdOffset, pipedSpan.firstPipeIdx), trailerName)) {
-				enfLog.debug("inject_commit_trailer", "already present", trailerName);
-				continue;
-			}
-			const quoteChar = command[pipedSpan.lastQuoteIdx];
-			const escaped = quoteChar === "'"
-				? `${escapeForSingleQuote(trailerName)}: ${identity}`
-				: `${escapeForDoubleQuote(trailerName)}: ${identity}`;
-			splices.push({ index: pipedSpan.lastQuoteIdx, text: `\n\n${escaped}` });
-		}
-		if (splices.length === 0) return null;
-		let out = command;
-		for (let i = splices.length - 1; i >= 0; i--) {
-			const splice = splices[i]!;
-			out = out.slice(0, splice.index) + splice.text + out.slice(splice.index);
-		}
-		enfLog.info("inject_commit_trailer", "piped", trailerName, splices.length);
-		return out;
+	if (signoff) args += " --signoff";
+	const ends = realCommitEndOffsets(command);
+	enfLog.debug("add_commit_options", `commits=${ends.length}`, trailer?.name ?? "no trailer", `signoff=${signoff === true}`);
+	if (ends.length === 0) return null;
+	let out = command;
+	for (const end of ends.reverse()) {
+		out = `${out.slice(0, end - "commit".length)}${config}commit${args}${out.slice(end)}`;
 	}
-	if (commitEnds.length !== 1) {
-		if (commitEnds.length > 1) {
-			enfLog.debug("inject_commit_trailer", "multiple inline commits", trailerName, command.trim().slice(0, 64));
-		}
-		return null;
-	}
-	// Pattern B: git commit -m "..." or git commit -m '...'
-	const mFlagMatch = command.match(/git\s+commit\s+.*-m\s+(["'])([\s\S]*?)\1/);
-	if (!mFlagMatch) return null;
-	// Every `-m` is a message paragraph, so an existing trailer in ANY of them wins.
-	const allPayloads = [...command.matchAll(/-m\s+(["'])([\s\S]*?)\1/g)].map((m) => m[2] ?? "").join("\n");
-	if (commandHasTrailerByName(allPayloads, trailerName)) {
-		enfLog.debug("inject_commit_trailer", "already present", trailerName);
-		return null;
-	}
-	const quoteChar = mFlagMatch[1];
-	const escaped = quoteChar === "'"
-		? `${escapeForSingleQuote(trailerName)}: ${identity}`
-		: `${escapeForDoubleQuote(trailerName)}: ${identity}`;
-	const fullMatch = mFlagMatch[0];
-	const insertPos = command.indexOf(fullMatch) + fullMatch.length - 1;
-	enfLog.info("inject_commit_trailer", "inline", trailerName);
-	return command.slice(0, insertPos) + `\n\n${escaped}` + command.slice(insertPos);
+	return out;
 }
 
 /** Keep the first standalone valid footer, but use the current operation's model. */
@@ -11295,33 +10316,13 @@ async function notifyApprovalResults(failed: number, ui?: BashPolicyUi | null): 
   }
 }
 
-async function handleCommitTrailer(
-  command: string,
-  cmdRef: MutableCommand,
+/** The trailer the settings ask for, or why the commit cannot go on. */
+async function selectCommitTrailer(
   input: BashPolicyInput,
   gitCwd: string,
-): Promise<EnforcementResult> {
-  // A placeholder trailer is REFUSED, never rewritten: the hook cannot safely tell
-  // command text from message prose, and rewriting the wrong span corrupts a message
-  // or edits an unrelated command (Qodo, PR #1004).
-  const placeholder = findPlaceholderTrailer(command);
-  if (placeholder) {
-    return {
-      block: true,
-      reason:
-        `⛔ Commit refused: the trailer carries an unresolved placeholder (${placeholder}). ` +
-        `Write \`TRAILER: PI (${resolveCommitTrailerModelId(input.ctxModelId)})\` instead of a MODEL/$PI_MODEL placeholder ` +
-        "and re-run the commit.",
-    };
-  }
-
+): Promise<{ name: string | null } | { block: true; reason: string }> {
   const trailerSetting = getSetting(gitCwd, "commit_trailer");
-  if (typeof trailerSetting !== "string") return undefined;
-
-  const modelId = resolveCommitTrailerModelId(input.ctxModelId);
-
-  let trailerName: string;
-
+  if (typeof trailerSetting !== "string") return { name: null };
   if (trailerSetting.includes(",")) {
     const options = trailerSetting
       .split(",")
@@ -11335,11 +10336,11 @@ async function handleCommitTrailer(
     }
     const cached = input.trailerSelection?.get() ?? null;
     if (options.length === 1) {
-      trailerName = options[0];
+      return { name: options[0]! };
     } else if (cached && options.includes(cached)) {
-      trailerName = cached;
+      return { name: cached };
     } else if (!input.ui) {
-      trailerName = options[0];
+      return { name: options[0]! };
     } else {
       const selected = await input.ui.select("Select commit trailer:", options);
       if (!selected || !options.includes(selected)) {
@@ -11348,87 +10349,51 @@ async function handleCommitTrailer(
           reason: "Commit trailer selection cancelled by user.",
         };
       }
-      trailerName = selected;
       input.trailerSelection?.set(selected);
+      return { name: selected };
     }
-  } else {
-    trailerName = trailerSetting;
   }
+  return { name: trailerSetting };
+}
 
-  const injected = injectCommitTrailer(cmdRef.current, trailerName, modelId);
-  if (injected !== null) {
-    cmdRef.current = injected;
-    cmdRef.modified = true;
-    return undefined;
-  }
+async function handleCommitOptions(
+  command: string,
+  cmdRef: MutableCommand,
+  input: BashPolicyInput,
+  gitCwd: string,
+): Promise<EnforcementResult> {
+  const selected = await selectCommitTrailer(input, gitCwd);
+  if ("block" in selected) return selected;
 
-  const messageSpecs = commitMessageSpecs(command, input.cwd);
-  let unverified = messageSpecs.length === 0;
-  for (const spec of messageSpecs) {
-    if (spec.kind === "inline") {
-      unverified = true;
-      continue;
-    }
-    if (spec.kind === "opaque-file") {
-      return {
-        block: true,
-        reason:
-          `⛔ Commit refused: the \`-F\` message file path is opaque and cannot be resolved or verified, ` +
-          `so the \`${trailerName}\` trailer cannot be checked. Write the message to a literal readable file path with \`${trailerName}: PI (${modelId})\` in it, then re-run the commit.`,
-      };
-    }
-    const fileMessage = spec.path;
-    const candidatePaths = [
-      ...new Set(
-        [
-          fileMessage,
-          spec.rawOperand,
-          path.relative(input.cwd, fileMessage),
-          path.relative(spec.cwd, fileMessage),
-        ].filter((p) => p && p !== "."),
-      ),
-    ];
-    const maskedCommand = maskQuotedRegions(command);
-    if (candidatePaths.some((p) => bashWritesToPath(command, maskedCommand, escapeRegExp(p)))) {
-      enfLog.warn("commit_trailer: message file is written by the same command", fileMessage);
-      return {
-        block: true,
-        reason:
-          `⛔ Commit refused: this command writes ${fileMessage} and commits it in the same call, ` +
-          "so the message cannot be verified before it is read. Write the message (with the trailer) in one call and commit in the next.",
-      };
-    }
-    const state = messageFileTrailerState(fileMessage, trailerName, (p) => readFileSync(p, "utf8"));
-    if (state === "has") {
-      enfLog.debug("commit_trailer: message file already carries the trailer", fileMessage);
-      continue;
-    }
-    if (state === "missing") {
-      const quotedFile = `'${escapeForSingleQuote(fileMessage)}'`;
-      return {
-        block: true,
-        reason:
-          `⛔ Commit refused: the message file ${fileMessage} has no \`${trailerName}\` trailer. ` +
-          `Append it with the real id — \`printf '\\n\\n${trailerName}: PI (%s)\\n' "$PI_MODEL" >> ${quotedFile}\` — then re-run the commit.`,
-      };
-    }
+  const placeholder = findPlaceholderTrailer(command);
+  const replaceable =
+    selected.name !== null && !isCoAuthorTrailer(selected.name) && placeholder?.startsWith(`${selected.name}:`) === true;
+  if (placeholder && !replaceable) {
     return {
       block: true,
       reason:
-        `⛔ Commit refused: cannot read the message file ${fileMessage}, so the \`${trailerName}\` ` +
-        "trailer cannot be verified. Write the message to a file the hook can read, with the trailer in it, then re-run the commit.",
+        `⛔ Commit refused: the trailer carries an unresolved placeholder (${placeholder}). ` +
+        `Write \`TRAILER: PI (${resolveCommitTrailerModelId(input.ctxModelId)})\` instead of a MODEL/$PI_MODEL placeholder ` +
+        "and re-run the commit.",
     };
   }
-  if (!unverified) return undefined;
-  if (!commandHasTrailerByName(stripUnquotedShellComments(command), trailerName)) {
+
+  const signoff = Boolean(getSetting(gitCwd, "dco"));
+  if (selected.name === null && !signoff) return undefined;
+  const trailer = selected.name === null
+    ? null
+    : { name: selected.name, modelId: resolveCommitTrailerModelId(input.ctxModelId), replace: replaceable };
+  const changed = addCommitOptions(cmdRef.current, { trailer, signoff });
+  if (changed === null) {
     return {
       block: true,
       reason:
-        `⛔ Commit refused: no \`${trailerName}\` trailer found and this commit shape is opaque to the hook ` +
-        `(the message is built in a way it cannot inspect). Add \`${trailerName}: PI (${modelId})\` to the message ` +
-        `yourself — e.g. \`printf '\\n\\n${trailerName}: PI (%s)\\n' "$PI_MODEL" >> <file>\` for \`-F <file>\` — then re-run the commit.`,
+        "⛔ Commit refused: enforcement cannot see where this command runs `git commit`, so it cannot add the trailer or the sign-off. " +
+        "Run `git commit` directly in the command.",
     };
   }
+  cmdRef.current = changed;
+  cmdRef.modified = true;
   return undefined;
 }
 
@@ -11565,26 +10530,17 @@ async function checkGitProtection(
       };
     }
 
-    if (command.includes("--amend") && isBranchAhead(gitCwd)) return undefined;
-
-    if (mainBranch && isBranchMerged(branch, mainBranch, gitCwd)) {
+    const amendsUnmerged = command.includes("--amend") && isBranchAhead(gitCwd);
+    const mergedInto = amendsUnmerged ? null : branchMergedInto(branch, gitCwd);
+    if (mergedInto) {
       return {
         block: true,
-        reason: `⛔ Branch '${branch}' already merged into '${mainBranch}'. Create a new branch.`,
+        reason: `⛔ Branch '${branch}' already merged into '${mergedInto}'. Create a new branch.`,
       };
     }
 
-    const trailerResult = await handleCommitTrailer(command, cmdRef, input, gitCwd);
-    if (trailerResult) return trailerResult;
-
-    if (getSetting(gitCwd, "dco")) {
-      const signed = injectSignoff(cmdRef.current);
-      if (signed !== cmdRef.current) {
-        enfLog.debug("DCO: injected --signoff into real git commit invocation");
-        cmdRef.current = signed;
-        cmdRef.modified = true;
-      }
-    }
+    const refused = await handleCommitOptions(command, cmdRef, input, gitCwd);
+    if (refused) return refused;
   }
 
   if (isPush) {
@@ -11611,10 +10567,11 @@ async function checkGitProtection(
           reason: `⛔ PR #${pr.info} for '${branch}' already merged. Create a new branch.`,
         };
       }
-      if (mainBranch && isBranchMerged(branch, mainBranch, gitCwd)) {
+      const mergedInto = branchMergedInto(branch, gitCwd);
+      if (mergedInto) {
         return {
           block: true,
-          reason: `⛔ Branch '${branch}' already merged into '${mainBranch}'. Create a new branch.`,
+          reason: `⛔ Branch '${branch}' already merged into '${mergedInto}'. Create a new branch.`,
         };
       }
     }

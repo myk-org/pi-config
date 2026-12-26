@@ -70,7 +70,7 @@ Every runtime write to `pi-config-settings.json` — whether from `/pi-config-se
 
 | Parameter | Type | Default | Environment variable | Description | Effect |
 |---|---|---|---|---|---|
-| `commit_trailer` | string or `false` | `false` | `PI_COMMIT_TRAILER` | Commit trailer name, or a comma-separated list of trailer names. | Injects a trailer into `git commit` commands when a string value is set. |
+| `commit_trailer` | string or `false` | `false` | `PI_COMMIT_TRAILER` | Commit trailer name, or a comma-separated list of trailer names. | Adds `--trailer` to every `git commit` command, so Git writes the trailer whatever the source of the message is (`-m`, `-F`, stdin, an editor, `--amend`). An existing trailer with this name stays. Needs Git 2.32 or newer. |
 
 > **Note:** A comma-separated string such as `"Assisted-by,Co-authored-by"` is treated as a list of trailer names; the user picks one per session and the choice is reused. The injected value is `<Trailer>: PI (<model-id>)`.
 

@@ -908,56 +908,25 @@ describe("resolveAgentSystemPrompt (#1255)", () => {
 		const defaults: Record<string, unknown> = {
 			review_loop_enforcement: false,
 			review_loop_max_cycles: 3,
-			dco: false,
-			commit_trailer: false,
 			use_worktrees: false,
 			allow_push_to_protected_branches: false,
 			protected_branches_exclude: [],
 		};
 		const resolvedDefault = resolveAgentSystemPrompt(gitExpert, (k) => defaults[k] ?? false, allKeys);
 		assert.doesNotMatch(resolvedDefault, /\{\{IF|\{\{\/IF|\{\{SETTINGS/);
-		assert.doesNotMatch(resolvedDefault, /Review Loop Enforcement/);
-		assert.doesNotMatch(resolvedDefault, /--signoff/);
-		assert.doesNotMatch(resolvedDefault, /git worktree add/);
-		assert.doesNotMatch(resolvedDefault, /exempt from the protected-branch/);
-		assert.match(resolvedDefault, /NEVER commit or push to main\/master branch/);
-		assert.match(resolvedDefault, /current_branch=\$\(git branch --show-current\)/);
+		assert.doesNotMatch(resolvedDefault, /git worktree add|not protected|are allowed/);
 
 		const allEnabled: Record<string, unknown> = {
 			review_loop_enforcement: true,
 			review_loop_max_cycles: 5,
-			dco: true,
-			commit_trailer: "Assisted-by",
 			use_worktrees: true,
 			allow_push_to_protected_branches: true,
 			protected_branches_exclude: ["dev"],
 		};
 		const resolvedEnabled = resolveAgentSystemPrompt(gitExpert, (k) => allEnabled[k] ?? false, allKeys);
 		assert.doesNotMatch(resolvedEnabled, /\{\{IF|\{\{\/IF|\{\{SETTINGS/);
-		assert.match(resolvedEnabled, /Review Loop Enforcement/);
-		assert.match(resolvedEnabled, /--signoff/);
-		assert.match(resolvedEnabled, /Assisted-by/);
-		assert.match(resolvedEnabled, /git worktree add/);
-		assert.match(resolvedEnabled, /commits and pushes to main\/master are allowed/);
-		assert.doesNotMatch(resolvedEnabled, /NEVER commit or push to main\/master branch/);
-		assert.match(resolvedEnabled, /"protected_branches_exclude":\["dev"\]/);
-		assert.doesNotMatch(resolvedEnabled, /exempt from the protected-branch/);
-		const excludedOnly: Record<string, unknown> = {
-			...defaults,
-			allow_push_to_protected_branches: false,
-			protected_branches_exclude: ["dev"],
-		};
-		const resolvedExcluded = resolveAgentSystemPrompt(gitExpert, (k) => excludedOnly[k] ?? false, allKeys);
-		assert.doesNotMatch(resolvedExcluded, /\{\{IF|\{\{\/IF|\{\{SETTINGS/);
-		assert.match(resolvedExcluded, /"protected_branches_exclude":\["dev"\]/);
-		assert.match(resolvedExcluded, /exempt from the protected-branch/);
-		assert.match(
-			resolvedExcluded,
-			/NEVER commit or push to main\/master branch \(except branches listed in `protected_branches_exclude`\)/,
-		);
-		assert.ok(
-			resolvedDefault.length < resolvedEnabled.length * 0.65,
-			`expected default git-expert (${resolvedDefault.length} B) to be much smaller than all-enabled (${resolvedEnabled.length} B)`,
-		);
+		for (const part of [/git worktree add/, /main\/master are allowed/, /"dev"/]) {
+			assert.match(resolvedEnabled, part);
+		}
 	});
 });

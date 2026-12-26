@@ -14,7 +14,6 @@ import {
   clearAllDangerousSessionApprovals,
   clearBranchCache,
   clearTrackedSettingsCache,
-  commitMessageFiles,
   dangerousPatternLabel,
   evaluateBashPolicy,
   gitIdentityOverride,
@@ -37,8 +36,6 @@ import { makeFileTempDir, makeTempDir, MAX_SAFE_TMPDIR_BYTES } from "../helpers/
 const REPO_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "../../..");
 const ENTRYPOINT_PATH = join(REPO_ROOT, "scripts", "podman-peer-entrypoint.sh");
 const VALID_CONTAINER = "pi-peer-myproj-worker-a1b2c3d4";
-
-const GIT_ENV = isolatedGitEnv({ RTK_TELEMETRY_DISABLED: "1" });
 
 const bareShellPattern = DANGEROUS.find((p) => dangerousPatternLabel(p) === "bare shell invocation")!;
 assert.ok(bareShellPattern, "expected bare shell invocation rule in DANGEROUS");
@@ -235,17 +232,6 @@ describe("bash-policy transparent unwrapping of rtk proxy / rtk bypass (#1583)",
     assert.equal(runsNestedShell(["rtk", "proxy", "bash", "-c", "git commit"]), true);
     assert.equal(runsNestedShell(["rtk", "bypass", "sh", "-c", "git commit"]), true);
     assert.equal(runsNestedShell(["proxy", "bash", "-c", "git commit"]), false);
-  });
-
-  it("commitMessageFiles resolves relative -F paths against git -C behind rtk proxy or rtk bypass", () => {
-    assert.deepEqual(
-      commitMessageFiles('rtk proxy git -C "/tmp/other-repo" commit -F msg.txt', "/tmp/session"),
-      ["/tmp/other-repo/msg.txt"],
-    );
-    assert.deepEqual(
-      commitMessageFiles('rtk -v bypass --skip-env -- git -C "/tmp/other-repo" commit -F sub/msg.txt', "/tmp/session"),
-      ["/tmp/other-repo/sub/msg.txt"],
-    );
   });
 });
 
