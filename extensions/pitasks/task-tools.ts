@@ -280,7 +280,7 @@ export function registerTaskTools(
 			tasks: Type.Array(Type.Object({
 				subject: Type.String({ description: "Brief task title" }),
 				description: Type.String({ description: "Detailed task description" }),
-				blockedBy: Type.Optional(Type.Array(Type.String(), { description: "Task IDs that block this task" })),
+				blockedBy: Type.Optional(Type.Array(Type.String(), { description: "IDs of tasks that block this one; \"+1\" is the first task of this call, for the tasks after it" })),
 				assignee: Type.Optional(Type.Union([Type.Literal("llm"), Type.Literal("user")], { description: "Who executes the task: 'llm' (default) or 'user' when only the owner can perform it" })),
 			}), { description: "Array of tasks to create" }),
 		}),

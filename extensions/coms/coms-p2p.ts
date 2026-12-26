@@ -764,7 +764,7 @@ interface PendingReply {
 /** #951: coms_send tool result details — blocked send or delivered message. */
 type ComsSendDetails =
 	| { blocked: boolean; reason: string; target: string }
-	| { msg_id: string; target: string; target_session: string; hops: number; peer_queue_depth: number; peer_status: string };
+	| { msg_id: string; target: string; target_session: string; hops: number };
 
 /** #951: coms_get tool result details — error, completed reply, or pending progress. */
 type ComsGetDetails =
@@ -5682,11 +5682,6 @@ Do not respond to this message.`;
 			});
 			const targetKey = target.name;
 
-			// Peer status from peerCards
-			const peerCard = peerCards.get(target.coms_session_id);
-			const peer_queue_depth = peerCard?.queue_depth ?? 0;
-			const peer_status = currentInbound && !currentInbound.fulfilled ? "processing" : "idle";
-
 			// Warn if pending messages exist
 			const pendingCount = (pendingOutbound.get(targetKey)?.size ?? 1) - 1; // exclude this one
 			const pendingWarn = pendingCount > 0
@@ -5695,7 +5690,7 @@ Do not respond to this message.`;
 
 			return {
 				content: [{ type: "text" as const, text: `coms_send → ${target.name}\nmsg_id ${msg_id}\nhops ${hops}${pendingWarn}` }],
-				details: { msg_id, target: target.name, target_session: target.coms_session_id, hops, peer_queue_depth, peer_status },
+				details: { msg_id, target: target.name, target_session: target.coms_session_id, hops },
 			};
 		},
 		renderCall(args, theme) {

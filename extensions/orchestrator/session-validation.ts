@@ -704,10 +704,11 @@ export async function checkUpgradeChangelog(ctx: any): Promise<void> {
             notified = true;
           }
         } catch (error) {
+          // A version without a release has no notes later either; asking again at every start helps nobody.
+          if (/release not found/i.test(String((error as { stderr?: unknown }).stderr ?? ""))) notified = true;
           log.warn("release notes fetch failed", { tag, operation: "fetch", error: error instanceof Error ? error.message : String(error) });
         }
-        // Only update version file after successful notification
-        // so failed attempts retry on next session
+        // Only update the version file when this is settled, so failed attempts retry on the next session.
         if (notified) {
           try {
             fs.mkdirSync(path.dirname(versionFile), { recursive: true });
