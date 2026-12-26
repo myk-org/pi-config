@@ -99,11 +99,11 @@ The five `code-reviewer-*` agents are dispatched by the review loop, not by chat
 | `code-reviewer-quality` | Code review focused on general code quality and maintainability. Reviews for clean code, proper abstractions, DRY, and readability. | `read, bash` |
 | `code-reviewer-guidelines` | Code review focused on project guidelines and style adherence. Reviews for AGENTS.md compliance, naming conventions, and project patterns. | `read, bash` |
 | `code-reviewer-security` | Code review focused on bugs, logic errors, and security vulnerabilities. Reviews for correctness, edge cases, and potential exploits. | `read, bash` |
-| `code-reviewer-docs` | Code review focused on documentation quality, completeness, accuracy, missing docs, stale content, AGENTS.md best practices, and cross-file consistency. | `read, bash` |
+| `code-reviewer-docs` | Code review focused on documentation — missing, wrong or stale docs, and files that contradict each other. | `read, bash` |
 | `code-reviewer-spec` | Code review focused on alignment between code changes, PR description, and issue deliverables. | `read, bash` |
 | `reviewer` | General code review agent. Reviews code changes for quality, correctness, and style. | `read, bash` |
 
-All six reviewers are read-only. Spec findings are never deduplicated against non-spec findings.
+All six reviewers are read-only. The five `code-reviewer-*` agents start with `uvx myk-pi-tools@latest pr review-brief`: one command that prints the diff since the branch left its base (with uncommitted changes), new files Git does not track yet, the project rules that apply to the changed files, learned preferences and our earlier findings. `code-reviewer-spec` adds `--spec` for the text of the PR and its issues. Spec findings are never deduplicated against non-spec findings.
 
 ## Issue review
 

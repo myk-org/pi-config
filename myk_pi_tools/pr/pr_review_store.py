@@ -9,6 +9,7 @@ Database location: <git-root>/.pi/data/pr-reviews.db
 
 from __future__ import annotations
 
+import contextlib
 import json
 import sqlite3
 import sys
@@ -393,6 +394,18 @@ def update_resolution(
         raise RuntimeError(f"Failed to update resolution: {e}") from e
     finally:
         conn.close()
+
+
+def has_history(db_path: Path | None = None) -> bool:
+    """Whether any review is stored for this project, without asking GitHub which PR this is."""
+    path = db_path or _get_db_path()
+    if not path.exists():
+        return False
+    try:
+        with contextlib.closing(open_migrated_ro(path, _MIGRATIONS)) as conn:
+            return conn.execute("SELECT 1 FROM pr_comments LIMIT 1").fetchone() is not None
+    except sqlite3.Error as e:
+        raise RuntimeError(f"Failed to query review history: {e}") from e
 
 
 def get_review_history(

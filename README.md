@@ -413,7 +413,7 @@ These are set automatically by the orchestrator when spawning reviewer agents:
 | Variable                | Description                                                                                                                                                                              |
 | ----------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `PI_REVIEW_BASE_BRANCH` | Base branch for diff comparison (auto-detected from PR or falls back to main)                                                                                                            |
-| `PI_HAS_PR`             | `true` if a PR exists for the current branch, `false` for pre-push reviews. When `false`, reviewers skip Review History and `code-reviewer-spec` runs a reduced flow (issue-only checks) |
+| `PI_HAS_PR`             | `true` if a PR exists for the current branch, `false` for pre-push reviews. When `false`, reviewers skip the PR and earlier findings, and `code-reviewer-spec` checks only the issue     |
 
 #### Per-Project Resource Management
 
@@ -774,6 +774,7 @@ PI_PIDIFF_ENABLE=false pi
 | --- | --- |
 | `uvx myk-pi-tools@latest pr diff` | Fetch PR diff and metadata |
 | `uvx myk-pi-tools@latest pr info` | Fetch PR information as structured JSON |
+| `uvx myk-pi-tools@latest pr review-brief` | Everything a code reviewer reads before the review, in one output: the diff since the branch left its base, new untracked files, the project rules that apply, learned preferences and earlier findings; `--spec` adds the PR and its issues. Options: `--base`, `--committed`, `--uncommitted`, `--context` |
 | `uvx myk-pi-tools@latest pr prepare-review` | Everything `/pr-review` needs before the reviewers start, without a model: clones the PR, reads all comments and the review history, writes one context file for all reviewers, and lists earlier comments that need a verdict and open questions |
 | `uvx myk-pi-tools@latest pr publish-review` | Posts the selected findings, answers questions, closes or repeats earlier comments, stores the result and removes the clone. A second run after a failure repeats only what is not done |
 | `uvx myk-pi-tools@latest pr post-comment` | Post inline comments to a PR |

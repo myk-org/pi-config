@@ -50,8 +50,7 @@ subagent(tasks=[
 `<TASK>` is the same short text for all five; their own instructions hold the rest:
 
 ```text
-Review this PR: git diff origin/<base>...HEAD. First read <CONTEXT>: it lists the learned preferences, our earlier findings and the comments of others.
-It replaces the "Review History" and "Learned Review Preferences" steps, so do not run those.
+Review this PR. Options for the review brief: --committed --base origin/<base> --context <CONTEXT>
 ```
 
 If a spawn failed, report it and stop. Otherwise give the verdicts of step 3 and end your turn. Do not poll.

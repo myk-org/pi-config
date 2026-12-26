@@ -49,6 +49,11 @@ TIME_FORMAT = "%Y-%m-%dT%H:%M:%SZ"
 # Severity of a stored earlier comment that was posted again; its thread id is the one of the old comment.
 RAISED_AGAIN = "RAISED_AGAIN"
 NO_REASON = "Skipped — no reason given"
+PREFERENCES_RULE = "Learned preferences: never raise a finding that contradicts them"
+HISTORY_RULE = (
+    "Our earlier findings: do not raise `resolved_accepted`, `resolved_fixed` or `skipped` ones again, "
+    "unless the code there changed since"
+)
 
 _HUNK = re.compile(r"^@@ -\d+(?:,\d+)? \+(\d+)(?:,(\d+))? @@")
 _HTML_TAG = re.compile(r"</?[a-z][^<>]*>")
@@ -237,14 +242,8 @@ def _comment_block(item: dict[str, Any]) -> str:
     return f"- {_where(item)} — {item.get('author') or 'unknown'}\n{text}"
 
 
-def render_context(
-    open_threads: list[dict[str, Any]],
-    settled: list[dict[str, Any]],
-    changed: list[dict[str, Any]],
-    history: list[dict[str, Any]],
-    preferences: str,
-) -> str:
-    """The one file all reviewers read, so nobody has to copy it into five prompts."""
+def earlier_findings(history: list[dict[str, Any]]) -> list[str]:
+    """One entry per stored finding of ours: its state, place, text and the reason."""
     past = []
     for row in history:
         if row.get("status") == "resolved_external" or row.get("severity") == RAISED_AGAIN:
@@ -254,15 +253,25 @@ def render_context(
         why = f"\n  Reason: {_shorten(reason, 300)}" if reason else ""
         text = " ".join(_shorten(row.get("body"), 300).split())
         past.append(f"- [{state}] {_where(row)} — {text}{why}")
+    return past
+
+
+def render_context(
+    open_threads: list[dict[str, Any]],
+    settled: list[dict[str, Any]],
+    changed: list[dict[str, Any]],
+    history: list[dict[str, Any]],
+    preferences: str,
+) -> str:
+    """The one file all reviewers read, so nobody has to copy it into five prompts."""
     sections = [
         (
-            "Learned preferences: never raise a finding that contradicts them",
+            PREFERENCES_RULE,
             [preferences.strip()] if preferences else [],
         ),
         (
-            "Our earlier findings: do not raise `resolved_accepted`, `resolved_fixed` or `skipped` ones again, "
-            "unless the code there changed since",
-            past,
+            HISTORY_RULE,
+            earlier_findings(history),
         ),
         ("Open or dismissed comments: do not raise the same point again", [_comment_block(t) for t in open_threads]),
         (
