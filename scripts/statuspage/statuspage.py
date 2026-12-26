@@ -3759,7 +3759,7 @@ def pr_report(
     rules = active_cfg.get("e2e_surface_rules") or DEFAULT_E2E_SURFACE_RULES
     strict_behind = bool(active_cfg.get("strict_behind_blocks"))
 
-    def unread(reason: str) -> dict[str, Any]:
+    def unread(reason: str, current_head: str = "") -> dict[str, Any]:
         """The last good card, marked stale, or an error card when there is none."""
         if isinstance(previous_card, dict) and not previous_card.get("error"):
             preserved = dict(previous_card)
@@ -3776,7 +3776,9 @@ def pr_report(
             preserved["stale"] = True
             preserved["stale_reason"] = reason
             # Not ready while unknown, but `--actions` must not report a failed read as a change.
-            preserved["ready_before_stale"] = bool(
+            # What was ready is the old commit: a new one starts over.
+            same_head = not current_head or current_head == previous_card.get("head")
+            preserved["ready_before_stale"] = same_head and bool(
                 previous_card.get("ready_for_user") or previous_card.get("ready_before_stale")
             )
             preserved["ready_for_user"] = False
@@ -3845,7 +3847,7 @@ def pr_report(
     ])
     if checks is None and "no checks reported" not in checks_err:
         # Without this a failed read looks like a PR whose failing checks are gone.
-        return unread(f"checks: {checks_err}")
+        return unread(f"checks: {checks_err}", head)
     checks = checks or []
     check_runs = _fetch_commit_check_runs(repo, head)
     gate = next(

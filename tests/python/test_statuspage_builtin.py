@@ -3925,6 +3925,11 @@ def test_pr_report_keeps_the_card_when_only_the_checks_cannot_be_read(monkeypatc
     assert (report()["stale"], report()["watched_failed"]) == (True, ["tox"])
     assert sp.action_lines({"prs": [report()]}) == sp.action_lines({"prs": [card]})
 
+    card = {"number": 42, "head": "a" * 40, "ready_for_user": True}
+    assert report()["ready_before_stale"] is True
+    card["head"] = "b" * 40
+    assert report()["ready_before_stale"] is False, "the old commit was ready, not the new one"
+
     checks_error = "no checks reported on the 'feat/x' branch"
     assert report().get("stale") is None
     assert report()["watched_failed"] == []
