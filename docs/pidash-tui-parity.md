@@ -21,6 +21,7 @@ This page documents the parity contract and the seamless-switch walkthrough
 | MCP servers | `/mcp` | MCP panel | both drive `pi mcp` |
 | Settings | `/pi-config-settings` | Settings page (every `settings-keys.json` key editable across Global/Project scopes with `global_only` enforcement and Copy button) | both validate and write through the live settings module |
 | `pi-ws-server` control-plane hub status | `/pi-ws status` | `SessionSidebar` header `● ws · N` pill + collapsible popover with Copy button | both read live `pi-ws-server` status (browser fetches `GET /api/daemons` `piWs` even when no session is selected) |
+| User service | `/pi-service status` | `service` line in the same popover | read-only in the browser (`GET /api/daemons` `service`); `on` and `off` need the terminal |
 
 Two invariants hold everywhere:
 

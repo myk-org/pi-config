@@ -485,8 +485,6 @@ export function stopPiWsProcess(
     log.info("pi_ws_stop_skipped_remote_target", { host: remoteTarget.host, port: remoteTarget.port });
     return false;
   }
-  const defaultLockfilePath = path.resolve(path.join(os.homedir(), ".pi", "pi-ws-server.lock"));
-  if (!deps && path.resolve(lockfilePath) === defaultLockfilePath) stopThroughService("hub");
   const verifyPid = deps?.isLocalPid ?? isLocalPiWsServerPid;
   const sendSignal = deps?.killPid ?? ((pid: number, sig: NodeJS.Signals) => process.kill(pid, sig));
   const lock = readLockfile(lockfilePath);
@@ -495,6 +493,7 @@ export function stopPiWsProcess(
   if (lock?.pid && Number.isInteger(lock.pid) && lock.pid > 0 && !candidates.includes(lock.pid)) {
     candidates.push(lock.pid);
   }
+  if (!deps) for (const pid of candidates) stopThroughService("hub", pid);
   if (candidates.length > 0) {
     for (const targetPid of candidates) {
       if (!verifyPid(targetPid)) {
@@ -513,6 +512,7 @@ export function stopPiWsProcess(
     }
     return false;
   }
+  const defaultLockfilePath = path.resolve(path.join(os.homedir(), ".pi", "pi-ws-server.lock"));
   const isCustomLockfile =
     Boolean(process.env.PI_WS_LOCKFILE?.trim()) || path.resolve(lockfilePath) !== defaultLockfilePath;
   if (isCustomLockfile) {

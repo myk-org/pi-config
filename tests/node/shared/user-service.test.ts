@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { serviceTarget, systemdUnit, variablesTheServiceLacks } from "../../../extensions/shared/user-service.ts";
+import { commandOf, launchdPlist, serviceTarget, systemdUnit, variablesTheServiceLacks } from "../../../extensions/shared/user-service.ts";
 
 test("the service uses the addresses the sessions expect", () => {
   assert.deepEqual(serviceTarget("pidash", { pi_ws_bind: "127.0.0.1", pidash_bind: "0.0.0.0", pidash_port: 5000 }), { enabled: true, port: 5000, bind: "0.0.0.0", remoteReadOnly: false });
@@ -11,6 +11,9 @@ test("the service uses the addresses the sessions expect", () => {
 test("paths cannot change the meaning of a systemd unit", () => {
   const unit = systemdUnit("hub", { command: ["/opt/no de", '/a"b$c%d'], searchPath: "/bin:/100%", logFile: "/home/dev/.pi/hub.log" });
   assert.ok(unit.includes('ExecStart="/opt/no de" "/a\\"b$$c%%d" "hub"\n'), unit);
+  assert.deepEqual(commandOf(unit), ["/opt/no de", '/a"b$c%d', "hub"]);
+  const plist = launchdPlist("hub", { command: ["/a & <b>"], searchPath: "/bin", logFile: "/l" });
+  assert.deepEqual(commandOf(plist), ["/a & <b>", "hub"]);
   assert.ok(unit.includes('Environment="PATH=/bin:/100%%"\n'), unit);
 });
 

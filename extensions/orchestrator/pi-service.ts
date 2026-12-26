@@ -6,7 +6,7 @@ import * as path from "node:path";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import type { DaemonActionExecutor } from "../shared/daemon-manager.js";
 import { isLoopbackBindAddress } from "../shared/lan-host.js";
-import { hasInteractiveTui, isHeadlessChildSession } from "../shared/live-ctx.js";
+import { hasInteractiveTui, isHeadlessChildSession, isLiveExtensionCtx } from "../shared/live-ctx.js";
 import { createLogger } from "../shared/logger.js";
 import {
   installServices,
@@ -14,7 +14,7 @@ import {
   isServiceSupported,
   removeServices,
   SERVICES,
-  serviceState,
+  serviceStates,
   serviceTarget,
   startThroughService,
   variablesTheServiceLacks,
@@ -22,15 +22,17 @@ import {
 import { isRemoteHubMode, isRemoteMachinesEnabled } from "./project-settings.js";
 
 const log = createLogger("user-service");
+const SETTLE_MS = 3_000;
+const HINT_DELAY_MS = 6_000;
 
 const installed = (): boolean => SERVICES.some(({ name }) => isServiceInstalled(name));
 
-function statusText(): string {
-  if (!installed()) return "The service is off: the hub, PiDash and the Status Page start with Pi. Turn it on with /pi-service on.";
-  const lines = SERVICES.map(({ name, title, daemon }) => {
-    const state = serviceState(name);
-    const reason = serviceTarget(name).enabled ? ` (start it with /${daemon} start)` : " (turned off in the settings)";
-    return `${title}: ${state}${state === "running" ? "" : reason}`;
+async function statusText(): Promise<string> {
+  const states = await serviceStates();
+  if (!states) return "The service is off: the hub, PiDash and the Status Page start with Pi. Turn it on with /pi-service on.";
+  const lines = SERVICES.map(({ name, title }) => {
+    const reason = serviceTarget(name).enabled ? " (/pi-service on starts it)" : " (turned off in the settings)";
+    return `${title}: ${states[name]}${states[name] === "running" ? "" : reason}`;
   });
   const missing = variablesTheServiceLacks();
   if (missing.length > 0) {
@@ -42,19 +44,25 @@ function statusText(): string {
 export function registerPiService(pi: ExtensionAPI, executorOf: (name: string) => DaemonActionExecutor | undefined): void {
   if (isHeadlessChildSession()) return;
 
-  /** Puts every enabled server under its new owner. Without a TUI (the installer) there is none to replace. */
-  async function restartServers(ctx: any): Promise<string[]> {
-    const failed: string[] = [];
-    for (const { name, daemon, title } of SERVICES) {
+  /**
+   * Puts every enabled server under its new owner. A server that runs at the service's address is replaced by the
+   * session that knows it; one at another address belongs to a project and stays.
+   */
+  async function handOver(ctx: any, on: boolean): Promise<string[]> {
+    for (const { name, daemon } of SERVICES) {
       const target = serviceTarget(name);
       if (!target.enabled) continue;
       const execute = hasInteractiveTui(ctx) ? executorOf(daemon) : undefined;
-      if (execute) {
-        const result = await execute("restart", ctx, { notifyProgress: false });
-        if (!result.ok && !result.disabled) failed.push(title);
-      } else if (installed() && !startThroughService(name, target)) failed.push(title);
+      const now = await execute?.("status", ctx);
+      if (execute && now?.running && !now.disabled && !now.remote && now.port === target.port) {
+        await execute("restart", ctx, { notifyProgress: false });
+      } else if (on) startThroughService(name, target);
     }
-    return failed;
+    if (!on) return [];
+    // A server that finds its port taken ends again within a moment.
+    await new Promise((resolve) => setTimeout(resolve, SETTLE_MS));
+    const states = await serviceStates();
+    return SERVICES.filter(({ name }) => serviceTarget(name).enabled && states?.[name] !== "running").map(({ title }) => title);
   }
 
   pi.registerCommand("pi-service", {
@@ -72,20 +80,20 @@ export function registerPiService(pi: ExtensionAPI, executorOf: (name: string) =
       };
       const action = args.trim().toLowerCase() || "status";
       try {
-        if (action === "status") return say(statusText());
+        if (action === "status") return say(await statusText());
         if (action !== "on" && action !== "off") return say("Usage: /pi-service on|off|status", "error");
-        if (action === "off" && !installed()) return say(statusText());
-        if (action === "on" && isRemoteHubMode(ctx.cwd)) {
+        if (action === "off" && !installed()) return say(await statusText());
+        if (action === "on" && !serviceTarget("hub").enabled) {
           return say("This machine uses the hub of another machine (pi_ws_remote_url). Turn the service on there.", "error");
         }
         if (ctx.hasUI) say(action === "on" ? "Moving the servers to the service…" : "Removing the service…");
         const stopOld = action === "off" ? removeServices() : undefined;
         const notes = stopOld ? ["The servers start with Pi again."] : installServices();
-        const failed = await restartServers(ctx);
+        const failed = await handOver(ctx, action === "on");
         stopOld?.();
         log.info("service_changed", { action, failed });
-        if (failed.length > 0) notes.push(`Did not start: ${failed.join(", ")}. See /pi-service status and the logs in ~/.pi.`);
-        say(`${notes.join("\n")}${action === "on" ? `\n${statusText()}` : ""}`, failed.length > 0 ? "error" : "info");
+        if (failed.length > 0) notes.push(`Not taken over: ${failed.join(", ")}. ${ctx.hasUI ? "Another server may use its address" : "If Pi started it before, use /pi-service on inside Pi"}. The logs are in ~/.pi.`);
+        say(`${notes.join("\n")}${action === "on" ? `\n${await statusText()}` : ""}`, failed.length > 0 ? "error" : "info");
       } catch (error) {
         log.error("service_change_failed", { action, error: String(error) });
         say(`/pi-service ${action} failed: ${error instanceof Error ? error.message : String(error)}`, "error");
@@ -94,15 +102,23 @@ export function registerPiService(pi: ExtensionAPI, executorOf: (name: string) =
   });
 
   // Told once: other machines can only connect while a hub runs here.
+  let hintTimer: NodeJS.Timeout | undefined;
   pi.on("session_start", (_event, ctx) => {
+    clearTimeout(hintTimer);
     if (process.env.NODE_TEST_CONTEXT !== undefined || !hasInteractiveTui(ctx)) return;
     if (installed() || !isServiceSupported() || isRemoteHubMode(ctx.cwd) || !isRemoteMachinesEnabled(ctx.cwd)) return;
     if (isLoopbackBindAddress(serviceTarget("hub").bind)) return;
     const marker = path.join(os.homedir(), ".pi", "run", "service-hint-shown");
     if (fs.existsSync(marker)) return;
-    fs.mkdirSync(path.dirname(marker), { recursive: true });
-    fs.writeFileSync(marker, "");
-    // Not "info": Pi replaces that line with the next status message.
-    ctx.ui.notify("Other machines reach this hub only while Pi runs here. /pi-service on keeps it running, also after a restart of this machine.", "warning");
+    // Pi clears earlier messages while it starts.
+    hintTimer = setTimeout(() => {
+      if (!isLiveExtensionCtx(ctx)) return;
+      fs.mkdirSync(path.dirname(marker), { recursive: true });
+      fs.writeFileSync(marker, "");
+      // Not "info": Pi replaces that line with the next status message.
+      ctx.ui.notify("Other machines reach this hub only while Pi runs here. /pi-service on keeps it running, also after a restart of this machine.", "warning");
+    }, HINT_DELAY_MS);
+    hintTimer.unref();
   });
+  pi.on("session_shutdown", () => clearTimeout(hintTimer));
 }

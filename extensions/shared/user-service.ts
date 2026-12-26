@@ -4,7 +4,7 @@
  * goes through it, so `/pi-ws restart`, `/pidash stop` and the restart after an update work as before.
  */
 
-import { execFileSync } from "node:child_process";
+import { execFile, execFileSync } from "node:child_process";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
@@ -173,12 +173,20 @@ export function startThroughService(name: ServiceName, wanted: { port: number; b
   }
 }
 
+/** The command in a unit file, as it was before `systemdUnit` or `launchdPlist` escaped it. */
+export function commandOf(unit: string): string[] {
+  if (unit.startsWith("<?xml")) {
+    const items = /<array>(.*)<\/array>/.exec(unit)?.[1].matchAll(/<string>([^<]*)<\/string>/g) ?? [];
+    return [...items].map((match) => match[1].replace(/&lt;/g, "<").replace(/&gt;/g, ">").replace(/&amp;/g, "&"));
+  }
+  const parts = /^ExecStart=(.*)$/m.exec(unit)?.[1].matchAll(/"((?:[^"\\]|\\.)*)"/g) ?? [];
+  return [...parts].map((match) => match[1].replace(/\\(.)/g, "$1").replace(/%%/g, "%").replace(/\$\$/g, "$$"));
+}
+
 /** Node, Pi or this package can move with an update; the unit then points to files that are gone. */
 function repairUnit(name: ServiceName, run: Run): void {
   const unit = fs.readFileSync(unitPath(name), "utf8");
-  const files = MAC
-    ? [...(/<array>(.*)<\/array>/.exec(unit)?.[1] ?? "").matchAll(/<string>([^<]*)<\/string>/g)].slice(0, 3).map((match) => match[1])
-    : [...(/^ExecStart=(.*)$/m.exec(unit)?.[1] ?? "").matchAll(/"((?:[^"\\]|\\.)*)"/g)].slice(0, 3).map((match) => match[1]);
+  const files = commandOf(unit).slice(0, 3);
   if (files.length === 3 && files.every((file) => fs.existsSync(file))) return;
   writeUnit(name, process.env.PATH ?? "");
   if (MAC) succeeds(run, "launchctl", ["bootout", macTarget(name)]);
@@ -186,9 +194,19 @@ function repairUnit(name: ServiceName, run: Run): void {
   log.info("service_unit_repaired", { name });
 }
 
-/** Stops a server that its service runs and waits for its end. Without a service it does nothing. */
-export function stopThroughService(name: ServiceName, run: Run = defaultRun): void {
-  if (!isServiceInstalled(name)) return;
+function servicePid(name: ServiceName, run: Run): number {
+  try {
+    return MAC
+      ? Number(/\bpid = (\d+)/.exec(run("launchctl", ["print", macTarget(name)]))?.[1] ?? 0)
+      : Number(run("systemctl", ["--user", "show", "--property=MainPID", "--value", unitName(name)]));
+  } catch {
+    return 0;
+  }
+}
+
+/** Stops a server that its service runs and waits for its end. With `pid` only when that is the service's server. */
+export function stopThroughService(name: ServiceName, pid?: number | null, run: Run = defaultRun): void {
+  if (!isServiceInstalled(name) || (pid && servicePid(name, run) !== pid)) return;
   if (MAC) succeeds(run, "launchctl", ["bootout", macTarget(name)]);
   else if (!succeeds(run, "systemctl", ["--user", "stop", unitName(name)])) log.warn("service_stop_failed", { name });
 }
@@ -228,10 +246,24 @@ export function removeServices(run: Run = defaultRun): () => void {
   };
 }
 
-export function serviceState(name: ServiceName, run: Run = defaultRun): "running" | "stopped" {
-  return MAC
-    ? (succeeds(run, "launchctl", ["print", macTarget(name)]) && /state = running/.test(run("launchctl", ["print", macTarget(name)])) ? "running" : "stopped")
-    : (succeeds(run, "systemctl", ["--user", "is-active", "--quiet", unitName(name)]) ? "running" : "stopped");
+export type ServiceStates = Record<ServiceName, "running" | "stopped">;
+
+/** What the service manager says about each server, or null when the service is off. */
+export async function serviceStates(home?: string, run: (command: string, args: string[]) => Promise<string> = runForOutput): Promise<ServiceStates | null> {
+  if (!SERVICES.some(({ name }) => isServiceInstalled(name, home))) return null;
+  const names = SERVICES.map(({ name }) => name);
+  const running = MAC
+    ? (await Promise.all(names.map((name) => run("launchctl", ["print", macTarget(name)])))).map((text) => /state = running/.test(text))
+    : (await run("systemctl", ["--user", "is-active", ...names.map(unitName)])).split("\n").map((line) => line === "active");
+  return Object.fromEntries(names.map((name, index) => [name, running[index] ? "running" : "stopped"])) as ServiceStates;
+}
+
+/** The exit code only says that some server does not run; the output says which. */
+function runForOutput(command: string, args: string[]): Promise<string> {
+  if (process.env.NODE_TEST_CONTEXT !== undefined || process.env.PI_TEST_ISOLATED === "1") return Promise.resolve("");
+  return new Promise((resolve) => {
+    execFile(command, args, { encoding: "utf8", timeout: 5_000 }, (_error, stdout) => resolve(stdout ?? ""));
+  });
 }
 
 const SERVER_ENV_RE = /^(GH_TOKEN|GITHUB_TOKEN|GH_HOST|GH_CONFIG_DIR|DISCORD_\w+|PIDASH_\w+|PI_(WS|PIDASH|STATUSPAGE)_\w+|PI_REMOTE_MACHINES_ENABLED|HTTPS?_PROXY|NO_PROXY)$/i;

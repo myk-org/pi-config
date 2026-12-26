@@ -27,6 +27,9 @@ if (!target.enabled) {
   process.exit(0);
 }
 
+// A stop with `/pi-ws stop` or `/pidash stop` lasts until the next start, and this is one.
+for (const marker of name === "hub" ? ["pi-ws-server.lock.stopped"] : [`run/${name}.stopped`]) fs.rmSync(path.join(os.homedir(), ".pi", marker), { force: true });
+
 const root = resolvePackageRoot(import.meta.url);
 const env: Record<string, string> = { ...(process.env as Record<string, string>) };
 const hub = serviceTarget("hub");
@@ -49,9 +52,6 @@ if (name === "statuspage") {
   if (name === "pidash") {
     Object.assign(env, { PI_PIDASH_PORT: String(target.port), PI_PIDASH_BIND: target.bind });
     ensureUiBuilt(pathToFileURL(path.join(root, "extensions", "pidash", "pidash.ts")).href, "pidash-ui", (message) => log.info(message));
-  } else {
-    // `/pi-ws stop` lasts until the next start.
-    fs.rmSync(path.join(os.homedir(), ".pi", "pi-ws-server.lock.stopped"), { force: true });
   }
   args = [process.execPath, jiti, path.join(root, "scripts", name === "hub" ? "pi-ws-server.ts" : "pidash-server.ts")];
 }

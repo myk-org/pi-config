@@ -70,7 +70,7 @@ The hub, PiDash (with the Discord bot), and the Status Page start with the first
 
 - **`/pi-service on`** creates one service per server, so a crash restarts only that one. `pidash_enable` and `statuspage_enable` still decide what runs.
 - **`/pi-service off`** removes the services. The servers start with Pi again.
-- **`/pi-service status`** shows what runs. It also names environment variables that are set in your shell but not for the service. Put them in the settings, or on Linux in a file in `~/.config/environment.d`.
+- **`/pi-service status`** shows what runs, as does the hub status in the PiDash sidebar and `service` in `GET /api/daemons`. It also names environment variables that are set in your shell but not for the service. Put them in the settings, or on Linux in a file in `~/.config/environment.d`.
 
 `/pi-ws`, `/pidash`, `/statuspage`, `daemon_manage`, and the restart after an update work as before and go through the service.
 

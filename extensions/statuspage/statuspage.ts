@@ -661,7 +661,7 @@ function defaultSpawnServer(
 
 function defaultStopPid(pid: number): boolean {
   if (!isProcessAlive(pid)) return false;
-  stopThroughService("statuspage");
+  stopThroughService("statuspage", pid);
   if (!isProcessAlive(pid)) return true;
   try {
     process.kill(pid, "SIGTERM");

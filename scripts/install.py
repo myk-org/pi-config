@@ -2233,6 +2233,20 @@ def update_pi(prereqs: dict[str, bool]) -> bool:
         return False
 
 
+def ask_for_service() -> bool:
+    """Ask once whether the servers should run without an open Pi. Off without an answer and with --all."""
+    if ALL_MODE or SYSTEM not in {"Linux", "Darwin"}:
+        return False
+    unit = {
+        "Linux": ".pi/run/service/pi-config-hub.service",
+        "Darwin": "Library/LaunchAgents/org.myk-org.pi-config.hub.plist",
+    }[SYSTEM]
+    if (Path.home() / unit).exists():
+        return False
+    question = "Keep the hub, PiDash, the Discord bot, and the Status Page running without an open Pi?"
+    return bool(_load_questionary().confirm(question, default=False).ask())
+
+
 def turn_on_service() -> None:
     """Let the installed pi-config set up its optional user service (`/pi-service on`)."""
     print("  ⏳ Setting up the service...", end="", flush=True)
@@ -2249,10 +2263,10 @@ def turn_on_service() -> None:
         output = f"{result.stdout}\n{result.stderr}"
     except (OSError, subprocess.TimeoutExpired) as exc:
         output = str(exc)
-    if "The service is on." in output:
+    if "The service is on." in output and "Not taken over" not in output:
         print(f"\r\033[2K  {GREEN}✓{RESET} The servers now run as a service (/pi-service status)")
         return
-    print(f"\r\033[2K  {RED}✗{RESET} The service was not set up. Run /pi-service on in Pi")
+    print(f"\r\033[2K  {RED}✗{RESET} The service does not run all servers yet. Use /pi-service on in Pi")
     for line in _meaningful_error_lines(output):
         print(f"    {DIM}{line}{RESET}")
 
@@ -2317,8 +2331,6 @@ def main() -> None:
     # Build steps
     steps = build_steps(prereqs)
 
-    want_service = False
-
     # Collect selections
     selections: list[Tool] = []
     if ALL_MODE:
@@ -2333,8 +2345,11 @@ def main() -> None:
     if not selections:
         print()
         print("  Nothing to install.")
+        want_service = prereqs.get("pi", False) and ask_for_service()
         # Still update pi and existing packages
         update_ok = update_pi(prereqs)
+        if want_service:
+            turn_on_service()
         print()
         if not update_ok:
             sys.exit(1)
@@ -2351,12 +2366,8 @@ def main() -> None:
             print()
             print(f"  {DIM}Cancelled.{RESET}")
             sys.exit(1)
-        want_service = SYSTEM in {"Linux", "Darwin"} and bool(
-            questionary.confirm(
-                "Keep the hub, PiDash, the Discord bot, and the Status Page running without an open Pi?",
-                default=False,
-            ).ask()
-        )
+
+    want_service = ask_for_service()
 
     # Install
     total_tools = sum(len(step.tools) for step in steps)

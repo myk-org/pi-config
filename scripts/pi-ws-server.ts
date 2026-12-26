@@ -75,8 +75,8 @@ import { readGlobalPiWsBind } from "./daemon-shared.ts";
 
 const log = createLogger("pi-ws-server");
 
-/** How often to ask whether the daily log sweep is due. */
 const CLIENT_CLOSE_GRACE_MS = 1_000;
+/** How often to ask whether the daily log sweep is due. */
 const LOG_SWEEP_CHECK_MS = 60 * 60 * 1000;
 const _require = createRequire(import.meta.url);
 const { WebSocketServer } = _require("ws");
