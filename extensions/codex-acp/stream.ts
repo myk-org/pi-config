@@ -16,6 +16,7 @@ import type {
 } from "@earendil-works/pi-ai";
 import { continuation, fingerprint, toolsByApiName } from "../shared/live-transcript.js";
 import { createLogger } from "../shared/logger.js";
+import { isPlanLimitError, planLimitError } from "../shared/plan-limits.js";
 import type { AppServer } from "./app-server.js";
 import { signInHint } from "./environment.js";
 import { CodexThread, type ThreadSettings } from "./thread.js";
@@ -50,7 +51,7 @@ function describeError({ message, codexErrorInfo, additionalDetails }: TurnError
 		case "contextWindowExceeded":
 			return `The conversation exceeds the context window of this model. ${text}`.trim();
 		case "usageLimitExceeded":
-			return `Usage limit reached: ${text || "the limit of your ChatGPT plan is used up."}`;
+			return planLimitError(text || "the limit of your ChatGPT plan is used up.");
 		default:
 			return text || "Codex failed.";
 	}
@@ -230,9 +231,12 @@ export class CodexSessions {
 	#server: Promise<AppServer> | undefined;
 	#idleTimer: NodeJS.Timeout | undefined;
 
-	/** `open` starts Codex and checks the login. */
-	constructor(open: () => Promise<AppServer>) {
+	readonly #onLimitReached: (server: AppServer | undefined) => Promise<void>;
+
+	/** `open` starts Codex and checks the login. The answer fails only after `onLimitReached` is done. */
+	constructor(open: () => Promise<AppServer>, onLimitReached: (server: AppServer | undefined) => Promise<void> = async () => {}) {
 		this.#open = open;
+		this.#onLimitReached = onLimitReached;
 	}
 
 	stream(model: Model<Api>, context: Pick<TranscriptContext, "messages">, options?: SimpleStreamOptions): AssistantMessageEventStream {
@@ -400,7 +404,10 @@ export class CodexSessions {
 		return { outcome, answered: answered || builder.started };
 	}
 
-	#finish(thread: CodexThread, messages: Message[], output: AssistantMessage, outcome: Outcome): Outcome {
+	async #finish(thread: CodexThread, messages: Message[], output: AssistantMessage, outcome: Outcome): Promise<Outcome> {
+		if (outcome.reason === "error" && isPlanLimitError(outcome.message)) {
+			await this.#onLimitReached(await this.#server?.catch(() => undefined));
+		}
 		thread.seen = [...messages.map(fingerprint), fingerprint(output)];
 		if (outcome.reason === "error" || ![...this.#sessions.values()].includes(thread)) this.#drop(thread);
 		// A new process reads the login again.

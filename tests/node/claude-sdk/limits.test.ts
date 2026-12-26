@@ -97,7 +97,7 @@ it("an answer reports its limits together with the account of its process", asyn
   const claude = createFakeClaude([{ text: "hello", limits: EVENT }, { text: "again", limits: {} }]);
   claude.login.account = { email: "a@example.com" };
   const reports: unknown[] = [];
-  const sessions = new ClaudeSessions(async () => claude.runtime, {}, (windows, account) => reports.push([windows, account]));
+  const sessions = new ClaudeSessions(async () => claude.runtime, {}, { update: (windows, account) => reports.push([windows, account]), reached() {} });
   try {
     const model = { id: "claude-opus-5-6", api: "claude-agent-sdk", provider: "claude-sdk", cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 } } as unknown as Model<Api>;
     for (const content of ["one", "two"]) {

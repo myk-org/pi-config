@@ -78,7 +78,7 @@ export function createExtension(overrides: Partial<Dependencies> = {}) {
 		const env = childEnvironment(deps.env);
 		const options = claudeOptions(binary, env);
 		const limits = createPlanLimitsReporter(pi, "claude", PROVIDER);
-		const sessions = new ClaudeSessions(() => deps.runtime.load(), options, limits.update);
+		const sessions = new ClaudeSessions(() => deps.runtime.load(), options, limits);
 		const discover = async (isStopped: () => boolean): Promise<Discovery> => {
 			const login = await deps.readLoginStatus(binary, env);
 			if (!login.ok) return { status: login.failed ? "failed" : "signed-out", reason: login.reason };

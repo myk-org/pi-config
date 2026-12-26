@@ -112,14 +112,14 @@ export class AppServer {
 		}
 	}
 
-	request<T = unknown>(method: string, params: Params): Promise<T> {
+	request<T = unknown>(method: string, params: Params, timeoutMs = ANSWER_TIMEOUT_MS): Promise<T> {
 		if (this.closed) return Promise.reject(new Error("codex is not running."));
 		const id = ++this.#nextId;
 		return new Promise<T>((resolve, reject) => {
 			const timer = setTimeout(() => {
 				this.#waiting.delete(id);
 				reject(new Error(`codex did not answer ${method} in time.`));
-			}, ANSWER_TIMEOUT_MS);
+			}, timeoutMs);
 			this.#waiting.set(id, { resolve, reject, timer });
 			this.#transport.send({ id, method, params });
 		});

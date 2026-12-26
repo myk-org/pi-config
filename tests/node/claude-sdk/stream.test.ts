@@ -23,7 +23,8 @@ afterEach(() => {
 /** A Pi session: `send` adds messages, runs one request and adds the answer. */
 function setup(replies: Reply[], tools: string[] = ["read"]) {
   const claude = createFakeClaude(replies);
-  const sessions = new ClaudeSessions(async () => claude.runtime, {});
+  const reached: Array<number | undefined> = [];
+  const sessions = new ClaudeSessions(async () => claude.runtime, {}, { update() {}, reached: (resetsAt) => reached.push(resetsAt) });
   cleanup.push(sessions);
   const messages: Message[] = [system(tools)];
   const events: AssistantMessageEvent[] = [];
@@ -38,7 +39,7 @@ function setup(replies: Reply[], tools: string[] = ["read"]) {
     messages.push(answer);
     return answer;
   };
-  return { ...claude, sessions, messages, events, request, send };
+  return { ...claude, reached, sessions, messages, events, request, send };
 }
 
 describe("one answer", () => {
@@ -288,9 +289,21 @@ describe("abort", () => {
 });
 
 describe("failures", () => {
-  it("shows the message of a usage limit", async () => {
-    const answer = await setup([{ error: { kind: "rate_limit", text: "Limit reached, resets 5pm" } }]).send([user("hi")]);
-    assert.deepEqual([answer.stopReason, answer.errorMessage], ["error", "Limit reached, resets 5pm"]);
+  it("tells a used-up plan from a moment with too many requests", async () => {
+    const error = { kind: "rate_limit", text: "Try again later" };
+    const pi = setup([{ limits: { status: "rejected", resetsAt: 1_800_000_000 }, error }, { error }]);
+    assert.equal((await pi.send([user("hi")])).errorMessage, "Usage limit reached: Try again later");
+    assert.deepEqual(pi.reached, [1_800_000_000_000]);
+    assert.equal((await pi.send([user("hi")])).errorMessage, "Try again later");
+    assert.equal(pi.reached.length, 1);
+  });
+
+  it("finds the plan limit in either text, but not a limit of requests", async () => {
+    const kind = "rate_limit";
+    const pi = setup([{ error: { kind, text: "You've hit your request limit" } }, { error: { kind, text: "rate limit", result: "You've hit your weekly limit" } }]);
+    assert.equal((await pi.send([user("hi")])).errorMessage, "You've hit your request limit");
+    assert.equal((await pi.send([user("hi")])).errorMessage, "Usage limit reached: You've hit your weekly limit");
+    assert.equal(pi.reached.length, 1);
   });
 
   it("says how to log in again", async () => {

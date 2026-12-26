@@ -18,7 +18,7 @@ export interface Reply {
   tools?: Array<{ id: string; name: string; args?: Record<string, unknown> }>;
   stopReason?: string;
   /** The turn ends with this error instead of an answer. */
-  error?: { kind: string; text: string };
+  error?: { kind: string; text: string; result?: string };
   /** The answer starts and then waits for an interrupt. */
   hangs?: boolean;
   /** The process dies. */
@@ -97,17 +97,17 @@ export function createFakeClaude(replies: Reply[], models: ModelInfo[] = MODELS)
 
     /** Returns false when the turn ended early. */
     const say = async (reply: Reply): Promise<boolean> => {
+      if (reply.limits) emit({ type: "rate_limit_event", rate_limit_info: reply.limits });
       if (reply.crashes) {
         end(new Error(reply.crashes));
         return false;
       }
       if (reply.error) {
         emit({ type: "assistant", parent_tool_use_id: null, error: reply.error.kind, message: { content: [{ type: "text", text: reply.error.text }] } });
-        emit({ type: "result", subtype: "success", is_error: true, result: reply.error.text });
+        emit({ type: "result", subtype: "success", is_error: true, result: reply.error.result ?? reply.error.text });
         return false;
       }
       event({ type: "message_start", message: { id: `msg_${randomUUID()}`, model: options.model, usage: { ...USAGE, ...reply.usage } } });
-      if (reply.limits) emit({ type: "rate_limit_event", rate_limit_info: reply.limits });
       let index = 0;
       const block = (start: unknown, delta: unknown) => {
         event({ type: "content_block_start", index, content_block: start });
