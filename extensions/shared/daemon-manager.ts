@@ -28,6 +28,7 @@ import { findJitiPath } from "./find-jiti.js";
 import { resolvePackageRoot } from "./package-root.js";
 import { DEFAULT_BIND_ADDRESS, formatHostForUrl, resolveReachableUrl } from "./lan-host.js";
 import { hasInteractiveTui, isHeadlessChildSession, isLiveExtensionCtx } from "./live-ctx.js";
+import { startThroughService, stopThroughService, type ServiceName } from "./user-service.js";
 import { buildUiDist } from "../../scripts/serve-ui.ts";
 
 const log = createLogger("daemon-manager");
@@ -165,6 +166,8 @@ export interface SpawnOptions {
   exec?: (cmd: string) => void;
 }
 
+const SERVICE_BY_SCRIPT: Record<string, ServiceName | undefined> = { "pi-ws-server.ts": "hub", "pidash-server.ts": "pidash" };
+
 function isTestProcessEnv(env: NodeJS.ProcessEnv): boolean {
   return Boolean(env.NODE_TEST_CONTEXT) || env.PI_TEST_ISOLATED === "1";
 }
@@ -193,6 +196,15 @@ export function spawnDaemon(opts: SpawnOptions): void {
     log.warn("spawn_daemon_skipped_in_test_context", { serverScript: opts.serverScript });
     opts.log(`spawn_daemon_skipped_in_test_context: ${opts.serverScript}`);
     return;
+  }
+
+  const service = SERVICE_BY_SCRIPT[opts.serverScript];
+  if (service && !opts.exec) {
+    const [port, bind] = service === "hub" ? [opts.env?.PI_WS_PORT, opts.env?.PI_WS_BIND] : [opts.env?.PI_PIDASH_PORT, opts.env?.PI_PIDASH_BIND];
+    if (startThroughService(service, { port: Number(port), bind: bind ?? "" })) {
+      opts.log(`started through the user service: ${service}`);
+      return;
+    }
   }
 
   const nodeCmd = process.execPath;
@@ -236,6 +248,7 @@ export function killDaemon(
     onLog(`kill_daemon_skipped_in_test_context: ${pattern}`);
     return;
   }
+  if (!opts?.exec && pattern === "pidash-server") stopThroughService("pidash");
   try {
     const run = opts?.exec ?? ((cmd: string) => execSync(cmd, { stdio: "ignore" }));
     run(`pkill -f "${pattern}"`);
@@ -586,8 +599,8 @@ function lockOutdatedCheck(): (() => void) | null {
 }
 
 /** Register the `daemon_manage` LLM tool wired to all registered daemon extensions (pidash, pidiff, statuspage, pi-ws). */
-export function registerDaemonManageTool(pi: ExtensionAPI): void {
-  if (process.env.PI_SUBAGENT_CHILD === "1") return;
+export function registerDaemonManageTool(pi: ExtensionAPI): (name: string) => DaemonActionExecutor | undefined {
+  if (process.env.PI_SUBAGENT_CHILD === "1") return () => undefined;
 
   const busHandlers = new Map<string, DaemonActionExecutor>();
   try {
@@ -680,6 +693,7 @@ export function registerDaemonManageTool(pi: ExtensionAPI): void {
       };
     },
   });
+  return executorOf;
 }
 
 // ── WebSocket heartbeat ─────────────────────────────────────────────

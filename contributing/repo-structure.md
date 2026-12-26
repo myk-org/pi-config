@@ -126,6 +126,7 @@ pi-config/
 │   │   ├── memory-line.ts             # Pure topic-line parser, formatter, and canonicalization helpers
 │   │   ├── preference-extractor.ts    # Auto-extract user preferences from conversation
 │   │   ├── project-settings.ts        # Deep settings store — schema-driven validation/parsing (settings-keys.json), legacy .jsonc migration, single coordinated cache, source detection, and locked atomic persistence with backups
+│   │   ├── pi-service.ts              # /pi-service on|off|status and the one-time hint for hubs that serve other machines
 │   │   ├── situation-report.ts        # Token-budgeted memory context for system prompts and pre-compaction standing memory context
 │   │   ├── subagent-child-spec.ts     # Shared sync/async subagent child CLI args, prompt, and env builder
 │   │   ├── subagent-confirm-bridge.ts # Token-authenticated `pi-ws-server` (`confirm.*` RPC) confirmation bridge forwarding subagent enforcement prompts to interactive parent UI (#1879, #1891)
@@ -210,6 +211,7 @@ pi-config/
 │   │   ├── resolve-binary.ts        # In-process PATH binary resolution
 │   │   ├── openai-compatible-discovery.ts # Discovery config, requests, header resolution, cache, diagnostics
 │   │   ├── daemon-manager.ts        # Deep shared daemon client & lifecycle manager (spawn, health, WebSocket, heartbeat, reconnect, shutdown, /start|stop|restart|status, daemon_manage tool) — shared by pidash, pidiff, and statuspage
+│   │   ├── user-service.ts          # Optional systemd/launchd user service: unit files, start/stop through it, status
 │   │   ├── ui-bridge.ts            # #968 bidirectional prompt bridging (select/confirm/input in TUI + browser, first answer wins; re-exports hasInteractiveTui)
 │   │   ├── pidash-transcript-reducer.ts # Pure browser-safe transcript reducer shared by pidash daemon and pidash-ui (#1398)
 │   │   ├── plan-provider.ts         # What claude-sdk and codex-acp share: model cache, registration, waiting for a sign-in
@@ -351,6 +353,7 @@ pi-config/
 │   │   ├── verify_statuspage.py     # Invariant verifier (generic + strict gated repos)
 │   │   └── e2e-checks.schema.json   # Local E2E check record schema
 │   ├── pi-ws-server.ts             # Zero-UI control-plane WebSocket & HTTP hub daemon (bearer-token auth, lockfile ~/.pi/pi-ws-server.lock) (#1889)
+│   ├── pi-service.ts               # What a service unit starts: reads the global settings and becomes that server
 │   ├── ws-hub/                     # Pluggable pi-ws-server domain handlers (#1889, #1890, #1891, #1892, #1893, #1895)
 │   │   ├── auth.ts                 # Bearer token store (SHA-256 digests, constant-time verify, TTL mint/revoke)
 │   │   ├── plan-limits.ts          # Sole owner of the plan limits: newest value per plan and account, expiry, 5-minute usage requests (#2134)

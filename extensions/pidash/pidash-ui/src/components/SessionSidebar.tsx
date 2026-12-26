@@ -62,6 +62,17 @@ interface DaemonPiWsInfo {
   clients: number;
   protocolVersion: number | null;
   url: string | null;
+  service?: string;
+}
+
+const SERVICE_TITLES = { hub: "hub", pidash: "PiDash", statuspage: "Status Page" } as const;
+
+/** One line about `/pi-service`: undefined when the server is too old to say. */
+function serviceLine(service: unknown): string | undefined {
+  if (service === undefined) return undefined;
+  if (!service || typeof service !== "object") return "off (servers start with Pi)";
+  const states = service as Record<string, unknown>;
+  return Object.entries(SERVICE_TITLES).map(([name, title]) => `${title} ${states[name] === "running" ? "running" : "stopped"}`).join(" · ");
 }
 
 interface Props {
@@ -207,6 +218,7 @@ export function SessionSidebar({
             clients: typeof ws.clients === "number" ? ws.clients : 0,
             protocolVersion: typeof ws.protocolVersion === "number" ? ws.protocolVersion : null,
             url: typeof ws.url === "string" ? ws.url : null,
+            service: serviceLine(data.service),
           });
         } else {
           setDaemonPiWs(null);
@@ -877,6 +889,11 @@ export function SessionSidebar({
                       </div>
                       {daemonPiWs.protocolVersion !== null && (
                         <div>protocol: <span className="text-foreground">v{daemonPiWs.protocolVersion}</span></div>
+                      )}
+                      {daemonPiWs.service && (
+                        <div data-testid="pidash-service" title="/pi-service on|off keeps the servers running without an open Pi">
+                          service: <span className="text-foreground">{daemonPiWs.service}</span>
+                        </div>
                       )}
                       {logsInfo && (
                         <div data-testid="pidash-logs-size" title="Size of ~/.pi/logs after its last daily cleanup">

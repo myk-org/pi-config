@@ -24,6 +24,7 @@ import {
   type DaemonAction,
   type DaemonActionResult,
 } from "../shared/daemon-manager.js";
+import { startThroughService, stopThroughService } from "../shared/user-service.js";
 import { hasInteractiveTui, isHeadlessChildSession, isLiveExtensionCtx } from "../shared/live-ctx.js";
 import {
   DEFAULT_BIND_ADDRESS,
@@ -611,6 +612,7 @@ function defaultSpawnServer(
   refreshIntervalMinutes?: number | null,
   remoteReadOnly = false,
 ): void {
+  if (refreshIntervalMinutes == null && startThroughService("statuspage", { port, bind })) return;
   const serverScript = resolveStatuspageServerScript();
   const logFile = path.join(path.dirname(lockfilePath), "statuspage-server.log");
   fs.mkdirSync(path.dirname(logFile), { recursive: true });
@@ -659,6 +661,8 @@ function defaultSpawnServer(
 
 function defaultStopPid(pid: number): boolean {
   if (!isProcessAlive(pid)) return false;
+  stopThroughService("statuspage", pid);
+  if (!isProcessAlive(pid)) return true;
   try {
     process.kill(pid, "SIGTERM");
     log.info("sent SIGTERM to statuspage daemon pid=%d", pid);

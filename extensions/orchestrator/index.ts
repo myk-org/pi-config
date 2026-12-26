@@ -96,6 +96,7 @@ import {
 import { registerProviderStreamLog } from "../shared/provider-stream-log.js";
 import { migrateMcpConfig } from "../shared/mcp-config-migration.js";
 import { setGlobalSessionId } from "../shared/file-logger.js";
+import { registerPiService } from "./pi-service.js";
 import { registerDaemonManageTool } from "../shared/daemon-manager.js";
 import { READ_ONLY_LOCAL_ANNOTATIONS, TOOL_NAMESPACES } from "../shared/tool-namespaces.js";
 // TODO(pi-upstream): revert once @earendil-works/pi-coding-agent settles pending codemode calls upstream (#1578).
@@ -605,7 +606,7 @@ export default function (pi: ExtensionAPI) {
   registerGithubAutocomplete(pi);
   registerStatus(pi, IN_CONTAINER, getAsyncJobs, getCronTasks);
   registerWorktree(pi);
-  registerDaemonManageTool(pi);
+  registerPiService(pi, registerDaemonManageTool(pi));
   registerNvim(pi);
   registerPreferenceExtractor(pi);
   registerMemoryTools(pi);

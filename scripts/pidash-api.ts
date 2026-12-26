@@ -58,6 +58,7 @@ import {
   resolveLocalProbeHost,
   resolveReachableUrl,
 } from "../extensions/shared/lan-host.ts";
+import { serviceStates } from "../extensions/shared/user-service.ts";
 import { readGlobalAfkPresence, resolveGlobalAfkFilePath } from "../extensions/shared/afk-presence.ts";
 import { readLogLimits } from "../extensions/shared/file-logger.ts";
 import type { LogLimits } from "../extensions/shared/log-limits.ts";
@@ -3024,6 +3025,8 @@ export async function collectDaemons(deps: PidashApiDeps, cwd: string, opts: { r
       status: sidecarRunning ? (sidecarBody.status as string) : "stopped",
       port: sidecarRunning ? sidecarPort : null,
     },
+    /** `/pi-service`: what the user service runs, or null when it is off. */
+    service: await serviceStates(deps.homeDir),
     logs: await collectLogs(),
   };
 }

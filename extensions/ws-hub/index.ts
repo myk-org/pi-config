@@ -22,6 +22,7 @@ import {
   type DaemonAction,
   type DaemonActionResult,
 } from "../shared/daemon-manager.js";
+import { stopThroughService } from "../shared/user-service.js";
 import {
   DEFAULT_BIND_ADDRESS,
   formatHostForUrl,
@@ -492,6 +493,7 @@ export function stopPiWsProcess(
   if (lock?.pid && Number.isInteger(lock.pid) && lock.pid > 0 && !candidates.includes(lock.pid)) {
     candidates.push(lock.pid);
   }
+  if (!deps) for (const pid of candidates) stopThroughService("hub", pid);
   if (candidates.length > 0) {
     for (const targetPid of candidates) {
       if (!verifyPid(targetPid)) {

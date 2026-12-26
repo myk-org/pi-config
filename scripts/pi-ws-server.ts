@@ -75,6 +75,7 @@ import { readGlobalPiWsBind } from "./daemon-shared.ts";
 
 const log = createLogger("pi-ws-server");
 
+const CLIENT_CLOSE_GRACE_MS = 1_000;
 /** How often to ask whether the daily log sweep is due. */
 const LOG_SWEEP_CHECK_MS = 60 * 60 * 1000;
 const _require = createRequire(import.meta.url);
@@ -1270,11 +1271,17 @@ export async function startPiWsServer(opts: StartPiWsServerOptions = {}): Promis
       closeMachineStartupForward(alias, "hub_stop");
     }
     hub.close();
+    // A suspended or hanging client never answers the close; it must not hold the hub.
+    const dropClients = setTimeout(() => {
+      for (const client of wss.clients) client.terminate();
+      server.closeAllConnections();
+    }, CLIENT_CLOSE_GRACE_MS);
     await new Promise<void>((resolve) => {
       wss.close(() => {
         server.close(() => resolve());
       });
     });
+    clearTimeout(dropClients);
     if (lockfilePath) {
       cleanupLockfile(lockfilePath, process.pid);
     }
