@@ -16,8 +16,9 @@ $ARGUMENTS
 
 ## 1. Check the diff
 
-Choose `<DIFF>`: `git diff HEAD` without an argument, else `git diff "<raw arguments>"...HEAD`.
-Run it with `--stat` only. If it is empty, say so and stop; if it fails, report the error and stop. The reviewers read the diff themselves.
+Choose `<OPTIONS>`: `--uncommitted` without an argument, else `--committed --base "<raw arguments>"`.
+Run `git status --short` without an argument, else `git diff --stat "<raw arguments>"...HEAD`. If it is empty, say so and stop; if it fails, report the
+error and stop. The reviewers read the diff themselves.
 
 ## 2. Review
 
@@ -37,7 +38,7 @@ subagent(tasks=[
 `<TASK>` is the same short text for all five; their own instructions hold the rest. Never copy the diff into it:
 
 ```text
-Review the changes shown by exactly this command, not by the one in your base rules: <DIFF>
+Review the local changes. Options for the review brief: <OPTIONS>
 ```
 
 If a spawn failed, report it and stop. Otherwise end your turn. Do not poll.

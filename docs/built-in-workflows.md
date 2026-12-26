@@ -94,9 +94,9 @@ Reviews local changes without posting to GitHub.
 
 | Parameter | Type | Default | Description |
 | :--- | :--- | :--- | :--- |
-| `[base branch]` | string | staged + unstaged changes | Base branch to diff against. If omitted, reviews local staged and unstaged changes. |
+| `[base branch]` | string | staged + unstaged changes | Base branch to diff against. If omitted, reviews local staged and unstaged changes and new files. |
 
-**Return value / effect:** Builds a diff, runs the same five review passes used by `/pr-review`, merges findings, and presents them in the session.
+**Return value / effect:** Checks that there is a diff, runs the same five review passes used by `/pr-review`, merges findings, and presents them in the session.
 
 ```text
 /review-local

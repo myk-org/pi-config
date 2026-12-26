@@ -231,6 +231,33 @@ def pr_info(args: tuple[str, ...]) -> None:
     run(list(args))
 
 
+@pr.command("review-brief")
+@click.option("--base", default="", help="Compare with this ref (default: the base of the PR, else the default branch)")
+@click.option("--uncommitted", is_flag=True, help="Only what is not committed yet")
+@click.option("--committed", is_flag=True, help="Leave uncommitted changes out")
+@click.option("--spec", is_flag=True, help="Add the text of the PR and of the issues it closes")
+@click.option(
+    "--context",
+    default=None,
+    type=click.Path(exists=True, dir_okay=False),
+    help="File of `prepare-review`; replaces the stored preferences and findings",
+)
+def pr_review_brief(base: str, uncommitted: bool, committed: bool, spec: bool, context: str | None) -> None:
+    """Print everything a code reviewer reads before the review.
+
+    Changed files, new untracked files, learned preferences, our earlier findings,
+    the project rules that apply and the diff. Compares with the point where the
+    branch left its base. What does not fit is named with the command that shows it.
+    """
+    import sys
+
+    from myk_pi_tools.pr.review_brief import run
+
+    if uncommitted and (committed or base):
+        raise click.UsageError("--uncommitted cannot be combined with --base or --committed")
+    sys.exit(run(base=base, uncommitted=uncommitted, committed=committed, spec=spec, context=context))
+
+
 @pr.command("prepare-review")
 @click.argument("target", default="")
 @click.option("--output-dir", default="", help="Folder for the clone and its files (default: <project>/.pi/tmp)")
