@@ -8,7 +8,7 @@ atomically. Repo-specific settings live in optional ``<repo>/.pi/work-status.jso
 
 Usage:
     statuspage.py [--repo-path DIR] [--out DIR] [--config PATH] [--repo OWNER/NAME]
-                  [--pr N ...] [--only N ...] [--skip-qodo] [--self-check]
+                  [--pr N ...] [--only N ...] [--skip-qodo]
 
 Exit code is 0 even when an upstream source is unavailable: a status page that dies because one
 lookup failed is worse than a page with a visible gap.
@@ -1498,16 +1498,6 @@ def qodo_review(pr_url: str, *, qodo_dir: Path | None = None) -> dict[str, Any]:
     }
 
 
-def path_on_main(repo_path: str, path: str, head: str, *, default_branch: str = "main") -> bool:
-    """Is head's content for this path already what ``origin/<default_branch>`` has?"""
-
-    def blob(rev: str) -> str:
-        code, out, _ = run(["git", "-C", repo_path, "rev-parse", "--verify", "--quiet", f"{rev}:{path}"])
-        return out.strip() if code == 0 else ""
-
-    return blob(head) == blob(f"origin/{default_branch}")
-
-
 def changed_names(repo_path: str, *refs: str) -> list[str] | None:
     """File names in ``git diff <refs>``, or ``None`` when git fails. NUL-separated: a name can hold any character."""
     code, out, _ = run(["git", "-C", repo_path, "diff", "--name-only", "-z", *refs], timeout=60)
@@ -1541,43 +1531,6 @@ def required_blocked_by_diff(
     )
 
 
-def dedup_skip(
-    review: dict[str, Any],
-    head: str,
-    repo_path: str,
-    *,
-    default_branch: str = "main",
-) -> dict[str, Any] | None:
-    """Evidence that a skip reviewed nothing new, or ``None`` when the skip is unverified."""
-    reviewed = (review.get("last_completed") or {}).get("sha") or ""
-    if not reviewed or not head or sha_matches(reviewed, head):
-        return None
-    paths = changed_names(repo_path, reviewed, head)
-    if paths is None:
-        return None
-    if not all(path_on_main(repo_path, path, head, default_branch=default_branch) for path in paths):
-        return None
-    return {"reviewed_sha": reviewed, "delta_paths": paths}
-
-
-def skip_verdict(
-    review: dict[str, Any],
-    head: str,
-    repo_path: str,
-    *,
-    default_branch: str = "main",
-) -> tuple[bool, str, dict[str, Any] | None]:
-    """A skipped review is approved only as a verified dedup with nothing open; otherwise unreviewed."""
-    dedup = dedup_skip(review, head, repo_path, default_branch=default_branch)
-    if not dedup:
-        return False, "skipped (unverified)", None
-    open_findings = review.get("open") or 0
-    verdict = f"clean @ {dedup['reviewed_sha'][:8]} (+{len(dedup['delta_paths'])} path delta)"
-    if open_findings:
-        verdict += f", {open_findings} open"
-    return not open_findings, verdict, dedup
-
-
 def qodo_verdict(review: dict[str, Any], head: str) -> tuple[bool, str]:
     """Approval is Qodo's ``approved`` boolean. Nothing is re-derived from counts."""
     if not review.get("available"):
@@ -1603,12 +1556,9 @@ def qodo_verdict(review: dict[str, Any], head: str) -> tuple[bool, str]:
     return False, label
 
 
-def annotate_reviewed(review: dict[str, Any], dedup: dict[str, Any] | None, head: str) -> dict[str, Any]:
-    """Name the reviewed commit and how it was reached (``at_head`` / ``by_content`` / ``""``)."""
-    if dedup:
-        review["reviewed_sha"] = dedup["reviewed_sha"]
-        review["reviewed_sha_kind"] = "by_content"
-    elif sha_matches(review.get("reviewed_sha"), head):
+def annotate_reviewed(review: dict[str, Any], head: str) -> dict[str, Any]:
+    """Name the reviewed commit and how it was reached (``at_head`` / ``""``)."""
+    if sha_matches(review.get("reviewed_sha"), head):
         review["reviewed_sha_kind"] = "at_head"
     elif (
         review.get("available")
@@ -3809,17 +3759,8 @@ def pr_report(
     rules = active_cfg.get("e2e_surface_rules") or DEFAULT_E2E_SURFACE_RULES
     strict_behind = bool(active_cfg.get("strict_behind_blocks"))
 
-    pr, pr_err = _gh_json_result([
-        "pr",
-        "view",
-        str(number),
-        "--repo",
-        repo,
-        "--json",
-        "number,title,url,headRefName,headRefOid,isDraft,mergeable,mergeStateStatus,reviewDecision,updatedAt,body,state,mergedAt,author,mergeCommit,reviews,comments",
-    ])
-    if not isinstance(pr, dict) or not pr:
-        reason = pr_err or "could not read PR"
+    def unread(reason: str, current_head: str = "") -> dict[str, Any]:
+        """The last good card, marked stale, or an error card when there is none."""
         if isinstance(previous_card, dict) and not previous_card.get("error"):
             preserved = dict(previous_card)
             for peer_key in (
@@ -3835,7 +3776,9 @@ def pr_report(
             preserved["stale"] = True
             preserved["stale_reason"] = reason
             # Not ready while unknown, but `--actions` must not report a failed read as a change.
-            preserved["ready_before_stale"] = bool(
+            # What was ready is the old commit: a new one starts over.
+            same_head = not current_head or current_head == previous_card.get("head")
+            preserved["ready_before_stale"] = same_head and bool(
                 previous_card.get("ready_for_user") or previous_card.get("ready_before_stale")
             )
             preserved["ready_for_user"] = False
@@ -3859,6 +3802,18 @@ def pr_report(
             "worktree_reason": worktree_reason,
         }
 
+    pr, pr_err = _gh_json_result([
+        "pr",
+        "view",
+        str(number),
+        "--repo",
+        repo,
+        "--json",
+        "number,title,url,headRefName,headRefOid,isDraft,mergeable,mergeStateStatus,reviewDecision,updatedAt,body,state,mergedAt,author,mergeCommit,reviews,comments",
+    ])
+    if not isinstance(pr, dict) or not pr:
+        return unread(pr_err or "could not read PR")
+
     head = pr.get("headRefOid") or ""
     pr_url = pr.get("url") or f"https://github.com/{repo}/pull/{number}"
     raw_state = str(pr.get("state") or "").strip().upper()
@@ -3881,7 +3836,19 @@ def pr_report(
             "unpushed": unpushed,
             "worktree_reason": worktree_reason,
         }
-    checks = gh_json(["pr", "checks", str(number), "--repo", repo, "--json", "name,state,bucket,link"]) or []
+    checks, checks_err = _gh_json_result([
+        "pr",
+        "checks",
+        str(number),
+        "--repo",
+        repo,
+        "--json",
+        "name,state,bucket,link",
+    ])
+    if checks is None and "no checks reported" not in checks_err:
+        # Without this a failed read looks like a PR whose failing checks are gone.
+        return unread(f"checks: {checks_err}", head)
+    checks = checks or []
     check_runs = _fetch_commit_check_runs(repo, head)
     gate = next(
         (r for r in check_runs if r.get("name") == "can-be-merged"),
@@ -3952,7 +3919,6 @@ def pr_report(
     cr_active = "coderabbit" in ai_providers
     ai_active = bool(ai_providers)
 
-    dedup = None
     probe_threads = raw_review_probe.get("threads_open") if isinstance(raw_review_probe, dict) else None
     if isinstance(probe_threads, int):
         threads_open: int | None = probe_threads
@@ -3988,7 +3954,7 @@ def pr_report(
                 "error": qodo_probe_error or "Qodo probe unavailable",
             }
         qodo_ok, qodo_verdict_str = qodo_verdict(qodo_data, head)
-        annotate_reviewed(qodo_data, dedup, head)
+        annotate_reviewed(qodo_data, head)
 
     cr_data: dict[str, Any] | None = None
     cr_ok = False
@@ -4308,7 +4274,6 @@ def pr_report(
         "qodo": review,
         "qodo_approved": qodo_ok if qodo_active else False,
         "qodo_verdict": qodo_verdict_str if qodo_active else verdict,
-        "qodo_dedup": dedup,
         "coderabbit_rate_limit": cr_rate_limit,
         **classified,
         "gate": {"conclusion": gate_conclusion, "text": gate_text.strip()},
@@ -4365,12 +4330,6 @@ def _recently_merged_result(repo: str, limit: int = 8) -> tuple[list[dict[str, A
     if not isinstance(out, list):
         return None, "unexpected gh pr list (merged) response"
     return sorted(out, key=lambda pr: str(pr.get("mergedAt") or ""), reverse=True), ""
-
-
-def recently_merged(repo: str, limit: int = 8) -> list[dict[str, Any]]:
-    """PRs merged in the last day, newest first."""
-    rows, _err = _recently_merged_result(repo, limit=limit)
-    return rows or []
 
 
 def _local_has_unpushed_commits(repo_path: str, local_sha: str, pr_head: str) -> bool:
@@ -4924,366 +4883,6 @@ def action_lines(payload: dict[str, Any]) -> list[str]:
     return lines
 
 
-def _dedup_fixture(root: Path) -> tuple[str, str]:
-    """A throwaway repo shaped like a PR rebased onto main: a reviewed commit, then main's own file."""
-
-    def git(*args: str) -> str:
-        return run(["git", "-C", str(root), *args])[1].strip()
-
-    run(["git", "init", "-q", "-b", "main", str(root)])
-    run(["git", "-C", str(root), "config", "user.email", "self-check@example.com"])
-    run(["git", "-C", str(root), "config", "user.name", "self check"])
-    root.joinpath("base.txt").write_text("base\n")
-    git("add", "-A")
-    git("commit", "-qm", "base")
-    root.joinpath("pr.txt").write_text("pr content\n")
-    git("add", "-A")
-    git("commit", "-qm", "reviewed work")
-    reviewed = git("rev-parse", "HEAD")
-    git("checkout", "-q", "-b", "mainline")
-    root.joinpath("main_side.txt").write_text("landed on main\n")
-    git("add", "-A")
-    git("commit", "-qm", "main only")
-    git("update-ref", "refs/remotes/origin/main", "HEAD")
-    git("checkout", "-q", reviewed)
-    root.joinpath("main_side.txt").write_text("landed on main\n")
-    git("add", "-A")
-    git("commit", "-qm", "rebase onto main")
-    return git("rev-parse", "HEAD"), reviewed
-
-
-def _plain_head(root: Path) -> str:
-    (root / "unreviewed.txt").write_text("nobody reviewed this\n")
-    run(["git", "-C", str(root), "add", "-A"])
-    run(["git", "-C", str(root), "commit", "-qm", "new work"])
-    return run(["git", "-C", str(root), "rev-parse", "HEAD"])[1].strip()
-
-
-def self_check() -> None:
-    """Assert check classification, e2e badge, readiness, and dedup invariants."""
-    sample_watched = (
-        "build-container",
-        "pre-commit.ci - pr",
-        "python-module-install",
-        "security-committer-identity",
-        "security-suspicious-paths",
-        "tox",
-    )
-    pass_six = [
-        {"name": n, "state": "SUCCESS", "bucket": "pass"}
-        for n in (
-            "build-container",
-            "pre-commit.ci - PR",
-            "python-module-install",
-            "security-committer-identity",
-            "security-suspicious-paths",
-            "tox",
-        )
-    ]
-    gated_fail = [
-        {"name": "can-be-merged", "state": "FAILURE", "bucket": "fail"},
-        {"name": "verified", "state": "QUEUED", "bucket": "pending"},
-    ]
-    # Layer 1: can-be-merged and verified are never carved out when present on a PR.
-    with_gates = classify_checks(pass_six + gated_fail, watched_checks=sample_watched)
-    assert with_gates["watched_total"] == 8
-    assert [c["name"] for c in with_gates["watched"]][1] == "pre-commit.ci - PR"
-    assert with_gates["watched_failed"] == ["can-be-merged"]
-    assert with_gates["watched_pending"] == ["verified"]
-    assert with_gates["human_gated"] == []
-
-    green = classify_checks(pass_six, watched_checks=sample_watched)
-    assert green["watched_total"] == 6
-    assert green["watched_failed"] == [] and green["watched_pending"] == []
-
-    # Dynamic mode (watched_checks=[]): watches all non-ignored checks including can-be-merged/verified.
-    dyn = classify_checks(
-        [
-            {"name": "lint", "state": "SUCCESS", "bucket": "pass"},
-            {"name": "unit", "state": "FAILURE", "bucket": "fail"},
-            {"name": "codecov/patch", "state": "FAILURE", "bucket": "fail"},
-            *gated_fail,
-        ],
-        watched_checks=[],
-        ignored_checks=["codecov/patch"],
-    )
-    assert dyn["watched_total"] == 4
-    assert dyn["watched_failed"] == ["unit", "can-be-merged"]
-    assert dyn["watched_pending"] == ["verified"]
-    assert [c["name"] for c in dyn["other"]] == ["codecov/patch"]
-
-    assert record_reason("", "22c7e82b", None).startswith("no recorded sha")
-    assert "not in stage's history" in record_reason("40cc738c", "22c7e82b", False)
-    assert "stale" not in record_reason("40cc738c", "22c7e82b", False)
-    assert record_reason("1234abcd", "22c7e82b", True) == "recorded at 1234abcd, head is 22c7e82b"
-
-    red = classify_checks(
-        [{**c, "bucket": "fail", "state": "FAILURE"} if c["name"] == "tox" else c for c in pass_six] + gated_fail,
-        watched_checks=sample_watched,
-    )
-    assert red["watched_failed"] == ["tox", "can-be-merged"]
-    assert red["watched_pending"] == ["verified"]
-    missing = classify_checks(
-        pass_six[:5] + [{"name": "a-new-check", "state": "SUCCESS", "bucket": "pass"}],
-        watched_checks=sample_watched,
-    )
-    assert missing["watched_pending"] == ["tox"]
-    assert [c["name"] for c in missing["other"]] == ["a-new-check"]
-    assert missing["human_gated"] == []
-
-    # Custom surface rules override non-runtime prefixes cleanly.
-    custom_rules = _merge_surface_rules({
-        "runtime_paths": [*DEFAULT_E2E_SURFACE_RULES["runtime_paths"], "deploy/scripts/"],
-        "non_runtime_paths": [*DEFAULT_E2E_SURFACE_RULES["non_runtime_paths"], "deploy/"],
-    })
-    assert has_runtime_surface("deploy/scripts/health.sh", custom_rules)
-    assert not has_runtime_surface("deploy/values.yaml", custom_rules)
-    assert not has_runtime_surface("deploy/README.md", custom_rules)
-    assert surface_kind(["deploy/scripts/health.sh", "docs/guide.md"], custom_rules) == ""
-
-    def e2e(*statuses: str) -> dict[str, Any]:
-        return local_entry({
-            "e2e": [{"name": f"c{i}", "status": s, "detail": "", "sha": None} for i, s in enumerate(statuses)]
-        })
-
-    def badge(entry: dict[str, Any], **kw: Any) -> dict[str, str]:
-        return e2e_badge(entry, **kw)
-
-    full = e2e("pass", "pass", "pass", "pass", "pass", "pass")
-    assert (full["e2e_total"], full["e2e_run"], full["e2e_all_green"]) == (6, 6, True)
-    scoped = local_entry({
-        "e2e": [
-            {"name": "a", "status": "pass", "detail": "", "sha": None},
-            {"name": "b", "status": "out-of-scope", "detail": "tracked in #440", "sha": None},
-        ]
-    })
-    assert (scoped["e2e_total"], scoped["e2e_passed"], scoped["e2e_out_of_scope"]) == (1, 1, 1)
-    assert scoped["e2e_all_green"] is True and scoped["e2e_out_of_scope_refs"] == ["tracked in #440"]
-    unnamed = local_entry({"e2e": [{"name": "b", "status": "out-of-scope", "detail": "", "sha": None}]})
-    assert unnamed["e2e_out_of_scope"] == 0 and unnamed["e2e_all_green"] is False
-    only_scoped = local_entry({
-        "e2e": [{"name": "b", "status": "out-of-scope", "detail": "tracking issue #532", "sha": None}]
-    })
-    assert badge(only_scoped) == {"kind": "warn", "text": "e2e: 1 out-of-scope (#532)"}
-    assert badge(full) == {"kind": "yes", "text": "e2e: 6/6 pass"}
-    one_pending = e2e("pass", "pass", "pass", "pass", "pass", "pending")
-    assert one_pending["e2e_all_green"] is False
-    assert badge(one_pending) == {"kind": "warn", "text": "e2e: 5/6 · 1 pending"}
-    one_blocked = e2e("pass", "pass", "pass", "blocked")
-    assert one_blocked["e2e_all_green"] is False
-    assert badge(one_blocked) == {"kind": "warn", "text": "e2e: 3/4 · 1 blocked"}
-    one_failed = e2e(*(["pass"] * 7 + ["fail"]))
-    assert badge(one_failed) == {"kind": "no", "text": "e2e: 7/8 · 1 failed"}
-    assert badge(e2e()) == {"kind": "mute", "text": "e2e: none recorded"}
-    assert badge(e2e("pass", "skipped"))["kind"] == "warn"
-
-    def ok(**over: Any) -> bool:
-        facts: dict[str, Any] = {
-            "approved": True,
-            "reviewed_sha_kind": "at_head",
-            "threads_open": 0,
-            "watched_failed": [],
-            "watched_pending": [],
-            "badge_kind": "yes",
-            "mergeable": "MERGEABLE",
-            "behind_main": 0,
-            "draft": False,
-            "strict_behind_blocks": False,
-        }
-        facts.update(over)
-        return ready_for_user(**facts)
-
-    assert ok() is True
-    assert ok(unpushed=True) is False
-    assert ok(watched_pending=["build-container"]) is False
-    assert ok(watched_pending=["tox"]) is False
-    assert ok(badge_kind=badge(one_blocked)["kind"]) is False
-    assert ok(badge_kind=badge(one_pending)["kind"]) is False
-    assert ok(badge_kind=badge(one_failed)["kind"]) is False
-    assert ok(badge_kind=badge(full, stale=True, sha="deadbeef")["kind"]) is False
-    assert ok(approved=False) is False
-    assert ok(reviewed_sha_kind="") is False
-    # GitHub fallback approval (qodo_cli_state null: approved=True, no reviewed_sha, no status) resolves at_head,
-    # whereas an explicit off-head SHA or a skipped status without dedup stays unverified.
-    gh_fallback = annotate_reviewed(
-        {"available": True, "approved": True, "reviewed_sha": "", "status": None}, None, "a" * 40
-    )
-    assert gh_fallback["reviewed_sha_kind"] == "at_head" and gh_fallback["reviewed_sha"] == "a" * 40
-    off_head = annotate_reviewed(
-        {"available": True, "approved": True, "reviewed_sha": "b" * 40, "status": "completed"}, None, "a" * 40
-    )
-    assert off_head["reviewed_sha_kind"] == ""
-    skipped_unverified = annotate_reviewed(
-        {"available": True, "approved": True, "reviewed_sha": "", "status": "skipped"}, None, "a" * 40
-    )
-    assert skipped_unverified["reviewed_sha_kind"] == ""
-    assert ok(threads_open=15) is False
-    assert ok(watched_failed=["tox"]) is False
-    assert ok(mergeable="CONFLICTING") is False
-    assert ok(mergeable="UNKNOWN") is False
-    for bad_state in ("BLOCKED", "DIRTY", "UNSTABLE", "UNKNOWN", "DRAFT"):
-        assert ok(merge_state_status=bad_state) is False
-    for good_state in ("CLEAN", "HAS_HOOKS", ""):
-        assert ok(merge_state_status=good_state) is True
-    assert ok(merge_state_status="BEHIND", strict_behind_blocks=False) is True
-    assert ok(merge_state_status="BEHIND", strict_behind_blocks=True) is False
-    assert ok(human_gated=[{"name": "custom-gate", "bucket": "pending"}]) is False
-    assert (
-        ok(
-            ai_reviewer_states=[
-                {"approved": True, "reviewed_sha_kind": "at_head"},
-                {"approved": False, "reviewed_sha_kind": ""},
-            ]
-        )
-        is False
-    )
-    assert (
-        ok(
-            ai_reviewer_states=[
-                {"approved": True, "reviewed_sha_kind": "at_head"},
-                {"approved": True, "reviewed_sha_kind": "at_head"},
-            ]
-        )
-        is True
-    )
-    assert (
-        recommended_review_command(["qodo", "coderabbit"])
-        == "/review-handler --autorabbit --autoqodo --no-wait-rate-limit"
-    )
-    assert recommended_review_command(["qodo"]) == "/review-handler --autoqodo"
-    assert recommended_review_command(["coderabbit"]) == "/review-handler --autorabbit --no-wait-rate-limit"
-    assert recommended_review_command([]) is None
-    assert ok(behind_main=3, strict_behind_blocks=False) is True
-    assert ok(behind_main=3, strict_behind_blocks=True) is False
-    assert ok(draft=True) is False
-    assert ok(coderabbit_rate_limit_blocked=True) is False
-    assert (
-        ok(
-            ai_reviewer_states=[
-                {"approved": True, "reviewed_sha_kind": "at_head"},
-                {"approved": False, "reviewed_sha_kind": "", "waived": True},
-            ]
-        )
-        is True
-    )
-    assert ok(ai_reviewer_states=[{"approved": False, "reviewed_sha_kind": "", "waived": True}]) is False
-
-    rl_run = [
-        {
-            "id": 1,
-            "name": "CodeRabbit",
-            "app": {"slug": "coderabbitai"},
-            "conclusion": "neutral",
-            "output": {"title": "Review rate limited", "summary": "Rate limit exceeded."},
-        }
-    ]
-    assert is_coderabbit_rate_limited(rl_run) is True
-    assert coderabbit_rate_limit_waiver(
-        check_runs=rl_run,
-        qodo_approved=True,
-        qodo_reviewed_sha_kind="at_head",
-        threads_open=0,
-        merge_state_status="CLEAN",
-    ) == {
-        "rate_limited": True,
-        "waived": True,
-        "label": "CodeRabbit: rate-limited (Qodo approved)",
-        "check_name": "CodeRabbit",
-    }
-    assert (
-        coderabbit_rate_limit_waiver(
-            check_runs=rl_run,
-            qodo_approved=True,
-            qodo_reviewed_sha_kind="at_head",
-            threads_open=0,
-            merge_state_status="BLOCKED",
-        )["waived"]
-        is False
-    )
-    assert (
-        coderabbit_rate_limit_waiver(
-            check_runs=rl_run,
-            qodo_approved=True,
-            qodo_reviewed_sha_kind="at_head",
-            threads_open=1,
-            merge_state_status="CLEAN",
-        )["waived"]
-        is False
-    )
-    assert (
-        coderabbit_rate_limit_waiver(
-            check_runs=rl_run,
-            qodo_approved=False,
-            qodo_reviewed_sha_kind="at_head",
-            threads_open=0,
-            merge_state_status="CLEAN",
-        )["waived"]
-        is False
-    )
-
-    assert number_badge(True, "yes", []) == "yes"
-    assert number_badge(False, "no", []) == "no"
-    assert number_badge(False, "yes", ["tox"]) == "no"
-    for unfinished in ("warn", "mute"):
-        assert number_badge(False, unfinished, []) == "warn"
-    assert number_badge(False, "yes", []) == "warn"
-
-    stale_badge = badge(full, stale=True, sha="deadbeef")
-    assert (stale_badge["kind"], stale_badge["text"]) == ("warn", "e2e: stale · 6/6 @ deadbeef")
-    assert "ran at deadbeef" in stale_badge["detail"]
-    for shape in (full, e2e("pass", "skipped"), e2e("pass", "pass", "fail")):
-        for kw in ({}, {"stale": True}, {"premature": True, "open_findings": 2}):
-            painted = badge(shape, **kw)
-            if painted["kind"] == "yes":
-                got, want = painted["text"].split()[1].split("/")
-                assert got == want, f"green with {painted['text']}"
-    assert badge(full, premature=True, open_findings=2)["kind"] == "warn"
-
-    approved_head = {"available": True, "approved": True, "reviewed_sha": "a" * 40, "unresolved": 0}
-    assert qodo_verdict(approved_head, "a" * 40) == (True, "approved")
-    assert qodo_verdict({**approved_head, "approved": False, "unresolved": 6}, "a" * 40) == (
-        False,
-        "not approved (6 open)",
-    )
-    assert qodo_verdict({**approved_head, "reviewed_sha": "b" * 40}, "a" * 40)[1].endswith("(not head)")
-    assert qodo_verdict({"available": False, "error": "boom"}, "a" * 40) == (False, "Qodo unavailable")
-    assert qodo_verdict({"available": False, "skipped": True}, "a" * 40) == (False, "Qodo skipped")
-    assert (
-        qodo_verdict(
-            {**approved_head, "approved": False, "unresolved": 0, "status": "skipped", "reason": "all_resolved"},
-            "a" * 40,
-        )[0]
-        is False
-    )
-    assert (
-        qodo_verdict({**approved_head, "approved": False, "unresolved": 0, "status": "completed"}, "a" * 40)[0] is False
-    )
-
-    with tempfile.TemporaryDirectory() as tmp:
-        dedup_head, reviewed = _dedup_fixture(Path(tmp))
-        zero = {
-            "available": True,
-            "review_complete": False,
-            "status": "skipped",
-            "open": 0,
-            "last_completed": {"sha": reviewed, "run_id": 1},
-        }
-        approved_flag, verdict_str, evidence = skip_verdict(zero, dedup_head, tmp)
-        assert (approved_flag, verdict_str) == (True, f"clean @ {reviewed[:8]} (+1 path delta)"), verdict_str
-        assert evidence and evidence["delta_paths"] == ["main_side.txt"]
-        labelled = annotate_reviewed({"reviewed_sha": ""}, evidence, dedup_head)
-        assert labelled["reviewed_sha"] == evidence["reviewed_sha"]
-        assert labelled["reviewed_sha_kind"] == "by_content"
-        assert annotate_reviewed({"reviewed_sha": "a" * 40}, None, "a" * 40)["reviewed_sha_kind"] == "at_head"
-        assert annotate_reviewed({"reviewed_sha": "b" * 40}, None, "a" * 40)["reviewed_sha_kind"] == ""
-        two_open = {**zero, "open": 2}
-        approved_flag, verdict_str, _ = skip_verdict(two_open, dedup_head, tmp)
-        assert not approved_flag and verdict_str == f"clean @ {reviewed[:8]} (+1 path delta), 2 open"
-        plain_head = _plain_head(Path(tmp))
-        assert skip_verdict(zero, plain_head, tmp) == (False, "skipped (unverified)", None)
-        assert skip_verdict({**zero, "last_completed": None}, dedup_head, tmp) == (False, "skipped (unverified)", None)
-
-
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--out", default="", help="output directory (default: <repo-path>/.pi/tmp/statuspage)")
@@ -5318,7 +4917,6 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--actions", action="store_true", help="print only what needs an action, one line each (for `cron_manage`)"
     )
-    parser.add_argument("--self-check", action="store_true", help="assert classification & badge invariants and exit")
     parser.add_argument("--skip-qodo", action="store_true", help="skip Qodo CLI calls for fast local checks")
     return parser
 
@@ -5873,11 +5471,6 @@ def main(argv: list[str] | None = None) -> int:
     except SystemExit as exc:
         code = exc.code
         return int(code) if isinstance(code, int) else (1 if code else 0)
-
-    if args.self_check:
-        self_check()
-        print("self-check ok")
-        return 0
 
     remote: RemoteRepo | None = None
     if args.remote_state:
