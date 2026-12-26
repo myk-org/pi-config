@@ -411,7 +411,7 @@ describe("Stage B bundled 5-question bash decision path (#1856, #1927)", () => {
           };
         }) as any,
       });
-      // Every bash invocation makes EXACTLY ONE bundled 5-question call
+      // One bundled 5-question call
       assert.equal(seenRequests.length, 1, `expected 1 bundled call for: ${command}`);
       assert.deepEqual(
         Object.keys(seenRequests[0]!.questions).sort(),
@@ -419,6 +419,19 @@ describe("Stage B bundled 5-question bash decision path (#1856, #1927)", () => {
       );
       return decision;
     };
+
+    // A literal read inside the workspace has only "no" answers, so nothing is asked.
+    const plain = await evaluateBashTwoStage({
+      command: "git status --short && cat src/a.ts",
+      cwd: ws,
+      outsideCwdMode: "deny",
+      homeDir: fakeHome,
+      env: { HOME: fakeHome },
+      decisionOptions: { config: DECISION_CONFIG_ENABLED },
+      statsStore,
+      classifyFn: (async () => assert.fail("asked the model about a plain read")) as any,
+    });
+    assert.deepEqual([plain.action, plain.stageBSource], ["allow", "static"]);
 
     // (a) Benign dynamic $PORT path inside workspace -> ALLOWED with attribution!
     const benign = await runScenario('echo "ready" > .pi/tmp/httpd-$PORT.log', { outside_cwd: 0.04 });

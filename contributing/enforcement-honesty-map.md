@@ -163,7 +163,8 @@ Declares what is actually code-enforced versus prompt-only. A tier is about
   (`enforcement_loop_sleep_threshold_s` / `enforcement_sleep_threshold_s`, orchestrator only) and streaming
   repetition / missing-`<EOS>` hallucinated role-turn abort in `stream-loop-guard.ts`; repeated identical bash
   commands are intentionally allowed (no consecutive repeat-command block). The second call in a row that does
-  nothing (`true`, `return "ok"`) ends the turn (`idle-turn-guard.ts`)
+  nothing (`true`, `return "ok"`), or that asks the same status question again (`async_status`, `TaskList`, …), ends the turn
+  (`idle-turn-guard.ts`)
 - `comment_signature`: injects `Assisted-by: PI (<model>)` into `gh pr|issue create|comment|edit` `--body` / heredoc (`injectGhBodySignature`)
 - Conflict handoff: in `git-expert`, `git add` / `git restore` / `git rm` / `git update-index` / `git reset` /
   `git checkout --ours|--theirs` and the `--continue` / `--skip` / `--quit` flags of

@@ -18,6 +18,7 @@
  *   - When `decision_model_enabled: true`: makes **ONE single bundled 5-question
  *     decision call** (`outside_cwd`, `dangerous_command`, `settings_or_restricted`,
  *     `blocked_agent_routing`, `remote_script_exec`) via `extensions/shared/decision-model.ts`.
+ *   - A literal read inside the project (`plain-read-command.ts`) skips the call and uses static Stage B.
  *   - Respects all Stage-A allowlists, HMAC-SHA256 SQLite/session grants, and
  *     existing `outside_cwd_access` / `restricted_folders` / `dangerous_command`
  *     interactive confirmation flows.
@@ -66,6 +67,7 @@ import {
   type EscapingSymlinkMapEntry,
   type OutsideCwdAllowlists,
 } from "./cwd-boundary.js";
+import { isPlainReadCommand } from "./plain-read-command.js";
 import {
   resolveEffectiveOutsideCwdAccess,
   type OutsideCwdAccessMode,
@@ -397,6 +399,15 @@ export async function evaluateBashTwoStage(
     homeDir: input.homeDir,
     env,
   });
+
+  // Every question below is "no" for a literal read inside the project, so asking only costs time.
+  if (
+    stageAContext.restricted_folders.length === 0 &&
+    isPlainReadCommand(effectiveCommand, stageAContext.workspace_cwd, stageAContext.escaping_symlinks.map((entry) => entry.symlinkPath))
+  ) {
+    log.debug("bash_decision_stage_b_plain_read");
+    return runStaticStageB(input, stageA, "static");
+  }
 
   const decisionState: JsonObject = {
     command: effectiveCommand,
