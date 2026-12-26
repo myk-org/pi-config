@@ -297,6 +297,8 @@ describe("mapWsHubRecordToDiscordSession & inferWsHubRpcDomain", () => {
     assert.equal(mapped.pid, 4242);
     assert.equal(mapped.backend, "podman");
     assert.equal(mapped.machine, "devbox");
+    assert.equal(mapped.remote, undefined);
+    assert.equal(mapWsHubRecordToDiscordSession({ ...rec, remote: true }).remote, true);
     assert.deepEqual(mapped.capabilities, ["session", "task", "confirm"]);
     assert.equal(mapped.lastActivity, Date.parse("2026-04-18T10:05:00.000Z"));
     assert.equal(mapped.source, "pi-ws-server");

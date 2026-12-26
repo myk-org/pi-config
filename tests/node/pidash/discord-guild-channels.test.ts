@@ -1225,6 +1225,20 @@ describe("createGuildChannelManager lifecycle", () => {
     mgr.dispose();
   });
 
+  it("shows in the channel name and the header card that a session is remote", async () => {
+    const sessionId = "20:/work/pi-config";
+    const fake = createFakeGuildPort({ liveSessions: new Set([sessionId]) });
+    const mgr = createGuildChannelManager(fake.port);
+    const session = { sessionId, cwd: "/work/pi-config", projectRoot: "/work/pi-config" };
+    const local = await mgr.ensureSessionChannel(session);
+    // The channel of an older version has no mark yet.
+    const remote = await mgr.ensureSessionChannel({ ...session, remote: true, machine: "Build-Host" });
+    assert.deepEqual([local?.channelName, remote?.channelName], ["pi-config", "pi-config-remote-build-host"]);
+    assert.equal(remote?.channelId, local?.channelId);
+    mgr.dispose();
+    assert.match(buildSessionHeaderEmbed({ projectName: "pi-config", state: "idle", remote: true, machine: "build-host" }).title!, /pi-config · 🌐 remote \(build-host\) — Idle/);
+  });
+
   it("backfills silent Session Header and last 10 turns on a newly created channel", async () => {
     const fake = createFakeGuildPort({
       liveSessions: new Set(["10:/work/pi-config"]),

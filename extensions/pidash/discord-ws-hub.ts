@@ -125,6 +125,7 @@ export interface WsHubDiscordSession {
   pid?: number;
   backend: WsHubBackend;
   machine: string;
+  remote?: true;
   capabilities: WsHubDomain[];
   lastActivity: number;
   source: "pi-ws-server";
@@ -589,6 +590,7 @@ export function mapWsHubRecordToDiscordSession(record: WsHubSessionRecord): WsHu
     ...(typeof record.pid === "number" ? { pid: record.pid } : {}),
     backend: record.backend,
     machine: record.machine,
+    ...(record.remote === true ? { remote: true as const } : {}),
     capabilities: Array.isArray(record.capabilities) ? [...record.capabilities] : ["session"],
     lastActivity,
     source: "pi-ws-server",
