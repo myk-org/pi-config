@@ -79,7 +79,8 @@
     "scripts/podman-peer-image.d.mts",
     "scripts/podman-peer-entrypoint.sh",
     "scripts/install.py",
-    "scripts/install_sources.py"
+    "scripts/install_sources.py",
+    "!**/__pycache__/**"
   ],
   "peerDependencies": {
     "@earendil-works/pi-agent-core": "*",

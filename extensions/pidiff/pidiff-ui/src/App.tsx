@@ -21,7 +21,7 @@ const log = createLogger("pidiff-ui");
 const WORKER_POOL_OPTIONS: WorkerPoolOptions = {
   poolSize: Math.min(Math.max(1, (navigator?.hardwareConcurrency ?? 1) - 1), 3),
   workerFactory() {
-    return new Worker(new URL("@pierre/diffs/worker/worker.js", import.meta.url));
+    return new Worker(new URL("@pierre/diffs/worker/worker.js", import.meta.url), { type: "module" });
   },
 };
 

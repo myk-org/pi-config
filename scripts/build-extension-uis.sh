@@ -33,6 +33,11 @@ build_ui() {
   mkdir -p "${STAGE_ROOT}"
   rm -rf "${staging_dir}" "${old_dir}"
   npm run build -- --outDir "${staging_dir}" --emptyOutDir >&2
+  # A page starts several workers. One with every language built in had 12 MB.
+  if [ -n "$(find "${staging_dir}/assets" -name 'worker-*.js' -size +1024k)" ]; then
+    echo "${ui_dir}: the worker script is larger than 1 MB; check worker.format in vite.config.ts" >&2
+    return 1
+  fi
   if [ -e dist ] || [ -L dist ]; then
     mv dist "${old_dir}"
   fi
