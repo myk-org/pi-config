@@ -191,7 +191,7 @@ export function sessionHeaderFingerprint(input: {
     input.supervisedPeer === true,
     input.comsName ?? "",
     input.startedAt ?? "",
-    ...(input.remote ? [input.machine ?? "remote"] : []),
+    remoteTag(input),
   ]);
 }
 
@@ -1477,6 +1477,10 @@ export function createGuildChannelManager(port: GuildChannelPort): GuildChannelM
     opts: { ended?: boolean; immediate?: boolean } = {},
   ): Promise<void> {
     if (disposed) return;
+    const known = latestDescriptors.get(session.sessionId);
+    if (!opts.ended && known && mappings.get(session.sessionId)?.status === "active" && remoteTag(known) !== remoteTag(session)) {
+      void ensureSessionChannel(session); // The mark is part of the channel's name.
+    }
     // Always retain the latest descriptor even while channel creation/backfill is still in flight.
     if (!opts.ended) {
       latestDescriptors.set(session.sessionId, session);
@@ -1670,8 +1674,10 @@ export function createGuildChannelManager(port: GuildChannelPort): GuildChannelM
 
   function computeDesiredBaseName(session: GuildSessionDescriptor, projectName: string): string {
     const base = deriveSessionChannelBaseName(session, projectName);
-    // The same project can also be open here.
-    return session.remote ? sanitizeChannelSlug(`${base}-remote-${session.machine ?? ""}`) : base;
+    if (!session.remote) return base;
+    // The same project can also be open here, so a long name must not push out the mark.
+    const mark = sanitizeChannelSlug(`remote-${session.machine ?? ""}`).slice(0, 40);
+    return sanitizeChannelSlug(`${base.slice(0, DISCORD_CHANNEL_NAME_LIMIT - mark.length - 1)}-${mark}`);
   }
 
   async function backfillChannelIfEmpty(
