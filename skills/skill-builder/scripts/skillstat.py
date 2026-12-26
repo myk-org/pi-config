@@ -16,7 +16,8 @@ HOME = pathlib.Path.home()
 LOGS = (HOME / ".pi/agent/sessions", HOME / ".claude/projects")
 # Words at the start of a shell line that are no programs to look for.
 SHELL = set(
-    "if then else elif fi for while do done case esac function return exit export local set cd echo test".split()
+    "if then else elif fi for while do done case esac function return exit export local set unset cd echo test"
+    " source trap wait shift disown read".split()
 )
 
 
@@ -47,6 +48,21 @@ def problems(folder: pathlib.Path, text: str) -> list[str]:
         # A path may also be meant from the root of the project that holds the skill.
         if not target.exists() and not any((up / ref).exists() for up in folder.resolve().parents):
             out.append(f"missing: {ref}")
+    # Other paths, such as docs/api.md, when the project has that folder but not the file.
+    project = next((up for up in folder.resolve().parents if (up / ".git").exists()), None)
+    for ref in (
+        sorted(set(re.findall(r"(?<![\w./~<>-])((?:[\w.-]+/)+[\w@+-][\w.@+-]*\.\w+)\b", text))) if project else ()
+    ):
+        top = ref.split("/")[0]
+        # .pi/ holds files that exist only while Pi runs.
+        if (
+            top not in (".", "..", ".pi")
+            and (project / top).is_dir()
+            and not (project / ref).exists()
+            and not (folder / ref).exists()
+        ):
+            out.append(f"missing: {ref}")
+    out = list(dict.fromkeys(out))
     missing = set()
     for block in re.findall(r"^[ \t]*```(?:bash|sh|shell)\n(.*?)^[ \t]*```", text, re.S | re.M):
         block = re.sub(r"<<-?\s*['\"]?(\w+)['\"]?.*?^\s*\1$", "", block, flags=re.S | re.M).replace("\\\n", " ")
@@ -74,8 +90,8 @@ def usage(names: list[str]) -> dict[str, int]:
                 seen = set()
                 with log.open("rb") as lines:
                     for line in lines:
-                        # Only calls of the model; the list of skills is in every session.
-                        if b'"toolCall"' in line or b'"tool_use"' in line:
+                        # Calls of the model and skills that Pi handed over; the list of skills is in every session.
+                        if b'"toolCall"' in line or b'"tool_use"' in line or b'"realPaths"' in line:
                             seen |= {
                                 n
                                 for n, key in want.items()
@@ -112,6 +128,9 @@ def main() -> int:
         )
         for problem in problems(folder, text):
             print(f"    ! {problem}")
+    names = [f.name for f in found]
+    if args.use and (twice := sorted({n for n in names if names.count(n) > 1})):
+        print(f"Same name in two folders, so their sessions are counted together: {', '.join(twice)}")
     return 0
 
 
