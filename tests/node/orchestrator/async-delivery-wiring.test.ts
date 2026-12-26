@@ -141,6 +141,18 @@ describe("async delivery formatter runtime wiring & recovery (#803, #1110)", () 
         await eventually(() => reloaded.messages.length === 1);
         assert.match(reloaded.messages[0].content, /restored findings/);
       } finally { reloaded.restore(); }
+
+      // A stopped job whose message failed keeps who stopped it over a reload.
+      const jKilled = h.spawn();
+      writeFileSync(join(h.cwd, ".pi", "tmp", jKilled.id, "status.json"), JSON.stringify({ runId: jKilled.id, agent: "worker", state: "running", startedAt: Date.now() }));
+      h.rejectNextSend();
+      h.api.killAsyncAgent(jKilled.id, "orchestrator");
+      const again = harness({ cwd: h.cwd });
+      try {
+        again.triggerPoller();
+        await eventually(() => again.messages.length === 1);
+        assert.match(again.messages[0].content, /Killed by orchestrator\n\nTask/);
+      } finally { again.restore(); }
     } finally { h.restore(); }
 
     // 2. Late reviewer result after timeout fallback delivers once without touching review state

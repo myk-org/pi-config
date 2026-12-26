@@ -154,16 +154,20 @@ describe("async delivery sibling-completion coalescing (#1686)", () => {
     } finally { h.restore(); }
   });
 
-  it("starts a turn when a quiet result travels with one that needs it", () => {
+  it("starts a turn for a combined message only when one of its results needs it", () => {
     const h = createHarness({ coalesceWindowMs: 30_000 });
     try {
       const steps = ["worker-1", "worker-2"].map((agent) => ({ agent, task: "t" }));
-      const middle = h.spawn("worker-1", { onComplete: () => {}, chain: { steps, index: 0, previous: "" } });
+      const middle = () => h.spawn("worker-1", { onComplete: () => {}, chain: { steps, index: 0, previous: "" } });
+      const [a, b, c] = [middle(), middle(), middle()];
+      h.writeResult(a.id, "worker-1", "first", { poll: false });
+      h.writeResult(b.id, "worker-1", "second", { poll: false });
+      h.writeResult(c.id, "worker-1", "third");
       const solo = h.spawn("worker-solo");
-      h.writeResult(middle.id, "worker-1", "first");
+      const last = middle();
+      h.writeResult(last.id, "worker-1", "fourth");
       h.writeResult(solo.id, "worker-solo", "solo");
-      assert.equal(h.sent.length, 1);
-      assert.equal(h.sent[0].options?.triggerTurn, true);
+      assert.deepEqual(h.sent.map((s) => [s.message.details?.coalescedCount, s.options?.triggerTurn]), [[3, false], [2, true]]);
     } finally { h.restore(); }
   });
 

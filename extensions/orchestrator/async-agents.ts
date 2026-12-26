@@ -2483,6 +2483,7 @@ export function registerAsyncAgents(
             deliveredWithoutResult: status.deliveredWithoutResult === true || undefined,
             lateResultSent: status.lateResultSent === true || undefined,
             sideEffectsApplied: isComplete && alreadySent,
+            killOrigin: Object.hasOwn(KILL_ORIGIN_LABELS, String(status.killOrigin)) ? status.killOrigin : undefined,
             fireAndForget: marker.fireAndForget || false,
             cronTaskId: typeof marker.cronTaskId === "string" && marker.cronTaskId ? marker.cronTaskId : undefined,
             quietOnNoop: marker.quietOnNoop === true || undefined,
