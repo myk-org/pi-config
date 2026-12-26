@@ -27,6 +27,8 @@ const log = createLogger("codex-acp");
 
 export const PROVIDER = "codex-acp";
 const LOGIN_POLL_MS = 15_000;
+/** A failed answer waits this long to learn when the limit resets. */
+const LIMIT_TIMEOUT_MS = 3_000;
 
 export interface Dependencies {
 	env: Env;
@@ -84,7 +86,7 @@ export function createExtension(overrides: Partial<Dependencies> = {}) {
 				throw error;
 			}
 		}, async (server) => {
-			const usage = await server.request<{ rateLimits: unknown }>("account/rateLimits/read", {}).catch((error: Error) => {
+			const usage = await server?.request<{ rateLimits: unknown }>("account/rateLimits/read", {}, LIMIT_TIMEOUT_MS).catch((error: Error) => {
 				log.warn("codex did not say when the limit resets", { error: error.message });
 				return undefined;
 			});

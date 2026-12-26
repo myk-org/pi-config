@@ -70,6 +70,9 @@ function isSideRequest(options: SimpleStreamOptions | undefined): boolean {
 	return !options?.sessionId || options.disableContinuation === true || options.cacheRetention === "none";
 }
 
+/** "You've hit your weekly limit", but not the limit of requests per minute. */
+const PLAN_LIMIT_TEXT = /\bhit your (?!.*\b(?:requests?|rate)\b).*\blimit\b/i;
+
 /** Builds one Pi assistant message. Claude's turn can hold several API messages. */
 class ResponseBuilder {
 	readonly output: AssistantMessage;
@@ -134,9 +137,10 @@ class ResponseBuilder {
 		this.#closeBlocks();
 		if (message.subtype !== "success" || message.is_error) {
 			const text = message.subtype === "success" ? message.result : message.errors.filter((line) => !line.startsWith("[ede_diagnostic]")).join("\n");
-			const detail = this.#errorText || text;
+			const atPlanLimit = [this.#errorText, text].find((line) => PLAN_LIMIT_TEXT.test(line));
+			const detail = atPlanLimit || this.#errorText || text;
 			// The same error kind also stands for a moment with too many requests, which has nothing to do with the plan.
-			if (this.#errorKind === "rate_limit" && (this.#rejected || /\bhit your\b.*\blimit\b/i.test(detail))) {
+			if (this.#errorKind === "rate_limit" && (this.#rejected || atPlanLimit)) {
 				this.#limits.reached(this.#rejected?.resetsAt);
 				return { reason: "error", message: planLimitError(detail || "the limit of your Claude plan is used up.") };
 			}

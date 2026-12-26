@@ -231,10 +231,10 @@ export class CodexSessions {
 	#server: Promise<AppServer> | undefined;
 	#idleTimer: NodeJS.Timeout | undefined;
 
-	readonly #onLimitReached: (server: AppServer) => Promise<void>;
+	readonly #onLimitReached: (server: AppServer | undefined) => Promise<void>;
 
 	/** `open` starts Codex and checks the login. The answer fails only after `onLimitReached` is done. */
-	constructor(open: () => Promise<AppServer>, onLimitReached: (server: AppServer) => Promise<void> = async () => {}) {
+	constructor(open: () => Promise<AppServer>, onLimitReached: (server: AppServer | undefined) => Promise<void> = async () => {}) {
 		this.#open = open;
 		this.#onLimitReached = onLimitReached;
 	}
@@ -406,7 +406,7 @@ export class CodexSessions {
 
 	async #finish(thread: CodexThread, messages: Message[], output: AssistantMessage, outcome: Outcome): Promise<Outcome> {
 		if (outcome.reason === "error" && isPlanLimitError(outcome.message)) {
-			await this.#connect().then(this.#onLimitReached).catch((error: Error) => log.warn("the end of the limit is unknown", { error: error.message }));
+			await this.#onLimitReached(await this.#server?.catch(() => undefined));
 		}
 		thread.seen = [...messages.map(fingerprint), fingerprint(output)];
 		if (outcome.reason === "error" || ![...this.#sessions.values()].includes(thread)) this.#drop(thread);

@@ -343,8 +343,11 @@ export function registerSessionRestore(
   });
 
   pi.on("model_select", (event, ctx) => {
-    opts.onModelSelect?.(event);
     const selectedKey = modelThinkingKey(event.model);
+    const isFromDefaultRestore = pendingRestore?.settingModelKey !== undefined
+      && event.source === "set"
+      && selectedKey === pendingRestore.settingModelKey;
+    if (!isFromDefaultRestore) opts.onModelSelect?.(event);
     const currentKey = modelThinkingKey(ctx.model);
     if (selectedKey !== currentKey) {
       log.debug("thinking preference ignored stale model event", {
@@ -356,11 +359,6 @@ export function registerSessionRestore(
     }
 
     activeModelKey = selectedKey;
-    const isFromDefaultRestore = pendingRestore !== undefined
-      && pendingRestore.settingModelKey !== undefined
-      && event.source === "set"
-      && selectedKey === pendingRestore.settingModelKey;
-
     if (isFromDefaultRestore) {
       pendingRestore!.sawRestoreModelSelect = true;
       log.debug("session-restore model_select matched in-flight default restore", {

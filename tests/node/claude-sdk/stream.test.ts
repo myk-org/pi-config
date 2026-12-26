@@ -298,6 +298,14 @@ describe("failures", () => {
     assert.equal(pi.reached.length, 1);
   });
 
+  it("finds the plan limit in either text, but not a limit of requests", async () => {
+    const kind = "rate_limit";
+    const pi = setup([{ error: { kind, text: "You've hit your request limit" } }, { error: { kind, text: "rate limit", result: "You've hit your weekly limit" } }]);
+    assert.equal((await pi.send([user("hi")])).errorMessage, "You've hit your request limit");
+    assert.equal((await pi.send([user("hi")])).errorMessage, "Usage limit reached: You've hit your weekly limit");
+    assert.equal(pi.reached.length, 1);
+  });
+
   it("says how to log in again", async () => {
     const answer = await setup([{ error: { kind: "authentication_failed", text: "" } }]).send([user("hi")]);
     assert.match(answer.errorMessage!, /claude auth login.*claude setup-token/);

@@ -1,6 +1,7 @@
 /** Waits until a plan's usage limit has reset and then lets the session continue its work. */
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { SLOTS } from "../orchestrator/status-bar.js";
+import { isLiveExtensionCtx } from "../shared/live-ctx.js";
 import { createLogger } from "../shared/logger.js";
 
 const log = createLogger("providers");
@@ -34,13 +35,14 @@ export function createLimitWait(pi: ExtensionAPI, isWanted: (cwd: string) => boo
   const cancel = (): void => {
     if (!waiting) return;
     clearInterval(waiting.timer);
-    if (waiting.ctx.hasUI) waiting.ctx.ui.setStatus(SLOTS.limitWait, undefined);
+    if (isLiveExtensionCtx(waiting.ctx) && waiting.ctx.hasUI) waiting.ctx.ui.setStatus(SLOTS.limitWait, undefined);
     waiting = undefined;
   };
 
   const check = (): void => {
     if (!waiting || now() < waiting.at) return;
     const { ctx } = waiting;
+    if (!isLiveExtensionCtx(ctx)) return cancel();
     // Something else runs, such as a compaction.
     if (!ctx.isIdle()) return;
     cancel();

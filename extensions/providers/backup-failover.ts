@@ -626,6 +626,13 @@ export function registerBackupModelFailover(
   let savedState = "{}";
   const wait = createLimitWait(pi, (cwd) => getConfig(cwd).autoResume === true, now);
 
+  let stopListening: (() => void) | undefined;
+  const listen = () => {
+    stopListening = pi.events?.on?.(PLAN_LIMIT_REACHED_EVENT, (payload) => {
+      limit = payload as PlanLimitReached;
+    });
+  };
+
   const resetRunState = () => {
     runHadOutputOrToolEffect = false;
     triedModels.clear();
@@ -648,10 +655,10 @@ export function registerBackupModelFailover(
     limitFailures = 0;
     wait.cancel();
     savedState = "{}";
-    if (!start) {
-      stopListening?.();
-      return;
-    }
+    stopListening?.();
+    stopListening = undefined;
+    if (!start) return;
+    listen();
     // A new session starts clean, and a fork must not do the same work a second time.
     if (start.reason === "new" || start.reason === "fork" || getConfig(start.ctx.cwd ?? process.cwd()).autoResume !== true) return;
     const state = readLimitState(start.ctx);
@@ -697,9 +704,7 @@ export function registerBackupModelFailover(
 
   log.debug("backup-failover: registering lifecycle handlers");
 
-  const stopListening = pi.events?.on?.(PLAN_LIMIT_REACHED_EVENT, (payload) => {
-    limit = payload as PlanLimitReached;
-  });
+  listen();
 
   pi.on("before_agent_start", async (event, ctx) => {
     resetRunState();
@@ -909,6 +914,8 @@ export function registerBackupModelFailover(
     }
 
     const planLimit = atLimit && failedMsg.provider === limit!.provider && isPlanLimitError(failedMsg.errorMessage);
+    // The limit can also be one of another model, such as the advisor's.
+    if (!config.enabled && !planLimit && activeFailover?.returnAtMs === undefined) return undefined;
     const hadOutput = !planLimit && (runHadOutputOrToolEffect || assistantMessageHasOutput(failedMsg));
     const currentModel = ctx?.model
       ? { provider: String(ctx.model.provider), id: ctx.model.id }
@@ -1055,10 +1062,9 @@ export function registerBackupModelFailover(
     reset: resetSessionState,
     onModelSelect: (event) => {
       if (internalModelSwitchInFlight) return;
-      const waited = wait.at !== undefined;
       wait.cancel();
       if (!activeFailover) {
-        if (waited) saveLimitState();
+        saveLimitState();
         return;
       }
       const selectedSpec = event?.model?.provider && event?.model?.id
@@ -1071,7 +1077,7 @@ export function registerBackupModelFailover(
         previousBackup: activeFailover.backupSpec,
       });
       activeFailover = undefined;
-      if (waited) saveLimitState();
+      saveLimitState();
     },
   };
 }

@@ -6,6 +6,7 @@ import { createAgentSession, DefaultResourceLoader, type ExtensionAPI, initTheme
 import { createExtension, PROVIDER } from "../../../extensions/codex-acp/index.js";
 import { type BackupFailoverConfig, registerBackupModelFailover } from "../../../extensions/providers/backup-failover.js";
 import { nextAttemptAt } from "../../../extensions/providers/limit-wait.js";
+import { PLAN_LIMIT_REACHED_EVENT } from "../../../extensions/shared/plan-limits.js";
 import { createFakeCodex, MODELS, type Reply } from "../codex-acp/fake-codex.js";
 import { makeTempDir } from "../helpers/temp-dirs.js";
 
@@ -14,6 +15,7 @@ const START = 1_800_000_000_000;
 const RESET = START + 60 * MINUTE;
 const MAIN = "gpt-6-luna";
 const BACKUP = "gpt-6-backup";
+const SECOND = "gpt-6-second";
 const LIMIT: Reply = { error: { codexErrorInfo: "usageLimitExceeded", message: "Try again later." } };
 const LOOKUP: Reply = { tools: [{ id: "t1", name: "lookup" }] };
 
@@ -31,14 +33,15 @@ afterEach(() => {
   else process.env.PI_OFFLINE = savedOffline;
 });
 
-async function startPi(replies: Reply[], config: Partial<BackupFailoverConfig> = {}, sessionManager?: SessionManager) {
-  const codex = createFakeCodex(replies, [MODELS[0]!, { ...MODELS[0]!, id: BACKUP }]);
+async function startPi(replies: Reply[], config: Partial<BackupFailoverConfig> = {}, sessionManager?: SessionManager, model = MAIN) {
+  const codex = createFakeCodex(replies, [MODELS[0]!, { ...MODELS[0]!, id: BACKUP }, { ...MODELS[0]!, id: SECOND }]);
   codex.state.rateLimits = { limitId: "codex", primary: { usedPercent: 100, windowDurationMins: 300, resetsAt: RESET / 1000 } };
   const cwd = makeTempDir("limit-resume-");
   const agentDir = path.join(cwd, "agent");
   const clock = { now: START };
   const settings: BackupFailoverConfig = { enabled: false, autoResume: true, backupModels: [], ...config };
   let toolRuns = 0;
+  let events: ExtensionAPI["events"];
   const settingsManager = SettingsManager.inMemory();
   const loader = new DefaultResourceLoader({
     cwd, agentDir, settingsManager,
@@ -49,6 +52,7 @@ async function startPi(replies: Reply[], config: Partial<BackupFailoverConfig> =
         cache: { read: () => [], write: () => {}, clear: () => {} },
       }),
       (pi: ExtensionAPI) => {
+        events = pi.events;
         const failover = registerBackupModelFailover(pi, { getConfig: () => settings, now: () => clock.now });
         pi.on("session_start", ({ reason }, ctx) => failover.reset({ reason, ctx }));
         pi.on("session_shutdown", () => failover.reset());
@@ -68,11 +72,12 @@ async function startPi(replies: Reply[], config: Partial<BackupFailoverConfig> =
   const { session } = await createAgentSession({ cwd, agentDir, resourceLoader: loader, settingsManager, sessionManager: manager, noTools: "builtin" });
   cleanup.push(() => session.dispose());
   const use = async (id: string) => session.setModel(session.modelRuntime.getModel(PROVIDER, id)!);
-  await use(MAIN);
+  await use(model);
   await session.bindExtensions({ mode: "tui" });
   return {
     session, manager, settings, use,
     toolRuns: () => toolRuns,
+    events: () => events,
     answers: () => session.messages.flatMap((m) => (m.role === "assistant" && m.stopReason === "stop" ? [[m.model, (m.content[0] as { text: string }).text]] : [])),
     /** Lets the time pass and waits for the work this starts. */
     async passTime(to: number) {
@@ -96,13 +101,32 @@ describe("with a backup model", () => {
     assert.deepEqual(pi.answers().slice(1), [[BACKUP, "still limited"], [MAIN, "back"]]);
   });
 
-  it("waits when the backup model is at its limit too", async () => {
-    const pi = await startPi([LIMIT, LIMIT, { text: "done" }], { backupModels: [`${PROVIDER}/${BACKUP}`] });
+  it("waits when all backup models are at their limits too", async () => {
+    const pi = await startPi([LIMIT, LIMIT, LIMIT, { text: "done" }], { backupModels: [`${PROVIDER}/${BACKUP}`, `${PROVIDER}/${SECOND}`] });
     await pi.session.prompt("Do it");
-    assert.equal(pi.session.model!.id, BACKUP);
+    assert.deepEqual([pi.session.model!.id, pi.answers()], [SECOND, []]);
     await pi.passTime(RESET + 2 * MINUTE);
     assert.deepEqual(pi.answers(), [[MAIN, "done"]]);
   });
+});
+
+it("keeps a backup model that the user chose after the limit, also after a reload", async () => {
+  const backupModels = [`${PROVIDER}/${BACKUP}`];
+  const first = await startPi([LIMIT, { text: "done" }], { backupModels });
+  await first.session.prompt("Do it");
+  await first.use(SECOND);
+  await first.use(BACKUP);
+  const second = await startPi([{ text: "kept" }], { backupModels }, first.manager, BACKUP);
+  await second.passTime(RESET + 2 * MINUTE);
+  await second.session.prompt("More");
+  assert.deepEqual(second.answers().at(-1), [BACKUP, "kept"]);
+});
+
+it("ignores the limit of another model, such as the advisor's", async () => {
+  const pi = await startPi([{ error: { message: "Bad request" } }, { text: "unwanted" }], { backupModels: [`${PROVIDER}/${BACKUP}`] });
+  pi.session.subscribe(({ type }) => { if (type === "turn_start") pi.events().emit(PLAN_LIMIT_REACHED_EVENT, { provider: "claude-sdk" }); });
+  await pi.session.prompt("Do it");
+  assert.deepEqual([pi.session.model!.id, pi.answers()], [MAIN, []]);
 });
 
 describe("without a backup model", () => {
