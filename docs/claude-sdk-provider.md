@@ -50,16 +50,16 @@ Use `claude-sdk` with one of these ids wherever a setting takes a provider/model
 
 ## Plan limits
 
-While a session uses a `claude-sdk` model, the TUI status line and the PiDash InfoBar show how much of your plan is used, for example `Claude 5h 4% · week 0%`. Hover over it (TUI) or click it (PiDash) to see when each limit resets. The colour changes from 80%. Other providers do not show it, and a value disappears when its limit resets.
+While a session uses a `claude-sdk` model, the TUI status line and the PiDash InfoBar show how much of your plan is used, for example `Claude 5h 4% · week 0%`. Hover over it (TUI) or click it (PiDash) to see when each limit resets. The colour changes from 80%. [`codex-acp`](codex-acp-provider.html#plan-limits) shows the limits of a ChatGPT plan in the same place. A value disappears when its limit resets.
 
 `pi-ws-server` keeps the newest value from two sources:
 
 - **Every Claude answer** carries the limits. This works with the login and with a token.
 - **Every 5 minutes**, while a `claude-sdk` session is connected, `pi-ws-server` asks the `claude` on its machine for the data behind `/usage`. This sends no prompt and uses no tokens. It needs `claude auth login`.
 
-Values of different accounts are never mixed. Sessions share a value only when `claude` names the same account for them. With `CLAUDE_CODE_OAUTH_TOKEN`, `claude` does not name the account, so such a session shows only the limits from its own answers, and nothing before the first one. A limit that has not started yet, because nothing was used, is not shown.
+Values of different plans and accounts are never mixed. Sessions share a value only when `claude` names the same account for them. With `CLAUDE_CODE_OAUTH_TOKEN`, `claude` does not name the account, so such a session shows only the limits from its own answers, and nothing before the first one. A limit that has not started yet, because nothing was used, is not shown.
 
-External tools find the same value as `claudeLimits` of a session in `GET /api/status` ([Daemon and WebSockets](daemon-and-websockets.html)). The account is never part of it.
+External tools find the same value, with its `plan` (`claude` or `codex`), as `planLimits` of a session in `GET /api/status` ([Daemon and WebSockets](daemon-and-websockets.html)). The account is never part of it.
 
 ## Your account and Anthropic's terms
 
@@ -126,5 +126,5 @@ Every peer started from then on gets the token. Peers that are already running n
 | "Run claude auth login" | The login expired: sign in again. If you use a token, [create a new one](#sign-in-with-a-token) |
 | "claude-sdk needs CLAUDE_CODE_OAUTH_TOKEN" when starting a peer | [Sign in with a token](#sign-in-with-a-token) |
 | No `claude-sdk` models inside a peer | The token was not set when Pi started, or it has expired. Create and set a new one, then start the peer again |
-| No plan limits in the status line | With a token they appear after the first answer. Otherwise read the newest file in `~/.pi/logs/pi-ws-claude-limits/` |
+| No plan limits in the status line | With a token they appear after the first answer. Otherwise read the newest file in `~/.pi/logs/pi-ws-plan-limits/` |
 | Usage limit message | Your plan's limit is reached. Wait for the reset or choose another provider |

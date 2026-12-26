@@ -744,18 +744,18 @@ describe("PiDash UI live session cost rendering (#1769)", () => {
     })));
     const trigger = () => elements(container, "button").find((el) => el.textContent.startsWith("Claude 5h"));
     const resetsAt = Date.now() + 60_000;
-    const session = makeSession({ claudeLimits: { five_hour: { percent: 85, resetsAt }, seven_day: { percent: 0, resetsAt }, warning: true } });
+    const session = makeSession({ planLimits: { five_hour: { percent: 85, resetsAt }, seven_day: { percent: 0, resetsAt }, plan: "claude", warning: true } });
     await render(session);
     assert.equal(trigger()?.textContent, "Claude 5h 85% · week 0%");
     assert.match(trigger()!.getAttribute("class") ?? "", /orange/);
-    await render(mergeSessionUpdate(session, { claudeLimits: null } as any));
+    await render(mergeSessionUpdate(session, { planLimits: null } as any));
     assert.equal(trigger(), undefined);
   });
 
   it("removes the Claude plan limits of a protected session for remote viewers (#2134)", () => {
-    const session = makeSession({ supervisedPeer: true, claudeLimits: { warning: false } });
-    assert.equal("claudeLimits" in sanitizeSessionForRemoteViewer(session, "192.0.2.10", "127.0.0.1"), false);
-    assert.equal("claudeLimits" in sanitizeSessionForRemoteViewer(session, "127.0.0.1", "127.0.0.1"), true);
+    const session = makeSession({ supervisedPeer: true, planLimits: { plan: "claude", warning: false } });
+    assert.equal("planLimits" in sanitizeSessionForRemoteViewer(session, "192.0.2.10", "127.0.0.1"), false);
+    assert.equal("planLimits" in sanitizeSessionForRemoteViewer(session, "127.0.0.1", "127.0.0.1"), true);
   });
 
   it("renders compact live cost badge in SessionSidebar only for active sessions with spend > 0", async () => {

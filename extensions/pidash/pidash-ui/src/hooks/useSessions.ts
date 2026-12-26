@@ -45,8 +45,8 @@ export function mergeSessionUpdate(prev: SessionInfo, update: Partial<SessionInf
   if (raw.decisionModelStats === null) {
     delete merged.decisionModelStats;
   }
-  if (raw.claudeLimits === null) {
-    delete merged.claudeLimits;
+  if (raw.planLimits === null) {
+    delete merged.planLimits;
   }
   return merged;
 }

@@ -1,4 +1,4 @@
-import type { ClaudeLimits } from "./claude-limits.ts";
+import type { PlanLimits } from "./plan-limits.ts";
 import type { DecisionModelRuntimeStats } from "./decision-model.ts";
 import type { WsHubRepoState } from "./ws-hub-protocol.ts";
 export type { DecisionModelRuntimeStats };
@@ -93,8 +93,8 @@ export interface SessionInfo {
   tokens?: TokenUsage;
   /** Live decision-model runtime counters for this session (#1857). */
   decisionModelStats?: DecisionModelRuntimeStats;
-  /** Claude plan limits of a claude-sdk session, set by the hub only; absent for other providers (#2134). */
-  claudeLimits?: ClaudeLimits;
+  /** Limits of the Claude or ChatGPT plan the session uses, set by the hub only; absent for other providers (#2134). */
+  planLimits?: PlanLimits;
 }
 
 /** Cumulative session token and cost totals shared between TUI footer and PiDash (#1769). */

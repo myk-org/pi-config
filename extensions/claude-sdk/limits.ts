@@ -4,7 +4,7 @@
  */
 import { createHash } from "node:crypto";
 import type { AccountInfo, Options } from "@anthropic-ai/claude-agent-sdk";
-import { type ClaudeLimitWindows, readClaudeWindows } from "../shared/claude-limits.js";
+import { type PlanLimitWindows, type PlanUsage, readPlanWindows } from "../shared/plan-limits.js";
 import { askClaude, type QueryFunction } from "./models.js";
 
 /** Whose limits these are. Undefined when Claude does not say, as with CLAUDE_CODE_OAUTH_TOKEN. */
@@ -14,24 +14,19 @@ export function accountKey(account: AccountInfo | undefined): string | undefined
 }
 
 /** A `rate_limit_event`: fractions (0.04 = 4%) and Unix seconds. The SDK's types do not have `unifiedWindows`. */
-export function windowsFromEvent(info: unknown): ClaudeLimitWindows | undefined {
-	return readClaudeWindows((info as { unifiedWindows?: unknown } | undefined)?.unifiedWindows, ({ utilization, resetsAt }) => ({
+export function windowsFromEvent(info: unknown): PlanLimitWindows | undefined {
+	return readPlanWindows((info as { unifiedWindows?: unknown } | undefined)?.unifiedWindows, ({ utilization, resetsAt }) => ({
 		percent: typeof utilization === "number" ? utilization * 100 : undefined,
 		resetsAt: typeof resetsAt === "number" ? resetsAt * 1000 : undefined,
 	}));
 }
 
 /** The data behind `/usage`: percentages (5 = 5%) and ISO times. A window that has not started has no time and is left out. */
-export function windowsFromUsage(limits: unknown): ClaudeLimitWindows | undefined {
-	return readClaudeWindows(limits, ({ utilization, resets_at }) => ({
+export function windowsFromUsage(limits: unknown): PlanLimitWindows | undefined {
+	return readPlanWindows(limits, ({ utilization, resets_at }) => ({
 		percent: utilization,
 		resetsAt: typeof resets_at === "string" ? Date.parse(resets_at) : undefined,
 	}));
-}
-
-export interface PlanUsage {
-	account: string;
-	windows: ClaudeLimitWindows;
 }
 
 /** Asks Claude without a prompt. The same process names the account, so the two always belong together. */

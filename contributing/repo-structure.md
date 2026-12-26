@@ -109,7 +109,7 @@ pi-config/
 │   │   ├── session-validation.ts    # Session start tool checks, Pi version floor, copy-on-write self-healing of malformed assistant content & interrupted tool calls (`context` + `/repair`), and upgrade changelog notification (#1577)
 │   │   ├── nvim.ts                  # Neovim integration (quickfix, /nvim-changed-files)
 │   │   ├── status.ts                # /status command + session_status tool — unified session status snapshot (incl. worktree summary)
-│   │   ├── status-bar.ts            # Ordered status bar slot registry (afk, time, async, crons, dream, git, worktrees, trail, review, claudeLimits, 9b-statuspage), 2-line TUI extension status footer renderer, and footer slot span/tooltip wiring (`async`, `crons`, `worktrees`, `ctx`, plus QR tooltips on `pidash`, `pidiff`, `statuspage`)
+│   │   ├── status-bar.ts            # Ordered status bar slot registry (afk, time, async, crons, dream, git, worktrees, trail, review, planLimits, 9b-statuspage), 2-line TUI extension status footer renderer, and footer slot span/tooltip wiring (`async`, `crons`, `worktrees`, `ctx`, plus QR tooltips on `pidash`, `pidiff`, `statuspage`)
 │   │   ├── status-line.ts           # Git status ([wt] tag, 4a-worktrees badge), notifications, container indicator, last-activity timestamp
 │   │   ├── worktree.ts              # /worktree zero-arg TUI overlay + worktree_status tool
 │   │   ├── worktree-helpers.ts      # Pure worktree helpers (COMS peer matching, remove guards, table/status/prune formatting, clipboard)
@@ -187,6 +187,7 @@ pi-config/
 │   │   ├── index.ts                 # Registers the provider when codex is installed
 │   │   ├── environment.ts           # Finds codex, its arguments and its environment
 │   │   ├── app-server.ts            # Connection to `codex app-server`: requests, answers, events
+│   │   ├── limits.ts                # Plan limits in Pi's units, and the request for them
 │   │   ├── models.ts                # Login check and the plan's models
 │   │   ├── thread.ts                # One live Codex thread per Pi session, whose tool calls Pi answers
 │   │   ├── transcript.ts            # Pi's messages as Codex input and history
@@ -211,7 +212,8 @@ pi-config/
 │   │   ├── pidash-transcript-reducer.ts # Pure browser-safe transcript reducer shared by pidash daemon and pidash-ui (#1398)
 │   │   ├── plan-provider.ts         # What claude-sdk and codex-acp share: model cache, registration, waiting for a sign-in
 │   │   ├── live-transcript.ts       # What a live conversation of these providers still has to be told
-│   │   ├── claude-limits.ts         # Claude plan limit types, validation, and the text shown by the TUI footer and `pidash-ui` (#2134)
+│   │   ├── plan-limits.ts           # Claude and ChatGPT plan limit types, validation, and the text shown by the TUI footer and `pidash-ui` (#2134)
+│   │   ├── plan-limits-reporter.ts  # How claude-sdk and codex-acp tell the hub their limits
 │   │   ├── session-usage.ts         # Shared zero-dep cumulative session usage & USD cost scanner (`scanSessionUsage`, `formatSessionCostUsd`, `formatSessionCostTooltip`, wire normalizers) used by TUI footer (`status-bar.ts`), `pidash.ts`, `pidash-session-state.ts`, and `pidash-ui` (#1769)
 │   │   ├── afk-presence.ts          # Shared zero-dep global AFK presence (`~/.pi/afk.json`, `PI_AFK_FILE`, atomic `0o600` writes, strict presence-only whitelist, `/afk --local` parser) used by `afk-state.ts` and `scripts/pidash-api.ts` (#1784)
 │   │   ├── live-ctx.ts              # isLiveExtensionCtx / hasInteractiveTui / resolveSessionStartCtx / firstLiveExtensionCtx
@@ -347,7 +349,7 @@ pi-config/
 │   ├── pi-ws-server.ts             # Zero-UI control-plane WebSocket & HTTP hub daemon (bearer-token auth, lockfile ~/.pi/pi-ws-server.lock) (#1889)
 │   ├── ws-hub/                     # Pluggable pi-ws-server domain handlers (#1889, #1890, #1891, #1892, #1893, #1895)
 │   │   ├── auth.ts                 # Bearer token store (SHA-256 digests, constant-time verify, TTL mint/revoke)
-│   │   ├── claude-limits.ts        # Sole owner of the Claude plan limits: newest value per account, expiry, 5-minute usage request (#2134)
+│   │   ├── plan-limits.ts          # Sole owner of the plan limits: newest value per plan and account, expiry, 5-minute usage requests (#2134)
 │   │   ├── coms-handler.ts         # COMS routing, durable FIFO/priority queues, msg_id dedup, shutdown & confirm.* bridge (#1891)
 │   │   ├── diff-handler.ts         # `diff` domain handler routing `diff.{status,changes,file,worktrees,commits,review}` RPCs and `diff.changed` events (#1892)
 │   │   ├── hub.ts                  # Domain handler registry, RPC router (`callPeerRpc`), and event broadcaster

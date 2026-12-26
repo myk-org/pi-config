@@ -17,7 +17,7 @@ import {
   buildSettingsRpcTargetBinding,
 } from "../../extensions/orchestrator/settings-authority.ts";
 import { applyActivityEvent, shouldAcceptActivityEvent } from "../../extensions/pidash/activity-state.ts";
-import { CLAUDE_LIMITS_EVENT, CLAUDE_LIMITS_REPORT_EVENT } from "../../extensions/shared/claude-limits.ts";
+import { PLAN_LIMITS_EVENT, PLAN_LIMITS_REPORT_EVENT } from "../../extensions/shared/plan-limits.ts";
 import { isLoopbackBindAddress } from "../../extensions/shared/lan-host.ts";
 import { createLogger } from "../../extensions/shared/logger.ts";
 import type { SessionInfo } from "../../extensions/shared/types.ts";
@@ -52,7 +52,7 @@ import {
   type ActiveAsyncAgentInfo,
   type PiClient,
 } from "../pidash-session-state.ts";
-import { createClaudeLimits, type PollClaudeUsage } from "./claude-limits.ts";
+import { createPlanLimits, type PlanPolls } from "./plan-limits.ts";
 import {
   isSamePeerIdentity,
   type WsHubConnectionMeta,
@@ -110,8 +110,8 @@ export interface SerializedAsyncAgentInfo {
 export interface RuntimeHandlerOptions {
   broadcastEvent?: (ev: WsHubEventInput) => void;
   sendEventToPeer?: (sessionId: string, ev: WsHubEventInput) => boolean;
-  /** Reads the Claude plan limits of this machine's login; without it only the values from answers are used. */
-  pollClaudeUsage?: PollClaudeUsage;
+  /** Read the plan limits of this machine's logins; without them only the values from answers are used. */
+  planPolls?: PlanPolls;
   listenBind?: string;
   now?: () => number;
   cleanupIntervalMs?: number;
@@ -352,21 +352,21 @@ export function createRuntimeHandler(opts: RuntimeHandlerOptions = {}): RuntimeD
   }
 
   /** Shows the hub's current value in PiDash through the session state. */
-  function applyClaudeLimits(peerSessionId: string): void {
+  function applyPlanLimits(peerSessionId: string): void {
     const session = piClients.get(peerSessionToRuntimeId.get(peerSessionId) ?? "")?.session;
     if (!session) return;
-    const limits = claudeLimits.get(peerSessionId);
-    session.claudeLimits = limits ?? undefined;
+    const limits = planLimits.get(peerSessionId);
+    session.planLimits = limits ?? undefined;
     // An explicit null, because browsers merge the update into what they have.
-    broadcastFromStateHelper({ type: "session_updated", session: { ...session, claudeLimits: limits } });
+    broadcastFromStateHelper({ type: "session_updated", session: { ...session, planLimits: limits } });
   }
 
-  const claudeLimits = createClaudeLimits({
-    poll: opts.pollClaudeUsage,
+  const planLimits = createPlanLimits({
+    polls: opts.planPolls,
     now,
     publish: (peerSessionId, limits) => {
-      opts.sendEventToPeer?.(peerSessionId, { domain: "runtime", event: CLAUDE_LIMITS_EVENT, payload: { limits } });
-      applyClaudeLimits(peerSessionId);
+      opts.sendEventToPeer?.(peerSessionId, { domain: "runtime", event: PLAN_LIMITS_EVENT, payload: { limits } });
+      applyPlanLimits(peerSessionId);
     },
   });
 
@@ -496,7 +496,7 @@ export function createRuntimeHandler(opts: RuntimeHandlerOptions = {}): RuntimeD
       }
       peerSessionToRuntimeId.set(peerSessionId, runtimeSid);
       runtimeIdToPeerSession.set(runtimeSid, peerSessionId);
-      if (claudeLimits.get(peerSessionId)) applyClaudeLimits(peerSessionId);
+      if (planLimits.get(peerSessionId)) applyPlanLimits(peerSessionId);
 
       log.info("runtime_session_registered", {
         sessionId: runtimeSid,
@@ -1175,7 +1175,7 @@ export function createRuntimeHandler(opts: RuntimeHandlerOptions = {}): RuntimeD
 
     onPeerHello(session: WsHubSessionRecord, meta?: WsHubConnectionMeta): void {
       peerHelloMeta.set(session.sessionId, { session, meta });
-      claudeLimits.forget(session.sessionId);
+      planLimits.forget(session.sessionId);
     },
 
     onSessionUpdate(peerSessionId: string, patch: WsHubSessionPatch): void {
@@ -1190,7 +1190,7 @@ export function createRuntimeHandler(opts: RuntimeHandlerOptions = {}): RuntimeD
     },
 
     onPeerDisconnect(peerSessionId: string): void {
-      claudeLimits.forget(peerSessionId);
+      planLimits.forget(peerSessionId);
       peerHelloMeta.delete(peerSessionId);
       const socketRef = peerSocketRefs.get(peerSessionId);
       peerSocketRefs.delete(peerSessionId);
@@ -1254,8 +1254,8 @@ export function createRuntimeHandler(opts: RuntimeHandlerOptions = {}): RuntimeD
         handlePiFrame(ctx, ev.payload);
         return true;
       }
-      if (ctx.callerRole === "peer" && ev.event === CLAUDE_LIMITS_REPORT_EVENT) {
-        if (ctx.callerSessionId) claudeLimits.report(ctx.callerSessionId, ev.payload);
+      if (ctx.callerRole === "peer" && ev.event === PLAN_LIMITS_REPORT_EVENT) {
+        if (ctx.callerSessionId) planLimits.report(ctx.callerSessionId, ev.payload);
         return true; // never passed on: it names the account
       }
       if (ctx.callerRole === "client") {
@@ -1435,7 +1435,7 @@ export function createRuntimeHandler(opts: RuntimeHandlerOptions = {}): RuntimeD
 
     close(): void {
       clearInterval(cleanupInterval);
-      claudeLimits.close();
+      planLimits.close();
       piClients.clear();
       peerSessionToRuntimeId.clear();
       runtimeIdToPeerSession.clear();

@@ -15,9 +15,11 @@ import { getSetting } from "../orchestrator/project-settings.js";
 import { isPiMetaInvocation } from "../orchestrator/utils.js";
 import { createLogger } from "../shared/logger.js";
 import { resolvePiAgentDir } from "../shared/pi-agent-dir.js";
+import { createPlanLimitsReporter } from "../shared/plan-limits-reporter.js";
 import { createModelCache, type Env, type ModelCache, PlanProvider } from "../shared/plan-provider.js";
 import { AppServer, type Connect, connectProcess } from "./app-server.js";
 import { childEnvironment, findCodex, loginMarker, signInHint } from "./environment.js";
+import { accountKey, windowsFromSnapshot } from "./limits.js";
 import { discover, readAccount } from "./models.js";
 import { CodexSessions } from "./stream.js";
 
@@ -61,10 +63,21 @@ export function createExtension(overrides: Partial<Dependencies> = {}) {
 			return;
 		}
 		const connect = deps.connect(binary, childEnvironment(deps.env));
+		const limits = createPlanLimitsReporter(pi, "codex", PROVIDER);
 		const sessions = new CodexSessions(async () => {
 			const server = await AppServer.open(connect);
 			try {
-				if (await readAccount(server)) return server;
+				const login = await readAccount(server);
+				if (login) {
+					const account = accountKey(login);
+					limits.setAccount(account);
+					// Codex sends them with every answer.
+					server.onAccountEvent = (method, params) => {
+						const windows = method === "account/rateLimits/updated" ? windowsFromSnapshot(params.rateLimits) : undefined;
+						if (windows) limits.update(windows, account, Date.now());
+					};
+					return server;
+				}
 				throw new Error(`Codex is not signed in with your ChatGPT plan. ${signInHint(deps.env)}`);
 			} catch (error) {
 				server.close();
@@ -84,7 +97,9 @@ export function createExtension(overrides: Partial<Dependencies> = {}) {
 			env: deps.env,
 			argv: deps.argv,
 			cache: deps.cache,
-			discover: () => discover(connect, getBuiltinModels("openai-codex")),
+			discover: (isStopped) => discover(connect, getBuiltinModels("openai-codex"), (login) => {
+				if (!isStopped()) limits.setAccount(accountKey(login));
+			}),
 			loginMarker: deps.loginMarker,
 			loginPollMs: deps.loginPollMs,
 			messages: {

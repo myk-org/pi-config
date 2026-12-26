@@ -29,11 +29,12 @@ import {
 } from "./status-bar.js";
 import { clockHHMM } from "./utils.js";
 import {
-  CLAUDE_LIMITS_EVENT,
-  claudeLimitDetails,
-  type ClaudeLimits,
-  formatClaudeLimits,
-} from "../shared/claude-limits.js";
+  PLAN_LIMITS_EVENT,
+  planLimitDetails,
+  PLAN_NAMES,
+  type PlanLimits,
+  formatPlanLimits,
+} from "../shared/plan-limits.js";
 import { isLiveExtensionCtx } from "../shared/live-ctx.js";
 import { createLogger } from "../shared/logger.js";
 import {
@@ -306,28 +307,28 @@ export function registerStatusLine(
     void updateBranch(null, lastCtx, true);
   });
 
-  // Claude plan limits: the hub decides what is valid, this only shows it.
-  let claudeLimits: ClaudeLimits | null = null;
-  const showClaudeLimits = (limits: ClaudeLimits | null): void => {
-    claudeLimits = limits;
-    if (!limits) dismissSlotTooltip("claudeLimits");
+  // Plan limits: the hub decides what is valid, this only shows it.
+  let planLimits: PlanLimits | null = null;
+  const showPlanLimits = (limits: PlanLimits | null): void => {
+    planLimits = limits;
+    if (!limits) dismissSlotTooltip("planLimits");
     if (shutDown || !lastCtx || !isLiveExtensionCtx(lastCtx)) return;
-    if (limits) setSlot("claudeLimits", lastCtx.ui.theme.fg(limits.warning ? "warning" : "muted", formatClaudeLimits(limits)), lastCtx);
-    else clearSlot("claudeLimits", lastCtx);
+    if (limits) setSlot("planLimits", lastCtx.ui.theme.fg(limits.warning ? "warning" : "muted", formatPlanLimits(limits)), lastCtx);
+    else clearSlot("planLimits", lastCtx);
   };
   pi.events?.on?.("ws-hub:client-ready", (data) => {
     const { client } = data as { client: WsHubClient };
     client.onEvent((ev) => {
-      if (ev.domain === "runtime" && ev.event === CLAUDE_LIMITS_EVENT) showClaudeLimits((ev.payload as { limits: ClaudeLimits | null }).limits);
+      if (ev.domain === "runtime" && ev.event === PLAN_LIMITS_EVENT) showPlanLimits((ev.payload as { limits: PlanLimits | null }).limits);
     });
     // Without the hub nobody would notice a reset.
-    client.onDisconnect(() => showClaudeLimits(null));
+    client.onDisconnect(() => showPlanLimits(null));
   });
   // Closing the client on purpose does not count as a disconnect.
   pi.events?.on?.("ws-hub:client-changed", (data) => {
-    if (!(data as { client: WsHubClient | null }).client) showClaudeLimits(null);
+    if (!(data as { client: WsHubClient | null }).client) showPlanLimits(null);
   });
-  setSlotTooltip("claudeLimits", () => claudeLimits && { title: "Claude plan limits", lines: claudeLimitDetails(claudeLimits) });
+  setSlotTooltip("planLimits", () => planLimits && { title: `${PLAN_NAMES[planLimits.plan]} plan limits`, lines: planLimitDetails(planLimits) });
 
   // Poll git status every 5s for updates during long-running operations
   const gitPoller = setInterval(() => {
@@ -445,7 +446,7 @@ export function registerStatusLine(
     lastCtx = null;
     lastWorktrees = [];
     clearSlotTooltip("worktrees");
-    clearSlotTooltip("claudeLimits");
+    clearSlotTooltip("planLimits");
     if (activeFooter) {
       activeFooter.clear();
       activeFooter = null;

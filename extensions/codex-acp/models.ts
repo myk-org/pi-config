@@ -54,10 +54,12 @@ export async function readAccount(server: AppServer): Promise<CodexAccount | und
 	return account?.type === "chatgpt" ? account : undefined;
 }
 
-export async function discover(connect: Connect, catalog: readonly CatalogModel[]): Promise<Discovery> {
+export async function discover(connect: Connect, catalog: readonly CatalogModel[], onLogin: (account: CodexAccount) => void = () => {}): Promise<Discovery> {
 	const server = await AppServer.open(connect);
 	try {
-		if (!(await readAccount(server))) return { status: "signed-out", reason: "codex is not signed in with ChatGPT" };
+		const account = await readAccount(server);
+		if (!account) return { status: "signed-out", reason: "codex is not signed in with ChatGPT" };
+		onLogin(account);
 		const found: CodexModel[] = [];
 		let cursor: string | null = null;
 		do {

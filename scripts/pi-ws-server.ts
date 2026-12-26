@@ -50,7 +50,7 @@ import {
   type ComsDomainHandler,
   type ConfirmDomainHandler,
 } from "./ws-hub/coms-handler.ts";
-import { pollClaudeUsage } from "./ws-hub/claude-limits.ts";
+import { pollClaudeUsage, pollCodexUsage } from "./ws-hub/plan-limits.ts";
 import { createDiffHandler } from "./ws-hub/diff-handler.ts";
 import {
   createWsHub,
@@ -388,7 +388,7 @@ export async function startPiWsServer(opts: StartPiWsServerOptions = {}): Promis
   const runtimeHandler = createRuntimeHandler({
     broadcastEvent: (ev) => hub.broadcastEvent(ev),
     sendEventToPeer: hub.sendEventToPeer,
-    pollClaudeUsage,
+    planPolls: { claude: pollClaudeUsage, codex: pollCodexUsage },
     listenBind: bind,
     ...(opts.settingsAuthSecret !== undefined ? { settingsAuthSecret: opts.settingsAuthSecret } : {}),
   });

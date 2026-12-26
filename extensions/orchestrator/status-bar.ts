@@ -58,7 +58,7 @@ export const SLOTS = {
   worktrees:  "4a-worktrees",
   trail:      "4b-trail",
   review:     "5-review",
-  claudeLimits: "6-claude-limits",
+  planLimits: "6-plan-limits",
   statuspage: "9b-statuspage",
 } as const;
 
@@ -70,7 +70,7 @@ export type FooterTooltipSlot =
   | "async"
   | "crons"
   | "worktrees"
-  | "claudeLimits"
+  | "planLimits"
   | "ctx"
   | "pidash"
   | "pidiff"
@@ -83,7 +83,7 @@ const STATUS_KEY_TO_TOOLTIP_SLOT: ReadonlyMap<string, FooterTooltipSlot> = new M
   [SLOTS.async, "async"],
   [SLOTS.crons, "crons"],
   [SLOTS.worktrees, "worktrees"],
-  [SLOTS.claudeLimits, "claudeLimits"],
+  [SLOTS.planLimits, "planLimits"],
   ["8-diff", "pidiff"],
   ["9-pidash", "pidash"],
   [SLOTS.statuspage, "statuspage"],
@@ -116,7 +116,7 @@ function normalizeFooterTooltipSlot(slot: FooterTooltipSlotInput): FooterTooltip
   if (slot === "async") return "async";
   if (slot === "crons" || slot === "cron") return "crons";
   if (slot === "worktrees" || slot === "worktree") return "worktrees";
-  if (slot === "claudeLimits") return "claudeLimits";
+  if (slot === "planLimits") return "planLimits";
   if (slot === "ctx") return "ctx";
   if (slot === "pidash") return "pidash";
   if (slot === "pidiff") return "pidiff";
@@ -307,7 +307,7 @@ export const LINE1_STATUS_KEYS: ReadonlySet<string> = new Set([
   SLOTS.worktrees,
   SLOTS.trail,
   SLOTS.review,
-  SLOTS.claudeLimits,
+  SLOTS.planLimits,
   "7-podman-peer",
 ]);
 
