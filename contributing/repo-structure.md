@@ -67,6 +67,7 @@ pi-config/
 │   │   ├── mandatory-skills.ts      # Opt-in mandatory skill gate (`require-before-work` frontmatter modes `true`/`work` broad gate and `pr` PR/issue-publishing gate, positive work-starting tools + issue/PR/branch/commit/push bash triggers, `PI_SUBAGENT_CHILD`/`PI_COMS_SUPERVISED_PEER` skip, full instruction line coverage via canonical `realpath`, deploy-reload read-state preservation, exemptions, cached discovery, and session/compaction resets; #2058, #2068)
 │   │   ├── bash-policy.ts           # Deep bash enforcement policy — unified shell lexing/scanning, DANGEROUS_RULES, Stage-A deterministic mechanics (`evaluateBashStageA`) and Stage-B static checks (`evaluateBashStageBStatic`, `handleDecisionFlaggedDangerousBash`)
 │   │   ├── bash-decision-stage.ts   # 2-stage bash security coordinator (Stage A deterministic context + escaping-symlink map; Stage B 1-call bundled 5-question decision model with automatic static fallback & attribution) (#1856, #1927)
+│   │   ├── plain-read-command.ts    # Literal reads inside the project, which need no decision model
 │   │   ├── enforcement.ts           # Thin enforcement hook adapter over bash-decision-stage.ts, bash-policy.ts, restricted-folders.ts, cwd-boundary.ts, tool-permissions.ts, enforcement-rules.ts, and pi-config-review-state.ts
 │   │   ├── enforcement-rules.ts     # Enforcement rules engine — trigger matching + action execution for memory-based enforcement
 │   │   ├── restricted-folders.ts    # Symlink-safe, boundary-safe restricted_folders gate, Stage-A HMAC-SHA256 grant checks, Stage-B decision handler, and /forget-approvals (#1416, #1856)
@@ -78,7 +79,7 @@ pi-config/
 │   │   ├── extended-autocomplete.ts  # Slash command argument completions (agents, branches, PRs, tags)
 │   │   ├── github-autocomplete.ts   # GitHub issue # autocomplete provider
 │   │   ├── git-helpers.ts           # Git, PR, and worktree query utilities
-│   │   ├── idle-turn-guard.ts       # End the turn on the second tool call in a row that does nothing (`true`, `return "ok"`)
+│   │   ├── idle-turn-guard.ts       # End the turn on repeated calls that do nothing (`true`, `return "ok"`) or ask the same status question (`async_status`, `TaskList`)
 │   │   ├── icons.ts                 # Shared Nerd Font icon constants
 │   │   ├── malformed-response-recovery.ts # Bounded auto-retry on MALFORMED_RESPONSE provider stop reasons (#1333)
 │   │   ├── stream-loop-guard.ts     # Abort runaway streaming repetition loops and missing-`<EOS>` hallucinated role-turn continuations via message_update; trim them from context and resume the queue (#1374, #1867, #2088)

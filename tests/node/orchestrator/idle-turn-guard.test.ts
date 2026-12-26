@@ -7,7 +7,8 @@ function start() {
   const hooks: Record<string, (event: any) => any> = {};
   registerIdleTurnGuard({ on: (name: string, hook: any) => { hooks[name] = hook; } } as any);
   const bash = (command: string) => hooks.tool_call!({ toolName: "bash", input: { command } });
-  return { bash, newPrompt: () => hooks.agent_start!({}) };
+  const call = (toolName: string, input: object = {}) => hooks.tool_call!({ toolName, input });
+  return { bash, call, newPrompt: () => hooks.agent_start!({}) };
 }
 
 describe("idle turn guard", () => {
@@ -22,6 +23,27 @@ describe("idle turn guard", () => {
     for (const command of ["true", "ls", "true"]) assert.equal(bash(command), undefined);
     newPrompt();
     assert.equal(bash("true"), undefined);
+  });
+
+  it("ends the turn when only the same status question is asked, also from a script", () => {
+    const { call } = start();
+    const script = { code: 'return await tools.async_status({ id: "a" });' };
+    for (let i = 0; i < 2; i++) {
+      assert.equal(call("codemode", script), undefined);
+      assert.equal(call("async_status", { id: "a" }), undefined);
+    }
+    assert.partialDeepStrictEqual(call("codemode", script), { block: true, terminate: true });
+  });
+
+  it("lets status questions repeat when something else happens in between", () => {
+    const { bash, call, newPrompt } = start();
+    for (let i = 0; i < 9; i++) {
+      assert.equal(call("async_status", { id: "a" }), undefined);
+      assert.equal(call("async_status", { id: `b${i}` }), undefined);
+      if (i % 2) newPrompt();
+      else assert.equal(bash("ls"), undefined);
+    }
+    for (let i = 0; i < 9; i++) assert.equal(call("codemode", { code: "await tools.TaskList({}); await tools.bash({ command: 'make' });" }), undefined);
   });
 
   it("recognizes only calls without any effect or output", () => {
