@@ -80,7 +80,7 @@ Reviews a GitHub pull request, presents findings, posts selected inline comments
 
 **Prerequisites:** `uv` (`uvx`) and `gh`.
 
-**Return value / effect:** Clones the PR, runs review passes for quality, guidelines, security, docs, and spec, then posts selected findings and stores them for later review-cycle tracking. After the findings table, one question decides the mode: `Post all`, `Skip all`, or `Decide one by one` (a decision per finding — roughly one turn per finding, plus one more when you skip with a reason or stop early).
+**Return value / effect:** `pr prepare-review` clones the PR, reads all comments and writes one context file (a few seconds, no model). Pi then runs review passes for quality, guidelines, security, docs, and spec, and `pr publish-review` posts the selected findings and stores them for later review cycles. A finding on a line outside the diff goes to the nearest line of the diff, or into a normal PR comment when the file is not in the diff. After the findings table, one question decides the mode: `Post all`, `Skip all`, or `Decide one by one` (a decision per finding — roughly one turn per finding, plus one more when you skip with a reason or stop early).
 
 ```text
 /pr-review

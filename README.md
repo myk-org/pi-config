@@ -774,10 +774,12 @@ PI_PIDIFF_ENABLE=false pi
 | --- | --- |
 | `uvx myk-pi-tools@latest pr diff` | Fetch PR diff and metadata |
 | `uvx myk-pi-tools@latest pr info` | Fetch PR information as structured JSON |
+| `uvx myk-pi-tools@latest pr prepare-review` | Everything `/pr-review` needs before the reviewers start, without a model: clones the PR, reads all comments and the review history, writes one context file for all reviewers, and lists earlier comments that need a verdict and open questions |
+| `uvx myk-pi-tools@latest pr publish-review` | Posts the selected findings, answers questions, closes or repeats earlier comments, stores the result and removes the clone. A second run after a failure repeats only what is not done |
 | `uvx myk-pi-tools@latest pr post-comment` | Post inline comments to a PR |
 | `uvx myk-pi-tools@latest pr store-pr-review` | Store posted PR review comments to `pr-reviews.db` |
 | `uvx myk-pi-tools@latest pr check-resolved-threads` | Decide which resolved third-party review threads are still suppressed: runs `git log` in Python (never a shell) against the clone. Fails open — no suppression for an unsafe path, a missing timestamp, or a shallow-clone window |
-| `uvx myk-pi-tools@latest pr update-resolution` | Update resolution status for a previously posted review comment. Used by Phase 1c of `/pr-review` to persist LLM evaluation verdicts |
+| `uvx myk-pi-tools@latest pr update-resolution` | Update resolution status for a previously posted review comment. |
 | `uvx myk-pi-tools@latest pr get-review-history` | Return complete review history for a PR as JSON (posted, skipped, resolved findings). Used by reviewers to avoid re-raising dismissed findings |
 | `uvx myk-pi-tools@latest pr get-skipped-comments` | Get previously skipped review comments for a PR |
 | `uvx myk-pi-tools@latest pr claude-md` | Fetch `CLAUDE.md` and `AGENTS.md` content for a PR's repository |

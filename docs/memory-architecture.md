@@ -397,12 +397,12 @@ Resolution tracking adds two columns:
 
 Rows with `status = 'resolved_external'` record third-party threads (CodeRabbit, Qodo, other humans)
 that were resolved and whose path saw no commit afterwards — `/pr-review` persists them as
-`resolved_accepted` via `pr store-pr-review`, upserted by `thread_id`, so resolved external findings
-reach `get-review-history` too. `pr update-resolution` still matches only comments we posted
-(`status = 'posted'`).
+`resolved_accepted` via `pr prepare-review`, upserted by `thread_id`, so resolved external findings
+reach `get-review-history` too. Our verdicts on our own comments are stored by `pr publish-review` and match only comments we
+posted (`status = 'posted'`).
 
-The related CLI commands are `uvx myk-pi-tools@latest pr update-resolution` (persist verdicts from resolved threads) and
-`uvx myk-pi-tools@latest pr get-review-history` (dump the full review history across all statuses).
+The full review history across all statuses is available with
+`uvx myk-pi-tools@latest pr get-review-history`.
 
 See [Automating Code Reviews](automating-code-reviews.html) for the review workflows that read and write these stores.
 

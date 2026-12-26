@@ -41,6 +41,11 @@ def review_model() -> str:
     return "unknown"
 
 
+def strip_signature(body: str) -> str:
+    """Remove every signature footer, for quoting a comment."""
+    return _FOOTER.sub("", body)
+
+
 def append_signature(body: str) -> str:
     """Append an AI signature using PI_MODEL or the cached session signature.
 

@@ -958,6 +958,11 @@ def get_thread_key(thread: dict[str, Any]) -> str | None:
     if comment_id is not None:
         return f"c:{comment_id}"
 
+    # A finding that only the Qodo CLI knows has no GitHub comment.
+    finding_uuid = thread.get("finding_uuid")
+    if finding_uuid:
+        return f"u:{finding_uuid}"
+
     return None
 
 

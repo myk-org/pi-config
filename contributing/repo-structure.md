@@ -307,6 +307,7 @@ pi-config/
 │   ├── github.py                    # Unified GitHub CLI (gh) transport adapter (dependencies, REST, paginated JSON, GraphQL, PR resolution)
 │   ├── memory/
 │   ├── pr/
+│   │   ├── review_session.py        # /pr-review without a model: prepare-review and publish-review
 │   │   └── pr_review_store.py       # PR review comment tracking (pr-reviews.db)
 │   ├── release/
 │   ├── reviews/
