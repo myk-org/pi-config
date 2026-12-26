@@ -4,7 +4,7 @@
  * `[2] Activity` (unified cross-peer live COMS activity log with `f` filter, `/` search,
  * `Space` follow, and `Enter` jump-to-peer).
  */
-import { projectDisplayName } from "./coms-registry-core.js";
+import { projectDisplayName, projectNameAmong } from "./coms-registry-core.js";
 import type { Component } from "@earendil-works/pi-tui";
 import { renderWorkloadPart } from "./coms-workload.js";
 import { backTarget, buildDrilldownRows, buildPeerInfoRow, itemIdLabel, logDetailOpen, sectionEnterMode, type DrilldownItem, type DrilldownRow } from "./coms-drilldown.js";
@@ -136,7 +136,9 @@ export function buildComsPeerRowTooltip(
   add("State", statusLabel);
   const purpose = row.purpose ? sanitizePeerText(row.purpose, 400) : "";
   if (purpose) add("Purpose", purpose);
-  add("Project", sanitizePeerText(projectDisplayName(row.project), 80));
+  // The full path tells two projects with the same folder name apart.
+  const project = row.project.includes("__") ? `/${row.project.split("__").filter(Boolean).join("/")}` : row.project;
+  if (!row.cwd || row.cwd !== project) add("Project", sanitizePeerText(project, 200));
   if (row.cwd) add("Folder", sanitizePeerText(row.cwd, 200));
   const container = row.container?.trim();
   add("Runs in", isPeerSandboxed(row) ? `container${container ? ` ${sanitizePeerText(container, 80)}` : ""}` : "this machine");
@@ -450,7 +452,12 @@ export async function openComsPeersOverlay(
       });
     return [...liveRows, ...stopped];
   };
-  const toRows = (): Row[] => toRowsForScope(projectScope);
+  let shownProjects = new Set<string>();
+  const toRows = (): Row[] => {
+    const rows = toRowsForScope(projectScope);
+    shownProjects = new Set(rows.map((row) => row.project));
+    return rows;
+  };
 
   // `q` opens the inbound queue overlay, `2` opens the Activity Log tab, and Enter navigates a
   // level deeper; `m` pushes an in-overlay `InOverlayInputView` without closing `/coms`.
@@ -713,7 +720,7 @@ export async function openComsPeersOverlay(
           return {
             glyph: state === "done" ? theme.fg("success", "●") : stateMark(theme, state),
             title: sanitizePeerText(row.name, 100),
-            idLabel: projectScope === "all" ? theme.fg("dim", sanitizePeerText(projectDisplayName(row.project), 40)) : "",
+            idLabel: projectScope === "all" ? theme.fg("dim", sanitizePeerText(projectNameAmong(row.project, shownProjects), 40)) : "",
             rightParts: [
               // #1083: the peer's own active work — or `unknown`, never a fabricated 0.
               row.stopped ? "" : renderWorkloadPart(row.workload, theme).trim(),

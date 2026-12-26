@@ -87,10 +87,11 @@ function detailHeader(task: Task, theme: Theme, taskById: Map<string, Task>): st
 }
 
 /** Only the keys that do something for this task. */
-function taskHints(task: Task | undefined, mineOnly: boolean): string {
+function taskHints(task: Task | undefined, mineOnly: boolean, taskById: Map<string, Task>): string {
 	const status = task?.status;
+	const canStart = task && status === "pending" && openTaskBlockers(task, (id) => taskById.get(id)).length === 0;
 	return [
-		...(status === "pending" ? ["s start"] : []),
+		...(canStart ? ["s start"] : []),
 		...(status && status !== "completed" ? ["d done"] : []),
 		...(status && status !== "pending" ? ["u reopen"] : []),
 		...(task ? ["e edit", "x delete", "Space select", "Enter details"] : []),
@@ -380,7 +381,7 @@ export async function openTasksOverlay(
 						const parts = [[count("in_progress"), "in progress"], [count("pending"), "open"], [count("completed"), "done"]] as const;
 						return parts.filter(([n]) => n > 0).map(([n, word]) => `${n} ${word}`).join(" · ");
 					},
-					footerHints: (task) => taskHints(task, mineOnly),
+					footerHints: (task) => taskHints(task, mineOnly, taskById),
 					selectedFooterHints: TASKS_SELECTED_HINTS,
 					listItems: () => {
 						const allTasks = deps.listTasks();

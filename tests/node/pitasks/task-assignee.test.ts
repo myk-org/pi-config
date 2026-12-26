@@ -165,6 +165,8 @@ describe("the mine filter (#1090)", () => {
 			task({ id: "3", assignee: "user", status: "completed" }),
 		];
 		assert.deepEqual(selectTaskRows(tasks, { mine: true }).map((t) => t.id), ["2", "3"]);
+		const waiting = [task({ id: "1" }), task({ id: "2", assignee: "user", blockedBy: ["1"] }), task({ id: "3", assignee: "user" })];
+		assert.deepEqual(selectTaskRows(waiting, { mine: true }).map((t) => t.id), ["3", "2"], "a hidden task can block one that is shown");
 		assert.deepEqual(selectTaskRows(tasks).map((t) => t.id), ["2", "1", "3"], "the owner's pending row sorts above the agent's");
 	});
 });

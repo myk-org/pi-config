@@ -896,6 +896,14 @@ export class OverlayListDashboard<
     const isTable = rows.every((row) => row.rightParts.length === columns);
     const widths = Array.from({ length: isTable ? columns : 0 }, (_, column) =>
       Math.max(...rows.map((row) => visibleWidth(row.rightParts[column]!))));
+    // One long value, such as a path, must not push the names of all rows away.
+    const longestName = Math.max(0, ...rows.map((row) => visibleWidth(row.title) + visibleWidth(row.idLabel) + 8));
+    const room = width - Math.min(longestName, 30, Math.floor(width / 2)) - 2;
+    const taken = widths.reduce((sum, w) => sum + (w > 0 ? w + 2 : 0), 0);
+    if (taken > room) {
+      const widest = widths.indexOf(Math.max(...widths));
+      widths[widest] = Math.max(Math.min(widths[widest]!, 24), widths[widest]! - (taken - room));
+    }
 
     for (let i = 0; i < visible.length; i++) {
       const item = visible[i];
@@ -911,7 +919,7 @@ export class OverlayListDashboard<
         : "";
       const left = `${picked} ${marker} ${parts.glyph} ${title} ${parts.idLabel}`;
       const cells = isTable
-        ? parts.rightParts.map((part, column) => padAnsi(part, widths[column]!)).filter((_, column) => widths[column]! > 0)
+        ? parts.rightParts.map((part, column) => padAnsi(truncateToWidth(part, widths[column]!), widths[column]!)).filter((_, column) => widths[column]! > 0)
         : parts.rightParts;
       const right = `${cells.join("  ")} `;
       out.push(splitRow(left, right, width));

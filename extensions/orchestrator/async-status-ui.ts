@@ -97,6 +97,13 @@ function jobTitle(job: AsyncStatusJobView): string {
   return (job.name !== job.agent && job.name) || sanitizeActivityText((job.task || job.fullTask || "").trim().split("\n")[0] ?? "", 80) || job.agent;
 }
 
+/** The end of the id, only when another agent has the same title. */
+function idWhenAmbiguous(job: AsyncStatusJobView, jobs: readonly AsyncStatusJobView[], theme: Theme): string {
+  const title = jobTitle(job);
+  if (!jobs.some((other) => other.id !== job.id && jobTitle(other) === title)) return "";
+  return theme.fg("dim", String(job.id).split("-").at(-1)!);
+}
+
 /**
  * Attribution suffix for the detail header: " · killed by <origin>" when the
  * live status.json records who killed the job, otherwise nothing.
@@ -685,6 +692,7 @@ function createJobDetailComponent(
             "accent",
             t.bold(jobTitle(current)),
           ) +
+          ` ${idWhenAmbiguous(current, deps.listJobs(), t)}`.trimEnd() +
           t.fg("muted", ` · ${state} · ${dur}`) +
           origin
         );
@@ -778,7 +786,7 @@ export async function openAsyncStatusOverlay(
             return {
               glyph: stateMark(theme, rowState(job.status)),
               title: jobTitle(job),
-              idLabel: "",
+              idLabel: idWhenAmbiguous(job, deps.listJobs(), theme),
               rightParts: [
                 theme.fg("muted", job.mode === "sync" ? `${agent} (sync)`.trim() : agent),
                 theme.fg("muted", deps.formatDuration(elapsedMs(job))),

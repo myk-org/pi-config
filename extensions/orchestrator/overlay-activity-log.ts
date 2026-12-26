@@ -814,6 +814,8 @@ export class OverlayActivityView implements Component {
     const noticeLine = this.notice
       ? theme.fg(this.notice.level === "error" ? "error" : this.notice.level === "warning" ? "warning" : "accent", this.notice.message)
       : "";
+    // What is being typed must stay visible.
+    const line = this.searchMode ? searchLine : noticeLine || searchLine;
     const frame: FrameOptions = {
       title: `${theme.fg("accent", theme.bold(this.spec.title))}  ${formatActivityTabBar("activity", theme)}`,
       summary: [
@@ -822,7 +824,7 @@ export class OverlayActivityView implements Component {
         events.length === allEvents.length ? `${events.length} events` : `${events.length} of ${allEvents.length} events`,
       ].join(" · "),
       hints: `Enter details · f filter · / search · Space ${this.following ? "pause" : "follow"} · 1 list · Esc close`,
-      ...(noticeLine || searchLine ? { notice: noticeLine || searchLine } : {}),
+      ...(line ? { notice: line } : {}),
     };
     const maxRows = maxBodyRows(theme, width, this.tui.terminal.rows || 30, frame);
     const bodyRows = bodyRowsFor(events.length, maxRows, this.bodyRows);

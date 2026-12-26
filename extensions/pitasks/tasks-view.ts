@@ -62,9 +62,8 @@ export function toTaskRowView(task: TaskRowSource, get?: (id: string) => TaskRow
 }
 
 /** Row order for every surface: running, ready, blocked, done; then the owner's tasks, then id. */
-export function sortTaskRows<T extends TaskRowSource>(tasks: readonly T[]): T[] {
-	log.debug("tasks_rows_sorted", { count: tasks.length });
-	const byId = new Map(tasks.map((task) => [task.id, task]));
+export function sortTaskRows<T extends TaskRowSource>(tasks: readonly T[], all: readonly TaskRowSource[] = tasks): T[] {
+	const byId = new Map(all.map((task) => [task.id, task]));
 	const statusRank = (task: TaskRowSource): number => {
 		if (task.status === "in_progress") return 0;
 		if (task.status !== "pending") return 3;
@@ -83,7 +82,7 @@ export function selectTaskRows<T extends TaskRowSource>(
 	tasks: readonly T[],
 	opts: { mine?: boolean } = {},
 ): T[] {
-	const selected = sortTaskRows(opts.mine ? tasks.filter((task) => task.assignee === "user") : tasks);
+	const selected = sortTaskRows(opts.mine ? tasks.filter((task) => task.assignee === "user") : tasks, tasks);
 	log.debug("tasks_rows_selected", { total: tasks.length, selected: selected.length, mine: !!opts.mine });
 	return selected;
 }
