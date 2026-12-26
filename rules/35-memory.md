@@ -1,6 +1,6 @@
 # Project Memory
 
-`memory_*` tools live in the `memory` `codemode` namespace (`session_search` lives in `runtime`; rare admin tools `memory_consolidate`/`memory_dream` are `deferred`;
+`memory_*` tools live in the `memory` `codemode` namespace (`session_search` lives in `runtime`; the rare admin tool `memory_dream` is `deferred`;
 all callable via `codemode`, batchable via `Promise.allSettled`). Detailed code-enforced triggers and
 dreaming rules load automatically on `memory_*` calls or memory/dream keywords.
 
@@ -19,7 +19,7 @@ dreaming rules load automatically on `memory_*` calls or memory/dream keywords.
 - **Pinned (`pinned: true`):** ONLY when the user explicitly says "remember" / `/remember`.
 - **Standing test:** would this apply to a future, unrelated task? If no → NOT memory. **NEVER memorize:** rejected/abandoned ideas, unfinished discussions,
   unimplemented requirements, one-off permissions, or task-scoped steps. Memorize **outcomes**, not **intentions**.
-- **Capacity:** Situation report header shows `%` of budget — add freely `<80%`; consolidate before adding `>80%`.
+- **Capacity:** Situation report header shows `%` of budget — add freely `<80%`; above that, finish adding first, then run `memory_dream(action="run", force=true)`.
 
 ## Conflict Resolution
 

@@ -51,7 +51,6 @@ const EXPECTED_MEMORY_TOOL_PARAMS: Record<string, string[]> = {
     "supportQuote",
   ],
   memory_remove: ["text", "category"],
-  memory_reflect: ["query"],
   memory_edit: [
     "op",
     "text",
@@ -62,7 +61,6 @@ const EXPECTED_MEMORY_TOOL_PARAMS: Record<string, string[]> = {
     "derivedFrom",
     "informs",
   ],
-  memory_consolidate: [],
   session_search: ["query", "limit"],
 };
 
@@ -74,7 +72,7 @@ function collectRegisteredTools(): Map<string, any> {
   return tools;
 }
 
-test("registers all 9 memory/session tools with expected parameter keys (#1198)", () => {
+test("registers all memory/session tools with expected parameter keys (#1198)", () => {
   const tools = collectRegisteredTools();
   for (const [name, keys] of Object.entries(EXPECTED_MEMORY_TOOL_PARAMS)) {
     const tool = tools.get(name);
@@ -83,7 +81,7 @@ test("registers all 9 memory/session tools with expected parameter keys (#1198)"
   }
 });
 
-test("enforces tightened schema char budget across 9 memory/session tools (#1198)", () => {
+test("enforces tightened schema char budget across the memory/session tools (#1198)", () => {
   const tools = collectRegisteredTools();
   let totalChars = 0;
   for (const name of Object.keys(EXPECTED_MEMORY_TOOL_PARAMS)) {

@@ -551,19 +551,6 @@ export function collectLintEntries(cwd: string): MemoryLintEntry[] {
 }
 
 /**
- * Read-only dry-run of `repairMemoryEntries` against current project topics
- * (used by read-only `memory_consolidate` reporting).
- */
-export function previewMemoryLint(
-  cwd: string,
-  now: number | Date = Date.now(),
-  opts: RepairMemoryOptions = {},
-): RepairMemoryResult {
-  const entries = collectLintEntries(cwd);
-  return repairMemoryEntries(entries, now, opts);
-}
-
-/**
  * Run deterministic zero-LLM memory lint on disk before LLM dreaming:
  * repairs topic files + scores + archive + embeddings when issues are found
  * and persists the summary in `state.db` (`kv_state` key `"memory-lint"`).
@@ -690,7 +677,7 @@ export function runMemoryLint(
   return result;
 }
 
-/** Format a compact one-line summary for `memory_dream(action="status")` and `memory_consolidate`. */
+/** Format a compact one-line summary for `memory_dream(action="status")`. */
 export function formatLintSummary(summary: MemoryLintSummary): string {
   return (
     `checked=${summary.totalInput}, kept=${summary.kept}, ` +

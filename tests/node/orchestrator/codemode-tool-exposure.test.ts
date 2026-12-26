@@ -161,12 +161,10 @@ describe("Pi 1.6 tool exposure, namespaces, and annotations (#1451)", () => {
     const expected: Record<string, { exposure: string; annotations: ToolAnnotations }> = {
       memory_search: { exposure: "codemode", annotations: ro },
       memory_topics: { exposure: "codemode", annotations: ro },
-      memory_reflect: { exposure: "codemode", annotations: ro },
       memory_add: { exposure: "codemode", annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: false } },
       memory_reinforce: { exposure: "codemode", annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: false } },
       memory_edit: { exposure: "codemode", annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: false } },
       memory_remove: { exposure: "codemode", annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: true, openWorldHint: false } },
-      memory_consolidate: { exposure: "deferred", annotations: ro },
       memory_dream: { exposure: "deferred", annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: false } },
     };
 
@@ -333,7 +331,7 @@ describe("Pi 1.6 tool exposure, namespaces, and annotations (#1451)", () => {
   it("advertises discoverable capabilities in namespace descriptions (#1922)", () => {
     const expected: Array<[keyof typeof TOOL_NAMESPACES, RegExp[]]> = [
       ["coms", [/peer and Pi session reload/i]],
-      ["memory", [/reflect/i, /topics/i, /dream/i]],
+      ["memory", [/topics/i, /dream/i]],
       ["trail", [/refresh/i]],
       ["runtime", [/skill adoption/i, /review status/i]],
     ];

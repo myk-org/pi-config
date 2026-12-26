@@ -43,7 +43,6 @@ import {
   recordToolResultForProvenance,
   recordUserMessage,
 } from "./memory-provenance.js";
-import { formatLintSummary, loadLastLintSummary, previewMemoryLint } from "./memory-lint.js";
 
 const CATEGORY_DESC = "preference|lesson|pattern|decision|done|mistake";
 
@@ -164,6 +163,7 @@ function registerMemorySearch(pi: ExtensionAPI, state: { embeddingsMigrated: boo
         keywordMatches.map((km) => ({ text: km.text, category: km.category, pinned: km.pinned })),
       );
 
+      const sessionId = getSessionKey(ctx);
       const results = merged
         .map((entry) => {
           const canonLine = `- [${entry.category}] ${entry.text}`;
@@ -178,10 +178,13 @@ function registerMemorySearch(pi: ExtensionAPI, state: { embeddingsMigrated: boo
             evidenceCount: scored?.evidenceCount ?? 0,
             lastReinforced: scored?.lastReinforced ?? "unknown",
             similarity: entry.similarity,
+            // Listed so that it can be edited or removed, but it is not a rule for this session.
+            active: isEntryActiveForSession(scored, sessionId),
           };
         })
-        // Sort: pinned first, then by combined rank (similarity + stability score)
+        // Sort: active first, then pinned, then by combined rank (similarity + stability score)
         .sort((a, b) => {
+          if (a.active !== b.active) return a.active ? -1 : 1;
           if (a.pinned && !b.pinned) return -1;
           if (!a.pinned && b.pinned) return 1;
           const aRank = (a.similarity ?? 0) * 100 + (a.score ?? 0);
@@ -198,11 +201,12 @@ function registerMemorySearch(pi: ExtensionAPI, state: { embeddingsMigrated: boo
       }
 
       const lines = results.map((r) => {
-        const pin = r.pinned ? " (pinned)" : "";
-        const sim = r.similarity !== undefined ? `, similarity: ${r.similarity.toFixed(3)}` : "";
         const scored = scores.entries[entryHash(`- [${r.category}] ${r.text}`)];
+        const pin = r.pinned ? " (pinned)" : "";
+        const inactive = r.active ? "" : " (inactive: expired or from another session)";
+        const sim = r.similarity !== undefined ? `, similarity: ${r.similarity.toFixed(3)}` : "";
         const prov = formatProvenance(scored);
-        return `- [${r.category}] ${r.text}${pin} — score: ${typeof r.score === "number" ? r.score.toFixed(2) : r.score}, evidence: ${r.evidenceCount}${sim}${prov}`;
+        return `- [${r.category}] ${r.text}${pin}${inactive} — score: ${typeof r.score === "number" ? r.score.toFixed(2) : r.score}, evidence: ${r.evidenceCount}${sim}${prov}`;
       });
 
       log.info("memory_search", params.query, results.length);
@@ -406,69 +410,6 @@ function registerMemoryRemove(pi: ExtensionAPI): void {
   });
 }
 
-// ── memory_reflect ──────────────────────────────────────────────────
-
-function registerMemoryReflect(pi: ExtensionAPI): void {
-  pi.registerTool({
-    name: "memory_reflect",
-    label: "Memory Reflect",
-    exposure: "codemode",
-    namespace: TOOL_NAMESPACES.memory,
-    annotations: READ_ONLY_LOCAL_ANNOTATIONS,
-    description: "Recall ranked memories (vector + keyword, with provenance) for a question.",
-    parameters: Type.Object({
-      query: Type.String({ description: "Question to answer from memory" }),
-    }),
-    async execute(_toolCallId, params, _signal, _onUpdate, ctx) {
-      const cwd = ctx.cwd;
-      // Session-scoped and expired entries are filtered out first (Qodo #1,
-      // PR #916): recalled context must never surface a one-off session
-      // grant or an entry past its TTL as if it were a standing rule.
-      const sessionId = (ctx as any).sessionManager?.getSessionId?.();
-      const scores0 = loadScores(cwd);
-      const topicEntries = readAllTopicEntries(cwd).filter(
-        (te) => isEntryActiveForSession(scores0.entries[entryHash(`- [${te.category}] ${te.text}`)], sessionId),
-      );
-      if (topicEntries.length === 0) {
-        return { content: [{ type: "text", text: "No memories to reflect on." }], details: undefined };
-      }
-
-      // Get relevant memories via vector + keyword search
-      const vectorMatches = await vectorSearch(cwd, params.query, topicEntries, 10);
-      const queryLower = params.query.toLowerCase();
-      const keywordMatches = topicEntries.filter(e =>
-        e.text.toLowerCase().includes(queryLower)
-      );
-
-      // Merge and deduplicate
-      const relevant = mergeSearchHits(
-        vectorMatches,
-        keywordMatches.map((km) => ({ text: km.text, category: km.category, pinned: km.pinned })),
-      );
-
-      if (relevant.length === 0) {
-        return { content: [{ type: "text", text: `No relevant memories found for: "${params.query}"` }], details: undefined };
-      }
-
-      // Format as structured context for the AI to synthesize (include provenance when present)
-      const scores = loadScores(cwd);
-      const memoryContext = relevant
-        .slice(0, 15)
-        .map(r => {
-          const sim = r.similarity !== undefined ? ` (${r.similarity.toFixed(3)})` : "";
-          const scored = scores.entries[entryHash(`- [${r.category}] ${r.text}`)];
-          const prov = formatProvenance(scored);
-          return `- [${r.category}] ${r.text}${sim}${prov}`;
-        })
-        .join("\n");
-
-      const text = `## Recalled memories for: "${params.query}"\n\n${memoryContext}\n\n` +
-        `*${relevant.length} memories found. Synthesize these into a coherent answer.*`;
-      return { content: [{ type: "text", text }], details: undefined };
-    },
-  });
-}
-
 // ── memory_edit ─────────────────────────────────────────────────────
 
 function registerMemoryEdit(pi: ExtensionAPI): void {
@@ -544,68 +485,6 @@ function registerMemoryEdit(pi: ExtensionAPI): void {
   });
 }
 
-// ── memory_consolidate ──────────────────────────────────────────────
-
-function registerMemoryConsolidate(pi: ExtensionAPI): void {
-  pi.registerTool({
-    name: "memory_consolidate",
-    label: "Memory Consolidate",
-    exposure: "deferred",
-    namespace: TOOL_NAMESPACES.memory,
-    annotations: READ_ONLY_LOCAL_ANNOTATIONS,
-    description: "Group all memories by category for conflict resolution, merging, and pruning.",
-    parameters: Type.Object({}),
-    async execute(_toolCallId, _params, _signal, _onUpdate, ctx) {
-      const cwd = ctx.cwd;
-      const topicEntries = readAllTopicEntries(cwd);
-      if (topicEntries.length === 0) {
-        return { content: [{ type: "text", text: "No memories to consolidate." }], details: undefined };
-      }
-
-      // Group entries by category
-      const byCategory: Record<string, string[]> = {};
-      for (const entry of topicEntries) {
-        if (!byCategory[entry.category]) byCategory[entry.category] = [];
-        byCategory[entry.category].push(`${entry.pinned ? "(pinned) " : ""}${entry.text}`);
-      }
-
-      // Build consolidation prompt for the AI (with read-only zero-LLM lint preview, #1579)
-      const lintPreview = previewMemoryLint(cwd);
-      const lastLint = loadLastLintSummary(cwd);
-
-      let report = `## Memory Consolidation Report\n\n`;
-      report += `**Total entries:** ${topicEntries.length}\n`;
-      report += `**Categories:** ${Object.keys(byCategory).join(", ")}\n`;
-      report += `**Zero-LLM lint preview:** ${formatLintSummary(lintPreview.summary)}\n`;
-      if (lastLint) {
-        report += `**Last pre-dream lint:** ${formatLintSummary(lastLint)} (${lastLint.lastRunAt})\n`;
-      }
-      report += `\n`;
-
-      for (const [cat, entries] of Object.entries(byCategory)) {
-        report += `### ${cat} (${entries.length})\n`;
-        for (const e of entries) {
-          report += `- ${e}\n`;
-        }
-        report += "\n";
-      }
-
-      report += `## Instructions\n\n`;
-      report += `Review the above memories and take ALL of these actions:\n`;
-      report += `1. **Identify contradictions** — if two entries conflict, keep the newer/more specific one. Use memory_edit to invalidate the stale one.\n`;
-      report += `2. **Merge duplicates** — if entries say the same thing differently, keep the best version. Use memory_edit to update.\n`;
-      report += `3. **Remove stale** — if entries reference things that no longer exist or apply, use memory_remove.\n`;
-      report += `4. **NEVER touch pinned entries** — they are user-explicit and permanent.\n\n`;
-      report += `*Take actions using memory_edit and memory_remove.*`;
-
-      return {
-        content: [{ type: "text", text: report }],
-        details: { lintPreview: lintPreview.summary, lastLint },
-      };
-    },
-  });
-}
-
 // ── registerMemoryTools (entry point) ───────────────────────────────
 
 const log = createLogger("memory");
@@ -645,7 +524,5 @@ export function registerMemoryTools(pi: ExtensionAPI): void {
   registerMemoryTopics(pi);
   registerMemoryAdd(pi);
   registerMemoryRemove(pi);
-  registerMemoryReflect(pi);
   registerMemoryEdit(pi);
-  registerMemoryConsolidate(pi);
 }
