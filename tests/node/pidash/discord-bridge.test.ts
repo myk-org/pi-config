@@ -22,7 +22,6 @@ import {
   isPromptExpired,
   renderPrompt,
   DEFAULT_PENDING_PROMPT_TTL_MS,
-  resolvePromptTtlMs,
   isAnswerLike,
   type PendingPrompt,
 } from "../../../extensions/shared/chat/chat-prompts.ts";
@@ -166,14 +165,6 @@ describe("discord prompt answers", () => {
     assert.equal(isAnswerLike(confirm, "yes"), true);
     assert.equal(isAnswerLike(confirm, "deploy it now"), false);
     assert.equal(isAnswerLike(select, "anything"), true);
-  });
-
-  it("reads the prompt TTL from the environment within sane bounds", () => {
-    assert.equal(resolvePromptTtlMs({}), DEFAULT_PENDING_PROMPT_TTL_MS);
-    assert.equal(resolvePromptTtlMs({ DISCORD_PROMPT_TTL_MS: "60000" }), 60000);
-    assert.equal(resolvePromptTtlMs({ DISCORD_PROMPT_TTL_MS: "1" }), 30000, "clamped up");
-    assert.equal(resolvePromptTtlMs({ DISCORD_PROMPT_TTL_MS: "999999999" }), 24 * 3600 * 1000, "clamped down");
-    assert.equal(resolvePromptTtlMs({ DISCORD_PROMPT_TTL_MS: "nope" }), DEFAULT_PENDING_PROMPT_TTL_MS);
   });
 
   it("refuses an ambiguous prefix", () => {
@@ -398,6 +389,19 @@ describe("session list bounding (Qodo 56dd47a3)", () => {
 });
 
 describe("discord startup configuration (Qodo 5e9bc957)", () => {
+  it("reads the prompt TTL from the environment within sane bounds", () => {
+    for (const [raw, expected] of [
+      [undefined, DEFAULT_PENDING_PROMPT_TTL_MS], ["nope", DEFAULT_PENDING_PROMPT_TTL_MS],
+      ["60000", 60_000], ["1", 30_000], ["999999999", 24 * 3600 * 1000],
+    ] as const) {
+      const result = resolveDiscordConfig({
+        HOME: "/home/x", DISCORD_BOT_TOKEN: "t", DISCORD_ALLOWED_USERS: "1", DISCORD_GUILD_ID: "g", DISCORD_PROMPT_TTL_MS: raw,
+      });
+      assert.ok(result.ok);
+      assert.equal(result.config.promptTtlMs, expected, String(raw));
+    }
+  });
+
   it("refuses to start without a token", () => {
     const result = resolveDiscordConfig({ HOME: "/home/x" });
     assert.equal(result.ok, false);

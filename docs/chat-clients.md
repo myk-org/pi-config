@@ -15,7 +15,7 @@ user message     ──▶ chat-bridge (neutral) ──▶ prompt answer or new 
 
 | Module | Responsibility |
 |---|---|
-| `extensions/shared/chat/chat-types.ts` | `ChatAdapter`, `ChatCapabilities`, `ChatTarget`, `ChatInboundMessage` |
+| `extensions/shared/chat/chat-types.ts` | `ChatAdapter`, `ChatCapabilities`, `ChatTarget` |
 | `extensions/shared/chat/chat-bridge.ts` | the engine: streaming edits, typing, echo suppression, prompt lifecycle, answer mapping |
 | `extensions/shared/chat/chat-prompts.ts` | pending-prompt TTL, accepted answer vocabulary, `extension_ui_response` shaping |
 | `extensions/shared/chat/chat-format.ts` | limit-aware chunking (closes and re-opens code fences), truncation |

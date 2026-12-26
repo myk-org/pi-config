@@ -1,8 +1,7 @@
 /**
  * Turning a chat reply into the answer a bridged prompt expects.
  *
- * Platform-neutral: Discord, Telegram, Signal or a console all produce the same
- * `ChatInboundMessage.text`.
+ * Platform-neutral: Discord, Telegram, Signal or a console all produce the same text.
  *
  * This is the bug the old bot shipped: it forwarded the raw text as `value`,
  * while `../ui-bridge.ts` accepts a confirm ONLY as the
@@ -40,13 +39,6 @@ export interface PendingPrompt {
 
 /** A stale prompt must never swallow a later message. */
 export const DEFAULT_PENDING_PROMPT_TTL_MS = 10 * 60 * 1000;
-
-/** TTL from the environment, so operators can tune it without a rebuild. */
-export function resolvePromptTtlMs(env: Record<string, string | undefined> = process.env): number {
-  const raw = Number(env.DISCORD_PROMPT_TTL_MS);
-  if (!Number.isFinite(raw) || raw <= 0) return DEFAULT_PENDING_PROMPT_TTL_MS;
-  return Math.max(30_000, Math.min(raw, 24 * 60 * 60 * 1000));
-}
 
 export function isPromptExpired(
   prompt: PendingPrompt,

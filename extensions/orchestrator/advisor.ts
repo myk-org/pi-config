@@ -59,9 +59,6 @@ import { getSetting, parseAdvisorModelSpec } from "./project-settings.js";
 
 const log = createLogger("advisor");
 
-/** Mechanically read-only: advisor calls never supply any tool definitions. */
-export const ADVISOR_ALLOWED_TOOLS: readonly string[] = Object.freeze([]);
-
 /** Decision-model pre-gate question id and escalation threshold (#1858). */
 export const ADVISOR_PREGATE_QUESTION_ID = "needs_advisor_intervention";
 export const ADVISOR_PREGATE_THRESHOLD = 0.65;
@@ -922,15 +919,6 @@ export function buildAdvisorPreGatePayload(
     text: text.length > MAX_TRANSCRIPT_CHARS ? text.slice(-MAX_TRANSCRIPT_CHARS) : text,
     maxIncludedSeq,
   };
-}
-
-/**
- * Extract a strictly bounded transcript delta payload (`<= MAX_TRANSCRIPT_CHARS`)
- * preserving the newest tail when an assembled context exceeds the bound (#1858).
- */
-export function buildAdvisorPreGateInput(context: Context): string {
-  const raw = extractTextFromContent(context.messages?.[0]?.content).trim();
-  return raw.length > MAX_TRANSCRIPT_CHARS ? raw.slice(-MAX_TRANSCRIPT_CHARS) : raw;
 }
 
 /**

@@ -146,6 +146,14 @@ through the normal gates: an "always allow" then binds to exactly one folder
 you know. Absolute `rm -rf <project>/.pi/tmp/…` and `/tmp/<sub>` targets keep
 their silent exemption.
 
+### Temp files and downloads
+
+`mktemp` without a path, or with a template directly in `/tmp` or `$TMPDIR`, is rewritten to a file in the
+project's `.pi/tmp` when that folder exists. Any other place outside `.pi/tmp` is refused.
+
+A command that runs downloaded text is refused: `curl … | sh`, `eval "$(curl …)"`, or
+`c=$(curl …); $c`. Reading or printing a download is fine: `echo "status: $(curl -s …)"`.
+
 ### Rootless Podman peer sandbox relaxation
 
 Supervised COMS peers running inside a verified rootless Podman container

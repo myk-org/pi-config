@@ -31,7 +31,7 @@
  *   9. Runtime files under `extensions/`, `scripts/`, and `packages/pi-sidecar/src/`
  *      must not call low-level settings persistence functions (`updateSetting`,
  *      `updateSettingsTransaction`, `writeSettingsFile`) or write directly to
- *      `pi-config-settings.json(c)` outside `SINGLE_SETTINGS_AUTHORITY_ALLOWLIST`
+ *      `pi-config-settings.json(c)` outside the owning modules
  *      (`extensions/orchestrator/project-settings.ts` and
  *      `extensions/orchestrator/settings-authority.ts`).
  *  10. Remote machine modules (`remote-machines.ts`, `rex-remote.ts`,
@@ -165,19 +165,6 @@ export const SINGLE_WS_HUB_ALLOWLIST = new Map([
   ],
   ["scripts/pidash-server.ts", "Legacy PiDash server until #1893 completes."],
   ["scripts/pidiff-server.ts", "Legacy PiDiff server until #1892 completes."],
-]);
-
-/**
- * Explicit allowlist of runtime files permitted to invoke low-level settings persistence
- * functions (`extensions/orchestrator/project-settings.ts` owns persistence;
- * `extensions/orchestrator/settings-authority.ts` is the sole authorized mutation gate).
- */
-export const SINGLE_SETTINGS_AUTHORITY_ALLOWLIST = new Map([
-  ["extensions/orchestrator/project-settings.ts", "Owns low-level locked atomic settings persistence."],
-  [
-    "extensions/orchestrator/settings-authority.ts",
-    "Sole authorized settings-mutation interface delegating to updateSettingsTransaction().",
-  ],
 ]);
 
 const FORBIDDEN_SETTINGS_MUTATOR_NAMES = new Set([
