@@ -616,7 +616,7 @@ export function registerEnforcement(
       | undefined;
     const resultCallId = typeof (event as any).toolCallId === "string" ? (event as any).toolCallId : null;
     // Record external-repo issue-rule inspections ONLY after bash execution completes
-    // (runs before PI_SUBAGENT_CHILD early return so github-expert subagents record too).
+    // (runs before PI_SUBAGENT_CHILD early return so subagents record too).
     if (resultCallId && pendingIssueRuleInspections.has(resultCallId)) {
       const pending = pendingIssueRuleInspections.get(resultCallId)!;
       pendingIssueRuleInspections.delete(resultCallId);

@@ -2412,7 +2412,7 @@ describe("bundled pi-orchestrator-config assets and $(...) tokenization (#1807)"
     writeFileSync(join(npmPkg, "scripts", "build-extension-uis.sh"), "#!/usr/bin/env bash\necho ok\n");
     writeFileSync(join(npmPkg, "templates", "commit-prompt.md"), "# Commit\n");
     writeFileSync(join(npmPkg, "docs", "configuration.md"), "# Config\n");
-    writeFileSync(join(npmPkg, "agents", "github-expert.md"), "# Agent\n");
+    writeFileSync(join(npmPkg, "agents", "docs-fetcher.md"), "# Agent\n");
     writeFileSync(join(npmPkg, "rules", "20-code-review-loop.md"), "# Rule\n");
     writeFileSync(join(npmPkg, "prompts", "release.md"), "# Prompt\n");
     writeFileSync(join(gitPkg, "scripts", "statuspage", "statuspage.py"), "print('git')\n");

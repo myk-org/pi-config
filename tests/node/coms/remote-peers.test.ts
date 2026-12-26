@@ -2108,7 +2108,7 @@ describe("remote Podman peer full runtime parity (#1958)", () => {
       path.join(hostAgentDir, "pi-config-settings.json"),
       JSON.stringify({
         auto_compact_threshold_pct: 40,
-        agent_overrides: { "git-expert": { provider: "custom-llm", model: "cheap-v1" } },
+        agent_overrides: { "docs-fetcher": { provider: "custom-llm", model: "cheap-v1" } },
         pi_ws_remote_token: "settings_secret_token",
       }),
     );
@@ -2319,7 +2319,7 @@ describe("remote Podman peer full runtime parity (#1958)", () => {
     );
     assert.deepEqual(JSON.parse(capturedPiConfigSettings), {
       auto_compact_threshold_pct: 40,
-      agent_overrides: { "git-expert": { provider: "custom-llm", model: "cheap-v1" } },
+      agent_overrides: { "docs-fetcher": { provider: "custom-llm", model: "cheap-v1" } },
     });
     assert.match(launchScript, /'-w' '\/workspace' '--env-file' '\/home\/worker\/\.pi\/remote-peers\/parity-peer@demo\/peer\.env' 'localhost\/pi-peer:8f00d03ffecf' '\/opt\/entrypoint\.sh'\)/);
     assert.equal(launchScript.includes("mkfifo"), false, "must not use bespoke FIFO shell wrapper");

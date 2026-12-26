@@ -138,7 +138,7 @@ describe("checkSpecialistDelegationBlock (#1648)", () => {
     writeProjectSettings({
       enforce_agent_routing: "off",
       agent_model: "gemini-2.5-flash",
-      agent_overrides: { "test-runner": { model: "fast" }, "github-expert": { model: "fast" }, "git-expert": { model: "fast" } },
+      agent_overrides: { "test-runner": { model: "fast" } },
     });
     assert.equal(checkSpecialistDelegationBlock("pytest -q", repoDir), undefined);
     assert.equal(checkSpecialistDelegationBlock("gh pr list", repoDir), undefined);
@@ -150,10 +150,9 @@ describe("checkSpecialistDelegationBlock (#1648)", () => {
 
     writeProjectSettings({
       enforce_agent_routing: "overrides",
-      agent_overrides: { "test-runner": { model: "fast-model" }, "github-expert": { provider: "google" }, "git-expert": { model: "fast-model" } },
+      agent_overrides: { "test-runner": { model: "fast-model" } },
     });
     assertBlocked(checkSpecialistDelegationBlock("pytest -q", repoDir), /subagent\(agent="test-runner"/, "overrides test-runner");
-    // Short git and gh commands run directly, whatever their agents are configured to use
     assert.equal(checkSpecialistDelegationBlock("gh issue view 1648", repoDir), undefined);
     assert.equal(checkSpecialistDelegationBlock("git add foo.ts", repoDir), undefined);
 
@@ -169,9 +168,10 @@ describe("checkSpecialistDelegationBlock (#1648)", () => {
     assert.equal(checkSpecialistDelegationBlock("git fetch origin", repoDir), undefined);
 
     writeProjectSettings({ enforce_agent_routing: "all" });
-    for (const cmd of ["pytest", "gh pr list", "git fetch origin"]) {
-      const res = checkSpecialistDelegationBlock(cmd, repoDir);
-      assert.ok(res && "block" in res, cmd);
+    assertBlocked(checkSpecialistDelegationBlock("pytest", repoDir), /test-runner/, "all");
+    // git and gh have no agent, so no mode blocks them
+    for (const cmd of ["gh pr create --title x", "git fetch origin", "git commit -m 'x'", "git -C /tmp/other add a.ts"]) {
+      assert.equal(checkSpecialistDelegationBlock(cmd, repoDir), undefined, cmd);
     }
   });
 
@@ -185,13 +185,12 @@ describe("checkSpecialistDelegationBlock (#1648)", () => {
   });
 
   it("honors enforcement_allowed_commands prefixes per segment without exempting siblings", () => {
-    writeProjectSettings({ enforce_agent_routing: "all", enforcement_allowed_commands: "pytest, gh pr view" });
+    writeProjectSettings({ enforce_agent_routing: "all", enforcement_allowed_commands: "pytest, npm run lint" });
     assert.equal(checkSpecialistDelegationBlock("pytest tests/a.py", repoDir), undefined);
     assert.equal(checkSpecialistDelegationBlock("uv run --group tests pytest -q", repoDir), undefined);
-    assert.equal(checkSpecialistDelegationBlock("gh pr view 1648", repoDir), undefined);
 
-    assertBlocked(checkSpecialistDelegationBlock("gh pr create --title test", repoDir), /github-expert/, "non-exempt sibling");
-    assertBlocked(checkSpecialistDelegationBlock("pytest -q && gh pr create --title x", repoDir), /github-expert/, "compound second segment");
+    assertBlocked(checkSpecialistDelegationBlock("tox", repoDir), /test-runner/, "non-exempt sibling");
+    assertBlocked(checkSpecialistDelegationBlock("pytest -q && tox", repoDir), /test-runner/, "compound second segment");
 
     writeProjectSettings({ enforce_agent_routing: "all" });
     const res = checkSpecialistDelegationBlock("pytest -q", repoDir);
@@ -251,112 +250,21 @@ describe("checkSpecialistDelegationBlock (#1648)", () => {
     }
   });
 
-  it("blocks github-expert command family", () => {
-    writeProjectSettings({ enforce_agent_routing: "all" });
-    for (const cmd of [
-      "gh pr list",
-      "gh issue view 1648",
-      "gh pr create --title feat --body body",
-      "gh api repos/myk-org/pi-config",
-    ]) {
-      assertBlocked(checkSpecialistDelegationBlock(cmd, repoDir), /subagent\(agent="github-expert"/, cmd);
-    }
-  });
-
-  it("blocks mutating git subcommands", () => {
-    writeProjectSettings({ enforce_agent_routing: "all" });
-    for (const cmd of [
-      "git commit -m 'feat: test'",
-      "git push origin feat/x",
-      "git pull origin main",
-      "git fetch origin",
-      "git checkout feat/x",
-      "git switch -c feat/x",
-      "git branch feat/new-branch",
-      "git branch -d feat/old",
-      "git branch -D feat/old",
-      "git branch -a -D feat/old",
-      "git branch -m old new",
-      "git merge origin/main",
-      "git rebase origin/main",
-      "git worktree add ../wt feat/x",
-      "git worktree remove ../wt",
-      "git worktree prune",
-      "git add extensions/orchestrator/bash-policy.ts",
-      "git reset --soft HEAD~1",
-      "git cherry-pick abc1234",
-      "git rm foo.ts",
-      "git restore foo.ts",
-      "git revert HEAD",
-      "git update-index --assume-unchanged foo.ts",
-      "git mv a.ts b.ts",
-      "git am patch.mbox",
-      "git clean -fd",
-      "git tag v1.0.0",
-      "git tag -a v1.0.0 -m 'release'",
-      "git tag -d v1.0.0",
-      "git stash",
-      "git stash push -m wip",
-      "git stash pop",
-      "git stash drop",
-      "git -C /tmp/other-repo add foo.ts",
-    ]) {
-      assertBlocked(checkSpecialistDelegationBlock(cmd, repoDir), /subagent\(agent="git-expert"/, cmd);
-    }
-  });
-
-  it("allows read-only git subcommands", () => {
-    writeProjectSettings({ enforce_agent_routing: "all" });
-    for (const cmd of [
-      "git status",
-      "git status --short",
-      "git diff",
-      "git diff --stat main...HEAD",
-      "git log -n 5 --oneline",
-      "git rev-parse --show-toplevel",
-      "git show HEAD --stat",
-      "git ls-files",
-      "git branch",
-      "git branch --show-current",
-      "git branch -a",
-      "git branch -l",
-      "git branch --list",
-      "git branch -vv",
-      "git worktree list",
-      "git worktree list --porcelain",
-      "git tag",
-      "git tag -l",
-      "git tag --list 'v*'",
-      "git stash list",
-      "git stash show -p",
-      "git --no-pager diff",
-    ]) {
-      assert.equal(checkSpecialistDelegationBlock(cmd, repoDir), undefined, `expected allow: ${cmd}`);
-    }
-  });
-
   it("blocks wrapped, chained, nested, and substitution-hidden specialist commands", () => {
     writeProjectSettings({ enforce_agent_routing: "all" });
     const cases: [string, RegExp][] = [
       ["cd packages/pi-sidecar && pytest -q", /test-runner/],
       ['FOO=1 BAR="hello world" pytest -q', /test-runner/],
-      ["env -u CI FOO=1 gh pr list", /github-expert/],
       ["rtk pytest -q", /test-runner/],
-      ["rtk git add file.ts", /git-expert/],
-      ["/usr/local/bin/rtk proxy git add file.ts", /git-expert/],
-      ['echo "$(printf \')\'; git add file.ts)"', /git-expert/],
+      ['echo "$(printf \')\'; pytest -q)"', /test-runner/],
+      ["git status && pytest -q", /test-runner/],
       ["eval eval eval eval pytest -q", /test-runner/],
       ['bash -c "bash -c \\"bash -c \'bash -c pytest\'\\""', /test-runner/],
       ["python -m pytest /tmp/statuspage.py", /test-runner/],
       ["uv run pytest scripts/statuspage/statuspage.py", /test-runner/],
-      ["git status && git add foo.ts", /git-expert/],
-      ['echo "$(gh issue view 1648)"', /github-expert/],
       ["echo $(pytest -q)", /test-runner/],
       ["cat <(pytest -q)", /test-runner/],
-      ["echo $(git add file.ts)", /git-expert/],
       ['bash -c "pytest -q"', /test-runner/],
-      ["git add development/deploy-all.sh", /git-expert/],
-      ["git add scripts/statuspage/statuspage.py", /git-expert/],
     ];
     for (const [cmd, pat] of cases) {
       const res = checkSpecialistDelegationBlock(cmd, repoDir);
@@ -406,11 +314,11 @@ describe("checkSpecialistDelegationBlock (#1648)", () => {
       getAllTools: () => [],
     } as any);
     const hookRes = await hooks.get("tool_call")!(
-      { toolName: "bash", input: { command: "gh pr list" } },
+      { toolName: "bash", input: { command: "tox" } },
       { cwd: repoDir, hasUI: false },
     );
     assert.equal(hookRes?.block, true);
-    assert.match(hookRes?.reason ?? "", /subagent\(agent="github-expert"/);
+    assert.match(hookRes?.reason ?? "", /subagent\(agent="test-runner"/);
   });
 
   it("serves enforce_agent_routing over live loopback HTTP /api/settings", async () => {

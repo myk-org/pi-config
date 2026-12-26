@@ -245,10 +245,10 @@ describe("async-agents optimizations (#1206)", () => {
 		try {
 			h.startSession();
 			const conditionalAgent = {
-				...fakeAgent("git-expert"),
+				...fakeAgent("docs-fetcher"),
 				systemPrompt: "{{IF:review_loop_enforcement}}REVIEW_ON{{/IF}}\n{{IFNOT:allow_push_to_protected_branches}}NO_MAIN{{/IFNOT}}\n{{SETTINGS:dco}}",
 			};
-			const res = h.api.spawnAsyncAgent("git-expert", "check status", h.cwd, [conditionalAgent]);
+			const res = h.api.spawnAsyncAgent("docs-fetcher", "check status", h.cwd, [conditionalAgent]);
 			assert.equal(res.error, undefined);
 			const configPath = h.spawnCalls[0].args.find((a) => a.endsWith(".json"));
 			assert.ok(configPath);

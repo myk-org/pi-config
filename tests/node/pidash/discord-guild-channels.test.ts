@@ -252,8 +252,8 @@ describe("session header card and history backfill helpers", () => {
     assert.equal(shouldSkipSubagentThread({ subagentName: "Dream", subagentAgent: "worker" }), true);
     assert.equal(shouldSkipSubagentThread({ subagentName: "dream consolidation", subagentAgent: "worker" }), true);
     assert.equal(shouldSkipSubagentThread({ subagentName: "check", subagentAgent: "dream" }), true);
-    assert.equal(shouldSkipSubagentThread({ subagentName: "Push fixes", subagentAgent: "git-expert", disablePidash: true }), true);
-    assert.equal(shouldSkipSubagentThread({ subagentName: "Push fixes", subagentAgent: "git-expert" }), false);
+    assert.equal(shouldSkipSubagentThread({ subagentName: "Push fixes", subagentAgent: "docs-fetcher", disablePidash: true }), true);
+    assert.equal(shouldSkipSubagentThread({ subagentName: "Push fixes", subagentAgent: "docs-fetcher" }), false);
   });
 });
 
@@ -1837,8 +1837,8 @@ describe("createGuildChannelManager lifecycle", () => {
 describe("Level 3 read-only subagent threads", () => {
   it("formats subagent thread names as agent middot displayName within 100 chars", () => {
     assert.equal(
-      formatSubagentThreadName({ subagentAgent: "git-expert", subagentName: "Push fixes" }),
-      "git-expert · Push fixes",
+      formatSubagentThreadName({ subagentAgent: "docs-fetcher", subagentName: "Push fixes" }),
+      "docs-fetcher · Push fixes",
     );
     assert.equal(
       formatSubagentThreadName({ subagentAgent: "worker", subagentName: "worker" }),
@@ -1863,12 +1863,12 @@ describe("Level 3 read-only subagent threads", () => {
     const sub = await mgr.ensureSubagentThread({
       sessionId: "sub-1",
       parentSessionId: "10:/git/pi-config",
-      subagentAgent: "git-expert",
+      subagentAgent: "docs-fetcher",
       subagentName: "Push fixes",
     });
     assert.ok(sub?.threadId);
     assert.equal(sub.parentChannelId, parent.channelId);
-    assert.equal(sub.threadName, "git-expert · Push fixes");
+    assert.equal(sub.threadName, "docs-fetcher · Push fixes");
     assert.equal(mgr.isSubagentThread(sub.threadId), true);
 
     await mgr.forwardSubagentProgress("sub-1", "🔧 **bash** — `git push`");

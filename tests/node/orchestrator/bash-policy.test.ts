@@ -142,14 +142,14 @@ describe("evaluateBashPolicy quoting, dangerous commands & workflow guards", () 
   it("blocks dangerous commands, post-heredoc commits, polling loops, and git identity overrides", async () => {
     const dir = makeTempDir("pi-bash-policy-block-");
     const blockedCases: [string, Parameters<typeof evaluateBashPolicy>[0], RegExp][] = [
-      ["post-heredoc non-git-expert commit", { command: "cat <<'EOF'\nnotes\nEOF\ngit commit -m 'real'", cwd: dir, agentName: "worker" }, /caller commits and pushes/],
+      ["post-heredoc commit of another agent", { command: "cat <<'EOF'\nnotes\nEOF\ngit commit -m 'real'", cwd: dir, agentName: "worker" }, /caller commits and pushes/],
       ["double-quoted subshell rm", { command: 'echo "checking $(rm -rf /var/tmp/x)"', cwd: dir, ui: null }, /Dangerous command blocked/],
       ["headless dangerous command", { command: "sudo systemctl restart nginx", cwd: dir, ui: null }, /no UI for confirmation/],
       ["long polling sleep loop", { command: "while true; do sleep 65; echo polling; done", cwd: dir }, /Polling loop with sleep 65s blocked/],
       ["polling loop that limits only one round", { command: "until timeout 30 test -f x; do sleep 65; done", cwd: dir }, /no time limit/],
       ["endless for loop", { command: "for ((;;)); do sleep 65; done", cwd: dir }, /no time limit/],
       ["very long blind sleep", { command: "sleep 900", cwd: dir }, /sleep 900s blocked/],
-      ["git identity env override", { command: "GIT_AUTHOR_NAME=Bot git commit -m 'forged'", cwd: dir, agentName: "git-expert" }, /Git identity override blocked/],
+      ["git identity env override", { command: "GIT_AUTHOR_NAME=Bot git commit -m 'forged'", cwd: dir, agentName: "" }, /Git identity override blocked/],
     ];
     for (const [guard, req, pat] of blockedCases) {
       const res = await evaluateBashPolicy(req);
@@ -162,7 +162,7 @@ describe("evaluateBashPolicy quoting, dangerous commands & workflow guards", () 
     const dir = makeTempDir("pi-bash-policy-direct-");
     execFileSync("git", ["init", "-q", "-b", "feat/x", dir], { env: isolatedGitEnv() });
     writeFileSync(join(dir, "global.json"), JSON.stringify({
-      agent_overrides: { "git-expert": { model: "fast" }, "github-expert": { model: "fast" } },
+      agent_overrides: { "test-runner": { model: "fast" } },
     }));
     setGlobalSettingsPath(join(dir, "global.json"));
     clearSettingsCache();
@@ -415,7 +415,7 @@ describe("evaluateBashPolicy quoting, dangerous commands & workflow guards", () 
       ["bulk add", "git add .", /git add \./],
       ["force add", "git add -f ignored.log", /--force/],
     ] as const) {
-      const res = await evaluateBashPolicy({ command, cwd: featDir, agentName: "git-expert" });
+      const res = await evaluateBashPolicy({ command, cwd: featDir, agentName: "" });
       assert.equal(res.action, "block", guard);
       assert.match(res.reason, pat, guard);
     }
@@ -424,7 +424,7 @@ describe("evaluateBashPolicy quoting, dangerous commands & workflow guards", () 
   it("blocks git commit --no-verify", async () => {
     const featDir = makeTempDir("pi-bash-policy-noverify-");
     initRepo(featDir, "feat/test");
-    const res = await evaluateBashPolicy({ command: "git commit --no-verify -m 'skip hooks'", cwd: featDir, agentName: "git-expert" });
+    const res = await evaluateBashPolicy({ command: "git commit --no-verify -m 'skip hooks'", cwd: featDir, agentName: "" });
     assert.equal(res.action, "block");
     assert.match(res.reason, /--no-verify/);
   });
@@ -432,14 +432,14 @@ describe("evaluateBashPolicy quoting, dangerous commands & workflow guards", () 
   it("blocks commits and pushes targeting protected main branch", async () => {
     const mainDir = makeTempDir("pi-bash-policy-main-");
     initRepo(mainDir, "main");
-    const commitRes = await evaluateBashPolicy({ command: "git commit -m 'direct commit'", cwd: mainDir, agentName: "git-expert" });
+    const commitRes = await evaluateBashPolicy({ command: "git commit -m 'direct commit'", cwd: mainDir, agentName: "" });
     assert.equal(commitRes.action, "block");
     assert.match(commitRes.reason, /Cannot commit to 'main'/);
 
     const featDir = makeTempDir("pi-bash-policy-push-");
     initRepo(featDir, "feat/test");
     for (const command of ["git push origin HEAD:main", "git commit --amend --no-edit && git push origin HEAD:main"]) {
-      const pushRes = await evaluateBashPolicy({ command, cwd: featDir, agentName: "git-expert" });
+      const pushRes = await evaluateBashPolicy({ command, cwd: featDir, agentName: "" });
       assert.equal(pushRes.action, "block");
       assert.match(pushRes.reason, /Cannot push to 'main'/);
     }
@@ -455,7 +455,7 @@ describe("evaluateBashPolicy quoting, dangerous commands & workflow guards", () 
       ["git commit -m 'feat: x\n\nAssisted-by: PI (MODEL)'", null],
       ["git commit -m 'fix: drop --no-signoff'", null],
     ] as const) {
-      const res = await evaluateBashPolicy({ command, cwd: dir, agentName: "git-expert" });
+      const res = await evaluateBashPolicy({ command, cwd: dir, agentName: "" });
       assert.equal(res.action, reason ? "block" : "allow", command);
       if (reason) assert.match((res as { reason: string }).reason, reason);
     }
@@ -465,7 +465,7 @@ describe("evaluateBashPolicy quoting, dangerous commands & workflow guards", () 
     const dir = makeTempDir("pi-bash-policy-exclude-commit-");
     initRepo(dir, "master");
     writeProjectSettings(dir, { protected_branches_exclude: ["master"] });
-    const res = await evaluateBashPolicy({ command: "git commit -m 'allowed'", cwd: dir, agentName: "git-expert" });
+    const res = await evaluateBashPolicy({ command: "git commit -m 'allowed'", cwd: dir, agentName: "" });
     assert.equal(res.action, "allow");
   });
 
@@ -473,7 +473,7 @@ describe("evaluateBashPolicy quoting, dangerous commands & workflow guards", () 
     const masterDir = makeTempDir("pi-bash-policy-exclude-push-master-");
     initRepo(masterDir, "master");
     writeProjectSettings(masterDir, { protected_branches_exclude: ["master"] });
-    const res = await evaluateBashPolicy({ command: "git push origin master", cwd: masterDir, agentName: "git-expert" });
+    const res = await evaluateBashPolicy({ command: "git push origin master", cwd: masterDir, agentName: "" });
     assert.equal(res.action, "allow");
   });
 
@@ -481,7 +481,7 @@ describe("evaluateBashPolicy quoting, dangerous commands & workflow guards", () 
     const masterDir = makeTempDir("pi-bash-policy-exclude-push-master-main-");
     initRepo(masterDir, "master");
     writeProjectSettings(masterDir, { protected_branches_exclude: ["master"] });
-    const res = await evaluateBashPolicy({ command: "git push origin HEAD:main", cwd: masterDir, agentName: "git-expert" });
+    const res = await evaluateBashPolicy({ command: "git push origin HEAD:main", cwd: masterDir, agentName: "" });
     assert.equal(res.action, "block");
     assert.match(res.reason, /Cannot push to 'main'/);
   });
@@ -490,7 +490,7 @@ describe("evaluateBashPolicy quoting, dangerous commands & workflow guards", () 
     const featDir = makeTempDir("pi-bash-policy-exclude-push-feat-");
     initRepo(featDir, "feat/test");
     writeProjectSettings(featDir, { protected_branches_exclude: ["master"] });
-    const res = await evaluateBashPolicy({ command: "git push origin HEAD:master", cwd: featDir, agentName: "git-expert" });
+    const res = await evaluateBashPolicy({ command: "git push origin HEAD:master", cwd: featDir, agentName: "" });
     assert.equal(res.action, "allow");
   });
 
@@ -498,7 +498,7 @@ describe("evaluateBashPolicy quoting, dangerous commands & workflow guards", () 
     const featDir = makeTempDir("pi-bash-policy-exclude-push-feat-main-");
     initRepo(featDir, "feat/test");
     writeProjectSettings(featDir, { protected_branches_exclude: ["master"] });
-    const res = await evaluateBashPolicy({ command: "git push origin HEAD:main", cwd: featDir, agentName: "git-expert" });
+    const res = await evaluateBashPolicy({ command: "git push origin HEAD:main", cwd: featDir, agentName: "" });
     assert.equal(res.action, "block");
     assert.match(res.reason, /Cannot push to 'main'/);
   });
@@ -507,7 +507,7 @@ describe("evaluateBashPolicy quoting, dangerous commands & workflow guards", () 
     const mainDir = makeTempDir("pi-bash-policy-exclude-main-blocked-");
     initRepo(mainDir, "main");
     writeProjectSettings(mainDir, { protected_branches_exclude: ["master"] });
-    const res = await evaluateBashPolicy({ command: "git commit -m 'blocked'", cwd: mainDir, agentName: "git-expert" });
+    const res = await evaluateBashPolicy({ command: "git commit -m 'blocked'", cwd: mainDir, agentName: "" });
     assert.equal(res.action, "block");
     assert.match(res.reason, /Cannot commit to 'main'/);
   });
@@ -516,7 +516,7 @@ describe("evaluateBashPolicy quoting, dangerous commands & workflow guards", () 
     const dir = makeTempDir("pi-bash-policy-exclude-trim-");
     initRepo(dir, "master");
     writeProjectSettings(dir, { protected_branches_exclude: ["  master  ", "   "] });
-    const allowed = await evaluateBashPolicy({ command: "git commit -m 'trimmed'", cwd: dir, agentName: "git-expert" });
+    const allowed = await evaluateBashPolicy({ command: "git commit -m 'trimmed'", cwd: dir, agentName: "" });
     assert.equal(allowed.action, "allow");
   });
 
@@ -524,11 +524,11 @@ describe("evaluateBashPolicy quoting, dangerous commands & workflow guards", () 
     const dir = makeTempDir("pi-bash-policy-exclude-cache-");
     initRepo(dir, "master");
     writeProjectSettings(dir, { protected_branches_exclude: ["master"] });
-    const allowed = await evaluateBashPolicy({ command: "git commit -m 'allowed'", cwd: dir, agentName: "git-expert" });
+    const allowed = await evaluateBashPolicy({ command: "git commit -m 'allowed'", cwd: dir, agentName: "" });
     assert.equal(allowed.action, "allow");
 
     writeProjectSettings(dir, { protected_branches_exclude: [] });
-    const blocked = await evaluateBashPolicy({ command: "git commit -m 'blocked again'", cwd: dir, agentName: "git-expert" });
+    const blocked = await evaluateBashPolicy({ command: "git commit -m 'blocked again'", cwd: dir, agentName: "" });
     assert.equal(blocked.action, "block");
     assert.match(blocked.reason, /Cannot commit to 'master'/);
   });
@@ -550,7 +550,7 @@ describe("evaluateBashPolicy quoting, dangerous commands & workflow guards", () 
 
       initRepo(dir, "master");
       writeProjectSettings(dir, { protected_branches_exclude: ["master"] });
-      const res = await evaluateBashPolicy({ command: "git commit -m 'allowed'", cwd: dir, agentName: "git-expert" });
+      const res = await evaluateBashPolicy({ command: "git commit -m 'allowed'", cwd: dir, agentName: "" });
       assert.equal(res.action, "allow");
 
       const logPath = getPiLogPath("enforcement");
@@ -574,13 +574,13 @@ describe("evaluateBashPolicy quoting, dangerous commands & workflow guards", () 
     }
   });
 
-  it("invokes checkReviewLoopCommit gate for git-expert commits", async () => {
+  it("invokes checkReviewLoopCommit gate for commits", async () => {
     const featDir = makeTempDir("pi-bash-policy-review-");
     initRepo(featDir, "feat/test");
     const reviewGate = await evaluateBashPolicy({
       command: "git commit -m 'unreviewed'",
       cwd: featDir,
-      agentName: "git-expert",
+      agentName: "",
       checkReviewLoopCommit: () => ({ block: true, reason: "Review loop incomplete" }),
     });
     assert.equal(reviewGate.action, "block");
@@ -607,11 +607,11 @@ describe("evaluateBashPolicy quoting, dangerous commands & workflow guards", () 
     initRepo(dir, "feat/trailer");
     writeProjectSettings(dir, { commit_trailer: "Assisted-by", dco: false });
 
-    const injected = await evaluateBashPolicy({ command: 'git commit -m "feat: add policy"', cwd: dir, agentName: "git-expert", ctxModelId: "test-model-1" });
+    const injected = await evaluateBashPolicy({ command: 'git commit -m "feat: add policy"', cwd: dir, agentName: "", ctxModelId: "test-model-1" });
     assert.equal(injected.action, "allow");
     assert.match(injected.modifiedCommand ?? "", /--trailer Assisted-by:\\ PI/);
 
-    const placeholder = await evaluateBashPolicy({ command: 'git commit -m "feat: x\n\nAssisted-by: PI (MODEL)"', cwd: dir, agentName: "git-expert", ctxModelId: "real-model" });
+    const placeholder = await evaluateBashPolicy({ command: 'git commit -m "feat: x\n\nAssisted-by: PI (MODEL)"', cwd: dir, agentName: "", ctxModelId: "real-model" });
     assert.equal(placeholder.action, "allow");
     assert.match(placeholder.modifiedCommand ?? "", /ifexists=replace commit --trailer Assisted-by:\\ PI\\ \\\(real-model/);
   });
@@ -620,7 +620,7 @@ describe("evaluateBashPolicy quoting, dangerous commands & workflow guards", () 
     const dir = makeTempDir("pi-bash-policy-dco-");
     initRepo(dir, "feat/dco");
     writeProjectSettings(dir, { commit_trailer: false, dco: true });
-    const signed = await evaluateBashPolicy({ command: 'git commit -m "feat: signed"', cwd: dir, agentName: "git-expert" });
+    const signed = await evaluateBashPolicy({ command: 'git commit -m "feat: signed"', cwd: dir, agentName: "" });
     assert.equal(signed.action, "allow");
     assert.match(signed.modifiedCommand ?? "", /git commit --signoff /);
   });
@@ -640,7 +640,7 @@ describe("evaluateBashPolicy quoting, dangerous commands & workflow guards", () 
     };
     const trailerSelection = { get: () => cached, set: (v: string) => { cached = v; } };
     for (const msg of ["first", "second"]) {
-      const res = await evaluateBashPolicy({ command: `git commit -m "${msg}"`, cwd: dir, agentName: "git-expert", ctxModelId: "test-model", ui, trailerSelection });
+      const res = await evaluateBashPolicy({ command: `git commit -m "${msg}"`, cwd: dir, agentName: "", ctxModelId: "test-model", ui, trailerSelection });
       assert.equal(res.action, "allow");
       assert.match(res.modifiedCommand ?? "", /--trailer Co-authored-by:\\ PI/);
     }
@@ -886,7 +886,7 @@ describe("dangerous command approval prompt formatting (#1601, #1931)", () => {
       cwd: dir,
       inContainer: false,
       isSubagentChild: true,
-      agentName: "git-expert",
+      agentName: "",
       ui: {
         select: async (title) => {
           seenTitle = title;
@@ -1552,7 +1552,7 @@ describe("safe ~/.pi/agent/<subdir>/ globs & inert .approval-hmac-key prose (#18
       "git tag -a v1.0.0 -m 'release notes mentioning .approval-hmac-key'",
       "git notes add -m 'note about .approval-hmac-key'",
     ]) {
-      const res = await evaluateBashPolicy({ command, cwd: dir, agentName: "git-expert", ui: null });
+      const res = await evaluateBashPolicy({ command, cwd: dir, agentName: "", ui: null });
       assert.notEqual(res.action, "block", `${command}: ${res.action === "block" ? res.reason : ""}`);
     }
   });
@@ -1588,7 +1588,7 @@ describe("safe ~/.pi/agent/<subdir>/ globs & inert .approval-hmac-key prose (#18
       const res = await evaluateBashPolicy({
         command,
         cwd: dir,
-        agentName: command.startsWith("git ") ? "git-expert" : undefined,
+        agentName: command.startsWith("git ") ? "" : undefined,
         ui: null,
       });
       assert.equal(res.action, "block", command);

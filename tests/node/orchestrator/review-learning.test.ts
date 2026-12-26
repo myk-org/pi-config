@@ -254,14 +254,12 @@ describe("Surface 3 subagent <review-lessons> agent eligibility (#1969)", () => 
   it("skips explicit non-authoring agents even with project write/edit overrides", () => {
     const cwd = makeCwd();
     // Explicit skip list must win even if a project override grants write/edit
-    writeProjectAgent(cwd, "git-expert", "read, write, edit, bash");
+    writeProjectAgent(cwd, "test-runner", "read, write, edit, bash");
     writeProjectAgent(cwd, "e2e-test-executor", "read, write, edit, bash");
 
     const skipped = [
-      "git-expert",
-      "GIT-EXPERT",
-      "github-expert",
       "test-runner",
+      "TEST-RUNNER",
       "scout",
       "planner",
       "debugger",
@@ -386,8 +384,6 @@ describe("Surface 3 subagent <review-lessons> agent eligibility (#1969)", () => 
     const toolCall = handlers.get("tool_call")![0]!;
 
     const skippedAgents: Array<string | undefined> = [
-      "git-expert",
-      "github-expert",
       "test-runner",
       "scout",
       "planner",
@@ -468,7 +464,7 @@ describe("Surface 3 subagent <review-lessons> agent eligibility (#1969)", () => 
     const parallelInput = {
       tasks: [
         { agent: "ts-expert", task: "Fix src/api.py", cwd },
-        { agent: "git-expert", task: "Commit src/api.py and AGENTS.md", cwd },
+        { agent: "docs-fetcher", task: "Commit src/api.py and AGENTS.md", cwd },
         { agent: "code-reviewer-quality", task: "Review src/api.py", cwd },
         { agent: "custom-ro-1969", task: "Inspect AGENTS.md", cwd },
       ],
@@ -493,7 +489,7 @@ describe("Surface 3 subagent <review-lessons> agent eligibility (#1969)", () => 
         { agent: "custom-author-1969", task: "Edit AGENTS.md" },
         { agent: "test-runner", task: "Run tests for src/api.py" },
         { agent: "reviewer", task: "Review AGENTS.md" },
-        { agent: "git-expert", task: "Stage AGENTS.md and commit" },
+        { agent: "docs-fetcher", task: "Stage AGENTS.md and commit" },
       ],
     };
     toolCall({ toolName: "subagent", input: chainInput }, { cwd });

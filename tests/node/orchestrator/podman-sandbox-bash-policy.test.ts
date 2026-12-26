@@ -986,7 +986,7 @@ describe("Podman peer sandbox non-relaxed security guards", () => {
     const decision = await evaluateBashPolicy({
       command: "git commit --no-verify -m 'skip hooks'",
       cwd: workspace,
-      agentName: "git-expert",
+      agentName: "",
       inContainer: true,
       comsContainerName: VALID_CONTAINER,
       comsDir,

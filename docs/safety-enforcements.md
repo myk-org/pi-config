@@ -192,7 +192,7 @@ clone, so container-local cleanup commands no longer hard-block on missing UI.
     `dd to a device`, and `bare shell invocation`) remain strictly enforced.
   - All external-blast-radius and integrity guards (`curl | bash`,
     `git push --force`, protected-branch commits/pushes, `--no-verify`,
-    `git add .`, git identity overrides, `git-expert` routing,
+    `git add .`, git identity overrides, commits by subagents,
     `.approval-hmac-key`, and `pi-config-settings.json` write protection)
     remain 100% unchanged.
 

@@ -228,7 +228,7 @@ describe("subagent confirmation bridge over pi-ws-server (#1879, #1891)", () => 
     });
     openBridges.push(bridge);
 
-    const issued = bridge.issueToken({ agentName: "git-expert", mode: "async", cwd: tmpDir });
+    const issued = bridge.issueToken({ agentName: "docs-fetcher", mode: "async", cwd: tmpDir });
     await bridge.whenReady();
 
     const ui = createParentConfirmBridgeUi({
@@ -244,7 +244,7 @@ describe("subagent confirmation bridge over pi-ws-server (#1879, #1891)", () => 
     assert.equal(choice, "Yes — run once");
     assert.equal(
       capturedTitle,
-      `[Subagent: git-expert · async · ${tmpDir}]\n⚠️ Dangerous statement (of the full command):\n  git reset --hard HEAD`,
+      `[Subagent: docs-fetcher · async · ${tmpDir}]\n⚠️ Dangerous statement (of the full command):\n  git reset --hard HEAD`,
     );
   });
 
@@ -783,7 +783,7 @@ describe("async subagent confirmation bridge gating (#1879)", () => {
       });
       openBridges.push(bridge);
 
-      const issued = bridge.issueToken({ agentName: "git-expert", mode: "sync", cwd: tmpDir });
+      const issued = bridge.issueToken({ agentName: "docs-fetcher", mode: "sync", cwd: tmpDir });
       await bridge.whenReady();
 
       const childUi = createParentConfirmBridgeUi({
@@ -973,7 +973,7 @@ describe("async subagent confirmation bridge gating (#1879)", () => {
     });
     openBridges.push(bridge);
 
-    const issued = bridge.issueToken({ agentName: "git-expert", mode: "sync", cwd: tmpDir });
+    const issued = bridge.issueToken({ agentName: "docs-fetcher", mode: "sync", cwd: tmpDir });
     await bridge.whenReady();
 
     const childUi = createParentConfirmBridgeUi({
@@ -1396,7 +1396,7 @@ describe("async subagent confirmation bridge gating (#1879)", () => {
     });
     openBridges.push(bridge);
 
-    const issued = bridge.issueToken({ agentName: "git-expert", mode: "sync", cwd: tmpDir });
+    const issued = bridge.issueToken({ agentName: "docs-fetcher", mode: "sync", cwd: tmpDir });
     await bridge.whenReady();
 
     const bashPolicyUrl = pathToFileURL(path.resolve("extensions/orchestrator/bash-policy.ts")).href;
@@ -1412,7 +1412,7 @@ describe("async subagent confirmation bridge gating (#1879)", () => {
           command: "sudo reboot",
           cwd: ${JSON.stringify(tmpDir)},
           isSubagentChild: true,
-          agentName: "git-expert",
+          agentName: "docs-fetcher",
           ui,
         });
         const direct = addDangerousAllowlistEntry(${JSON.stringify(tmpDir)}, "sudo halt", "project");

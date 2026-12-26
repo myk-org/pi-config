@@ -74,7 +74,7 @@ const PERMIT_RE =
   /\b(can|may|allowed|permit(ted|s)?|okay|ok|go ahead|feel free|fine to|(is|are|'s) fine|acceptable|safe to|always)\b/i;
 /** Affirmative-exclusive instruction — `only` IMMEDIATELY AFTER an action
  *  verb AND followed by a permitted object/tool, not a temporal continuation
- *  ("use only uv", "install only via pip", "commit only through git-expert"):
+ *  ("use only uv", "install only via pip", "commit only via the script"):
  *  the sentence exclusively permits that action's tool, so it opposes a
  *  prohibition of the same action (Qodo rounds 9+10, PR #916). A bare or
  *  sentence-initial `only` never matches (round 8), and `only after/when/

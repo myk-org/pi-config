@@ -124,7 +124,7 @@ By default (when `DISCORD_CATEGORY_ID` is unset), Discord mirrors PiDash's full 
 # pr-ready                               ← dedicated Status Page merge-ready PR alerts (position 1)
 ▾ pi-config                              ← Level 1: collapsible project category
   # pi-config                            ← Level 2: main repo session (pinned first at position 0)
-    ├─ git-expert · Push fixes           ← Level 3: read-only Public Thread (live subagent)
+    ├─ test-runner · Run tests           ← Level 3: read-only Public Thread (live subagent)
     └─ worker · Status digest            ← Level 3: read-only Public Thread (live subagent)
   # issue-1810-discord-server-channels   ← Level 2: linked worktree session
   # pr-1807-cwd-boundary                 ← Level 2: supervised COMS peer (cname)

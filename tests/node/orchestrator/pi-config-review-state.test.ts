@@ -695,7 +695,7 @@ describe("commit gate honours git -C", () => {
     writeFileSync(join(repo, ".pi", "pi-config-settings.json"), JSON.stringify({ review_loop_enforcement: true, commit_trailer: false }));
     msgFile = join(repo, "msg.txt");
     writeFileSync(msgFile, "test: message\n");
-    process.env.PI_AGENT_NAME = "git-expert";
+    delete process.env.PI_AGENT_NAME;
     delete process.env.PI_SUBAGENT_CHILD;
   });
 

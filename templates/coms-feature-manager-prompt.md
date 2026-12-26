@@ -174,7 +174,7 @@ Your first message MUST include review/feedback AND this standing rules block (c
 | Deliverable descoped | Remove or mark N/A |
 | Design decision | Comment on issue |
 
-**Rules**: Check off as completed (not all at once). Never close with unchecked items. Delegate updates to `github-expert`.
+**Rules**: Check off as completed (not all at once). Never close with unchecked items.
 
 ## Testing
 
