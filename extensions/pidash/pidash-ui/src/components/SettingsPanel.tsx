@@ -40,8 +40,8 @@ const HOST_RESOURCES_HINT_KEYS = new Set([
 
 /** Green for the project, blue for global, as in the badges below and in the TUI. */
 const SCOPE_STYLES = {
-  project: { label: "Project", text: "text-green-400", border: "border-green-500", active: "bg-green-500/20 text-green-400 font-medium" },
-  global: { label: "Global", text: "text-blue-400", border: "border-blue-500", active: "bg-blue-500/20 text-blue-400 font-medium" },
+  project: { label: "Project", text: "text-green-700 dark:text-green-400", border: "border-green-500", active: "bg-green-500/20 text-green-700 dark:text-green-400 font-medium" },
+  global: { label: "Global", text: "text-blue-700 dark:text-blue-400", border: "border-blue-500", active: "bg-blue-500/20 text-blue-700 dark:text-blue-400 font-medium" },
 } as const;
 
 function sourceBadgeMeta(source: SettingsKey["source"]): { label: string; className: string; title: string } {

@@ -3,7 +3,6 @@
  */
 
 import type { Theme } from "@earendil-works/pi-coding-agent";
-import { getSelectListTheme } from "@earendil-works/pi-coding-agent";
 import {
   Input,
   type SelectItem,
@@ -13,13 +12,20 @@ import {
   truncateToWidth,
   fuzzyFilter,
 } from "@earendil-works/pi-tui";
-import type { Component } from "@earendil-works/pi-tui";
+import type { Component, SelectListTheme } from "@earendil-works/pi-tui";
 import { parseAdvisorModelSpec } from "./project-settings.js";
 import type { AgentOverrideEntry, AgentOverrides, SettingsKeyDef } from "./project-settings.js";
 import { createLogger } from "../shared/logger.js";
 import { isThinkingLevel, THINKING_LEVELS } from "../shared/thinking-levels.js";
 import { styleKeyHints } from "../shared/tui-frame.js";
 import { wrapFooterHints } from "../shared/tui-overlay-primitives.js";
+
+/** Pi's own list colors, but from the theme of the settings screen, which has the color of the open scope. */
+function selectListTheme(theme: Theme): SelectListTheme {
+  const accent = (text: string) => theme.fg("accent", text);
+  const muted = (text: string) => theme.fg("muted", text);
+  return { selectedPrefix: accent, selectedText: accent, description: muted, scrollInfo: muted, noMatch: muted };
+}
 
 const stringListLog = createLogger("settings_tui");
 
@@ -237,7 +243,7 @@ export class PickerSubmenu implements Component {
     this.selectList = new SelectList(
       this.allItems,
       Math.max(1, Math.min(this.allItems.length, 15)),
-      getSelectListTheme(),
+      selectListTheme(this.theme),
     );
     if (initialValue !== undefined) {
       const target = trimmedInitial !== "" ? trimmedInitial : initialValue;
@@ -282,14 +288,14 @@ export class PickerSubmenu implements Component {
       this.selectList = new SelectList(
         this.allItems,
         Math.max(1, Math.min(this.allItems.length, 15)),
-        getSelectListTheme(),
+        selectListTheme(this.theme),
       );
     } else {
       const filtered = fuzzyFilter(this.allItems, query, (item) => `${item.label} ${item.description || ""}`);
       if (this.customItem && !filtered.some((item) => item.value === CUSTOM_PICKER_SENTINEL)) {
         filtered.push(this.customItem);
       }
-      this.selectList = new SelectList(filtered, Math.max(1, Math.min(filtered.length, 15)), getSelectListTheme());
+      this.selectList = new SelectList(filtered, Math.max(1, Math.min(filtered.length, 15)), selectListTheme(this.theme));
     }
     this.selectList.onSelect = (item) => this.handleSelect(item);
     this.selectList.onCancel = () => this.done(undefined);
