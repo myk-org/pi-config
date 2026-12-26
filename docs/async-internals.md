@@ -204,6 +204,11 @@ of parallel non-`fireAndForget` async completions into a single `async-agent-res
 - **Early flush:** When the last active sibling finishes (including quiet-noop or
   deferred exits) or on `session_shutdown` (before clearing `lastCtx`), the buffer
   flushes immediately.
+- **No turn when there is nothing to do:** a successful chain step whose next step starts by
+  itself, and a job the parent stopped itself (`orchestrator` kill), are added to the session
+  with `triggerTurn: false`. The model reads them on its next turn. The last step, a failed
+  step, a user kill, a late result and a result with a warning start a turn as before, and so
+  does a combined message that holds one of them.
 - **Atomic post-send bookkeeping:** Combined messages join every job's full result body
   with `---` and aggregate `AsyncAgentResultDetails` (`coalescedCount`, worst status,
   max duration, combined summary/warnings). `recordDelivered(job.id)`, `status.json`
