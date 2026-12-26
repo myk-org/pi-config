@@ -1225,6 +1225,24 @@ describe("createGuildChannelManager lifecycle", () => {
     mgr.dispose();
   });
 
+  it("shows in the channel name and the header card that a session is remote", async () => {
+    const sessionId = "20:/work/pi-config";
+    const fake = createFakeGuildPort({ liveSessions: new Set([sessionId]) });
+    const mgr = createGuildChannelManager(fake.port);
+    const session = { sessionId, cwd: "/work/pi-config", projectRoot: "/work/pi-config" };
+    const local = await mgr.ensureSessionChannel(session);
+    // The hub learns the machine while the session runs.
+    const remote = { ...session, remote: true, machine: "Build-Host" };
+    await mgr.updateSessionHeaderCard(remote);
+    const channel = fake.channels.find((c) => c.id === local?.channelId);
+    for (let i = 0; i < 50 && channel?.name === "pi-config"; i++) await new Promise((resolve) => setImmediate(resolve));
+    assert.equal(channel?.name, "pi-config-remote-build-host");
+    const long = await mgr.ensureSessionChannel({ ...remote, sessionId: "21:/work/long", comsName: "x".repeat(120) });
+    assert.match(long!.channelName, /^x+-remote-build-host$/);
+    mgr.dispose();
+    assert.match(buildSessionHeaderEmbed({ projectName: "pi-config", state: "idle", remote: true, machine: "build-host" }).title!, /pi-config · 🌐 remote \(build-host\) — Idle/);
+  });
+
   it("backfills silent Session Header and last 10 turns on a newly created channel", async () => {
     const fake = createFakeGuildPort({
       liveSessions: new Set(["10:/work/pi-config"]),

@@ -678,6 +678,8 @@ export function setupDiscordBot(opts: SetupDiscordBotOptions): DiscordBotHandle 
     comsName?: string | null;
     supervisedPeer?: boolean;
     containerName?: string | null;
+    remote?: boolean;
+    machine?: string | null;
     gitBranch?: string | null;
     model?: string | null;
     working?: boolean;
@@ -698,6 +700,8 @@ export function setupDiscordBot(opts: SetupDiscordBotOptions): DiscordBotHandle 
       comsName: session?.comsName ?? null,
       supervisedPeer: session?.supervisedPeer === true,
       containerName: session?.containerName ?? null,
+      remote: session?.remote === true,
+      machine: session?.machine ?? null,
       gitBranch: session?.branch ?? null,
       model: session?.model ?? null,
       working: session?.working === true,
@@ -2550,6 +2554,8 @@ export function setupDiscordBot(opts: SetupDiscordBotOptions): DiscordBotHandle 
       openTasks,
       supportsImages: session.supportsImages,
       container: Boolean(session.container),
+      remote: session.remote === true,
+      machine: session.machine ?? null,
       startedAt: session.startedAt ?? null,
       updatedAt: Date.now(),
     });

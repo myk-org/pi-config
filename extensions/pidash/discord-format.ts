@@ -124,8 +124,17 @@ export interface SessionHeaderEmbedInput {
   openTasks?: number | null;
   supervisedPeer?: boolean;
   comsName?: string | null;
+  remote?: boolean;
+  machine?: string | null;
   startedAt?: number | string | Date | null;
   updatedAt?: number | string | Date | null;
+}
+
+/** ` · 🌐 remote (build-host)` for a session on another machine, as in PiDash. */
+export function remoteTag(session: { remote?: boolean; machine?: string | null }): string {
+  if (!session.remote) return "";
+  const machine = String(session.machine ?? "").replace(/[`\r\n]+/g, " ").trim();
+  return machine ? ` · 🌐 remote (${machine})` : " · 🌐 remote";
 }
 
 /** Build the color-coded live pinned Session Header Card embed (#1828). */
@@ -134,7 +143,7 @@ export function buildSessionHeaderEmbed(input: SessionHeaderEmbedInput): Discord
   const badge = input.state === "busy" ? "🔵" : input.state === "ended" ? "⚫" : "🟢";
   const stateLabel = input.state === "busy" ? "Working" : input.state === "ended" ? "Ended" : "Idle";
   const roleTag = input.supervisedPeer ? ` · peer ${input.comsName || "supervised"}` : "";
-  const title = truncateLine(`${badge} ${project}${roleTag} — ${stateLabel}`, DISCORD_EMBED_TITLE_LIMIT);
+  const title = truncateLine(`${badge} ${project}${roleTag}${remoteTag(input)} — ${stateLabel}`, DISCORD_EMBED_TITLE_LIMIT);
 
   const contextValue =
     typeof input.contextPercent === "number" && Number.isFinite(input.contextPercent)
@@ -310,6 +319,8 @@ export function buildStatusEmbed(opts: {
   openTasks?: number | null;
   supportsImages?: boolean;
   container?: boolean;
+  remote?: boolean;
+  machine?: string | null;
   startedAt?: number | string | Date | null;
   updatedAt?: number | string | Date | null;
 }): DiscordEmbedPayload {
@@ -346,7 +357,7 @@ export function buildStatusEmbed(opts: {
   }
 
   return {
-    title: truncateLine(`${badge} ${opts.sessionName} — ${stateLabel}`, DISCORD_EMBED_TITLE_LIMIT),
+    title: truncateLine(`${badge} ${opts.sessionName}${remoteTag(opts)} — ${stateLabel}`, DISCORD_EMBED_TITLE_LIMIT),
     color: DISCORD_EMBED_COLORS[opts.state],
     fields,
   };

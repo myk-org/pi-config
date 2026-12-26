@@ -18,6 +18,7 @@ import {
   buildPromptEmbed,
   buildSessionHeaderEmbed,
   DISCORD_TEXT_LIMIT,
+  remoteTag,
   truncateLine,
   type DiscordEmbedPayload,
   type SessionHeaderState,
@@ -93,6 +94,10 @@ export interface GuildSessionDescriptor {
   comsName?: string | null;
   supervisedPeer?: boolean;
   containerName?: string | null;
+  /** The session runs on another machine. */
+  remote?: boolean;
+  /** Name of that machine when known. */
+  machine?: string | null;
   gitBranch?: string | null;
   model?: string | null;
   working?: boolean;
@@ -163,6 +168,8 @@ export function sessionHeaderFingerprint(input: {
   openTasks?: number | null;
   supervisedPeer?: boolean;
   comsName?: string | null;
+  remote?: boolean;
+  machine?: string | null;
   startedAt?: number | string | null;
 }): string {
   const ctx =
@@ -184,6 +191,7 @@ export function sessionHeaderFingerprint(input: {
     input.supervisedPeer === true,
     input.comsName ?? "",
     input.startedAt ?? "",
+    remoteTag(input),
   ]);
 }
 
@@ -417,13 +425,13 @@ export function planSessionChannelPositions(
 
 /** Format a concise PiDash-style Session Header message posted once when a session channel is empty. */
 export function formatSessionHeaderCard(
-  session: Pick<GuildSessionDescriptor, "cwd" | "gitBranch" | "model" | "working" | "supervisedPeer" | "comsName">,
+  session: Pick<GuildSessionDescriptor, "cwd" | "gitBranch" | "model" | "working" | "supervisedPeer" | "comsName" | "remote" | "machine">,
   projectName: string,
 ): string {
   const state = session.working ? "🟢 working" : "⚪ idle";
   const roleTag = session.supervisedPeer ? ` · peer \`${session.comsName || "supervised"}\`` : "";
   const lines = [
-    `**${projectName}**${roleTag} — ${state}`,
+    `**${projectName}**${roleTag}${remoteTag(session)} — ${state}`,
     session.gitBranch ? `**Branch:** \`${session.gitBranch}\`` : null,
     session.model ? `**Model:** \`${session.model}\`` : null,
     session.cwd ? `**CWD:** \`${session.cwd}\`` : null,
@@ -1327,6 +1335,8 @@ export function createGuildChannelManager(port: GuildChannelPort): GuildChannelM
       openTasks: session.openTasks,
       supervisedPeer: session.supervisedPeer,
       comsName: session.comsName,
+      remote: session.remote,
+      machine: session.machine,
       startedAt: session.startedAt,
     });
     const embed = buildSessionHeaderEmbed({
@@ -1339,6 +1349,8 @@ export function createGuildChannelManager(port: GuildChannelPort): GuildChannelM
       openTasks: session.openTasks,
       supervisedPeer: session.supervisedPeer,
       comsName: session.comsName,
+      remote: session.remote,
+      machine: session.machine,
       startedAt: session.startedAt,
       updatedAt: now(),
     });
@@ -1465,6 +1477,10 @@ export function createGuildChannelManager(port: GuildChannelPort): GuildChannelM
     opts: { ended?: boolean; immediate?: boolean } = {},
   ): Promise<void> {
     if (disposed) return;
+    const known = latestDescriptors.get(session.sessionId);
+    if (!opts.ended && known && mappings.get(session.sessionId)?.status === "active" && remoteTag(known) !== remoteTag(session)) {
+      void ensureSessionChannel(session); // The mark is part of the channel's name.
+    }
     // Always retain the latest descriptor even while channel creation/backfill is still in flight.
     if (!opts.ended) {
       latestDescriptors.set(session.sessionId, session);
@@ -1657,7 +1673,11 @@ export function createGuildChannelManager(port: GuildChannelPort): GuildChannelM
   }
 
   function computeDesiredBaseName(session: GuildSessionDescriptor, projectName: string): string {
-    return deriveSessionChannelBaseName(session, projectName);
+    const base = deriveSessionChannelBaseName(session, projectName);
+    if (!session.remote) return base;
+    // The same project can also be open here, so a long name must not push out the mark.
+    const mark = sanitizeChannelSlug(`remote-${session.machine ?? ""}`).slice(0, 40);
+    return sanitizeChannelSlug(`${base.slice(0, DISCORD_CHANNEL_NAME_LIMIT - mark.length - 1)}-${mark}`);
   }
 
   async function backfillChannelIfEmpty(
