@@ -9,6 +9,7 @@ import { mkdirSync, rmSync, writeFileSync } from "node:fs";
 import http from "node:http";
 import { join } from "node:path";
 import {
+  blockedTestCommandsRule,
   checkSpecialistDelegationBlock,
   evaluateBashPolicy,
 } from "../../../extensions/orchestrator/bash-policy.js";
@@ -21,6 +22,7 @@ import {
   setGlobalSettingsPath,
   validateSetting,
 } from "../../../extensions/orchestrator/project-settings.js";
+import { clearRulesCache, registerRules } from "../../../extensions/orchestrator/rules.js";
 import { PROTECTED_SETTING_KEYS } from "../../../extensions/orchestrator/settings-tools.js";
 import { buildSettingBreakdown } from "../../../extensions/orchestrator/settings-tui-helpers.js";
 import { createPidashApiRouter } from "../../../scripts/pidash-api.ts";
@@ -173,6 +175,27 @@ describe("checkSpecialistDelegationBlock (#1648)", () => {
     for (const cmd of ["gh pr create --title x", "git fetch origin", "git commit -m 'x'", "git -C /tmp/other add a.ts"]) {
       assert.equal(checkSpecialistDelegationBlock(cmd, repoDir), undefined, cmd);
     }
+  });
+
+  it("the rules name exactly the commands that are blocked, and only while they are blocked", async () => {
+    const rules = async (): Promise<string> => {
+      clearRulesCache();
+      let start: any;
+      registerRules({ on: (event: string, fn: any) => { if (event === "before_agent_start") start = fn; }, registerCommand() {}, registerTool() {}, sendMessage() {} } as any);
+      const event = { systemPrompt: "", systemPromptOptions: { cwd: repoDir, sections: {} as Record<string, string> } };
+      await start(event, { cwd: repoDir });
+      return event.systemPromptOptions.sections.orchestrator_rules;
+    };
+    writeProjectSettings({ enforce_agent_routing: "overrides" });
+    assert.equal(blockedTestCommandsRule(repoDir), "", "test-runner has no model of its own");
+    assert.doesNotMatch(await rules(), /Test commands go to/);
+
+    writeProjectSettings({ enforce_agent_routing: "overrides", free_tier_models: ["p/free"] });
+    const rule = blockedTestCommandsRule(repoDir);
+    const named = [...rule.split("blocks them:")[1]!.split(", also")[0]!.matchAll(/`([^`]+)`/g)].map((match) => match[1]!);
+    assert.ok(named.includes("prek"));
+    for (const command of named) assertBlocked(checkSpecialistDelegationBlock(command, repoDir), /test-runner/, command);
+    assert.ok((await rules()).endsWith(rule));
   });
 
   it("bypasses delegation checks for subagent children via option or PI_SUBAGENT_CHILD", () => {

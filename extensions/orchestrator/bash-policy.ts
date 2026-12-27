@@ -5929,6 +5929,16 @@ export function resolveEnforceAgentRoutingPolicy(
   return { mode, isSubagentChild, blockedSpecialists, allowedCommands: allowedEntries };
 }
 
+/**
+ * Tells the orchestrator which commands the routing gate blocks, so that it goes to the agent
+ * without trying first. Empty when nothing is blocked.
+ */
+export function blockedTestCommandsRule(cwd: string): string {
+  if (resolveEnforceAgentRoutingPolicy(cwd, { isSubagentChild: false }).blockedSpecialists.length === 0) return "";
+  const names = [...DIRECT_TEST_RUNNER_BINS, "node --test", "npm test", "go test", "cargo test", "mvn test", "gradle test"];
+  return `**Test commands go to \`test-runner\` right away;** \`bash\` blocks them: ${names.map((name) => `\`${name}\``).join(", ")}, also through \`uvx\`, \`uv run\` or \`npx\`.`;
+}
+
 const EXTERNAL_ISSUE_INSPECTIONS = Symbol.for("pi-config.externalIssueRuleInspections");
 const DEFAULT_GITHUB_HOST = "github.com";
 const VALID_GITHUB_SEGMENT_RE = /^[A-Za-z0-9._-]+$/;
