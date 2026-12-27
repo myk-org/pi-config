@@ -1,5 +1,20 @@
 # Changelog
 
+## [8.21.2] - 2026-12-27
+
+- **Moved Agents In PiDash** — An agent that you send to the background with Ctrl+B now shows in
+  PiDash like every other background agent: in the list, in the count, and with its own card with live
+  output and Kill (#2337).
+- **Logins Of Remote Peers Stay Valid** — A remote Podman peer no longer loses its subscription and
+  MCP logins, and no longer invalidates yours. Your machine renews them and sends the peer the new
+  ones. While your machine is off, a peer can use such a login only until it ends (#2338).
+- **Linked Settings Are Safe** — Starting a remote peer no longer removes hub tokens and the machine
+  list from your `pi-config-settings.json` when that file is a link (#2338).
+- **Running Agents Look Running** — Foreground agents that still run show ⏳ instead of
+  `✓ 2/2 tasks (no output)`, and the time appears when all ended (#2339).
+- **Fewer Blocked Test Commands** — When tests must run in the `test-runner` agent, the rules name the
+  commands this applies to, so the model is not blocked first (#2336).
+
 ## [8.21.1] - 2026-12-27
 
 - **Default Model Works With COMS** — When COMS started by itself, a new session ignored
