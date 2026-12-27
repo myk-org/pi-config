@@ -30,6 +30,7 @@ function setUp(expires: number) {
   let online = true;
   let renews: boolean | "session" = true;
   let asked = 0;
+  let answerTakes = 0;
   const runPi = async (args: string[], _cwd: string, runEnv: Record<string, string>) => {
     assert.equal(runEnv.PI_CODING_AGENT_DIR, "/own/agent");
     commands.push(runEnv.PI_RENEW_LOGIN ? `session for ${runEnv.PI_RENEW_LOGIN}` : args.join(" "));
@@ -41,11 +42,14 @@ function setUp(expires: number) {
     change: (file, change) => { peer[file] = change(peer[file]) ?? peer[file]; },
     fetch: async ({ logins, ...target }) => {
       asked++;
+      clock.now += answerTakes;
       assert.deepEqual(target, { name: "far", project: "demo" });
       return online ? newerLogins(parseLoginRequests(logins)!, from, { read: (dir, file) => (dir === from.agentDir ? host[file] : undefined), runPi, now: () => clock.now }) : "unreachable";
     },
   })!;
-  return { host, peer, clock, commands, check, reachable, asked: () => asked, set: (state: { online?: boolean; renews?: typeof renews }) => { online = state.online ?? online; renews = state.renews ?? renews; } };
+  return { host, peer, clock, commands, check, reachable, asked: () => asked, set: (state: { online?: boolean; renews?: typeof renews; answerTakes?: number }) => {
+    online = state.online ?? online; renews = state.renews ?? renews; answerTakes = state.answerTakes ?? answerTakes;
+  } };
 }
 
 const access = (peer: Files) => [JSON.parse(peer["auth.json"]).subscription.access, JSON.parse(peer["mcp-auth.json"])[SERVER].tokens.access_token];
@@ -106,6 +110,16 @@ describe("logins of a remote peer", () => {
     clock.now += MINUTE;
     await check();
     assert.equal(access(peer)[0], "new");
+  });
+
+  it("tries an MCP login again at the next check, before the login ends", async () => {
+    const { peer, clock, check, set } = setUp(NOW + 20_000);
+    set({ renews: false, answerTakes: 3_000 });
+    await check();
+    set({ renews: true });
+    clock.now = NOW + 15_000;
+    await check();
+    assert.deepEqual(access(peer), ["new", "new"]);
   });
 
   it("starts a session for a provider that only an extension knows, in the last minutes", async () => {

@@ -70,9 +70,10 @@ export function createLoginShare({
   const retries = new Map<string, { at: number; delay: number }>();
   let running: Promise<void> | undefined;
   let reachable = true;
-  const wait = (id: string, max = MAX_RETRY_MS): void => {
+  /** Counts from the start of the check, a little short, so that the next check is not just too early. */
+  const wait = (id: string, started: number, max = MAX_RETRY_MS): void => {
     const delay = Math.min((retries.get(id)?.delay ?? CHECK_MS / 2) * 2, max);
-    retries.set(id, { at: now() + delay, delay });
+    retries.set(id, { at: started + delay - 1_000, delay });
   };
 
   const due = (): LoginRequest[] =>
@@ -101,11 +102,12 @@ export function createLoginShare({
   const check = async (): Promise<void> => {
     const requests = due();
     if (requests.length === 0) return;
+    const started = now();
     const logins = await fetch({ ...target, logins: requests });
     reachable = logins !== "unreachable";
     if (logins === "refused" || logins === "unreachable") {
       log.warn("no_logins_from_hub", { reason: logins, count: requests.length });
-      for (const { file, key } of requests) wait(`${file} ${key}`, reachable ? MAX_RETRY_MS : MAX_OFFLINE_RETRY_MS);
+      for (const { file, key } of requests) wait(`${file} ${key}`, started, reachable ? MAX_RETRY_MS : MAX_OFFLINE_RETRY_MS);
       return;
     }
     save(logins);
@@ -117,7 +119,7 @@ export function createLoginShare({
         continue;
       }
       // Some logins can be renewed only in their last minutes, so it keeps asking until the end.
-      wait(id, expires > now() ? MAX_OFFLINE_RETRY_MS : MAX_RETRY_MS);
+      wait(id, started, expires > now() ? MAX_OFFLINE_RETRY_MS : MAX_RETRY_MS);
       log.warn("login_not_renewed", { file, key });
     }
   };
