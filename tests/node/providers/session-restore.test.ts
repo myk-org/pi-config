@@ -141,6 +141,8 @@ describe("session-restore lifecycle (#901 / #1360)", () => {
     assert.deepEqual(await started({}), ["ours/best", "high"]);
     assert.deepEqual(await started({ settings: { default_model: "best" } }), ["foo/foo-model", "off"], "the provider is missing");
     assert.deepEqual(await started({ argv: ["node", "pi", "--model", "x", "--thinking", "low"] }), ["pi/pi-default", "off"]);
+    const welcomed = [{ type: "model_change", provider: "pi", modelId: "pi-default" }, { type: "custom_message", customType: "coms-welcome" }];
+    assert.deepEqual(await started({ entries: welcomed }), ["ours/best", "high"], "a notice of an extension is not a conversation");
     const continued = [{ type: "model_change", provider: "pi", modelId: "pi-default" }, { type: "message" }];
     assert.deepEqual(await started({ entries: continued }), ["pi/pi-default", "off"], "a continued session keeps its model");
     const answered = [{ type: "message", message: { role: "assistant", provider: "used", model: "before" } }];
