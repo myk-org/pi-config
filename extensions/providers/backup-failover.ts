@@ -547,6 +547,8 @@ export interface RegisterBackupFailoverOptions {
 }
 
 export interface BackupFailoverHandle {
+  /** The model and thinking level that a backup model stands in for right now. */
+  primaryModel: () => { provider: string; id: string; thinking: string } | undefined;
   /** Reset per-run and per-session failover state: with `start` on session_start, without on session_shutdown. */
   reset: (start?: { reason: string; ctx: ExtensionContext }) => void;
   /** Observe model_select events to clear sticky/cooldown return state on explicit user model switches. */
@@ -1059,6 +1061,11 @@ export function registerBackupModelFailover(
   });
 
   return {
+    primaryModel: () => activeFailover && {
+      provider: activeFailover.primaryModel.provider,
+      id: activeFailover.primaryModel.id,
+      thinking: activeFailover.primaryThinkingLevel,
+    },
     reset: resetSessionState,
     onModelSelect: (event) => {
       if (internalModelSwitchInFlight) return;

@@ -371,19 +371,19 @@
     "group": "Provider"
   },
   "default_provider": {
-    "description": "Provider of the model a new session starts with. Used together with default_model (empty = Pi's own default)",
+    "description": "Provider of the model Pi starts with. Used together with default_model (empty = Pi's own default)",
     "type": "string",
     "default": "",
     "group": "Provider"
   },
   "default_model": {
-    "description": "Model a new session starts with. Used together with default_provider, and replaces the default in Pi's own settings (empty = Pi's own default)",
+    "description": "Model Pi starts with. Used together with default_provider, and replaces the default in Pi's own settings (empty = Pi's own default)",
     "type": "string",
     "default": "",
     "group": "Provider"
   },
   "default_thinking": {
-    "description": "Thinking level a new session starts with (empty = the level last used with the model)",
+    "description": "Thinking level Pi starts with (empty = the level last used with the model)",
     "type": "string",
     "enum": [
       "",
