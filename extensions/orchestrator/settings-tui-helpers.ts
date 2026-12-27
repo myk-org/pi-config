@@ -579,7 +579,10 @@ export const PAIRED_MODEL_KEYS: Readonly<Record<string, string>> = {
 export const PROVIDER_PICKER_KEYS: ReadonlySet<string> = new Set(Object.keys(PAIRED_MODEL_KEYS));
 
 /** Setting keys backed by a model picker. */
-export const MODEL_PICKER_KEYS: ReadonlySet<string> = new Set(Object.values(PAIRED_MODEL_KEYS));
+export const MODEL_PICKER_KEYS: ReadonlySet<string> = new Set([
+  ...Object.values(PAIRED_MODEL_KEYS),
+  "advisor_model",
+]);
 
 export type ModelSelectItem = {
   value: string;

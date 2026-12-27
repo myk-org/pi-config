@@ -162,7 +162,7 @@ function modelField(ctx: ExtensionCommandContext, value: string): FormFieldDef {
     type: "text",
     value,
     placeholder: "default: your low_tier_models",
-    hint: "Without low_tier_models: agent_provider/agent_model, then the session model",
+    hint: "Without low_tier_models: your agent settings, then the session model",
     openPicker: (current, theme, done) =>
       new ModelRefPicker({
         label: "this cron",

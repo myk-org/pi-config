@@ -559,7 +559,7 @@ function renderOverlayFrame(
 
 /**
  * Fit submenu output into `bodyHeight` while preserving:
- * 1. The submenu title line at the top,
+ * 1. The submenu title and search line at the top,
  * 2. A scroll window centered around the active selection (`❯` / `→`) so middle rows never vanish,
  * 3. The trailing wrapped footer hints after the last blank separator line.
  */
@@ -582,7 +582,8 @@ export function fitSubmenuLines(
       break;
     }
   }
-  const maxFooter = Math.min(3, Math.max(1, Math.floor(bodyHeight / 2)));
+  // With three rows or less, the search line and the selected row matter more than the key hints.
+  const maxFooter = bodyHeight <= 3 ? 0 : Math.min(3, Math.floor(bodyHeight / 2));
   let footerLines: string[];
   let bodyContent: string[];
   if (lastBlankIdx >= 0 && lastBlankIdx < rawSubmenuLines.length - 1) {
@@ -599,10 +600,12 @@ export function fitSubmenuLines(
     bodyContent = compacted.slice(0, compacted.length - fallbackFooterCount);
   }
 
-  const head = bodyHeight > footerLines.length + 1 && bodyContent.length > 0
-    ? [bodyContent[0]]
-    : [];
-  const scrollable = bodyContent.slice(head.length);
+  // One row is for the selection. The search line goes before the title when only one of them fits.
+  const spare = bodyHeight - footerLines.length - 1;
+  const searchIdx = bodyContent.findIndex((line) => line.includes("🔍"));
+  const pinned = new Set([searchIdx, 0].filter((i) => i >= 0 && i < bodyContent.length).slice(0, Math.max(0, spare)));
+  const head = bodyContent.filter((_, i) => pinned.has(i));
+  const scrollable = bodyContent.filter((_, i) => !pinned.has(i));
   const middleBudget = Math.max(0, bodyHeight - head.length - footerLines.length);
 
   if (middleBudget === 0 || scrollable.length === 0) {
@@ -611,7 +614,7 @@ export function fitSubmenuLines(
 
   const selectedIdx = scrollable.findIndex((line) => {
     const plain = stripTerminalSequences(line);
-    return /^\s*[❯→]/.test(plain);
+    return /^\s*(?:[❯→]|> )/.test(plain); // a list row, or the line of a text input
   });
   let start = 0;
   if (scrollable.length > middleBudget && selectedIdx >= 0) {
