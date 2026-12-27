@@ -565,7 +565,7 @@ export async function runSingleAgent(
     agent: agentName,
     agentSource: agent.source,
     task,
-    exitCode: 0,
+    exitCode: -1,
     messages: [],
     stderr: "",
     usage: {
@@ -1996,11 +1996,13 @@ export function registerSubagentTool(
     mdTheme: any,
     renderItems: (items: DisplayItem[], limit?: number) => string,
   ) {
+    const running = r.exitCode === -1;
     const isErr =
-      r.exitCode !== 0 ||
-      r.stopReason === "error" ||
-      r.stopReason === "aborted";
-    const icon = isErr ? theme.fg("error", "✗") : theme.fg("success", "✓");
+      !running &&
+      (r.exitCode !== 0 ||
+        r.stopReason === "error" ||
+        r.stopReason === "aborted");
+    const icon = running ? theme.fg("warning", "⏳") : isErr ? theme.fg("error", "✗") : theme.fg("success", "✓");
     const items = getDisplayItems(r.messages);
     const final = getFinalOutput(r.messages);
     if (expanded) {
@@ -2019,7 +2021,7 @@ export function registerSubagentTool(
       c.addChild(new Spacer(1));
       c.addChild(new Text(theme.fg("muted", "─── Output ───"), 0, 0));
       if (items.length === 0 && !final)
-        c.addChild(new Text(theme.fg("muted", "(no output)"), 0, 0));
+        c.addChild(new Text(theme.fg("muted", running ? "(running...)" : "(no output)"), 0, 0));
       else {
         for (const i of items)
           if (i.type === "toolCall")
@@ -2049,7 +2051,7 @@ export function registerSubagentTool(
     if (isErr && r.errorMessage)
       t += `\n${theme.fg("error", `Error: ${r.errorMessage}`)}`;
     else if (items.length === 0)
-      t += `\n${theme.fg("muted", "(no output)")}`;
+      t += `\n${theme.fg("muted", running ? "(running...)" : "(no output)")}`;
     else {
       t += `\n${renderItems(items, COLLAPSED_ITEM_COUNT)}`;
       if (items.length > COLLAPSED_ITEM_COUNT)
@@ -2614,9 +2616,9 @@ export function registerSubagentTool(
       return new Text(t, 0, 0);
     },
 
-    renderResult(result, { expanded }, theme, context) {
-      if (!context.state.completedAt) context.state.completedAt = clockHHMM();
-      const ts = theme.fg("dim", `[${context.state.completedAt}] `);
+    renderResult(result, { expanded, isPartial }, theme, context) {
+      if (!isPartial && !context.state.completedAt) context.state.completedAt = clockHHMM();
+      const ts = isPartial ? "" : theme.fg("dim", `[${context.state.completedAt}] `);
       const details = result.details as SubagentDetails | undefined;
       if (!details || details.results.length === 0) {
         const t = result.content[0];
@@ -2712,11 +2714,12 @@ export function registerSubagentTool(
       // Chain
       if (details.mode === "chain") {
         const ok = details.results.filter((r) => r.exitCode === 0).length;
+        const isRunning = details.results.some((r) => r.exitCode === -1);
         return maybeWrapCollapsed(renderMultiAgentResults(details, expanded, theme, ts, mdTheme, renderItems, aggUsage, {
           label: "chain ",
-          icon: ok === details.results.length ? theme.fg("success", "✓") : theme.fg("error", "✗"),
+          icon: isRunning ? theme.fg("warning", "⏳") : ok === details.results.length ? theme.fg("success", "✓") : theme.fg("error", "✗"),
           status: `${ok}/${details.results.length} steps`,
-          isRunning: false,
+          isRunning,
           stepPrefix: (r) => `─── Step ${r.step}: `,
         }));
       }
