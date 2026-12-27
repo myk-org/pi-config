@@ -1,5 +1,15 @@
 # Changelog
 
+## [8.22.0] - 2026-12-27
+
+- **Dreaming Reads Peer Sessions** — Dreaming still runs only in your own session, but it now also
+  learns from what your Podman peers did, local and remote. The text of each peer turn is saved in the
+  project's memory folder on your machine and deleted after a dream has read it. At most 500 turns of
+  the last 14 days are kept (#2341).
+- **See What A Session Cost Was Spent On** — Hover over the context part of the status line, or over
+  the cost in PiDash, to see the cost of the main model, agents, compaction, crons, dreaming and other
+  sources below the total (#2342).
+
 ## [8.21.2] - 2026-12-27
 
 - **Moved Agents In PiDash** — An agent that you send to the background with Ctrl+B now shows in
