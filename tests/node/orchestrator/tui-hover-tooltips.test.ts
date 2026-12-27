@@ -351,7 +351,7 @@ describe("Part 1 — Footer status bar hover tooltips (async, crons, worktrees, 
       latestCacheHitRate: undefined, contextTokens: 1, contextWindow: 200_000, contextPercent: 1, usingSubscription: false, autoCompactEnabled: false,
     }).lines;
     const split = lines({ subagent: 0, main: 5.84, decision: 0.04, compaction: 0.55 });
-    assert.deepEqual(split.slice(3, 7), ["  Main model  $5.840", "  Compaction  $0.550", "  Decisions   $0.040", "  Agents      $0.000"]);
+    assert.deepEqual(split.slice(4), ["  Main model  $5.840", "  Compaction  $0.550", "  Decisions   $0.040", "  Agents      $0.000"]);
     assert.equal(lines({ main: 6.43 }).length, split.length - 4);
   });
 

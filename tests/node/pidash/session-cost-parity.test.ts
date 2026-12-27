@@ -227,6 +227,15 @@ describe("shared scanSessionUsage & TUI footer parity (#1769)", () => {
     assert.equal(sessionUsageTotalsEqual(validTotals, { ...validTotals, cost: 0.5 }), false);
     assert.deepEqual(normalizeSessionUsageTotals({ ...validTotals, costBySource: { main: 0.456, bad: -1 } }), { ...validTotals, costBySource: { main: 0.456 } });
     assert.equal(formatSessionCostTooltip(0.456, { ...validTotals, costBySource: { main: 0.456 } }), formatSessionCostTooltip(0.456, validTotals));
+    assert.equal(
+      sessionUsageTotalsEqual({ ...validTotals, costBySource: { main: 0.4, advisor: 0.056 } }, { ...validTotals, costBySource: { main: 0.4, decision: 0.056 } }),
+      false,
+    );
+    const record = (kind: string, usage: object) => ({ type: "usage", kind, usage });
+    assert.deepEqual(
+      scanSessionUsage([record("__proto__", { cost: { total: 1 } }), record("toString", { cost: { total: 2 } }), record("cron", { cacheRead: 5 })]).usageTotals.costBySource,
+      { other: 3, cron: 0 },
+    );
 
     const tip = formatSessionCostTooltip(0.456, validTotals);
     assert.match(tip, /\$0\.456/);

@@ -19,6 +19,19 @@ export interface SessionUsageScanResult {
   latestTokens: TokenUsage | undefined;
 }
 
+const SOURCE_LABELS: Readonly<Record<string, string>> = {
+  main: "Main model",
+  subagent: "Agents",
+  compaction: "Compaction",
+  cron: "Cron jobs",
+  dream: "Dreaming",
+  advisor: "Advisor",
+  decision: "Decisions",
+  tool: "Tools",
+  other: "Other",
+};
+const sourceOf = (kind: unknown): string => (typeof kind === "string" && Object.prototype.hasOwnProperty.call(SOURCE_LABELS, kind) ? kind : "other");
+
 function addUsage(totals: SessionUsageTotals, usage: any, source: string): void {
   if (!usage || typeof usage !== "object") return;
   if (typeof usage.input === "number" && Number.isFinite(usage.input)) totals.input += usage.input;
@@ -27,7 +40,7 @@ function addUsage(totals: SessionUsageTotals, usage: any, source: string): void 
   if (typeof usage.cacheWrite === "number" && Number.isFinite(usage.cacheWrite)) totals.cacheWrite += usage.cacheWrite;
   const cost = typeof usage.cost?.total === "number" && Number.isFinite(usage.cost.total) ? usage.cost.total : 0;
   totals.cost += cost;
-  if (!cost && !(usage.input > 0) && !(usage.output > 0)) return;
+  if (!cost && ![usage.input, usage.output, usage.cacheRead, usage.cacheWrite].some((tokens) => tokens > 0)) return;
   const bySource = (totals.costBySource ??= {});
   bySource[source] = (bySource[source] ?? 0) + cost;
 }
@@ -47,7 +60,7 @@ export function scanSessionUsage(entries: readonly any[]): SessionUsageScanResul
   for (const entry of entries) {
     if (!entry || typeof entry !== "object") continue;
     if (entry.type === "usage" && entry.usage) {
-      addUsage(usageTotals, entry.usage, typeof entry.kind === "string" && entry.kind ? entry.kind : "other");
+      addUsage(usageTotals, entry.usage, sourceOf(entry.kind));
     } else if (entry.type === "message" && entry.message?.role === "assistant" && entry.message.usage) {
       const u = entry.message.usage;
       addUsage(usageTotals, u, "main");
@@ -76,8 +89,8 @@ export function sessionUsageTotalsEqual(
     a.cacheRead === b.cacheRead &&
     a.cacheWrite === b.cacheWrite &&
     a.cost === b.cost &&
-    // A free source can appear without a change of the total.
-    Object.keys(a.costBySource ?? {}).length === Object.keys(b.costBySource ?? {}).length
+    // Another branch can have the same total, and a free source does not change it.
+    Object.keys(SOURCE_LABELS).every((source) => a.costBySource?.[source] === b.costBySource?.[source])
   );
 }
 
@@ -161,20 +174,9 @@ export function normalizeSessionUsageTotals(raw: unknown): SessionUsageTotals | 
 
 function normalizeCostBySource(raw: unknown): Record<string, number> | undefined {
   if (!raw || typeof raw !== "object" || Array.isArray(raw)) return undefined;
-  const valid = Object.entries(raw).filter(([source, cost]) => source.length <= 64 && normalizeSessionCostUsd(cost) !== undefined);
-  return valid.length > 0 ? Object.fromEntries(valid.slice(0, 32)) : undefined;
+  const valid = Object.entries(raw).filter(([source, cost]) => Object.prototype.hasOwnProperty.call(SOURCE_LABELS, source) && normalizeSessionCostUsd(cost) !== undefined);
+  return valid.length > 0 ? Object.fromEntries(valid) : undefined;
 }
-
-const SOURCE_LABELS: Readonly<Record<string, string>> = {
-  main: "Main model",
-  subagent: "Agents",
-  compaction: "Compaction",
-  cron: "Cron jobs",
-  dream: "Dreaming",
-  advisor: "Advisor",
-  decision: "Decisions",
-  tool: "Tools",
-};
 
 /** The cost of each source, the highest first. Empty when only the main model was used: then the total says it all. */
 export function costSplit(totals: SessionUsageTotals | undefined): Array<{ label: string; cost: string }> {
@@ -182,7 +184,7 @@ export function costSplit(totals: SessionUsageTotals | undefined): Array<{ label
   if (sources.length === 0 || (sources.length === 1 && sources[0]![0] === "main")) return [];
   return sources
     .sort(([, a], [, b]) => b - a)
-    .map(([source, cost]) => ({ label: SOURCE_LABELS[source] ?? source, cost: formatSessionCostUsd(cost) }));
+    .map(([source, cost]) => ({ label: SOURCE_LABELS[source]!, cost: formatSessionCostUsd(cost) }));
 }
 
 /** Format cumulative session cost matching the TUI status footer (`$X.XXX`). */
