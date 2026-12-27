@@ -820,4 +820,21 @@ describe("Part 3 — Collapsed ctrl+o chat card hover previews", () => {
     expanded.handleMouse?.(mouse({ x: 5, y: 0, screenX: 5, screenY: 12, width: 80, height: 4 }));
     assert.equal(fake.activeOverlays().length, 0);
   });
+
+  it("shows agents that still run as running, and a time only when all ended", () => {
+    let tool: any;
+    registerSubagentTool({ on() {}, registerTool: (t: any) => { tool = t; }, events: { on() {}, emit() {} } } as any, () => ({ id: "x" }), () => ({ killed: [], errors: [] }));
+    const run = (exitCode: number, step?: number) => ({ agent: "scout", agentSource: "user", task: "look", exitCode, step, messages: [], stderr: "", usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, cost: 0, contextTokens: 0, turns: 0 } });
+    const draw = (mode: string, codes: number[], isPartial: boolean, expanded = false) =>
+      tool.renderResult({ content: [], details: { mode, results: codes.map((code, i) => run(code, i + 1)) } }, { expanded, isPartial }, mockTheme, { state: {} })
+        .render(100).join("\n");
+    for (const [mode, codes] of [["single", [-1]], ["parallel", [0, -1]], ["chain", [0, -1]]] as const) {
+      for (const expanded of [false, true]) {
+        const text = draw(mode, [...codes], true, expanded);
+        assert.match(text.split("\n")[0], /^\s*⏳/, `${mode} ${text}`);
+        assert.match(text, /\(running\.\.\.\)/);
+      }
+    }
+    assert.match(draw("parallel", [0, 0], false), /^\s*\[\d\d:\d\d\] ✓ parallel 2\/2 tasks/);
+  });
 });

@@ -483,7 +483,12 @@ test("a zero-exit child that reports an error stop reason is not complete", { ti
   const h = withChild();
   reset();
   try {
-    const result = await runSingleAgent(h.agents, "worker", "error-stop", h.cwd, undefined, undefined, undefined, () => ({} as any));
+    const liveCodes: number[] = [];
+    const result = await runSingleAgent(h.agents, "worker", "error-stop", h.cwd, undefined, undefined, () => {}, (results) => {
+      liveCodes.push(results[0]!.exitCode);
+      return {} as any;
+    });
+    assert.ok(liveCodes.length > 0 && liveCodes.every((code) => code === -1), "an update says that the agent still runs");
     assert.equal(result.exitCode, 0, "the child exits cleanly");
     assert.equal(result.stopReason, "error");
     const [run] = listSyncAgentRunsWithFinished();
