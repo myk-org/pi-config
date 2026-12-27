@@ -659,7 +659,7 @@ export function InfoBar({ session, model, tokens, send, onMessage, activePanel, 
                         <div className="flex gap-1 shrink-0">
                           <button
                             onClick={() => {
-                              send({ type: "pidash-command", command: "async-kill", target: job.name, sessionId: session.sessionId });
+                              send({ type: "pidash-command", command: "async-kill", target: job.id, sessionId: session.sessionId });
                             }}
                             className="px-1.5 py-0.5 rounded text-[10px] bg-red-500/20 text-red-400 hover:bg-red-500/40"
                             title="Kill this agent"

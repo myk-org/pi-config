@@ -701,6 +701,29 @@ describe("runtime-handler session ownership (#2164)", () => {
     return { handler, register };
   }
 
+  it("shows an agent that a session moved to the background, for that session only", () => {
+    const { handler, register } = start();
+    register("host", LOCAL, "/repo");
+    register("other", LOCAL, "/repo", "second");
+    const report = (peer: string, action: string, payload: object) => handler.onEvent!(
+      { callerRole: "peer", callerSessionId: peer, callerConnId: `conn-${peer}`, remoteCaller: false },
+      { type: "event", domain: "runtime", event: "pi.frame", payload: { type: "moved-agent", action, payload: { id: "sync-1", ...payload } }, ts: "" },
+    );
+    const shared = () => handler.getPiClients().get("shared")!;
+    const card = () => shared().viewState.messages.find((message) => /worker/.test(message.text))?.text ?? "";
+    report("host", "register", { agent: "worker", task: "t", cwd: "/repo", sessionId: "second" });
+    report("host", "event", { event: { type: "message_update", assistantMessageEvent: { type: "text_delta", delta: "working" } } });
+    assert.equal(card(), "⏳ worker — repo\nworking");
+    assert.equal(shared().session.runningAsyncAgents, 1);
+
+    report("other", "complete", { success: true });
+    report("other", "register", { agent: "worker" });
+    assert.match(card(), /^⏳/);
+    report("host", "complete", { success: true });
+    assert.match(card(), /^✅ worker/);
+    assert.equal(shared().session.runningAsyncAgents, 0);
+  });
+
   it("keeps a peer with its own token from taking over a connected session", () => {
     const { handler, register } = start();
     register("host", LOCAL, "/repo");

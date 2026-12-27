@@ -10,6 +10,7 @@ import { isKeyRelease, matchesKey } from "@earendil-works/pi-tui";
 
 import { createLogger } from "../shared/logger.js";
 import { sendTrackedDelivery } from "../shared/queued-deliveries.js";
+import type { WorkloadAgent } from "../shared/session-bridge.js";
 import { normalizeShortcut } from "../shared/widget-visibility.js";
 import type { AsyncAgentResultDetails } from "./async-agents.js";
 import { COMMAND_JOB_AGENT } from "./background-command.js";
@@ -90,6 +91,7 @@ export function createBackgroundMove(
   const { redact } = options;
   const readKey = (cwd: string) => normalizeShortcut(options.key?.(cwd) ?? getSetting(cwd, "background_key"));
   const works = new Map<string, Work>();
+  const owed = new Map<string, Work>();
   let closed = false;
   const waiting = () => [...works.values()].filter((work) => !work.moved && work.canMove());
 
@@ -144,6 +146,7 @@ export function createBackgroundMove(
       stop: () => controller.abort(),
       move: () => {
         work.moved = true;
+        owed.set(callId, work);
         // Esc stops the turn, and this is no longer part of it.
         signal?.removeEventListener("abort", abort);
         try {
@@ -194,7 +197,8 @@ export function createBackgroundMove(
         }
         deliver(work, ctx, { text: textOf({ content }), ok, stopped });
       })
-      .catch((error) => log.error("finish_failed", { agent, error: error?.message || String(error) }));
+      .catch((error) => log.error("finish_failed", { agent, error: error?.message || String(error) }))
+      .finally(() => owed.delete(callId));
     return {
       content: [{
         type: "text",
@@ -211,6 +215,8 @@ export function createBackgroundMove(
     /** Moves everything that runs now. Returns what was moved. */
     moveAll: (): string[] => waiting().map((work) => { work.move(); return work.label; }),
     canMove: (): boolean => waiting().length > 0,
+    /** Moved work whose result did not arrive yet, for whoever waits until this session is done. */
+    pending: (): WorkloadAgent[] => [...owed].map(([id, work]) => ({ id, agent: work.agent, task: work.label, status: "running", startedAt: work.startedAt })),
     /** The session ends. Returns the work that ends with it. */
     close: (): string[] => {
       closed = true;
@@ -309,7 +315,7 @@ function wrapBash(
         onUpdate: onUpdate as OnUpdate,
         run: (ownSignal, ownUpdate) => bash.execute(callId, params, ownSignal, ownUpdate as typeof onUpdate, callCtx),
         onMoved: (stop) => {
-          const row = (options.beginRun ?? beginSyncAgentRun)({ agent: COMMAND_JOB_AGENT, task: options.redact(params.command, callCtx), cwd: callCtx.cwd });
+          const row = (options.beginRun ?? beginSyncAgentRun)({ agent: COMMAND_JOB_AGENT, task: options.redact(params.command, callCtx), cwd: callCtx.cwd, isMoved: () => true });
           if (row.setAbort(stop)) stop();
           return {
             update: (partial) => row.setOutput(options.redact(textOf(partial), callCtx)),

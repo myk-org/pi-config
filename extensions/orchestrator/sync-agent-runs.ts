@@ -14,6 +14,7 @@ import fs from "node:fs";
 import path from "node:path";
 
 import { createLogger } from "../shared/logger.js";
+import { computeIncrementalDelta } from "../shared/pidash-transcript-reducer.js";
 import { getProjectTmpDir } from "./utils.js";
 
 const log = createLogger("sync-agent-runs");
@@ -33,9 +34,14 @@ export interface SyncAgentRun {
   pid?: number;
   /** Bounded recent assistant text output captured while the sync child runs. */
   outputTail?: string;
+  /** The user moved it to the background: every surface treats it as an async agent. */
+  moved: boolean;
+  /** Its process is gone. A stopped run is `failed` before that. */
+  exited?: boolean;
 }
 
-interface SyncAgentRunEntry extends SyncAgentRun {
+interface SyncAgentRunEntry extends Omit<SyncAgentRun, "moved"> {
+  isMoved: () => boolean;
   /** Terminates the child process: SIGTERM, then SIGKILL. Set once the spawn exists. */
   abort?: () => void;
   /** A stop asked for before the spawn existed; `setAbort` reports it so the caller kills at once. */
@@ -56,6 +62,8 @@ const FINISHED_GRACE_MS = 60_000;
 const FINISHED_LIMIT = 20;
 const MAX_OUTPUT_TAIL_CHARS = 24_000;
 const listeners = new Set<() => void>();
+type OutputListener = (id: string, output: string | object) => void;
+const outputListeners = new Set<OutputListener>();
 let counter = 0;
 
 /** The worker dir is throwaway: drop it with the row it describes. */
@@ -137,11 +145,22 @@ function pruneFinished(now = Date.now()): void {
   }
 }
 
-function strip({ abort: _abort, pendingStop: _pendingStop, killOrigin: _killOrigin, ...run }: SyncAgentRunEntry): SyncAgentRun {
-  return run;
+function strip({ abort: _abort, pendingStop: _pendingStop, killOrigin: _killOrigin, isMoved, ...run }: SyncAgentRunEntry): SyncAgentRun {
+  return { ...run, moved: isMoved() };
 }
 
-function notify(): void {
+function notifyOutput(id: string, output: string | object): void {
+  for (const cb of [...outputListeners]) {
+    try {
+      cb(id, output);
+    } catch (e: any) {
+      log.warn("output_listener_failed", { error: e?.message || String(e) });
+    }
+  }
+}
+
+/** Tell every surface that something changed, for example that a run was moved to the background. */
+export function notifySyncAgentRunsChanged(): void {
   for (const cb of [...listeners]) {
     try {
       cb();
@@ -156,6 +175,8 @@ export function beginSyncAgentRun(args: {
   agent: string;
   task: string;
   cwd: string;
+  /** Whether the user moved it to the background. Read every time, because it changes while it runs. */
+  isMoved?: () => boolean;
 }): {
   id: string;
   setTool: (tool?: string) => void;
@@ -165,6 +186,8 @@ export function beginSyncAgentRun(args: {
   setAbort: (fn: () => void) => boolean;
   /** Append streamed assistant text to the bounded in-memory tail for `async_status`. */
   appendOutput: (chunk: string) => void;
+  /** Pass on an event of the child process, for a surface that shows its live output. */
+  emitEvent: (event: object) => void;
   /** Replace the tail, for a source that always sends its whole output. */
   setOutput: (text: string) => void;
   end: (ok: boolean) => void;
@@ -180,11 +203,12 @@ export function beginSyncAgentRun(args: {
     workerDir: path.join(getProjectTmpDir(args.cwd), "sync-runs", id),
     startedAt: Date.now(),
     status: "running",
+    isMoved: args.isMoved ?? (() => false),
   };
   runs.set(id, entry);
   writeStatus(entry);
   log.debug("begin", { id, agent: entry.agent, cwd: entry.cwd, workerDir: entry.workerDir });
-  notify();
+  notifySyncAgentRunsChanged();
 
   return {
     id,
@@ -195,7 +219,7 @@ export function beginSyncAgentRun(args: {
       run.currentTool = tool;
       writeStatus(run);
       log.debug("tool", { id, tool: tool ?? null });
-      notify();
+      notifySyncAgentRunsChanged();
     },
     setPid: (pid: number) => {
       const run = runs.get(id);
@@ -203,7 +227,7 @@ export function beginSyncAgentRun(args: {
       run.pid = pid;
       writeStatus(run);
       log.debug("pid", { id, pid });
-      notify();
+      notifySyncAgentRunsChanged();
     },
     setAbort: (fn: () => void): boolean => {
       const run = runs.get(id);
@@ -226,7 +250,14 @@ export function beginSyncAgentRun(args: {
     },
     setOutput: (text: string) => {
       const run = runs.get(id);
-      if (run) run.outputTail = text.slice(-MAX_OUTPUT_TAIL_CHARS);
+      if (!run) return;
+      const tail = text.slice(-MAX_OUTPUT_TAIL_CHARS);
+      const { delta } = computeIncrementalDelta(run.outputTail, tail);
+      run.outputTail = tail;
+      if (delta) notifyOutput(id, delta);
+    },
+    emitEvent: (event: object) => {
+      if (runs.has(id)) notifyOutput(id, event);
     },
     end: (ok: boolean) => {
       const run = runs.get(id);
@@ -234,6 +265,9 @@ export function beginSyncAgentRun(args: {
         // A run that was stopped stays failed even if its child exited cleanly.
         run.status = ok && run.status === "running" ? "complete" : "failed";
         run.endedAt = Date.now();
+        run.exited = true;
+        const moved = run.isMoved();
+        run.isMoved = () => moved;
         run.abort = undefined;
         run.pendingStop = false;
         runs.delete(id);
@@ -244,7 +278,7 @@ export function beginSyncAgentRun(args: {
       }
       // Idempotent, but subscribers still hear about it: they re-read the registry, so a
       // repeat notify is harmless while a missed one would strand the footer.
-      notify();
+      notifySyncAgentRunsChanged();
     },
   };
 }
@@ -273,7 +307,7 @@ export function abortSyncAgentRun(id: string): boolean {
     // The spawn does not exist yet: record the stop, `setAbort` reports it to the spawner.
     run.pendingStop = true;
     log.info("abort: queued before spawn", { id, agent: run.agent });
-    notify();
+    notifySyncAgentRunsChanged();
     return true;
   }
   log.debug("abort", { id, agent: run.agent });
@@ -285,7 +319,7 @@ export function abortSyncAgentRun(id: string): boolean {
   } catch (e: any) {
     log.warn("abort: signal failed", { id: run.id, error: e?.message || String(e) });
   }
-  notify();
+  notifySyncAgentRunsChanged();
   return true;
 }
 
@@ -318,6 +352,12 @@ export function onSyncAgentRunsChanged(cb: () => void): () => void {
   };
 }
 
+/** Subscribe to the live output of all runs: text, or an event of the child process. */
+export function onSyncAgentRunOutput(cb: OutputListener): () => void {
+  outputListeners.add(cb);
+  return () => { outputListeners.delete(cb); };
+}
+
 /** Drop every run, live and finished. Internal teardown — use `abortAllSyncAgentRuns` from a
  *  session path, so a live child is never silently forgotten. */
 function clearSyncAgentRuns(): void {
@@ -326,7 +366,7 @@ function clearSyncAgentRuns(): void {
   for (const run of [...runs.values(), ...finished.values()]) removeWorkerDir(run.workerDir);
   runs.clear();
   finished.clear();
-  notify();
+  notifySyncAgentRunsChanged();
 }
 
 /**

@@ -808,6 +808,11 @@ export function createRuntimeHandler(opts: RuntimeHandlerOptions = {}): RuntimeD
       );
     }
 
+    if (parsed.type === "moved-agent") {
+      reportMovedAgent(connId, sid, parsed);
+      return;
+    }
+
     if (parsed.type === "cron-status") {
       const rawTasks = Array.isArray(parsed.tasks) ? parsed.tasks.slice(0, MAX_CRON_TASKS_PER_SESSION) : [];
       const tasks: RuntimeCronTaskView[] = rawTasks
@@ -951,6 +956,28 @@ export function createRuntimeHandler(opts: RuntimeHandlerOptions = {}): RuntimeD
       log.warn("runtime_rejected_remote_async_worker", { action });
       return { ok: false };
     }
+    return applyAsyncWorkerAction(connId, action, payload);
+  }
+
+  /** An agent that its Pi moved to the background: the Pi itself reports it, for its own session only. */
+  function reportMovedAgent(connId: string, sessionId: string, frame: Record<string, unknown>): void {
+    const { action } = frame;
+    const payload = frame.payload as Record<string, unknown> | undefined;
+    if (!connId || typeof payload?.id !== "string") return;
+    if (action !== "register" && action !== "event" && action !== "complete") return;
+    const known = asyncRegistry.agents.get(payload.id);
+    if (known && known.sessionId !== sessionId) {
+      log.warn("runtime_rejected_moved_agent", { action, sessionId });
+      return;
+    }
+    applyAsyncWorkerAction(connId, action, { ...payload, mode: "async", sessionId });
+  }
+
+  function applyAsyncWorkerAction(
+    connId: string,
+    action: "register" | "event" | "complete",
+    payload: Record<string, unknown>,
+  ): { ok: boolean; id?: string } {
     const token = getClientConnToken(connId);
 
     if (action === "register") {

@@ -61,6 +61,7 @@ import {
   onSyncAgentRunsChanged,
   syncAgentRunCount,
 } from "./sync-agent-runs.js";
+import { reportMovedAgents } from "./moved-agents-report.js";
 import { clearSlot, clearSlotTooltip, setSlot, setSlotTooltip } from "./status-bar.js";
 import {
   buildPreviewTooltipContent,
@@ -1119,12 +1120,13 @@ export function registerAsyncAgents(
       // Sync agents are real child processes too; count both so nothing running is hidden.
       // A stopped run keeps its row until its child exits, but it is no longer running.
       const syncRuns = listSyncAgentRuns().filter(r => r.status === "running");
+      const movedCount = syncRuns.filter(r => r.moved).length;
       const syncNames = syncRuns.map(r => r.agent).join(", ");
-      const widgetKey = `${running.length}:${names}:${syncRuns.length}:${syncNames}`;
+      const widgetKey = `${running.length}:${names}:${syncRuns.length}:${movedCount}:${syncNames}`;
       const changed = widgetKey !== lastWidgetKey;
       lastWidgetKey = widgetKey;
       const total = running.length + syncRuns.length;
-      const label = formatAgentsStatus(running.length, syncRuns.length);
+      const label = formatAgentsStatus(running.length + movedCount, syncRuns.length - movedCount);
       if (total > 0) {
         setSlot("async", ctx.ui.theme.fg("warning", label), ctx);
       } else if (changed) {
@@ -1156,7 +1158,7 @@ export function registerAsyncAgents(
             startedAt: r.startedAt,
             cwd: r.cwd,
             taskId: null,
-            mode: "sync" as const,
+            mode: r.moved ? "async" as const : "sync" as const,
             currentTool: r.currentTool,
           })),
         ],
@@ -1166,6 +1168,7 @@ export function registerAsyncAgents(
 
   // Sync runs share the footer/pidash surface with async jobs, so a change repaints both.
   const unsubscribeSyncRuns = onSyncAgentRunsChanged(() => updateAsyncWidget());
+  const movedAgents = reportMovedAgents((report) => safeEmit("pidash:moved-agent", report));
 
   // Short TTL cache avoids synchronous status.json reads on every footer mouse move event.
   const TOOLTIP_STATUS_CACHE_TTL_MS = 1000;
@@ -1199,7 +1202,7 @@ export function registerAsyncAgents(
         status: r.status,
         startedAt: r.startedAt,
         currentTool: r.currentTool,
-        mode: "sync" as const,
+        mode: r.moved ? "async" as const : "sync" as const,
       })),
       formatDuration,
       readCachedAsyncStatus,
@@ -2598,6 +2601,7 @@ export function registerAsyncAgents(
     unsubscribeSyncRuns();
     // Sync children belong to this process: stop them, then clear, so none outlives the session.
     const stoppedSyncRuns = abortAllSyncAgentRuns();
+    movedAgents.stop();
     log.info("shutdown: sync runs stopped", { stoppedSyncRuns });
   });
 
@@ -2655,7 +2659,7 @@ export function registerAsyncAgents(
         cwd: r.cwd,
         output: r.outputTail,
         currentTool: r.currentTool,
-        mode: "sync" as const,
+        mode: r.moved ? "async" as const : "sync" as const,
       }));
     return [...asyncJobs, ...syncJobs];
   }
@@ -2952,20 +2956,30 @@ export function registerAsyncAgents(
       (j) => j.status === "running" || j.status === "queued",
     );
 
-    if (running.length === 0) {
+    // An agent that the user moved to the background is an async agent too.
+    const moved = listSyncAgentRuns().filter((run) => run.moved && run.status === "running");
+
+    if (running.length + moved.length === 0) {
       errors.push("No running async agents.");
       return { killed, errors };
     }
 
-    const targets = target.toLowerCase() === "all"
-      ? running
-      : running.filter(j =>
-          (j.name && j.name.toLowerCase() === target.toLowerCase()) ||
-          j.id.startsWith(target) ||
-          j.agent.toLowerCase() === target.toLowerCase()
-        );
+    const isTarget = (j: { id: string; agent: string; name?: string }): boolean =>
+      target.toLowerCase() === "all" ||
+      j.name?.toLowerCase() === target.toLowerCase() ||
+      j.id.startsWith(target) ||
+      j.agent.toLowerCase() === target.toLowerCase();
+    // The browser stops a row by its id, and `sync-x-1` is also the start of `sync-x-10`.
+    const exact = [...running, ...moved].some((j) => j.id === target);
+    const matches = (j: { id: string; agent: string; name?: string }) => exact ? j.id === target : isTarget(j);
+    const targets = running.filter(matches);
+    const movedTargets = moved.filter(matches);
+    for (const run of movedTargets) {
+      if (abortSyncAgentRun(run.id)) killed.push(run.agent);
+      else errors.push(`Could not stop ${run.agent}.`);
+    }
 
-    if (targets.length === 0) {
+    if (targets.length + movedTargets.length === 0) {
       errors.push(`No matching async agent for: ${target}`);
       return { killed, errors };
     }
@@ -3077,8 +3091,8 @@ export function registerAsyncAgents(
     return { killed, errors };
   }
 
-  // Handle async-kill from pidash browser UI. Async only: the browser has no kill button for
-  // sync rows, so a name here is an async job's name and must never stop a sync child.
+  // Handle async-kill from pidash browser UI. The browser has no kill button for an agent that the
+  // turn waits for, so this never stops one.
   pi.events.on("pidash:async-kill", (target: unknown) => {
     if (typeof target === "string") killAsyncAgent(target, "user");
   });
@@ -3087,6 +3101,7 @@ export function registerAsyncAgents(
   // children remain visible on /api/agents and /api/status without waiting for a new event.
   pi.events.on("pidash:request-async-status", () => {
     updateAsyncWidget();
+    movedAgents.resend();
   });
 
   // ── pi-subagents RPC compatibility bridge ──────────────────────────────
