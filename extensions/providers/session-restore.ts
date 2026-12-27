@@ -85,6 +85,8 @@ type PendingRestore = {
   sawRestoreModelSelect: boolean;
   /** True if the user explicitly switched model or thinking level during restore. */
   supersededByUser: boolean;
+  /** True once another model was selected, which `/new` must not replace with the kept one. */
+  modelPicked: boolean;
   /** Resolves to true when thinking-level restore applied; false otherwise. */
   done: Promise<boolean>;
 };
@@ -216,7 +218,7 @@ export function registerSessionRestore(
         argv: kept ? [] : opts.argv,
         signal: run.controller.signal,
         getCurrentModel: () => {
-          if (!isLiveExtensionCtx(ctx)) {
+          if (!isLiveExtensionCtx(ctx) || (kept && run.modelPicked)) {
             run.controller.abort();
             return undefined;
           }
@@ -370,6 +372,7 @@ export function registerSessionRestore(
       controller: new AbortController(),
       sawRestoreModelSelect: false,
       supersededByUser: false,
+      modelPicked: false,
       done: Promise.resolve(false),
     };
     pendingRestore = run;
@@ -415,6 +418,7 @@ export function registerSessionRestore(
 
     if (pendingRestore) {
       pendingRestore.supersededByUser = true;
+      pendingRestore.modelPicked = true;
     }
 
     if (event.source === "restore" || preserveCliLevel) {

@@ -403,6 +403,25 @@ describe("registerBackupModelFailover() lifecycle integration (#1580)", () => {
     assert.equal(stickyCtx.model.id, "gpt-4o");
   });
 
+  it("a thinking level chosen on the backup model goes back to the primary model", async () => {
+    for (const [chosen, expected] of [[undefined, "max"], ["low", "low"]] as const) {
+      let clockMs = 1_000_000;
+      const ctx: any = { cwd: "/tmp/proj", model: primary, modelRegistry: makeRegistry([primary, backup1]), hasUI: false, getContextUsage: () => ({ tokens: 2000 }) };
+      const fake = createFakePi({ initialThinking: "max", onSetModel: async (m) => { ctx.model = m; return true; } });
+      const handle = registerBackupModelFailover(fake.pi, { getConfig: () => ({ enabled: true, backupModels: ["google/gemini-2.5-pro"], cooldownMinutes: 5 }), now: () => clockMs });
+      await fake.emitAsync("before_agent_start", {}, ctx);
+      await fake.emitAsync("agent_before_settle", makeBeforeSettleEvent(preStreamError()), ctx);
+      assert.equal(fake.level(), "high", "the backup model has no max");
+      if (chosen) fake.pi.setThinkingLevel(chosen);
+      assert.equal(handle.primaryModel()?.thinking, expected);
+      clockMs += 5 * 60_000;
+      await fake.emitAsync("before_agent_start", {}, ctx);
+      assert.equal(ctx.model.id, primary.id);
+      assert.equal(handle.primaryModel(), undefined);
+      if (chosen) assert.equal(fake.level(), expected);
+    }
+  });
+
   it("cancels pending auto-return on manual model switch/re-select or when context exceeds primary 90% window", async () => {
     let clockMs = 1_000_000;
     for (const action of ["switch", "reselect"] as const) {

@@ -170,6 +170,27 @@ describe("session-restore lifecycle (#901 / #1360)", () => {
     assert.deepEqual(await afterNew({ primaryModel }), ["ours/best", "medium"], "a backup model does not become permanent");
   });
 
+  it("a model picked while /new is still looking for the kept one wins", async () => {
+    harness().emit("session_shutdown", { reason: "new" }, { model: fakeModel({ id: "chosen", provider: "used" }) });
+    const h = harness({ thinkingStatePath: statePath });
+    const picked = fakeModel({ id: "picked", provider: "user" });
+    const ctx: any = { cwd: dir, model: undefined };
+    let lookups = 0;
+    ctx.modelRegistry = {
+      find: (provider: string, id: string) => {
+        lookups += 1;
+        if (lookups > 1) return fakeModel({ id, provider });
+        ctx.model = picked; // the provider has no models yet, and the user picks one meanwhile
+        h.emit("model_select", { model: picked, source: "set" }, ctx);
+        return undefined;
+      },
+    };
+    h.setCtx(ctx);
+    h.emit("session_start", { reason: "new" }, ctx);
+    await h.handle.waitForPendingRestore();
+    assert.deepEqual([ctx.model.id, h.setModelCalls], ["picked", []]);
+  });
+
   it("skips model restore on /new with selection, --model argv override, fork, and reload (#901)", async () => {
     writeLastThinkingLevel("high", statePath);
     for (const reason of ["new", "fork", "reload"]) {
