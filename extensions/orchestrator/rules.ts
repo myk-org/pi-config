@@ -54,6 +54,7 @@ import {
   recallAgentsMdBullets,
 } from "./agents-md-recall.js";
 import { asBashCall } from "./background-command.js";
+import { blockedTestCommandsRule } from "./bash-policy.js";
 import { JsonlAppendLog } from "./state-jsonl.js";
 import { getProjectDataDir, getProjectMemoryDir } from "./utils.js";
 
@@ -852,6 +853,8 @@ export function registerRules(
     if (!isSubagent) {
       const bundle = loadRuleBundle(ctx.cwd, options?.packageRulesDir, sessionKey, resolveInteractiveTui(ctx));
       baseRules = bundle.baseRules;
+      const testCommands = blockedTestCommandsRule(ctx.cwd);
+      if (baseRules && testCommands) baseRules += `\n\n${testCommands}`;
       lazyRules = bundle.lazyRules;
     }
 

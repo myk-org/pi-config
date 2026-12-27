@@ -4889,18 +4889,7 @@ export function checkTempFileEnforcement(command: string, cwd: string): Enforcem
 
 type MappedSpecialistAgent = "test-runner";
 
-interface SpecialistCommandMatch {
-  specialist: MappedSpecialistAgent;
-  matchedCommand: string;
-  /** Tokens starting at the unwrapped executable (e.g. ["pytest", "-q"]). */
-  resolvedTokens: string[];
-  /** Tokens of the segment after env/shell-keyword prefixes (before uv/python unwrapping). */
-  rawCommandTokens: string[];
-  /** Raw trimmed segment text. */
-  segmentText: string;
-}
-
-const DIRECT_TEST_RUNNER_BINS = new Set([
+const TEST_RUNNER_BINS = [
   "pytest",
   "py.test",
   "tox",
@@ -4908,7 +4897,34 @@ const DIRECT_TEST_RUNNER_BINS = new Set([
   "pre-commit",
   "vitest",
   "jest",
-]);
+] as const;
+const DIRECT_TEST_RUNNER_BINS: ReadonlySet<string> = new Set(TEST_RUNNER_BINS);
+
+/** What the gate blocks besides the programs above. A match with another name does not compile, so the rules name them all. */
+const TEST_COMMANDS = [
+  "node --test",
+  "npm test",
+  "npm run test:*",
+  "npx vitest",
+  "npx jest",
+  "npx tsx --test",
+  "go test",
+  "cargo test",
+  "cargo nextest",
+  "mvn test",
+  "gradle test",
+] as const;
+
+interface SpecialistCommandMatch {
+  specialist: MappedSpecialistAgent;
+  matchedCommand: (typeof TEST_RUNNER_BINS | typeof TEST_COMMANDS)[number] | `npm run ${string}`;
+  /** Tokens starting at the unwrapped executable (e.g. ["pytest", "-q"]). */
+  resolvedTokens: string[];
+  /** Tokens of the segment after env/shell-keyword prefixes (before uv/python unwrapping). */
+  rawCommandTokens: string[];
+  /** Raw trimmed segment text. */
+  segmentText: string;
+}
 
 const UV_RUN_VALUE_FLAGS = new Set([
   "--group",
@@ -5307,7 +5323,7 @@ function classifySpecialistTokens(
     }
     return {
       specialist: "test-runner",
-      matchedCommand: cmd,
+      matchedCommand: cmd as (typeof TEST_RUNNER_BINS)[number],
       resolvedTokens,
       rawCommandTokens,
       segmentText,
@@ -5927,6 +5943,16 @@ export function resolveEnforceAgentRoutingPolicy(
     isSpecialistActiveForRouting(specialist, mode, cwd),
   );
   return { mode, isSubagentChild, blockedSpecialists, allowedCommands: allowedEntries };
+}
+
+/**
+ * Tells the orchestrator which commands the routing gate blocks, so that it goes to the agent
+ * without trying first. Empty when nothing is blocked.
+ */
+export function blockedTestCommandsRule(cwd: string): string {
+  if (resolveEnforceAgentRoutingPolicy(cwd, { isSubagentChild: false }).blockedSpecialists.length === 0) return "";
+  const names = [...TEST_RUNNER_BINS, ...TEST_COMMANDS].map((name) => `\`${name}\``).join(", ");
+  return `**Test commands go to \`test-runner\` right away;** \`bash\` blocks them, also through \`uvx\` or \`uv run\`: ${names}.`;
 }
 
 const EXTERNAL_ISSUE_INSPECTIONS = Symbol.for("pi-config.externalIssueRuleInspections");
