@@ -58,8 +58,8 @@ RUN --mount=type=cache,target=/var/cache/libdnf5,id=pi-peer-f45-dnf \
       gtk3 \
     && dnf clean all
 
-# Install official upstream Node 22 binary tarball (bundled ICU, pinned to 22.22.3 to avoid
-# node 22.23+ keep-alive regression nodejs/node#63989) matching container uname -m (x64/arm64).
+# Install official upstream Node 22 binary tarball (bundled ICU) matching container uname -m (x64/arm64).
+# Renovate updates NODE_VERSION. Never use 22.23.0: it breaks keep-alive connections (nodejs/node#63989).
 RUN arch="$(uname -m)" \
     && case "$arch" in \
          x86_64) node_arch="x64" ;; \

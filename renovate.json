@@ -1,6 +1,98 @@
 {
   "$schema": "https://docs.renovatebot.com/renovate-schema.json",
-  "extends": [
-    "config:recommended"
+  "extends": ["config:recommended", ":semanticCommits"],
+  "timezone": "UTC",
+  "schedule": ["before 6am on monday"],
+  "minimumReleaseAge": "3 days",
+  "lockFileMaintenance": {
+    "description": "Updates everything inside the allowed ranges of uv.lock",
+    "enabled": true,
+    "schedule": ["before 6am on monday"]
+  },
+  "customManagers": [
+    {
+      "customType": "regex",
+      "description": "Packages that pi-config downloads when the Claude provider starts",
+      "managerFilePatterns": ["/^extensions/claude-sdk/runtime\\.ts$/"],
+      "matchStrings": ["\\n\\t\"?(?<depName>[@a-z][\\w@/.-]*)\"?: \"(?<currentValue>\\d+\\.\\d+\\.\\d+)\""],
+      "datasourceTemplate": "npm"
+    },
+    {
+      "customType": "regex",
+      "description": "Node.js of the Podman peer image",
+      "managerFilePatterns": ["/^Containerfile\\.peer$/"],
+      "matchStrings": ["ARG NODE_VERSION=(?<currentValue>\\d+\\.\\d+\\.\\d+)"],
+      "depNameTemplate": "node",
+      "datasourceTemplate": "node-version"
+    },
+    {
+      "customType": "regex",
+      "description": "Other places that name the base image of the Podman peer",
+      "managerFilePatterns": [
+        "/^settings-keys\\.json$/",
+        "/^pi-config-settings\\.example\\.json$/",
+        "/^extensions/shared/podman-image-target\\.ts$/",
+        "/^scripts/podman-peer-image\\.mjs$/",
+        "/^docs/(configuration|inter-agent-communication)\\.md$/"
+      ],
+      "matchStrings": ["(?<depName>registry\\.fedoraproject\\.org/fedora):(?<currentValue>\\d+)"],
+      "datasourceTemplate": "docker"
+    },
+    {
+      "customType": "regex",
+      "description": "Images in the example of the sidecar guide",
+      "managerFilePatterns": ["/^packages/pi-sidecar/CONSUMER-GUIDE\\.md$/"],
+      "matchStrings": ["\\nFROM (?<depName>node|python):(?<currentValue>\\S+)"],
+      "datasourceTemplate": "docker"
+    }
+  ],
+  "packageRules": [
+    {
+      "description": "One weekly pull request for small updates. 0.x versions may break things and stay separate.",
+      "matchUpdateTypes": ["minor", "patch"],
+      "matchCurrentVersion": "!/^[~^]?0\\./",
+      "groupName": "minor and patch updates"
+    },
+    {
+      "description": "pi-config ships exact versions of the Claude SDK packages: update them together and at once.",
+      "matchPackageNames": ["/^@anthropic-ai/claude-agent-sdk/", "@modelcontextprotocol/sdk", "zod"],
+      "groupName": "Claude Agent SDK",
+      "schedule": ["at any time"],
+      "minimumReleaseAge": null
+    },
+    {
+      "description": "Both are parts of the same client",
+      "matchPackageNames": ["@anthropic-ai/sdk", "@anthropic-ai/vertex-sdk"],
+      "groupName": "Anthropic client"
+    },
+    {
+      "description": "Pi and the Google client need version 7 of protobufjs. An override follows the package that needs it.",
+      "matchPackageNames": ["protobufjs"],
+      "matchUpdateTypes": ["major"],
+      "enabled": false
+    },
+    {
+      "matchDepTypes": ["overrides"],
+      "matchUpdateTypes": ["major"],
+      "enabled": false
+    },
+    {
+      "description": "The types must match the oldest Node.js that pi-config supports",
+      "matchPackageNames": ["@types/node"],
+      "matchUpdateTypes": ["major"],
+      "enabled": false
+    },
+    {
+      "description": "A new Node.js, Python or Fedora needs a decision: tick it in the Dependency Dashboard issue.",
+      "matchPackageNames": ["node", "registry.fedoraproject.org/fedora"],
+      "matchUpdateTypes": ["major"],
+      "dependencyDashboardApproval": true
+    },
+    {
+      "matchPackageNames": ["python"],
+      "matchUpdateTypes": ["major", "minor"],
+      "groupName": "Python",
+      "dependencyDashboardApproval": true
+    }
   ]
 }

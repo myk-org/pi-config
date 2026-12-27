@@ -147,7 +147,7 @@ describe("Podman sandbox settings & Containerfile.peer invariants", () => {
       .filter((line) => !line.trim().startsWith("#"))
       .join("\n");
 
-    const argIdx = instructions.indexOf("ARG BASE_IMAGE=registry.fedoraproject.org/fedora:45");
+    const argIdx = instructions.indexOf(`ARG BASE_IMAGE=${DEFAULT_BASE_IMAGE}\n`);
     assert.ok(argIdx >= 0 && instructions.indexOf("FROM ${BASE_IMAGE}") > argIdx);
     assert.doesNotMatch(instructions, /:latest\b/i);
     assert.match(instructions, /^ARG PI_VERSION\s*$/m);
