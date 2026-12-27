@@ -547,6 +547,8 @@ export interface RegisterBackupFailoverOptions {
 }
 
 export interface BackupFailoverHandle {
+  /** The model and thinking level that a backup model stands in for right now. */
+  primaryModel: () => { provider: string; id: string; thinking: string } | undefined;
   /** Reset per-run and per-session failover state: with `start` on session_start, without on session_shutdown. */
   reset: (start?: { reason: string; ctx: ExtensionContext }) => void;
   /** Observe model_select events to clear sticky/cooldown return state on explicit user model switches. */
@@ -575,6 +577,8 @@ interface ActiveFailoverState {
   primarySpec: string;
   primaryThinkingLevel: SavedThinkingLevel;
   backupSpec: string;
+  /** The level that the backup model started with. Another level now is the user's choice. */
+  backupThinkingLevel?: SavedThinkingLevel;
   switchedAtMs: number;
   /** Set when a plan limit caused the switch: the primary model is used again after this time. */
   returnAtMs?: number;
@@ -639,6 +643,15 @@ export function registerBackupModelFailover(
     limit = undefined;
     resumeAt = undefined;
   };
+
+  const thinkingInUse = (): SavedThinkingLevel => {
+    const level = typeof pi.getThinkingLevel === "function" ? pi.getThinkingLevel() : "off";
+    return isThinkingLevel(level) ? level : "off";
+  };
+
+  /** The level for the primary model: its own, or the one that the user chose since on the backup model. */
+  const primaryThinking = (state: ActiveFailoverState, inUse = thinkingInUse()): SavedThinkingLevel =>
+    state.backupThinkingLevel === undefined || inUse === state.backupThinkingLevel ? state.primaryThinkingLevel : inUse;
 
   const saveLimitState = () => {
     const state: LimitState = { resumeAt: wait.at, back: activeFailover?.returnAtMs === undefined ? undefined : activeFailover };
@@ -735,7 +748,8 @@ export function registerBackupModelFailover(
     const cooldownMs = cooldownMinutes * 60_000;
     if (returnAtMs === undefined ? elapsedMs < cooldownMs : now() < returnAtMs) return;
 
-    const { primaryModel, primarySpec, primaryThinkingLevel, backupSpec } = activeFailover;
+    const { primaryModel, primarySpec, backupSpec } = activeFailover;
+    const primaryThinkingLevel = primaryThinking(activeFailover);
     const resolvedPrimary = resolveAvailableCandidate(
       ctx?.modelRegistry,
       primaryModel.provider,
@@ -955,9 +969,7 @@ export function registerBackupModelFailover(
       systemPrompt: typeof ctx?.getSystemPrompt === "function" ? ctx.getSystemPrompt() : undefined,
     };
 
-    const requestedThinking = typeof pi.getThinkingLevel === "function"
-      ? pi.getThinkingLevel()
-      : "off";
+    const requestedThinking = thinkingInUse();
 
     const maxAttempts = config.backupModels.length;
     for (let attempt = 0; attempt < maxAttempts; attempt++) {
@@ -1017,15 +1029,18 @@ export function registerBackupModelFailover(
       if (activeFailover) {
         activeFailover = {
           ...activeFailover,
+          primaryThinkingLevel: primaryThinking(activeFailover, requestedThinking),
           backupSpec: selection.spec,
+          backupThinkingLevel: thinkingInUse(),
           switchedAtMs: now(),
         };
       } else if (primaryModelSnapshot && currentModel) {
         activeFailover = {
           primaryModel: primaryModelSnapshot,
           primarySpec: `${currentModel.provider}/${currentModel.id}`,
-          primaryThinkingLevel: isThinkingLevel(requestedThinking) ? requestedThinking : "off",
+          primaryThinkingLevel: requestedThinking,
           backupSpec: selection.spec,
+          backupThinkingLevel: thinkingInUse(),
           switchedAtMs: now(),
           returnAtMs,
         };
@@ -1059,6 +1074,11 @@ export function registerBackupModelFailover(
   });
 
   return {
+    primaryModel: () => activeFailover && {
+      provider: activeFailover.primaryModel.provider,
+      id: activeFailover.primaryModel.id,
+      thinking: primaryThinking(activeFailover),
+    },
     reset: resetSessionState,
     onModelSelect: (event) => {
       if (internalModelSwitchInFlight) return;

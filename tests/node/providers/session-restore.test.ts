@@ -35,6 +35,7 @@ function harness(opts: {
   initialLevel?: string;
   onSetModel?: (model: any, ctx: any) => Promise<boolean> | boolean;
   settings?: Record<string, string>;
+  primaryModel?: () => { provider: string; id: string; thinking: string } | undefined;
 } = {}) {
   const handlerCounts = new Map<string, number>();
   const handlers = new Map<string, Handler[]>();
@@ -76,6 +77,7 @@ function harness(opts: {
   const handle = registerSessionRestore(pi, {
     argv: opts.argv ?? ["node", "pi"],
     thinkingStatePath: opts.thinkingStatePath,
+    primaryModel: opts.primaryModel,
     readSetting: (_cwd, key) => opts.settings?.[key] ?? "",
   });
   log.debug("session-restore harness registered", {
@@ -147,6 +149,46 @@ describe("session-restore lifecycle (#901 / #1360)", () => {
     assert.deepEqual(await started({ entries: continued }), ["pi/pi-default", "off"], "a continued session keeps its model");
     const answered = [{ type: "message", message: { role: "assistant", provider: "used", model: "before" } }];
     assert.deepEqual(await started({ entries: answered }), ["used/before", "off"], "also when only its answers name the model");
+  });
+
+  it("/new keeps the model and thinking level in use", async () => {
+    const settings = { default_provider: "ours", default_model: "best", default_thinking: "high" };
+    const afterNew = async (over: Parameters<typeof harness>[0] = {}) => {
+      // `/new` ends the old extension instance and starts another one with Pi's own default model.
+      const old = harness({ settings, initialLevel: "low", thinkingStatePath: statePath, ...over });
+      old.emit("session_shutdown", { reason: "new" }, { model: fakeModel({ id: "chosen", provider: "used", reasoning: true }) });
+      const h = harness({ settings, thinkingStatePath: statePath, ...over });
+      const ctx = { cwd: dir, modelRegistry: registry, model: fakeModel({ id: "pi-default", provider: "pi", reasoning: true }) };
+      h.setCtx(ctx);
+      h.emit("session_start", { reason: "new" }, ctx);
+      await h.handle.waitForPendingRestore();
+      return [`${ctx.model.provider}/${ctx.model.id}`, h.level()];
+    };
+    assert.deepEqual(await afterNew(), ["used/chosen", "low"]);
+    assert.deepEqual(await afterNew({ argv: ["node", "pi", "--model", "x", "--thinking", "high"] }), ["used/chosen", "low"], "the flags were for the start");
+    const primaryModel = () => ({ provider: "ours", id: "best", thinking: "medium" });
+    assert.deepEqual(await afterNew({ primaryModel }), ["ours/best", "medium"], "a backup model does not become permanent");
+  });
+
+  it("a model picked while /new is still looking for the kept one wins", async () => {
+    harness().emit("session_shutdown", { reason: "new" }, { model: fakeModel({ id: "chosen", provider: "used" }) });
+    const h = harness({ thinkingStatePath: statePath });
+    const picked = fakeModel({ id: "picked", provider: "user" });
+    const ctx: any = { cwd: dir, model: undefined };
+    let lookups = 0;
+    ctx.modelRegistry = {
+      find: (provider: string, id: string) => {
+        lookups += 1;
+        if (lookups > 1) return fakeModel({ id, provider });
+        ctx.model = picked; // the provider has no models yet, and the user picks one meanwhile
+        h.emit("model_select", { model: picked, source: "set" }, ctx);
+        return undefined;
+      },
+    };
+    h.setCtx(ctx);
+    h.emit("session_start", { reason: "new" }, ctx);
+    await h.handle.waitForPendingRestore();
+    assert.deepEqual([ctx.model.id, h.setModelCalls], ["picked", []]);
   });
 
   it("skips model restore on /new with selection, --model argv override, fork, and reload (#901)", async () => {

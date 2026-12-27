@@ -366,11 +366,11 @@ export PI_DECISION_MODEL_TIMEOUT_MS=2500
 
 | Parameter | Type | Default | Environment variable | Description | Effect |
 |---|---|---|---|---|---|
-| `default_provider` | string | `""` | none | Provider of the model a new session starts with. | Works only together with `default_model`. |
-| `default_model` | string | `""` | none | Model a new session starts with. | Replaces `defaultProvider` and `defaultModel` in Pi's own `settings.json`. Empty: Pi's own default is used. |
-| `default_thinking` | string (`"off"`, `"minimal"`, `"low"`, `"medium"`, `"high"`, `"xhigh"`, `"max"`) | `""` | none | Thinking level a new session starts with. | Replaces `defaultThinkingLevel` in Pi's own `settings.json`. Empty: the level last used with the model. A level the model does not have becomes the nearest one. |
+| `default_provider` | string | `""` | none | Provider of the model Pi starts with. | Works only together with `default_model`. |
+| `default_model` | string | `""` | none | Model Pi starts with. | Replaces `defaultProvider` and `defaultModel` in Pi's own `settings.json`. Empty: Pi's own default is used. |
+| `default_thinking` | string (`"off"`, `"minimal"`, `"low"`, `"medium"`, `"high"`, `"xhigh"`, `"max"`) | `""` | none | Thinking level Pi starts with. | Replaces `defaultThinkingLevel` in Pi's own `settings.json`. Empty: the level last used with the model. A level the model does not have becomes the nearest one. |
 
-`--model`, `--provider`, `--models` and `--thinking` on the command line win over these settings. A continued session keeps its own model and level, and `/new` keeps the model you are using. While `default_model` is set, choosing a default in Pi's `/model` has no effect on new sessions.
+`--model`, `--provider`, `--models` and `--thinking` on the command line win over these settings. A continued session keeps its own model and level, and `/new` keeps the model and the thinking level you are using. While `default_model` is set, choosing a default in Pi's `/model` has no effect on new sessions.
 
 A project settings file that is tracked in Git cannot set `default_provider` and `default_model`, so a cloned repository never chooses where your prompts go.
 

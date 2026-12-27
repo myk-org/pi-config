@@ -37,9 +37,15 @@ const log = createLogger("providers");
 /** A model that does not answer must not hold up the start of the session. */
 const MAX_START_WAIT_MS = 3_000;
 
+/** Survives the reload of the extensions that `/new` does. */
+const KEPT_FOR_NEW = Symbol.for("pi-config.keptForNewSession");
+
+/** The model and thinking level in use. */
+export type ModelInUse = { provider: string; id: string; thinking: string };
+
 type ReadDefault = (cwd: string, key: "default_provider" | "default_model" | "default_thinking") => string;
 
-/** What a new session starts with, from pi-config's own settings. */
+/** What Pi starts with, from pi-config's own settings. */
 function sessionDefaults(cwd: string | undefined, readSetting: ReadDefault = getSetting) {
   const read = (key: Parameters<ReadDefault>[1]): string => readSetting(cwd ?? process.cwd(), key).trim();
   const provider = read("default_provider");
@@ -58,6 +64,8 @@ export type SessionRestoreOptions = {
   readSetting?: ReadDefault;
   /** CLI argv scanned for --model/--provider/--models/--thinking overrides. */
   argv?: string[];
+  /** The model that the session returns to while a backup model stands in for it. */
+  primaryModel?: () => ModelInUse | undefined;
   /** Optional hook invoked on session_start and session_shutdown to reset sibling extension state. */
   onSessionReset?: (start?: { reason: string; ctx: ExtensionContext }) => void;
   /** Optional hook invoked on model_select to notify sibling extension state without adding a second listener. */
@@ -77,6 +85,8 @@ type PendingRestore = {
   sawRestoreModelSelect: boolean;
   /** True if the user explicitly switched model or thinking level during restore. */
   supersededByUser: boolean;
+  /** True once another model was selected, which `/new` must not replace with the kept one. */
+  modelPicked: boolean;
   /** Resolves to true when thinking-level restore applied; false otherwise. */
   done: Promise<boolean>;
 };
@@ -187,6 +197,7 @@ export function registerSessionRestore(
     run: PendingRestore,
     reason: string,
     ctx: any,
+    kept: ModelInUse | undefined,
   ): Promise<boolean> => {
     const cwd = typeof ctx?.cwd === "string" ? ctx.cwd : undefined;
     const projectTrusted = readProjectTrusted(ctx, cwd, reason);
@@ -199,14 +210,15 @@ export function registerSessionRestore(
           model: modelRef(ctx?.model),
           modelRegistry: ctx?.modelRegistry,
         },
-        reason,
+        // `/new` goes on with the model in use, also when `--model` chose another one at the start.
+        reason: kept ? "startup" : reason,
         cwd,
         projectTrusted,
-        wanted: continued ? continued.model : defaults.model,
-        argv: opts.argv,
+        wanted: kept ?? (continued ? continued.model : defaults.model),
+        argv: kept ? [] : opts.argv,
         signal: run.controller.signal,
         getCurrentModel: () => {
-          if (!isLiveExtensionCtx(ctx)) {
+          if (!isLiveExtensionCtx(ctx) || (kept && run.modelPicked)) {
             run.controller.abort();
             return undefined;
           }
@@ -258,6 +270,9 @@ export function registerSessionRestore(
       const currentModel = ctx?.model as RuntimeModel | undefined;
       activeModelKey = modelThinkingKey(currentModel);
 
+      if (kept && isThinkingLevel(kept.thinking) && currentModel?.provider === kept.provider && currentModel.id === kept.id) {
+        return applyPreference(currentModel, "session_new", kept.thinking);
+      }
       if (!shouldRestoreLastThinkingLevel({
         reason,
         ctx: ctx as ThinkingRestoreContext,
@@ -357,15 +372,19 @@ export function registerSessionRestore(
       controller: new AbortController(),
       sawRestoreModelSelect: false,
       supersededByUser: false,
+      modelPicked: false,
       done: Promise.resolve(false),
     };
     pendingRestore = run;
     // Fire-and-forget so session_start is never blocked by retries (#753).
-    run.done = runSessionRestore(run, reason, ctx);
+    const store = globalThis as { [KEPT_FOR_NEW]?: ModelInUse };
+    const kept = reason === "new" ? store[KEPT_FOR_NEW] : undefined;
+    delete store[KEPT_FOR_NEW];
+    run.done = runSessionRestore(run, reason, ctx, kept);
     lastRestoreDone = run.done;
-    // Defaults of our own must be in place before the first answer, for example with `pi -p`.
+    // The kept model and defaults of our own must be in place before the first answer, for example with `pi -p`.
     const defaults = sessionDefaults(ctx?.cwd, opts.readSetting);
-    if (defaults.model || defaults.thinking) {
+    if (kept || defaults.model || defaults.thinking) {
       const giveUp = new Promise<void>((resolve) => setTimeout(resolve, MAX_START_WAIT_MS).unref());
       return Promise.race([run.done.then(() => {}), giveUp]);
     }
@@ -399,6 +418,7 @@ export function registerSessionRestore(
 
     if (pendingRestore) {
       pendingRestore.supersededByUser = true;
+      pendingRestore.modelPicked = true;
     }
 
     if (event.source === "restore" || preserveCliLevel) {
@@ -455,7 +475,12 @@ export function registerSessionRestore(
     });
   });
 
-  pi.on("session_shutdown", () => {
+  pi.on("session_shutdown", (event, ctx) => {
+    const model = event?.reason === "new" ? modelRef(ctx?.model) : undefined;
+    if (model) {
+      (globalThis as { [KEPT_FOR_NEW]?: ModelInUse })[KEPT_FOR_NEW] =
+        opts.primaryModel?.() ?? { ...model, thinking: pi.getThinkingLevel() };
+    }
     cancelPendingRestore("session_shutdown");
     suppressedEvents.length = 0;
     activeTransientModels.length = 0;

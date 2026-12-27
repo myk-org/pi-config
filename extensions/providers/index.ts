@@ -34,6 +34,7 @@ export default function (
   registerSessionRestore(pi, {
     thinkingStatePath: testOptions?.thinkingStatePath,
     argv: testOptions?.argv,
+    primaryModel: failover.primaryModel,
     onSessionReset: failover.reset,
     onModelSelect: failover.onModelSelect,
   });
