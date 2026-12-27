@@ -3311,6 +3311,7 @@ async function spawnRemotePeerViaRex(
       project,
       cwd: absRemoteWorkspace,
       sourceCwd: args.cwd,
+      sourceAgentDir: args.agentDir,
       purpose: cleanedPurpose || "",
       provider: args.provider ?? null,
       model: args.model ?? null,

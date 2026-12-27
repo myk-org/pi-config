@@ -1,12 +1,15 @@
 import assert from "node:assert/strict";
+import { Readable } from "node:stream";
 import { describe, it } from "node:test";
 import { createLoginShare } from "../../../extensions/orchestrator/login-share.js";
 import { type LoginFile, loginFileForPeer } from "../../../extensions/shared/login-copy.js";
+import { createComsHandler } from "../../../scripts/ws-hub/coms-handler.ts";
 import { newerLogins, parseLoginRequests } from "../../../scripts/ws-hub/login-renewal.ts";
 
 const NOW = 1_000_000_000;
 const MINUTE = 60_000;
 const SERVER = "tracker|https://mcp.example.com/";
+const from = { sourceCwd: "/repo", agentDir: "/own/agent" };
 const env = { PI_REMOTE_MACHINE: "build-host", PI_PEER_CNAME: "far", PI_PEER_PROJECT: "demo" };
 
 type Files = Record<LoginFile, string>;
@@ -27,21 +30,22 @@ function setUp(expires: number) {
   let online = true;
   let renews: boolean | "session" = true;
   let asked = 0;
-  const runPi = async (args: string[], _cwd: string, runEnv?: Record<string, string>) => {
-    commands.push(runEnv ? `session for ${runEnv.PI_RENEW_LOGIN}` : args.join(" "));
-    if (renews === true || (renews === "session" && runEnv)) Object.assign(host, files("new", clock.now + 60 * MINUTE, "next-key"));
+  const runPi = async (args: string[], _cwd: string, runEnv: Record<string, string>) => {
+    assert.equal(runEnv.PI_CODING_AGENT_DIR, "/own/agent");
+    commands.push(runEnv.PI_RENEW_LOGIN ? `session for ${runEnv.PI_RENEW_LOGIN}` : args.join(" "));
+    if (renews === true || (renews === "session" && runEnv.PI_RENEW_LOGIN)) Object.assign(host, files("new", clock.now + 60 * MINUTE, "next-key"));
   };
-  const check = createLoginShare({
+  const { check, reachable } = createLoginShare({
     env, now: () => clock.now,
     read: (file) => peer[file],
     change: (file, change) => { peer[file] = change(peer[file]) ?? peer[file]; },
     fetch: async ({ logins, ...target }) => {
       asked++;
       assert.deepEqual(target, { name: "far", project: "demo" });
-      return online ? newerLogins(parseLoginRequests(logins)!, "/repo", { read: (file) => host[file], runPi, now: () => clock.now }) : undefined;
+      return online ? newerLogins(parseLoginRequests(logins)!, from, { read: (dir, file) => (dir === from.agentDir ? host[file] : undefined), runPi, now: () => clock.now }) : "unreachable";
     },
   })!;
-  return { host, peer, clock, commands, check, asked: () => asked, set: (state: { online?: boolean; renews?: typeof renews }) => { online = state.online ?? online; renews = state.renews ?? renews; } };
+  return { host, peer, clock, commands, check, reachable, asked: () => asked, set: (state: { online?: boolean; renews?: typeof renews }) => { online = state.online ?? online; renews = state.renews ?? renews; } };
 }
 
 const access = (peer: Files) => [JSON.parse(peer["auth.json"]).subscription.access, JSON.parse(peer["mcp-auth.json"])[SERVER].tokens.access_token];
@@ -80,23 +84,24 @@ describe("logins of a remote peer", () => {
       Object.assign(host, files("new", clock.now + 60 * MINUTE, "next-key"));
       throw new Error("another server is down");
     };
-    const ask = () => newerLogins([{ file: "mcp-auth.json", key: SERVER, expires: NOW + 11 * MINUTE }], "/repo", { read: (file) => host[file], runPi, now: () => clock.now });
+    const ask = () => newerLogins([{ file: "mcp-auth.json", key: SERVER, expires: NOW + 11 * MINUTE }], from, { read: (_dir, file) => host[file], runPi, now: () => clock.now });
     const [first, second] = await Promise.all([ask(), ask()]);
     assert.deepEqual(commands, ["mcp list --json"]);
     assert.deepEqual([first, second].map((logins) => logins[0]!.entry.tokens), [{ access_token: "new" }, { access_token: "new" }]);
   });
 
   it("waits for a host that is off, and asks less often when the host cannot renew", async () => {
-    const { peer, clock, check, asked, set } = setUp(NOW + MINUTE);
+    const { peer, clock, check, reachable, asked, set } = setUp(NOW + MINUTE);
     set({ online: false, renews: false });
     await check();
     await check();
-    assert.equal(asked(), 2);
+    assert.deepEqual([asked(), reachable()], [1, false], "a turn does not wait for a host that is off");
 
     set({ online: true });
+    clock.now += 15_000;
     await check();
     await check();
-    assert.equal(asked(), 3);
+    assert.deepEqual([asked(), reachable()], [2, true]);
     set({ renews: true });
     clock.now += MINUTE;
     await check();
@@ -125,5 +130,28 @@ describe("logins of a remote peer", () => {
 
   it("does nothing in any other session", () => {
     assert.equal(createLoginShare({ env: { PI_PEER_CNAME: "near" } }), undefined);
+  });
+
+  it("are given only to the remote peer that a token was made for", async () => {
+    const handler = createComsHandler({
+      hub: { getSessions: () => [], isPeerConnected: () => false, broadcastEvent() {}, broadcastEventToPeers() {} } as any,
+      queueStorePath: null,
+    });
+    const post = async (path: string, body: object, token?: object) => {
+      let status = 0;
+      let text = "";
+      const req = Object.assign(Readable.from([JSON.stringify(body)]), { method: "POST", headers: {} });
+      const res = { writeHead: (code: number) => { status = code; }, end: (chunk: string) => { text = chunk; } };
+      await handler.onHttpRoute!(new URL(path, "http://127.0.0.1"), req as any, res as any, { remoteCaller: Boolean(token), isLoopback: !token, token } as any);
+      return [status, JSON.parse(text).logins];
+    };
+    const record = { cname: "far", project: "demo", cwd: "/ws", sourceCwd: "/repo", machine: "build-host", remote: true, instanceId: "i1" };
+    assert.equal((await post("/api/coms/supervision", { record }))[0], 200);
+    const ask = (peer: string, logins: unknown) =>
+      post("/api/coms/logins", { name: "far", project: "demo", logins }, { role: "peer", label: `remote-rex:build-host:${peer}@demo` });
+    assert.deepEqual(await ask("other", []), [403, undefined]);
+    assert.deepEqual(await ask("far", [{ file: "../mcp.json", key: "a", expires: 1 }]), [400, undefined]);
+    assert.deepEqual(await ask("far", []), [200, []]);
+    handler.close?.();
   });
 });

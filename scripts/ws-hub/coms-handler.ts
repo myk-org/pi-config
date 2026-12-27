@@ -369,6 +369,7 @@ export function redactSupervisionRecordForRemote(rec: ComsSupervisionRecord): Co
     session: _session,
     piSessionId: _piSessionId,
     attachCommand: _attachCommand,
+    sourceAgentDir: _sourceAgentDir,
     ...rest
   } = rec;
   return {
@@ -528,7 +529,7 @@ export function createComsHandler(opts: ComsHandlerOptions): ComsDomainHandler {
     const project = sanitizeCoordinationText(params.project, 128) || "default";
     const record = supervisionRecords.get(`${project}::${name}`);
     return token?.role === "peer" && record?.sourceCwd && token.label === `remote-rex:${record.machine}:${name}@${project}`
-      ? { name, project, sourceCwd: record.sourceCwd }
+      ? { name, project, sourceCwd: record.sourceCwd, agentDir: record.sourceAgentDir }
       : undefined;
   };
   let slotExpiryTimer: ReturnType<typeof setTimeout> | null = null;
@@ -2821,7 +2822,7 @@ export function createComsHandler(opts: ComsHandlerOptions): ComsDomainHandler {
           sendJson(res, 400, { ok: false, error: "each login needs a file, a key and when it ends" });
           return true;
         }
-        const logins = await newerLogins(requests, caller.sourceCwd);
+        const logins = await newerLogins(requests, caller);
         log.info("remote_peer_logins", { name: caller.name, project: caller.project, asked: requests.length, sent: logins.length });
         sendJson(res, 200, { ok: true, logins });
         return true;

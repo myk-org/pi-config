@@ -571,14 +571,15 @@ export async function postWsHubMemoryChange(
 	return res.body?.applied ? "applied" : "not-applied";
 }
 
-/** Logins that the user's machine has renewed, for a remote peer. Undefined when the hub gave no answer. */
+/** Logins that the user's machine has renewed, for a remote peer. A hub that refuses does so every time; one that cannot be reached may be back soon. */
 export async function fetchWsHubLogins(
 	params: { name: string; project: string; logins: readonly LoginRequest[] },
 	opts?: WsHubComsConnectionOpts,
-): Promise<LoginCopy[] | undefined> {
+): Promise<LoginCopy[] | "refused" | "unreachable"> {
 	// The user's machine starts Pi to renew them.
 	const res = await wsHubHttpJson<{ logins?: LoginCopy[] }>("POST", WS_HUB_LOGINS_PATH, params, { timeoutMs: 70_000, ...opts });
-	return res?.status === 200 && Array.isArray(res.body?.logins) ? res.body.logins : undefined;
+	if (!res || res.status >= 500) return "unreachable";
+	return res.status === 200 && Array.isArray(res.body?.logins) ? res.body.logins : "refused";
 }
 
 export async function markWsHubSupervisionStopped(

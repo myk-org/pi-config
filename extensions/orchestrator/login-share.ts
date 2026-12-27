@@ -18,6 +18,8 @@ const log = createLogger("login-share");
 
 const CHECK_MS = 15_000;
 const MAX_RETRY_MS = 15 * 60_000;
+/** For a hub that may be back at any time, and for a login that has not ended yet. */
+const MAX_OFFLINE_RETRY_MS = 60_000;
 /** A turn does not wait longer than this for the user's machine. */
 const TURN_WAIT_MS = 10_000;
 
@@ -41,7 +43,14 @@ export interface LoginShareDeps {
   now?: () => number;
 }
 
-/** Undefined everywhere except in a remote peer. The returned check never fails. */
+export interface LoginShare {
+  /** Never fails. */
+  check: () => Promise<void>;
+  /** False while the hub gives no answer: then a turn must not wait for it. */
+  reachable: () => boolean;
+}
+
+/** Undefined everywhere except in a remote peer. */
 export function createLoginShare({
   env = process.env,
   read = (file) => {
@@ -54,12 +63,17 @@ export function createLoginShare({
   change = (file, fn) => changeLoginFile(path.join(resolvePiAgentDir(), file), fn),
   fetch = fetchWsHubLogins,
   now = Date.now,
-}: LoginShareDeps = {}): (() => Promise<void>) | undefined {
+}: LoginShareDeps = {}): LoginShare | undefined {
   const target = remotePeerTarget(env);
   if (!target) return undefined;
   /** Logins that the user's machine could not renew, for example because the user signed out there. */
   const retries = new Map<string, { at: number; delay: number }>();
   let running: Promise<void> | undefined;
+  let reachable = true;
+  const wait = (id: string, max = MAX_RETRY_MS): void => {
+    const delay = Math.min((retries.get(id)?.delay ?? CHECK_MS / 2) * 2, max);
+    retries.set(id, { at: now() + delay, delay });
+  };
 
   const due = (): LoginRequest[] =>
     LOGIN_COPY_FILES.flatMap((file) =>
@@ -88,7 +102,12 @@ export function createLoginShare({
     const requests = due();
     if (requests.length === 0) return;
     const logins = await fetch({ ...target, logins: requests });
-    if (!logins) return log.debug("hub_unreachable", { count: requests.length });
+    reachable = logins !== "unreachable";
+    if (logins === "refused" || logins === "unreachable") {
+      log.warn("no_logins_from_hub", { reason: logins, count: requests.length });
+      for (const { file, key } of requests) wait(`${file} ${key}`, reachable ? MAX_RETRY_MS : MAX_OFFLINE_RETRY_MS);
+      return;
+    }
     save(logins);
     for (const { file, key, expires } of requests) {
       const id = `${file} ${key}`;
@@ -98,21 +117,24 @@ export function createLoginShare({
         continue;
       }
       // Some logins can be renewed only in their last minutes, so it keeps asking until the end.
-      const delay = expires > now() ? CHECK_MS * 4 : Math.min((retries.get(id)?.delay ?? CHECK_MS / 2) * 2, MAX_RETRY_MS);
-      retries.set(id, { at: now() + delay, delay });
+      wait(id, expires > now() ? MAX_OFFLINE_RETRY_MS : MAX_RETRY_MS);
       log.warn("login_not_renewed", { file, key });
     }
   };
 
-  return () => (running ??= check()
-    .catch((error) => log.warn("login_check_failed", { error: error?.code ?? String(error) }))
-    .finally(() => { running = undefined; }));
+  return {
+    reachable: () => reachable,
+    check: () => (running ??= check()
+      .catch((error) => log.warn("login_check_failed", { error: error?.code ?? String(error) }))
+      .finally(() => { running = undefined; })),
+  };
 }
 
 export function registerLoginShare(pi: ExtensionAPI): void {
   // A subagent uses the files of the peer that started it.
-  const check = process.env.PI_SUBAGENT_CHILD === "1" ? undefined : createLoginShare();
-  if (!check) return;
+  const share = process.env.PI_SUBAGENT_CHILD === "1" ? undefined : createLoginShare();
+  if (!share) return;
+  const { check, reachable } = share;
   let timer: NodeJS.Timeout | undefined;
   pi.on("session_start", () => {
     clearInterval(timer);
@@ -121,6 +143,7 @@ export function registerLoginShare(pi: ExtensionAPI): void {
     void check();
   });
   pi.on("before_agent_start", async () => {
+    if (!reachable()) return;
     let limit: NodeJS.Timeout | undefined;
     await Promise.race([check(), new Promise((resolve) => { limit = setTimeout(resolve, TURN_WAIT_MS); })]);
     clearTimeout(limit);

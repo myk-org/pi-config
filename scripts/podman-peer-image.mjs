@@ -2603,7 +2603,8 @@ export function packHostMounts(opts) {
     if (!packed.has(hostPath)) {
       const rel = `mounts/${packed.size}`;
       const isHomeItem = HOST_HOME_ITEMS.some((item) => containerPath === `${CONTAINER_HOME}/${item}`);
-      fs.cpSync(hostPath, path.join(opts.outDir, rel), {
+      // A link would mean nothing on the other machine, and a change to the copy would change the user's own file.
+      fs.cpSync(fs.realpathSync(hostPath), path.join(opts.outDir, rel), {
         recursive: true,
         verbatimSymlinks: true,
         filter: (src) => {

@@ -202,6 +202,8 @@ describe("a peer on another machine", () => {
     });
     fs.chmodSync(path.join(home, ".ssh/id_ed25519"), 0o600);
     fs.symlinkSync(path.join(home, "tools/s"), path.join(home, ".pi/agent/skills/linked"));
+    write(home, { "elsewhere/models.json": "models" });
+    fs.symlinkSync(path.join(home, "elsewhere/models.json"), path.join(home, ".pi/agent/models.json"));
 
     const prepared = prepare(home);
     const local = withAgentDir(prepared);
@@ -212,11 +214,13 @@ describe("a peer on another machine", () => {
     // A remote peer has the login itself; there are no other sessions to share a lock with.
     const others = (mounts: readonly HostMount[]) => mounts.map((m) => m.containerPath).filter((p) => !/^\/opt\/host-login\/|\/auth\.json$/.test(p));
     assert.deepEqual(others(packed), others(prepared.hostMounts));
-    for (const file of [".pi/agent/skills/a/SKILL.md", ".pi/agent/skills/linked/SKILL.md", ".pi/agent/auth.json", ".ssh/id_ed25519", ".kube/config", ".pi/agent/extensions/mine/cache/index.ts"]) {
+    for (const file of [".pi/agent/skills/a/SKILL.md", ".pi/agent/skills/linked/SKILL.md", ".pi/agent/auth.json", ".pi/agent/models.json", ".ssh/id_ed25519", ".kube/config", ".pi/agent/extensions/mine/cache/index.ts"]) {
       assert.equal(readInContainer(packed, `/home/peer/${file}`, outDir), readInContainer(local, `/home/peer/${file}`), file);
       assert.notEqual(readInContainer(packed, `/home/peer/${file}`, outDir), null, file);
     }
     assert.equal(readInContainer(packed, "/home/peer/.kube/cache/big", outDir), null);
+    // The copies are changed before they are sent, so none may be a link to the user's own file.
+    assert.deepEqual(packed.filter((m) => fs.lstatSync(path.join(outDir, m.hostPath)).isSymbolicLink()), []);
     const ssh = packed.find((m) => m.containerPath === "/home/peer/.ssh")!;
     assert.equal(fs.statSync(path.join(outDir, ssh.hostPath, "id_ed25519")).mode & 0o777, 0o600);
 
