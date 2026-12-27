@@ -4,6 +4,9 @@
   "timezone": "UTC",
   "schedule": ["before 6am on monday"],
   "minimumReleaseAge": "3 days",
+  "prConcurrentLimit": 5,
+  "prHourlyLimit": 2,
+  "rebaseWhen": "conflicted",
   "lockFileMaintenance": {
     "description": "Updates everything inside the allowed ranges of uv.lock",
     "enabled": true,
