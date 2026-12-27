@@ -676,10 +676,9 @@ export async function runSingleAgent(
                 .map((p) => p.text)
                 .join("");
               if (textParts) {
-                appendParsedEvent({
-                  type: "message_update",
-                  assistantMessageEvent: { type: "text_delta", delta: textParts },
-                });
+                const textEvent = { type: "message_update", assistantMessageEvent: { type: "text_delta", delta: textParts } };
+                syncRun.emitEvent(textEvent);
+                appendParsedEvent(textEvent);
               }
             }
             cur.usage.turns++;

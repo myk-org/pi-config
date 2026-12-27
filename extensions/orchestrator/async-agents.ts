@@ -2964,16 +2964,16 @@ export function registerAsyncAgents(
       return { killed, errors };
     }
 
-    const isTarget = (j: { id: string; agent: string; name?: string }): boolean =>
-      target.toLowerCase() === "all" ||
-      j.name?.toLowerCase() === target.toLowerCase() ||
-      j.id.startsWith(target) ||
-      j.agent.toLowerCase() === target.toLowerCase();
-    // The browser stops a row by its id, and `sync-x-1` is also the start of `sync-x-10`.
-    const exact = [...running, ...moved].some((j) => j.id === target);
-    const matches = (j: { id: string; agent: string; name?: string }) => exact ? j.id === target : isTarget(j);
-    const targets = running.filter(matches);
-    const movedTargets = moved.filter(matches);
+    const targets = target.toLowerCase() === "all"
+      ? running
+      : running.filter(j =>
+          (j.name && j.name.toLowerCase() === target.toLowerCase()) ||
+          j.id.startsWith(target) ||
+          j.agent.toLowerCase() === target.toLowerCase()
+        );
+    // Only by the whole id: `sync-x-1` is also the start of `sync-x-10`.
+    const movedTargets = moved.filter((run) =>
+      target.toLowerCase() === "all" || run.id === target || run.agent.toLowerCase() === target.toLowerCase());
     for (const run of movedTargets) {
       if (abortSyncAgentRun(run.id)) killed.push(run.agent);
       else errors.push(`Could not stop ${run.agent}.`);

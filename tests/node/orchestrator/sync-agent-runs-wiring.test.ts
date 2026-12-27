@@ -270,6 +270,8 @@ describe("sync runs in the async surfaces", () => {
 
     // A new connection to the hub starts from nothing.
     h.events.emit("pidash:request-async-status");
+    h.events.emit("pidash:async-kill", run.id.slice(0, -1));
+    assert.deepEqual(stopped, [], "the start of an id is not the id");
     h.events.emit("pidash:async-kill", "all");
     assert.deepEqual(stopped, ["worker"]);
     assert.equal(reports.at(-1), `event ${run.id} before and after`, "it runs until its process is gone");

@@ -722,6 +722,17 @@ describe("runtime-handler session ownership (#2164)", () => {
     report("host", "complete", { success: true });
     assert.match(card(), /^✅ worker/);
     assert.equal(shared().session.runningAsyncAgents, 0);
+
+    // It ends with the connection of its Pi, and an agent that a worker process reports is not its own.
+    report("host", "register", { id: "sync-2", agent: "worker" });
+    handler.onEvent!(
+      { callerRole: "client", callerConnId: "conn-worker", remoteCaller: false },
+      { type: "event", domain: "runtime", event: "async.register", payload: { id: "job-1", agent: "reviewer", sessionId: "shared" }, ts: "" },
+    );
+    report("host", "complete", { id: "job-1", success: true });
+    report("host", "register", { id: "job-1", agent: "worker" });
+    handler.onPeerDisconnect!("host");
+    assert.deepEqual(handler.getAsyncAgents().map((agent) => `${agent.id} ${agent.agent}`), ["job-1 reviewer"]);
   });
 
   it("keeps a peer with its own token from taking over a connected session", () => {
