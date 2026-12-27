@@ -2,9 +2,10 @@
  * What was said in the sessions of Podman peers, for dreaming.
  *
  * Only the user's own session dreams, and the session files of a Podman peer are deleted with the peer. So after
- * each turn the peer adds the text of that turn to `.pi/memory/peer-sessions/` of the project, a remote peer
+ * each turn the peer saves the text of that turn in `.pi/memory/peer-sessions/` of the project, a remote peer
  * through the hub like its other memory changes. The next dream reads these files, then they are deleted.
  */
+import { randomUUID } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
@@ -19,14 +20,17 @@ const log = createLogger("dreaming");
 const MAX_TEXT_CHARS = 4_000;
 /** The hub accepts 32 KB per request. */
 const MAX_TURN_BYTES = 28_000;
-const MAX_FILE_BYTES = 512 * 1024;
-const MAX_FILES_PER_DREAM = 10;
 /** Where dreaming is off nothing reads the files. */
+const MAX_TURNS = 500;
 const KEEP_MS = 14 * 24 * 60 * 60 * 1000;
-/** After this long the dream that took a file is gone. */
-const CLAIM_MS = 30 * 60 * 1000;
-const CLAIMED_RE = /^reading-(\d+)-(.+)$/;
+const MAX_DREAM_BYTES = 200 * 1024;
+/** After this long the dream that reads a file is gone. */
+const READING_MS = 30 * 60 * 1000;
+/** What a dream reads: when it started, and how many dreams tried. */
+const READING_RE = /^reading-(\d+)-(\d+)-\w+\.jsonl$/;
+const MAX_TRIES = 2;
 
+const readingName = (startedAt: number, tries: number): string => `reading-${startedAt}-${tries}-${randomUUID().slice(0, 8)}.jsonl`;
 const folder = (cwd: string): string => path.join(getProjectMemoryDir(cwd), "peer-sessions");
 
 function textOf(content: unknown): string {
@@ -47,68 +51,96 @@ export function turnText(messages: readonly unknown[], now = Date.now()): string
   return kept.join("");
 }
 
+function namesIn(dir: string): string[] {
+  try {
+    return fs.readdirSync(dir).filter((name) => name.endsWith(".jsonl"));
+  } catch {
+    return [];
+  }
+}
+
+/** Each turn is a file of its own that never changes. So nothing is lost when a peer writes while a dream reads. */
 export function addPeerSessionText(cwd: string, session: string, text: string, now = Date.now()): boolean {
   if (!text) return false;
   const dir = folder(cwd);
   fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
-  for (const name of fs.readdirSync(dir)) {
-    const file = path.join(dir, name);
-    if (now - (fs.statSync(file, { throwIfNoEntry: false })?.mtimeMs ?? now) > KEEP_MS) fs.rmSync(file, { force: true });
-  }
-  const file = path.join(dir, `${session.replace(/[^\w-]/g, "_").slice(0, 120)}.jsonl`);
-  if ((fs.statSync(file, { throwIfNoEntry: false })?.size ?? 0) + text.length > MAX_FILE_BYTES) return false;
-  fs.appendFileSync(file, text, { mode: 0o600 });
+  // The names start with the time, except for what a dream reads.
+  const turns = namesIn(dir).filter((name) => !READING_RE.test(name)).sort();
+  const old = turns.filter((name, i) => i < turns.length - MAX_TURNS + 1 || now - Number.parseInt(name, 10) > KEEP_MS);
+  deletePeerSessions(old.map((name) => path.join(dir, name)));
+  if (old.length > 0) log.info("peer_sessions_dropped", { count: old.length });
+  const name = `${now}-${session.replace(/[^\w-]/g, "_").slice(0, 120)}-${randomUUID().slice(0, 8)}.jsonl`;
+  fs.writeFileSync(path.join(dir, name), text, { mode: 0o600, flag: "wx" });
   return true;
 }
 
-/** Files that no running dream has, the oldest first. */
+/** Files that no running dream reads, the oldest first. */
 export function waitingPeerSessions(cwd: string, now = Date.now()): string[] {
   const dir = folder(cwd);
-  let names: string[];
-  try {
-    names = fs.readdirSync(dir);
-  } catch {
-    return [];
-  }
-  return names
-    .filter((name) => name.endsWith(".jsonl") && now - Number(CLAIMED_RE.exec(name)?.[1] ?? 0) > CLAIM_MS)
-    .map((name) => ({ file: path.join(dir, name), at: fs.statSync(path.join(dir, name), { throwIfNoEntry: false })?.mtimeMs ?? 0 }))
-    .sort((a, b) => a.at - b.at)
-    .map(({ file }) => file);
+  return namesIn(dir)
+    .filter((name) => {
+      const reading = READING_RE.exec(name);
+      if (!reading) return true;
+      if (now - Number(reading[1]) <= READING_MS) return false;
+      if (Number(reading[2]) < MAX_TRIES) return true;
+      deletePeerSessions([path.join(dir, name)]);
+      return false;
+    })
+    .sort((a, b) => Number(READING_RE.test(b)) - Number(READING_RE.test(a)) || Number.parseInt(a, 10) - Number.parseInt(b, 10))
+    .map((name) => path.join(dir, name));
 }
 
-/** Renames the files for one dream, so that a peer that is still running starts a new one. */
-export function claimPeerSessions(cwd: string, startedAt: number): string[] {
-  return waitingPeerSessions(cwd, startedAt).slice(0, MAX_FILES_PER_DREAM).flatMap((file) => {
-    const name = path.basename(file);
-    const claimed = path.join(path.dirname(file), `reading-${startedAt}-${CLAIMED_RE.exec(name)?.[2] ?? name}`);
+/** Moves what waits into one file for one dream. Undefined when nothing waits. */
+export function takePeerSessions(cwd: string, startedAt: number): string | undefined {
+  const taken: string[] = [];
+  let text = "";
+  let tries = 0;
+  for (const file of waitingPeerSessions(cwd, startedAt)) {
+    let part: string;
     try {
-      fs.renameSync(file, claimed);
-      return [claimed];
+      part = fs.readFileSync(file, "utf8");
     } catch {
-      return []; // another session's dream took it
+      continue; // another session's dream took it
     }
-  });
+    if (text && Buffer.byteLength(text) + Buffer.byteLength(part) > MAX_DREAM_BYTES) break;
+    const name = path.basename(file);
+    tries = Math.max(tries, Number(READING_RE.exec(name)?.[2] ?? 0));
+    text += READING_RE.test(name) ? part : `${JSON.stringify({ session: name.replace(/^\d+-|-\w+\.jsonl$/g, "") })}\n${part}`;
+    taken.push(file);
+  }
+  if (!text) return undefined;
+  const reading = path.join(folder(cwd), readingName(startedAt, tries + 1));
+  fs.writeFileSync(reading, text, { mode: 0o600 });
+  deletePeerSessions(taken);
+  return reading;
 }
 
-/** Keeps a file that got more text after `readAt`. */
-export function deletePeerSessions(files: readonly string[], readAt = Infinity): void {
-  for (const file of files) {
-    if ((fs.statSync(file, { throwIfNoEntry: false })?.mtimeMs ?? 0) <= readAt) fs.rmSync(file, { force: true });
+/** After a dream that failed: the next one reads it at once. Without this it does so after `READING_MS`. */
+export function returnPeerSessions(file: string, neverStarted: boolean): void {
+  const tries = Number(READING_RE.exec(path.basename(file))?.[2] ?? 1) - (neverStarted ? 1 : 0);
+  if (tries >= MAX_TRIES) return deletePeerSessions([file]);
+  try {
+    fs.renameSync(file, path.join(path.dirname(file), readingName(0, tries)));
+  } catch (error) {
+    log.warn("peer_sessions_not_returned", { error: String(error).slice(0, 200) });
   }
 }
 
-export function registerPeerSessions(pi: ExtensionAPI): void {
-  if (process.env.PI_COMS_SUPERVISED_PEER !== "1" || !isInsidePodmanPeerContainer()) return;
+export function deletePeerSessions(files: readonly string[]): void {
+  for (const file of files) fs.rmSync(file, { force: true });
+}
+
+export function registerPeerSessions(pi: ExtensionAPI, env: NodeJS.ProcessEnv = process.env): void {
+  if (env.PI_COMS_SUPERVISED_PEER !== "1" || !isInsidePodmanPeerContainer(env)) return;
   pi.on("agent_end", (event, ctx) => {
     try {
       const text = turnText(event.messages);
       if (!text) return;
-      const session = `${process.env.PI_PEER_CNAME || "peer"}-${ctx.sessionManager.getSessionId()}`;
-      if (remotePeerTarget(process.env)) void shareMemoryChange({ op: "session", category: session, text });
+      const session = `${env.PI_PEER_CNAME || "peer"}-${ctx.sessionManager.getSessionId()}`;
+      if (remotePeerTarget(env)) void shareMemoryChange({ op: "session", category: session, text }, { env });
       else addPeerSessionText(ctx.cwd, session, text);
     } catch (error) {
-      log.warn("peer_session_not_saved", { error: String(error).slice(0, 200) });
+      log.error("peer_session_not_saved", { error: error instanceof Error ? error.stack : String(error) });
     }
   });
 }

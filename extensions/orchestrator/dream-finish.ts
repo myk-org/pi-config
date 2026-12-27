@@ -15,7 +15,6 @@ import { canonicalizeTopicLine } from "./memory-line.js";
 import { mergeProvenancePending } from "./memory-provenance.js";
 import { entryHash } from "./memory-scoring.js";
 import { removalsSince, restoreProtectedTopicLines } from "./memory-store.js";
-import { deletePeerSessions } from "./peer-sessions.js";
 import { rebuildAndOrganize } from "./situation-report.js";
 import { getProjectMemoryDir } from "./utils.js";
 
@@ -29,14 +28,7 @@ export interface PendingDream {
   startedAt: number;
   /** Topic file name → its lines before the dream. */
   topics: Record<string, string[]>;
-  /** Sessions of peers that this dream reads. */
-  peerSessions?: string[];
   file?: string;
-}
-
-function watermarkTime(memoryDir: string): number {
-  // Missing until a dream has finished here.
-  return fs.statSync(path.join(memoryDir, ".dream-watermark"), { throwIfNoEntry: false })?.mtimeMs ?? 0;
 }
 
 /** The worker writes the watermark after its last topic edit. */
@@ -50,7 +42,7 @@ export function savePendingDream(cwd: string, dream: PendingDream): PendingDream
   const tmp = `${file}.tmp`;
   try {
     fs.mkdirSync(path.dirname(file), { recursive: true });
-    fs.writeFileSync(tmp, JSON.stringify({ startedAt: dream.startedAt, topics: dream.topics, peerSessions: dream.peerSessions }), { mode: 0o600 });
+    fs.writeFileSync(tmp, JSON.stringify({ startedAt: dream.startedAt, topics: dream.topics }), { mode: 0o600 });
     fs.renameSync(tmp, file);
     return { ...dream, file };
   } catch (err) {
@@ -77,7 +69,10 @@ export function finishOrphanedDreams(cwd: string): number {
   } catch {
     return 0; // No memory folder yet.
   }
-  const watermarkMtimeMs = watermarkTime(memoryDir);
+  let watermarkMtimeMs = 0;
+  try {
+    watermarkMtimeMs = fs.statSync(path.join(memoryDir, ".dream-watermark")).mtimeMs;
+  } catch { /* no dream has finished here yet */ }
 
   let running = 0;
   for (const name of files) {
@@ -144,7 +139,5 @@ export function finishDream(cwd: string, dream: PendingDream): void {
   } catch (err) {
     fileLog("dreaming", "error", "dreaming", "provenance merge failed", err);
   }
-  // A dream that failed leaves them for the next one.
-  if (dream.peerSessions?.length && watermarkTime(getProjectMemoryDir(cwd)) >= dream.startedAt) deletePeerSessions(dream.peerSessions);
   clearPendingDream(dream);
 }

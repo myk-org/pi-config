@@ -34,7 +34,7 @@ import type { ModelOverride } from "./model-tiers.js";
 import { getSetting, nearestRealPath } from "./project-settings.js";
 import { discoverAgents } from "./agents.js";
 import { clearSlot, setSlot } from "./status-bar.js";
-import { claimPeerSessions, deletePeerSessions, waitingPeerSessions } from "./peer-sessions.js";
+import { deletePeerSessions, returnPeerSessions, takePeerSessions, waitingPeerSessions } from "./peer-sessions.js";
 import { clearPendingDream, finishDream, finishOrphanedDreams, savePendingDream } from "./dream-finish.js";
 import {
   type TopicRestoreReport,
@@ -497,7 +497,6 @@ export async function evaluateWorthDreaming(
     };
   }
 
-  const examinedAt = Date.now();
   const decisionCtx: DecisionCallContext = options?.decisionCtx ?? { cwd };
   const pi = options?.decisionOpts?.pi ?? decisionCtx.pi;
   const statsStore = options?.decisionOpts?.stats;
@@ -552,7 +551,7 @@ export async function evaluateWorthDreaming(
     let watermarkAdvancedTo: string;
     try {
       watermarkAdvancedTo = advanceDreamWatermark(cwd);
-      deletePeerSessions(delta.peerSessions, examinedAt);
+      deletePeerSessions(delta.peerSessions);
     } catch (err) {
       log.warn("dream_watermark_advance_failed", {
         cwd,
@@ -608,7 +607,7 @@ export async function evaluateWorthDreaming(
 export function buildDreamPrompt(
   lastSessionFile: string | undefined,
   topicsDir: string,
-  peerSessions: readonly string[] = [],
+  peerSessions?: string,
 ): string {
   return (
     `Memory dreaming — analyze session and maintain topic files.\n` +
@@ -642,10 +641,10 @@ export function buildDreamPrompt(
     `   appends — never truncate); drop oldest if >200 lines.\n` +
     `4. Past sessions: read ${topicsDir}/../.dream-watermark (if present) and process only newer .jsonl\n` +
     `   files in the pi sessions dir per step 3 (max 5 sessions/cycle).\n` +
-    (peerSessions.length > 0
-      ? `4b. Peer sessions: read ALL of these text-only files per step 3, whatever the watermark says. The "user" in\n` +
-        `   them is mostly the main session, so take no preferences from them. Do not edit or delete the files:\n` +
-        peerSessions.map((file) => `   ${file}\n`).join("")
+    (peerSessions
+      ? `4b. Peer sessions: read ALL of ${peerSessions}\n` +
+        `   (text only) per step 3, whatever the watermark says. The "user" in it is mostly the main session, so\n` +
+        `   take no preferences from it. Delete this file after step 8.\n`
       : "") +
     `5. Reorganize each topic file (<20 entries/topic): remove duplicates, near-duplicates, stale\n` +
     `   entries, rule-violating artifacts, and Remove entries that restate git/GitHub/Jira history\n` +
@@ -777,8 +776,8 @@ export function registerDreaming(
     // by mistake are restored below, while unpinned/unenforced entries remain
     // consolidatable and prunable by Dream (issue #1974).
     const startedAt = Date.now();
-    const peerSessions = claimPeerSessions(cwd, startedAt);
-    const pendingDream = savePendingDream(cwd, { startedAt, topics: snapshotTopicLines(topicsDir), peerSessions });
+    const peerSessions = takePeerSessions(cwd, startedAt);
+    const pendingDream = savePendingDream(cwd, { startedAt, topics: snapshotTopicLines(topicsDir) });
     let dreamId = "";
     const { id, error } = spawnAsyncAgent(
       "background-job",
@@ -797,6 +796,11 @@ export function registerDreaming(
             currentDreamId = "";
           }
           log.info("dream complete", cwd);
+          // The worker deletes it. After quitting Pi nobody is here to do that.
+          if (peerSessions && fs.existsSync(peerSessions)) {
+            if (result?.isError) returnPeerSessions(peerSessions, false);
+            else deletePeerSessions([peerSessions]);
+          }
           updateDreamStatus();
           finishDream(cwd, pendingDream);
         },
@@ -806,6 +810,7 @@ export function registerDreaming(
     // onComplete callback triggers rebuildAndOrganize when dream finishes.
     if (!id || error) {
       clearPendingDream(pendingDream);
+      if (peerSessions) returnPeerSessions(peerSessions, true);
       dreamInFlight = false;
       currentDreamId = "";
       updateDreamStatus();

@@ -43,7 +43,8 @@ runs on for the session.
 
 The session files of a Podman peer are deleted with the peer. So after each turn the peer adds the text of that turn, without tool calls and their output, to
 `.pi/memory/peer-sessions/` of the project. A remote peer sends it through the hub. The next dream reads these files in addition to your own sessions, then they are
-deleted. If they contain nothing useful, they are deleted without a dream. Where dreaming is off, they are deleted after 14 days, when a peer next writes there.
+deleted. If they contain nothing useful, they are deleted without a dream. After two dreams that failed they are deleted too. Where dreaming is off, only the
+newest 500 turns of the last 14 days are kept.
 
 A peer without Podman saves its sessions with your own, so a dream finds them when the peer works in the same folder.
 
