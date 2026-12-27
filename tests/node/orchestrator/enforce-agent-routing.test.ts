@@ -192,9 +192,10 @@ describe("checkSpecialistDelegationBlock (#1648)", () => {
 
     writeProjectSettings({ enforce_agent_routing: "overrides", free_tier_models: ["p/free"] });
     const rule = blockedTestCommandsRule(repoDir);
-    const named = [...rule.split("blocks them:")[1]!.split(", also")[0]!.matchAll(/`([^`]+)`/g)].map((match) => match[1]!);
+    const named = [...rule.split("`uv run`:")[1]!.matchAll(/`([^`]+)`/g)].map((match) => match[1]!);
     assert.ok(named.includes("prek"));
-    for (const command of named) assertBlocked(checkSpecialistDelegationBlock(command, repoDir), /test-runner/, command);
+    for (const command of named) assertBlocked(checkSpecialistDelegationBlock(command.replace("*", "unit"), repoDir), /test-runner/, command);
+    for (const command of ["uvx prek run", "uv run pytest"]) assertBlocked(checkSpecialistDelegationBlock(command, repoDir), /test-runner/, command);
     assert.ok((await rules()).endsWith(rule));
   });
 
