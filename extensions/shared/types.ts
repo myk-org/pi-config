@@ -104,6 +104,8 @@ export interface SessionUsageTotals {
   cacheRead: number;
   cacheWrite: number;
   cost: number;
+  /** USD per source: `main`, `tool`, `compaction`, or the kind of a usage record such as `subagent`. Free sources are 0. */
+  costBySource?: Record<string, number>;
 }
 
 export interface WorktreeDirtyCounts {

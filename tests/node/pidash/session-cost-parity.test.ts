@@ -159,7 +159,13 @@ describe("shared scanSessionUsage & TUI footer parity (#1769)", () => {
     ];
 
     const scanned = scanSessionUsage(entries);
-    assert.deepEqual(scanned.usageTotals, {
+    const { costBySource, ...totals } = scanned.usageTotals;
+    assert.deepEqual(costBySource, { main: 1.25, tool: 0.1, compaction: 0.05 + 0.02, subagent: 0.334 });
+    assert.match(
+      formatSessionCostTooltip(totals.cost, normalizeSessionUsageTotals(scanned.usageTotals)),
+      /\nMain model: \$1\.250\nAgents: \$0\.334\nTools: \$0\.100\nCompaction: \$0\.070$/,
+    );
+    assert.deepEqual(totals, {
       input: 2150,
       output: 560,
       cacheRead: 5000,
@@ -219,6 +225,8 @@ describe("shared scanSessionUsage & TUI footer parity (#1769)", () => {
     assert.equal(normalizeSessionUsageTotals({ ...validTotals, cost: -1 }), undefined);
     assert.equal(sessionUsageTotalsEqual(validTotals, { ...validTotals }), true);
     assert.equal(sessionUsageTotalsEqual(validTotals, { ...validTotals, cost: 0.5 }), false);
+    assert.deepEqual(normalizeSessionUsageTotals({ ...validTotals, costBySource: { main: 0.456, bad: -1 } }), { ...validTotals, costBySource: { main: 0.456 } });
+    assert.equal(formatSessionCostTooltip(0.456, { ...validTotals, costBySource: { main: 0.456 } }), formatSessionCostTooltip(0.456, validTotals));
 
     const tip = formatSessionCostTooltip(0.456, validTotals);
     assert.match(tip, /\$0\.456/);
@@ -289,6 +297,7 @@ describe("pidash.ts live sessionCostUsd emission (#1769)", () => {
       cacheRead: 200,
       cacheWrite: 50,
       cost: 0.123 + 0.077,
+      costBySource: { main: 0.123, advisor: 0.077 },
     });
     assert.deepEqual(costUpdate.tokens, {
       input: 500,

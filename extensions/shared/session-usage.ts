@@ -19,13 +19,17 @@ export interface SessionUsageScanResult {
   latestTokens: TokenUsage | undefined;
 }
 
-function addUsage(totals: SessionUsageTotals, usage: any): void {
+function addUsage(totals: SessionUsageTotals, usage: any, source: string): void {
   if (!usage || typeof usage !== "object") return;
   if (typeof usage.input === "number" && Number.isFinite(usage.input)) totals.input += usage.input;
   if (typeof usage.output === "number" && Number.isFinite(usage.output)) totals.output += usage.output;
   if (typeof usage.cacheRead === "number" && Number.isFinite(usage.cacheRead)) totals.cacheRead += usage.cacheRead;
   if (typeof usage.cacheWrite === "number" && Number.isFinite(usage.cacheWrite)) totals.cacheWrite += usage.cacheWrite;
-  if (typeof usage.cost?.total === "number" && Number.isFinite(usage.cost.total)) totals.cost += usage.cost.total;
+  const cost = typeof usage.cost?.total === "number" && Number.isFinite(usage.cost.total) ? usage.cost.total : 0;
+  totals.cost += cost;
+  if (!cost && !(usage.input > 0) && !(usage.output > 0)) return;
+  const bySource = (totals.costBySource ??= {});
+  bySource[source] = (bySource[source] ?? 0) + cost;
 }
 
 /**
@@ -43,19 +47,19 @@ export function scanSessionUsage(entries: readonly any[]): SessionUsageScanResul
   for (const entry of entries) {
     if (!entry || typeof entry !== "object") continue;
     if (entry.type === "usage" && entry.usage) {
-      addUsage(usageTotals, entry.usage);
+      addUsage(usageTotals, entry.usage, typeof entry.kind === "string" && entry.kind ? entry.kind : "other");
     } else if (entry.type === "message" && entry.message?.role === "assistant" && entry.message.usage) {
       const u = entry.message.usage;
-      addUsage(usageTotals, u);
+      addUsage(usageTotals, u, "main");
       const normalized = normalizeTokenUsage(u);
       if (normalized) latestTokens = normalized;
       const latestPromptTokens = (u.input || 0) + (u.cacheRead || 0) + (u.cacheWrite || 0);
       latestCacheHitRate =
         latestPromptTokens > 0 ? ((u.cacheRead || 0) / latestPromptTokens) * 100 : undefined;
     } else if (entry.type === "message" && entry.message?.role === "toolResult" && entry.message.usage) {
-      addUsage(usageTotals, entry.message.usage);
+      addUsage(usageTotals, entry.message.usage, "tool");
     } else if ((entry.type === "branch_summary" || entry.type === "compaction") && entry.usage) {
-      addUsage(usageTotals, entry.usage);
+      addUsage(usageTotals, entry.usage, "compaction");
     }
   }
   return { usageTotals, latestCacheHitRate, latestTokens };
@@ -71,7 +75,9 @@ export function sessionUsageTotalsEqual(
     a.output === b.output &&
     a.cacheRead === b.cacheRead &&
     a.cacheWrite === b.cacheWrite &&
-    a.cost === b.cost
+    a.cost === b.cost &&
+    // A free source can appear without a change of the total.
+    Object.keys(a.costBySource ?? {}).length === Object.keys(b.costBySource ?? {}).length
   );
 }
 
@@ -149,7 +155,34 @@ export function normalizeSessionUsageTotals(raw: unknown): SessionUsageTotals | 
   ) {
     return undefined;
   }
-  return { input, output, cacheRead, cacheWrite, cost };
+  const costBySource = normalizeCostBySource(r.costBySource);
+  return { input, output, cacheRead, cacheWrite, cost, ...(costBySource ? { costBySource } : {}) };
+}
+
+function normalizeCostBySource(raw: unknown): Record<string, number> | undefined {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return undefined;
+  const valid = Object.entries(raw).filter(([source, cost]) => source.length <= 64 && normalizeSessionCostUsd(cost) !== undefined);
+  return valid.length > 0 ? Object.fromEntries(valid.slice(0, 32)) : undefined;
+}
+
+const SOURCE_LABELS: Readonly<Record<string, string>> = {
+  main: "Main model",
+  subagent: "Agents",
+  compaction: "Compaction",
+  cron: "Cron jobs",
+  dream: "Dreaming",
+  advisor: "Advisor",
+  decision: "Decisions",
+  tool: "Tools",
+};
+
+/** The cost of each source, the highest first. Empty when only the main model was used: then the total says it all. */
+export function costSplit(totals: SessionUsageTotals | undefined): Array<{ label: string; cost: string }> {
+  const sources = Object.entries(totals?.costBySource ?? {});
+  if (sources.length === 0 || (sources.length === 1 && sources[0]![0] === "main")) return [];
+  return sources
+    .sort(([, a], [, b]) => b - a)
+    .map(([source, cost]) => ({ label: SOURCE_LABELS[source] ?? source, cost: formatSessionCostUsd(cost) }));
 }
 
 /** Format cumulative session cost matching the TUI status footer (`$X.XXX`). */
@@ -170,5 +203,6 @@ export function formatSessionCostTooltip(costUsd: number, totals?: SessionUsageT
     `R${totals.cacheRead.toLocaleString("en-US")} cache read`,
     `W${totals.cacheWrite.toLocaleString("en-US")} cache write`,
   ];
-  return `Session cost: ${costStr} · Tokens: ${parts.join(" · ")}`;
+  const split = costSplit(totals).map(({ label, cost }) => `\n${label}: ${cost}`).join("");
+  return `Session cost: ${costStr} · Tokens: ${parts.join(" · ")}${split}`;
 }
