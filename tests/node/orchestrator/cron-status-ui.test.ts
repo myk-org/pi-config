@@ -166,6 +166,8 @@ describe("toCronStatusTaskView", () => {
 const typeText = (text: string): string[] => [...text];
 const editField = (text: string): string[] => ["\r", ...typeText(text), "\r"];
 const replaceField = (text: string): string[] => ["\r", "\x15", ...typeText(text), "\r"];
+/** The last entry of the model picker: type a reference that is not in the list. */
+const typeModel = (text: string): string[] => ["\r", ...typeText("type"), "\r", "\x15", ...typeText(text), "\r"];
 
 /** Only input handling is exercised: `ctx.ui.custom` is mocked so the real OverlayListDashboard
  *  receives the keystrokes, which is where `p` lives (#1089). */
@@ -184,6 +186,8 @@ function makeCtx(keys: string[] = ["p"]) {
     notify: (message: string, level?: "info" | "warning" | "error") => notifications.push({ message, level }),
     custom,
   });
+  const models = [{ id: "claude-a", provider: "anthropic" }, { id: "gemini-2.5-flash", provider: "google" }, { id: "gemini-2.5-pro", provider: "google" }];
+  (ctx as any).modelRegistry = { getAvailable: () => models };
   return { ctx, notifications, frames, stats };
 }
 
@@ -521,7 +525,7 @@ describe("openCronStatusOverlay scope filter, persist toggle, add and edit (#139
       "j", ...editField("10m"),                     // 1: schedule
       "j", ...editField("CI watch"),                // 2: description
       "j", " ",                                     // 3: scope (session -> project)
-      "j", ...editField("google/gemini-2.5-flash"), // 4: model
+      "j", "\r", ..."google", "\r", ..."flash", "\r", // 4: provider, then model
       "j", ...editField("list-prs"),                // 5: command
       "\x13",                                       // Ctrl+S Explicit Save
     ]);
@@ -559,7 +563,7 @@ describe("openCronStatusOverlay scope filter, persist toggle, add and edit (#139
       "j", ...replaceField("15m"),          // 1: schedule
       "j", ...replaceField("Updated desc"), // 2: description
       "j",                                  // 3: scope (skip)
-      "j", ...replaceField(""),             // 4: model (clear)
+      "j", "\r", ..."default", "\r",        // 4: model (back to the default)
       "j", ...replaceField("list-prs"),     // 5: command
       "\x13",                               // Ctrl+S Explicit Save
     ]);
@@ -620,9 +624,9 @@ describe("openCronStatusOverlay scope filter, persist toggle, add and edit (#139
       "j", ...editField("10m"),                     // 1: schedule
       "j", ...editField("CI watch"),                // 2: description
       "j", " ",                                     // 3: scope (session -> project)
-      "j", ...editField("bad/model"),               // 4: model
+      "j", ...typeModel("bad/model"),               // 4: model
       "\x13",                                       // first Ctrl+S -> addTask fails
-      ...replaceField("google/gemini-2.5-flash"),   // fix model while drafts stay intact
+      ...typeModel("google/gemini-2.5-flash"),      // fix model while drafts stay intact
       "\x13",                                       // second Ctrl+S -> succeeds
     ];
     const firstSaveIdx = keys.indexOf("\x13");
@@ -669,9 +673,9 @@ describe("openCronStatusOverlay scope filter, persist toggle, add and edit (#139
     const keys = [
       "e",
       "j", "j", "j", "j",                           // 4: model
-      ...replaceField("bad/model"),
+      ...typeModel("bad/model"),
       "\x13",                                       // first Ctrl+S -> editTask fails
-      ...replaceField("anthropic/claude-sonnet-4-5"),
+      ...typeModel("anthropic/claude-sonnet-4-5"),
       "\x13",                                       // second Ctrl+S -> succeeds
     ];
     const firstSaveIdx = keys.indexOf("\x13");
@@ -695,6 +699,25 @@ describe("openCronStatusOverlay scope filter, persist toggle, add and edit (#139
       ["session:1", { model: "anthropic/claude-sonnet-4-5" }],
     ]);
     assert.deepEqual(notifications.at(-1), { message: "Updated cron session:1.", level: "info" });
+  });
+
+  it("keeps the model when the picker is confirmed or left without a choice", async () => {
+    for (const [model, keys] of [
+      ["google/gemini-2.5-pro", ["\r", "\r", "\r"]], // provider, then model
+      ["gemini-2.5-pro", ["\r", "\r"]],              // a bare id has no provider to open
+      ["google/gemini-2.5-pro", ["\r", "\r", "\x1b", "\x1b"]],
+    ] as const) {
+      const existing = { ...row({ id: "1", intervalMs: 60_000, model }), isLocal: true };
+      const { ctx } = makeCtx(["e", "j", "j", "j", "j", ...keys, "\x13"]);
+      let edits = 0;
+      await openCronStatusOverlay(ctx, {
+        listTasks: () => [existing],
+        removeTask: () => true,
+        togglePaused: () => ({ ok: true, paused: false }),
+        editTask: (id) => { edits += 1; return { ok: true, id }; },
+      });
+      assert.equal(edits, 0, `${model} ${JSON.stringify(keys)}`);
+    }
   });
 
   it("changes cron scope via the Edit form Scope selector", async () => {

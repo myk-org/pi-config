@@ -99,14 +99,14 @@ Detached agents are resolved through the same chain as any other subagent
 so a plain `agent_model` setting is all you need to pin background work to a specific model.
 It is a `string` setting, default `""`, meaning "inherit the parent session's model".
 
-To pin one schedule without moving the whole session, enter a model override in `/cron` (`n` or `e`), or ask Pi via `cron_manage`:
+To pin one schedule without moving the whole session, pick a model in `/cron` (`n` or `e`, then **Model**), or ask Pi via `cron_manage`:
 
 > Every hour, check upstream releases using `openrouter/anthropic/claude-opus-5` and persist it.
 
 `cron_manage` stores that on the task and passes it as the subagent `explicit` override for
 that run only. A bare `model-id` keeps the normal provider resolution chain. An unpinned cron
 runs on the `low` [model tier](configuration.html#model-tiers). Without that list it uses the chain of the internal `background-job` agent (`agent_overrides[background-job]` → its frontmatter →
-`agent_provider`/`agent_model`) and does not inherit the session model.
+`agent_provider`/`agent_model`), and the session model only when none of these is set.
 
 With `backup_model_failover_enabled`, an agent whose model does not work or does not answer starts again on
 the main session model, then on `backup_models`, and its result says so. See

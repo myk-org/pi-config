@@ -29,7 +29,6 @@ import {
   SettingsList,
   matchesKey,
   Key,
-  stripTerminalSequences,
   truncateToWidth,
   visibleWidth,
 } from "@earendil-works/pi-tui";
@@ -101,9 +100,11 @@ import {
   AgentOverridesSubmenu,
   StringListSubmenu,
   ModelListSubmenu,
+  ModelRefPicker,
   SelectSubmenu,
 } from "./settings-tui-submenus.js";
-import { readableName } from "./settings-tui-helpers.js";
+import { fitSubmenuLines } from "../shared/tui-overlay-primitives.js";
+import { readableName, registryModelItems } from "./settings-tui-helpers.js";
 import { listWindow, renderSettingDetails, renderSettingRows, scopeTheme, type SettingRow } from "./settings-tui-view.js";
 
 // Re-export helpers for external consumers
@@ -183,26 +184,8 @@ function getProviderModelInfo(modelRegistry: ModelRegistry | undefined): Provide
     return { providers: [], models: [], decisionProviders: [], decisionModels: [] };
   }
 
-  const models = modelRegistry.getAvailable?.() || modelRegistry.getAll?.() || [];
-  log.debug("getProviderModelInfo", { modelCount: models.length });
-
-  const providerSet = new Set<string>();
-  for (const m of models) {
-    if (m.provider) {
-      providerSet.add(m.provider);
-    }
-  }
-
-  const providers: SelectItem[] = [...providerSet].sort().map((p) => ({
-    value: p,
-    label: p,
-  }));
-
-  const modelItems: ModelSelectItem[] = models.map((m) => ({
-    value: m.id,
-    label: m.id,
-    description: m.provider,
-  }));
+  const { providers, models: modelItems } = registryModelItems(modelRegistry);
+  log.debug("getProviderModelInfo", { modelCount: modelItems.length });
 
   // Decision classifier models are strictly separated from chat models.
   const decisionModels: ModelSelectItem[] = [];
@@ -466,7 +449,20 @@ export function buildCategoryItems(
         : resolvePmInfo().models
       : [];
 
-    if (isProviderKey && providerList.length > 0) {
+    if (key === "advisor_model") {
+      item.submenu = (current: string, done: (val?: string) => void): Component => {
+        const { providers, models } = resolvePmInfo();
+        return new ModelRefPicker({
+          label: "the advisor",
+          providers,
+          models,
+          current: current === EMPTY_VALUE_SENTINEL ? "" : current.trim(),
+          empty: { label: "(inherit session model)", description: "Use the active session model" },
+          theme,
+          done,
+        });
+      };
+    } else if (isProviderKey && providerList.length > 0) {
       item.submenu = (current: string, done: (val?: string) => void): Component => {
         const normalizedCurrent = current === EMPTY_VALUE_SENTINEL ? "" : current.trim();
         const customInput = isDecisionProviderKey
@@ -504,27 +500,14 @@ export function buildCategoryItems(
             internal_operations_provider: typeof internalProviderVal === "string" ? internalProviderVal : "",
             decision_model_provider: typeof decisionProviderVal === "string" ? decisionProviderVal : "",
           },
-          normalizedCurrent,
         );
         if (submenu.mode === "input") {
           log.debug("model picker empty — free-text fallback", { key, provider: submenu.provider });
-          const hint = key === "advisor_model"
-            ? "Enter provider/model-id (e.g. google/gemini-2.5-flash; empty = session model)"
-            : isDecisionModelKey
-              ? "Enter decision model ID (e.g. gemini-decision-2; empty to clear)"
-              : "Enter new value (empty to clear)";
+          const hint = isDecisionModelKey
+            ? "Enter decision model ID (e.g. gemini-decision-2; empty to clear)"
+            : "Enter new value (empty to clear)";
           return new InputSubmenu(key, current, hint, theme, done);
         }
-        if (key === "advisor_model") {
-          log.debug("model picker open", {
-            key,
-            provider: submenu.provider,
-            count: submenu.models.length,
-          });
-        }
-        const title = key === "advisor_model"
-          ? "Select advisor model (provider/model-id)"
-          : `Select model for ${key}`;
         const customInput =
           isDecisionModelKey && (!submenu.provider || submenu.provider.toLowerCase() === GOOGLE_DECISION_PROVIDER)
             ? {
@@ -534,7 +517,7 @@ export function buildCategoryItems(
                 initialValue: normalizedCurrent,
               }
             : undefined;
-        return new PickerSubmenu(title, submenu.models, theme, done, normalizedCurrent, customInput);
+        return new PickerSubmenu(`Select model for ${key}`, submenu.models, theme, done, normalizedCurrent, customInput);
       };
     } else {
       switch (def.type) {
@@ -572,9 +555,7 @@ export function buildCategoryItems(
             const prefill = secretInfo ? secretInfo.prefill : current;
             const hint = secretInfo
               ? secretInfo.hint
-              : key === "advisor_model"
-                ? "Enter provider/model-id (e.g. google/gemini-2.5-flash; empty = session model)"
-                : "Enter new value (empty to clear)";
+              : "Enter new value (empty to clear)";
             return new InputSubmenu(key, prefill, hint, theme, (val?: string) => {
               if (isSecret && secretInfo && isSecretNoChange(val, secretInfo.scopeValue !== null)) {
                 done(undefined);
@@ -1639,72 +1620,6 @@ export class SettingsOverlay implements Component {
     this.cachedLines = undefined;
     this.embeddedView?.component.invalidate?.();
   }
-}
-
-/**
- * Fit submenu output into `bodyHeight` while preserving:
- * 1. The submenu title line at the top,
- * 2. A scroll window centered around the active selection (`❯` / `→`) so middle rows never vanish,
- * 3. The trailing wrapped footer hints after the last blank separator line.
- */
-export function fitSubmenuLines(
-  rawSubmenuLines: readonly string[],
-  bodyHeight: number,
-): readonly string[] {
-  if (bodyHeight <= 0) return [];
-  if (rawSubmenuLines.length <= bodyHeight) return rawSubmenuLines;
-
-  // First try dropping blank spacer lines — preserves every content + wrapped footer line on compact forms.
-  const compacted = rawSubmenuLines.filter((line) => line.trim().length > 0);
-  if (compacted.length <= bodyHeight) return compacted;
-
-  // Identify trailing footer block (lines after the last blank line, else last 1–2 lines).
-  let lastBlankIdx = -1;
-  for (let i = rawSubmenuLines.length - 1; i >= 0; i--) {
-    if (rawSubmenuLines[i].trim().length === 0) {
-      lastBlankIdx = i;
-      break;
-    }
-  }
-  const maxFooter = Math.min(3, Math.max(1, Math.floor(bodyHeight / 2)));
-  let footerLines: string[];
-  let bodyContent: string[];
-  if (lastBlankIdx >= 0 && lastBlankIdx < rawSubmenuLines.length - 1) {
-    const rawFooter = rawSubmenuLines
-      .slice(lastBlankIdx + 1)
-      .filter((line) => line.trim().length > 0);
-    footerLines = rawFooter.slice(Math.max(0, rawFooter.length - maxFooter));
-    bodyContent = rawSubmenuLines
-      .slice(0, lastBlankIdx)
-      .filter((line) => line.trim().length > 0);
-  } else {
-    const fallbackFooterCount = Math.min(2, maxFooter);
-    footerLines = compacted.slice(compacted.length - fallbackFooterCount);
-    bodyContent = compacted.slice(0, compacted.length - fallbackFooterCount);
-  }
-
-  const head = bodyHeight > footerLines.length + 1 && bodyContent.length > 0
-    ? [bodyContent[0]]
-    : [];
-  const scrollable = bodyContent.slice(head.length);
-  const middleBudget = Math.max(0, bodyHeight - head.length - footerLines.length);
-
-  if (middleBudget === 0 || scrollable.length === 0) {
-    return [...head, ...footerLines].slice(0, bodyHeight);
-  }
-
-  const selectedIdx = scrollable.findIndex((line) => {
-    const plain = stripTerminalSequences(line);
-    return /^\s*[❯→]/.test(plain);
-  });
-  let start = 0;
-  if (scrollable.length > middleBudget && selectedIdx >= 0) {
-    start = Math.min(
-      Math.max(0, selectedIdx - Math.floor(middleBudget / 2)),
-      scrollable.length - middleBudget,
-    );
-  }
-  return [...head, ...scrollable.slice(start, start + middleBudget), ...footerLines];
 }
 
 // ── Background Rex auto-import when opening Settings ────────────

@@ -7,6 +7,7 @@ import {
   InOverlayConfirmView,
   InOverlayFormView,
   InOverlayInputView,
+  fitSubmenuLines,
   wrapFooterHints,
 } from "../../../extensions/shared/tui-overlay-primitives.ts";
 import {
@@ -16,7 +17,7 @@ import {
 } from "../../../extensions/orchestrator/overlay-dashboard.ts";
 import { OverlayActivityView } from "../../../extensions/orchestrator/overlay-activity-log.ts";
 import { QaListOverlay } from "../../../extensions/orchestrator/qa-overlay.ts";
-import { fitSubmenuLines, SettingsOverlay } from "../../../extensions/orchestrator/settings-tui.ts";
+import { SettingsOverlay } from "../../../extensions/orchestrator/settings-tui.ts";
 import {
   AgentOverridesSubmenu,
   InputSubmenu,

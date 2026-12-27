@@ -16,7 +16,7 @@ export interface CronStatusTaskView {
   intervalMs?: number;
   atHour?: number;
   atMinute?: number;
-  /** "provider/model-id" or bare "model-id"; absent means the session default. */
+  /** "provider/model-id" or bare "model-id"; absent means the low tier, see `cron.ts`. */
   model?: string;
   createdAt: number;
   lastRun?: number;

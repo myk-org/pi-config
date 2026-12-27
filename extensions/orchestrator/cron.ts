@@ -173,7 +173,7 @@ function applyCronPatch<T extends CronTask | DurableCronTask>(current: T, detail
   };
   return { updated, scheduleChanged };
 }
-/** Normalize a "provider/model-id" or "model-id" override; undefined means inherit. */
+/** Normalize a "provider/model-id" or "model-id" override; undefined means no own model. */
 function normalizeModel(spec: unknown): string | undefined {
   if (typeof spec !== "string" || !spec.trim()) { log.debug("cron_model_absent", { reason: typeof spec === "string" ? "blank" : "missing" }); return undefined; }
   const parsed = parseModelOverride(spec);
@@ -844,7 +844,7 @@ export function registerCron(pi: ExtensionAPI, spawnAsyncAgent: any, options: { 
       qualifyCronId(t),
       formatCronSchedule(t),
       t.description,
-      t.model || "inherited model",
+      t.model || "default model",
       cronStateLabel(t),
     ];
     if (t.quiet_on_noop) parts.push("quiet");
