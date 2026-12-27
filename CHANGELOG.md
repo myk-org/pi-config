@@ -1,5 +1,15 @@
 # Changelog
 
+## [8.21.1] - 2026-12-27
+
+- **Default Model Works With COMS** — When COMS started by itself, a new session ignored
+  `default_model` and `default_thinking` and used Pi's own default. Now your settings apply (#2331).
+- **`/new` Keeps Your Model** — `/new` keeps the model and the thinking level you are using. The
+  defaults apply only when Pi starts. If a backup model is active, `/new` returns to your main model.
+  A thinking level you change while on the backup model is kept (#2332).
+- **Pick The Model Of A Cron** — `/cron` opens the provider and model picker for new and edited crons,
+  the same one as in the settings. The form says which model a cron without its own model uses (#2330).
+
 ## [8.21.0] - 2026-12-27
 
 - **Podman Peers Have What Your Own Pi Has** — A peer now gets your Pi folder, keys, logins (`.ssh`,
