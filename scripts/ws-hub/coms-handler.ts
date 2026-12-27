@@ -42,6 +42,8 @@ import {
   buildPeerContainerName,
   isValidPeerContainerName,
 } from "../../extensions/coms/podman-peer-helpers.ts";
+import { WS_HUB_LOGINS_PATH } from "../../extensions/shared/ws-hub-protocol.ts";
+import { newerLogins, parseLoginRequests } from "./login-renewal.ts";
 import type {
   WsHubRpcRequestMessage,
   WsHubSessionPatch,
@@ -520,6 +522,15 @@ export function createComsHandler(opts: ComsHandlerOptions): ComsDomainHandler {
   const spawnWaiters = new Map<string, ComsSpawnWaiterRecord>();
   const autostartLeases = new Map<string, ComsAutostartLeaseRecord>();
   const supervisionRecords = new Map<string, ComsSupervisionRecord>();
+  /** The remote peer that a request says it is, when its token was made for that peer. */
+  const remotePeerCaller = (token: { role?: string; label?: string } | null | undefined, params: Record<string, unknown>) => {
+    const name = sanitizeCoordinationText(params.name, 64);
+    const project = sanitizeCoordinationText(params.project, 128) || "default";
+    const record = supervisionRecords.get(`${project}::${name}`);
+    return token?.role === "peer" && record?.sourceCwd && token.label === `remote-rex:${record.machine}:${name}@${project}`
+      ? { name, project, sourceCwd: record.sourceCwd }
+      : undefined;
+  };
   let slotExpiryTimer: ReturnType<typeof setTimeout> | null = null;
 
   function requirePeerCaller(ctx: WsHubRpcContext, action: string): string {
@@ -2775,14 +2786,12 @@ export function createComsHandler(opts: ComsHandlerOptions): ComsDomainHandler {
           sendJson(res, bodyRes.status, { error: bodyRes.error });
           return true;
         }
-        const name = sanitizeCoordinationText(bodyRes.data.name, 64);
-        const project = sanitizeCoordinationText(bodyRes.data.project, 128) || "default";
-        const record = supervisionRecords.get(`${project}::${name}`);
-        // Only a remote peer, and only for the project it was started from.
-        if (ctx.token?.role !== "peer" || !record?.sourceCwd || ctx.token.label !== `remote-rex:${record.machine}:${name}@${project}`) {
+        const caller = remotePeerCaller(ctx.token, bodyRes.data);
+        if (!caller) {
           sendJson(res, 403, { error: "Memory changes are accepted only from the remote peer they belong to" });
           return true;
         }
+        const { name, project, sourceCwd } = caller;
         const change = bodyRes.data.change as MemoryChange | undefined;
         const fields = change?.op === "add" ? change.input : change;
         if (!change || typeof fields?.text !== "string" || typeof fields?.category !== "string") {
@@ -2790,9 +2799,31 @@ export function createComsHandler(opts: ComsHandlerOptions): ComsDomainHandler {
           return true;
         }
         const { applyMemoryChange } = await import("../../extensions/orchestrator/memory-store.ts");
-        const applied = await applyMemoryChange(record.sourceCwd, change);
+        const applied = await applyMemoryChange(sourceCwd, change);
         log.info("remote_peer_memory_change", { name, project, op: change.op, applied });
         sendJson(res, 200, { ok: true, applied });
+        return true;
+      }
+
+      if (method === "POST" && url.pathname === WS_HUB_LOGINS_PATH) {
+        const bodyRes = await readJsonBody(req);
+        if (!bodyRes.ok) {
+          sendJson(res, bodyRes.status, { error: bodyRes.error });
+          return true;
+        }
+        const caller = remotePeerCaller(ctx.token, bodyRes.data);
+        if (!caller) {
+          sendJson(res, 403, { error: "Logins are given only to a remote peer of this hub" });
+          return true;
+        }
+        const requests = parseLoginRequests(bodyRes.data.logins);
+        if (!requests) {
+          sendJson(res, 400, { ok: false, error: "each login needs a file, a key and when it ends" });
+          return true;
+        }
+        const logins = await newerLogins(requests, caller.sourceCwd);
+        log.info("remote_peer_logins", { name: caller.name, project: caller.project, asked: requests.length, sent: logins.length });
+        sendJson(res, 200, { ok: true, logins });
         return true;
       }
 

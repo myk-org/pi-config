@@ -455,6 +455,8 @@ export function redactSessionForRemote(s: WsHubSessionRecord): WsHubSessionRecor
 
 /** A remote peer sends its memory changes here. */
 export const WS_HUB_MEMORY_PATH = "/api/coms/memory";
+/** Renewed logins for a remote peer. */
+export const WS_HUB_LOGINS_PATH = "/api/coms/logins";
 
 /** The HTTP routes that a remote peer may call with its token, directly or through a Rex tunnel. */
 export function isPeerAuthorizedComsHttpRoute(method: string, pathname: string): boolean {
@@ -462,6 +464,7 @@ export function isPeerAuthorizedComsHttpRoute(method: string, pathname: string):
     (method === "GET" && pathname === "/api/coms/peers") ||
     (method === "POST" &&
       (pathname === WS_HUB_MEMORY_PATH ||
+        pathname === WS_HUB_LOGINS_PATH ||
         pathname === "/api/coms/autostart/acquire" ||
         pathname === "/api/coms/autostart/renew" ||
         pathname === "/api/coms/autostart/release"))

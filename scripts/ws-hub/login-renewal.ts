@@ -1,0 +1,93 @@
+/**
+ * Renews the user's logins for peers on other machines, which have no renewal keys (`login-copy.ts`).
+ * Pi itself does the work, so its locks keep the user's own sessions from renewing at the same time.
+ */
+import { execFile } from "node:child_process";
+import fs from "node:fs";
+import path from "node:path";
+import { promisify } from "node:util";
+
+import { createLogger } from "../../extensions/shared/logger.ts";
+import {
+  isLoginFile, loginExpiry, type LoginCopy, type LoginFile, type LoginRequest, parseLogins, RENEW_BEFORE_MS, withoutRenewalKey,
+} from "../../extensions/shared/login-copy.ts";
+import { resolvePiAgentDir } from "../../extensions/shared/pi-agent-dir.ts";
+
+const log = createLogger("login-renewal");
+const execFileAsync = promisify(execFile);
+const PI_TIMEOUT_MS = 60_000;
+
+export interface LoginRenewalDeps {
+  read?: (file: LoginFile) => string | undefined;
+  runPi?: (args: string[], cwd: string) => Promise<unknown>;
+  now?: () => number;
+}
+
+function readLoginFile(file: LoginFile): string | undefined {
+  try {
+    return fs.readFileSync(path.join(resolvePiAgentDir(), file), "utf8");
+  } catch {
+    return undefined;
+  }
+}
+
+/** Its output contains the login, so it is neither returned nor logged. */
+async function runPi(args: string[], cwd: string): Promise<void> {
+  // The project of the peer has its own MCP servers. It may be gone, for example a removed worktree.
+  await execFileAsync("pi", args, { cwd: fs.existsSync(cwd) ? cwd : resolvePiAgentDir(), timeout: PI_TIMEOUT_MS, maxBuffer: 16 * 1024 * 1024 });
+}
+
+/** Several peers ask at the same time, because their logins end at the same time. */
+const running = new Map<string, Promise<void>>();
+
+function renewOnce(args: string[], cwd: string, run: NonNullable<LoginRenewalDeps["runPi"]>): Promise<void> {
+  const id = JSON.stringify([args, cwd]);
+  let renewal = running.get(id);
+  if (!renewal) {
+    renewal = run(args, cwd)
+      .then(() => {})
+      // `pi mcp list` also fails when another server is down, so the file says whether it worked.
+      .catch((error) => log.warn("pi_failed", { command: args.slice(0, 2).join(" "), code: error?.code ?? null }))
+      .finally(() => running.delete(id));
+    running.set(id, renewal);
+  }
+  return renewal;
+}
+
+export function parseLoginRequests(value: unknown): LoginRequest[] | undefined {
+  if (!Array.isArray(value) || value.length > 200) return undefined;
+  const valid = value.every((item) => isLoginFile(item?.file) && typeof item.key === "string" && item.key && !item.key.startsWith("-") && Number.isFinite(item.expires));
+  return valid ? value.map(({ file, key, expires }) => ({ file, key, expires })) : undefined;
+}
+
+/** The requested logins that are newer here than on the peer, renewed first when they end soon. */
+export async function newerLogins(
+  requests: readonly LoginRequest[],
+  cwd: string,
+  { read = readLoginFile, runPi: run = runPi, now = Date.now }: LoginRenewalDeps = {},
+): Promise<LoginCopy[]> {
+  const entryOf = ({ file, key }: LoginRequest) => {
+    const logins = parseLogins(read(file));
+    return Object.hasOwn(logins, key) ? logins[key] : undefined;
+  };
+  const endsSoon = (request: LoginRequest): boolean => {
+    const entry = entryOf(request);
+    const expires = entry && loginExpiry(request.file, entry);
+    return expires !== undefined && expires - now() < RENEW_BEFORE_MS[request.file];
+  };
+  const due = requests.filter(endsSoon);
+  await Promise.all([
+    ...due
+      .filter(({ file }) => file === "auth.json")
+      .map(({ key }) => renewOnce(["auth", "print-bearer-token", "--provider", key, "--min-expiry", `${RENEW_BEFORE_MS["auth.json"] / 60_000}m`], cwd, run)),
+    // Connecting to the servers is what renews their logins.
+    ...(due.some(({ file }) => file === "mcp-auth.json") ? [renewOnce(["mcp", "list", "--json"], cwd, run)] : []),
+  ]);
+  return requests.flatMap((request) => {
+    const entry = entryOf(request);
+    const expires = entry && loginExpiry(request.file, entry);
+    return entry && expires !== undefined && expires > request.expires
+      ? [{ file: request.file, key: request.key, entry: withoutRenewalKey(request.file, entry) }]
+      : [];
+  });
+}

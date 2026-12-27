@@ -11,8 +11,10 @@ import * as os from "node:os";
 import * as path from "node:path";
 import { getSetting } from "../orchestrator/project-settings.js";
 import { createLogger } from "../shared/logger.js";
+import type { LoginCopy, LoginRequest } from "../shared/login-copy.js";
 import type { PeerPoolCapacityBreakdown } from "../shared/remote-machines.js";
 import { resolveWsHubConnection } from "../shared/ws-hub-client.js";
+import { WS_HUB_LOGINS_PATH } from "../shared/ws-hub-protocol.js";
 import {
 	WS_HUB_ENDPOINT_PREFIX,
 	WsHubHttpAuthError,
@@ -567,6 +569,16 @@ export async function postWsHubMemoryChange(
 	if (!res || res.status >= 500) return "unreachable";
 	if (res.status !== 200) return "refused";
 	return res.body?.applied ? "applied" : "not-applied";
+}
+
+/** Logins that the user's machine has renewed, for a remote peer. Undefined when the hub gave no answer. */
+export async function fetchWsHubLogins(
+	params: { name: string; project: string; logins: readonly LoginRequest[] },
+	opts?: WsHubComsConnectionOpts,
+): Promise<LoginCopy[] | undefined> {
+	// The user's machine starts Pi to renew them.
+	const res = await wsHubHttpJson<{ logins?: LoginCopy[] }>("POST", WS_HUB_LOGINS_PATH, params, { timeoutMs: 70_000, ...opts });
+	return res?.status === 200 && Array.isArray(res.body?.logins) ? res.body.logins : undefined;
 }
 
 export async function markWsHubSupervisionStopped(

@@ -21,6 +21,7 @@ import { discoverAgents } from "./agents.js";
 import { registerAsyncAgents } from "./async-agents.js";
 import { registerBackgroundCommand } from "./background-command-tool.js";
 import { registerBackgroundMove } from "./background-move.js";
+import { registerLoginShare } from "./login-share.js";
 import { registerDreaming } from "./dreaming.js";
 import { finishBackgroundCommand, registerEnforcement } from "./enforcement.js";
 import { registerMalformedResponseRecovery } from "./malformed-response-recovery.js";
@@ -603,6 +604,7 @@ export default function (pi: ExtensionAPI) {
     closeStateDbs();
   });
   registerSessionValidation(pi);
+  registerLoginShare(pi);
   registerGithubAutocomplete(pi);
   registerStatus(pi, IN_CONTAINER, getAsyncJobs, getCronTasks);
   registerWorktree(pi);

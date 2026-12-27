@@ -1558,6 +1558,15 @@ describe("COMS spawn slots, waitlists, autostart leases & supervision on pi-ws-s
     const [entry] = Object.values(loadScores(tmpDir).entries);
     assert.ok(entry);
     assert.notEqual(entry.supportVerified, true);
+
+    // The same check guards the user's logins.
+    const logins = async (label: string, list: unknown) =>
+      (await httpJson(server!.port, "POST", "/api/coms/logins", {
+        headers: { Authorization: `Bearer ${await mint(label)}` }, body: { name: "far", project: "demo", logins: list },
+      }));
+    assert.equal((await logins("remote-rex:build-host:other@demo", [])).status, 403);
+    assert.equal((await logins("remote-rex:build-host:far@demo", [{ file: "../mcp.json", key: "a", expires: 1 }])).status, 400);
+    assert.deepEqual((await logins("remote-rex:build-host:far@demo", [])).body, { ok: true, logins: [] });
   });
 
   it("blocks non-loopback authenticated clients from COMS coordination mutations even when bound to 0.0.0.0", async () => {

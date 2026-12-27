@@ -42,6 +42,7 @@ import {
   WS_HUB_PROTOCOL_VERSION,
   isValidSessionId,
   type WsHubRole,
+  WS_HUB_LOGINS_PATH,
   WS_HUB_MEMORY_PATH,
   isPeerAuthorizedComsHttpRoute,
 } from "../extensions/shared/ws-hub-protocol.ts";
@@ -315,7 +316,7 @@ export function isAllowedHostHeader(
   if (isContainerHostHeader(hostHeader)) {
     if (pathname === "/api/health") return true;
     // Allow rootless Podman peers/clients over `host.containers.internal` only when presenting a Bearer token.
-    if (hasBearerAuth && (pathname === "/ws/peer" || pathname === "/api/coms/peers" || pathname === SUPERVISION_SESSION_PATH || pathname === WS_HUB_MEMORY_PATH)) return true;
+    if (hasBearerAuth && (pathname === "/ws/peer" || pathname === "/api/coms/peers" || pathname === SUPERVISION_SESSION_PATH || pathname === WS_HUB_MEMORY_PATH || pathname === WS_HUB_LOGINS_PATH)) return true;
   }
   // Allow authenticated remote machines/clients addressing the non-loopback hub via a DNS/Tailscale hostname.
   if (
@@ -327,6 +328,7 @@ export function isAllowedHostHeader(
       pathname === "/api/coms/peers" ||
       pathname === SUPERVISION_SESSION_PATH ||
       pathname === WS_HUB_MEMORY_PATH ||
+      pathname === WS_HUB_LOGINS_PATH ||
       pathname === "/api/coms/autostart/acquire" ||
       pathname === "/api/coms/autostart/renew" ||
       pathname === "/api/coms/autostart/release" ||
