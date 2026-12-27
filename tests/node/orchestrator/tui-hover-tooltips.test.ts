@@ -345,6 +345,16 @@ describe("Part 1 — Footer status bar hover tooltips (async, crons, worktrees, 
     assert.ok(joined.includes("Compact: disabled"));
   });
 
+  it("splits the cost by source, the highest first, when more than the main model was used", () => {
+    const lines = (costBySource: Record<string, number>) => buildContextFooterTooltip({
+      usageTotals: { input: 1, output: 1, cacheRead: 0, cacheWrite: 0, cost: 6.43, costBySource },
+      latestCacheHitRate: undefined, contextTokens: 1, contextWindow: 200_000, contextPercent: 1, usingSubscription: false, autoCompactEnabled: false,
+    }).lines;
+    const split = lines({ subagent: 0, main: 5.84, decision: 0.04, compaction: 0.55 });
+    assert.deepEqual(split.slice(4), ["  Main model  $5.840", "  Compaction  $0.550", "  Decisions   $0.040", "  Agents      $0.000"]);
+    assert.equal(lines({ main: 6.43 }).length, split.length - 4);
+  });
+
   it("counts waiting-for-leader project crons separately from active crons in title", () => {
     const tip = buildCronFooterTooltip([
       {

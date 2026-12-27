@@ -34,7 +34,7 @@ import {
   resolveReachableUrl,
 } from "../shared/lan-host.js";
 import { renderQrPng, renderQrUnicodeLines } from "../shared/qr-unicode.js";
-import { scanSessionUsage, type UsageTotals } from "../shared/session-usage.js";
+import { costSplit, scanSessionUsage, type UsageTotals } from "../shared/session-usage.js";
 import {
   attachTooltipTui,
   dismissTooltip,
@@ -617,6 +617,11 @@ export function buildContextFooterTooltip(
   } else {
     lines.push(`${fg("muted", "Compact:")} disabled`);
   }
+
+  // Last, because a small terminal cuts the end.
+  const split = costSplit(snapshot.usageTotals);
+  const labelWidth = Math.max(0, ...split.map(({ label }) => label.length));
+  for (const { label, cost } of split) lines.push(`  ${fg("muted", label.padEnd(labelWidth))}  ${cost}`);
 
   return {
     title: "Context & Usage",
