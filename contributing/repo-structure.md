@@ -420,6 +420,7 @@ pi-config/
 │   │   └── shared/                  # Shared tests (oneshot, coms, daemon, pricing-provenance, provider-stream-log, OpenAI-compatible discovery)
 │   └── python/                      # Python tests (pytest)
 ├── package.json                     # Node.js dependencies (extensions)
+├── renovate.json                    # Dependency updates (Renovate)
 ├── tox.toml                         # Test runner config (Python + Node environments)
 └── pyproject.toml                   # Python project config (myk_pi_tools)
 ```

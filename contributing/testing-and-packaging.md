@@ -71,6 +71,17 @@ and `scripts/check-test-isolation.mjs`) so missing mocks can never touch real ho
   users who have `claude`. Runtime code imports only types from it. `SDK_PACKAGES` and `devDependencies` must name the
   same versions (tested).
 
+## Dependency Updates
+
+- **Renovate (`renovate.json`)** opens the pull requests: small updates together every Monday, new major versions one by
+  one, and the Claude SDK packages as soon as they are out. New versions of Node.js, Python and Fedora wait in the
+  Dependency Dashboard issue until someone ticks them.
+  At most 5 are open at a time, because each one runs the full checks.
+- **Version outside a package file:** Add a `customManagers` entry when you pin a version somewhere Renovate does not
+  look, as for `SDK_PACKAGES` and `NODE_VERSION`. A version named in several places must change in all of them at once.
+- **Pre-commit hooks** are updated by `pre-commit.ci`, not by Renovate.
+- **Check a change of the config:** `npx --package renovate renovate-config-validator --strict renovate.json`
+
 ## Docs Site Local Preview
 
 `docs/*.md` files are hand-written sources; `.github/workflows/docs.yml` builds the site on `main` and
