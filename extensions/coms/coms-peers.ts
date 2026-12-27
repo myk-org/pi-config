@@ -18,6 +18,7 @@ import stripJsonComments from "strip-json-comments";
 import { formatWorkloadSuffix } from "./coms-workload.js";
 import { sanitizePeerText } from "./peer-text.js";
 import { createLogger } from "../shared/logger.js";
+import { isLoginFile, loginFileForPeer } from "../shared/login-copy.js";
 import { resolveLocalProbeHost } from "../shared/lan-host.js";
 import { MIN_PI_VERSION } from "../shared/pi-version.js";
 import { WS_HUB_PEER_RELOAD_EXIT_CODE } from "../shared/ws-hub-protocol.js";
@@ -2595,6 +2596,11 @@ async function packHostForRemotePeer(outDir: string, agentDir: string, cwd: stri
   );
   const mounts = JSON.parse(stdout) as HostMount[];
   for (const mount of mounts) {
+    const login = path.basename(mount.containerPath);
+    if (isLoginFile(login) && mount.containerPath === `${PODMAN_CONTAINER_AGENT_DIR}/${login}`) {
+      const loginPath = path.join(outDir, mount.hostPath);
+      fs.writeFileSync(loginPath, loginFileForPeer(login, fs.readFileSync(loginPath, "utf8")), { mode: 0o600 });
+    }
     if (!/\/pi-config-settings\.jsonc?$/.test(mount.containerPath)) continue;
     const settingsPath = path.join(outDir, mount.hostPath);
     fs.writeFileSync(settingsPath, sanitizeBundledPiConfigSettings(fs.readFileSync(settingsPath, "utf8")), { mode: 0o600 });
@@ -3305,6 +3311,7 @@ async function spawnRemotePeerViaRex(
       project,
       cwd: absRemoteWorkspace,
       sourceCwd: args.cwd,
+      sourceAgentDir: args.agentDir,
       purpose: cleanedPurpose || "",
       provider: args.provider ?? null,
       model: args.model ?? null,

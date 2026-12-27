@@ -35,12 +35,17 @@ export type MemoryChange =
 
 type Options = { env?: NodeJS.ProcessEnv; post?: typeof postWsHubMemoryChange; wait?: (ms: number) => Promise<unknown> };
 
+/** What the hub knows this session as, when it is a peer on another machine. */
+export function remotePeerTarget(env: NodeJS.ProcessEnv): { name: string; project: string } | undefined {
+  return env.PI_REMOTE_MACHINE && env.PI_PEER_CNAME ? { name: env.PI_PEER_CNAME, project: env.PI_PEER_PROJECT || "default" } : undefined;
+}
+
 /** One after the other: an edit must not arrive before the memory it changes. */
 let queue: Promise<void> = Promise.resolve();
 
 /** A hub that cannot be reached, for example while its computer sleeps, gets the change when it is back. */
 async function send(change: MemoryChange, { env, post, wait }: Required<Options>): Promise<void> {
-  const target = { name: env.PI_PEER_CNAME!, project: env.PI_PEER_PROJECT || "default", change };
+  const target = { ...remotePeerTarget(env)!, change };
   for (let delay = RETRY_MS; ; delay = Math.min(delay * 2, MAX_RETRY_MS)) {
     const result = await post(target);
     if (result === "applied") return;
@@ -56,7 +61,7 @@ export function shareMemoryChange(
   change: MemoryChange,
   { env = process.env, post = postWsHubMemoryChange, wait = (ms) => new Promise((resolve) => setTimeout(resolve, ms).unref()) }: Options = {},
 ): Promise<void> {
-  if (!env.PI_REMOTE_MACHINE || !env.PI_PEER_CNAME) return Promise.resolve();
+  if (!remotePeerTarget(env)) return Promise.resolve();
   queue = queue.then(() => send(change, { env, post, wait })).catch((error) => log.error("memory_change_not_shared", { op: change.op, error: String(error) }));
   return queue;
 }

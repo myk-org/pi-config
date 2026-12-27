@@ -96,6 +96,8 @@ export interface SupervisionRecord {
   cwd?: string;
   /** Original host source checkout/worktree path for Podman sandbox peers (#1772). */
   sourceCwd?: string;
+  /** The host's Pi folder that a remote peer got its files from. */
+  sourceAgentDir?: string;
   purpose?: string;
   provider?: string | null;
   model?: string | null;
