@@ -224,9 +224,8 @@ export function hasExplicitThinkingArg(argv: string[]): boolean {
 }
 
 function hasSessionThinkingState(ctx: ThinkingRestoreContext): boolean {
-  const statefulEntryTypes = new Set([
-    "message", "custom_message", "compaction", "branch_summary",
-  ]);
+  // Not `custom_message`: extensions add those before the first prompt, such as the COMS welcome.
+  const statefulEntryTypes = new Set(["message", "compaction", "branch_summary"]);
   const present = ctx.sessionManager?.getEntries?.().some(entry => statefulEntryTypes.has(entry.type ?? "")) === true;
   log.debug("thinking preference session state checked", { present });
   return present;
