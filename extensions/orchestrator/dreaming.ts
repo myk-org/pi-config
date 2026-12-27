@@ -34,6 +34,7 @@ import type { ModelOverride } from "./model-tiers.js";
 import { getSetting, nearestRealPath } from "./project-settings.js";
 import { discoverAgents } from "./agents.js";
 import { clearSlot, setSlot } from "./status-bar.js";
+import { claimPeerSessions, deletePeerSessions, waitingPeerSessions } from "./peer-sessions.js";
 import { clearPendingDream, finishDream, finishOrphanedDreams, savePendingDream } from "./dream-finish.js";
 import {
   type TopicRestoreReport,
@@ -62,6 +63,8 @@ const ORPHAN_CHECK_INTERVAL_MS = 60 * 1000;
 /** Calibrated bool threshold for the opt-in dreaming quality pre-gate (#1855). */
 export const WORTH_DREAMING_THRESHOLD = 0.5;
 const DEFAULT_DREAM_EXCERPT_MAX_CHARS = 4000;
+/** A peer's answer is often one long report. */
+const MAX_PEER_EXCERPT_CHARS = 1_500;
 const MAX_DREAM_SESSION_READ_BYTES = 64 * 1024;
 export const MAX_DREAM_TAIL_LINES = 120;
 const DREAM_CANDIDATE_QUEUES = [
@@ -79,6 +82,8 @@ export interface DreamSessionDeltaExcerpt {
   watermarkIso: string | null;
   /** True when earlier turns in this session or sibling sessions newer than the watermark were not fully included in `excerpt`. */
   hasUnexaminedWork?: boolean;
+  /** The files behind the peer lines in `excerpt`. */
+  peerSessions: string[];
 }
 
 /** Read at most the last `maxBytes` of a file without loading multi-MB sessions into memory. */
@@ -229,7 +234,9 @@ function parseSessionLineTimestampMs(parsed: any): number {
   return typeof tsRaw === "number" ? tsRaw : Date.parse(String(tsRaw));
 }
 
+/** Something is queued for the next dream: preferences, or sessions of peers. */
 export function hasPendingCandidateEntries(cwd: string): boolean {
+  if (waitingPeerSessions(cwd).length > 0) return true;
   const memDir = getProjectMemoryDir(cwd);
   for (const queueFile of DREAM_CANDIDATE_QUEUES) {
     const qPath = path.join(memDir, queueFile);
@@ -341,6 +348,18 @@ export function extractDreamSessionDeltaExcerpt(
     }
   }
 
+  const peerSessions = waitingPeerSessions(cwd);
+  for (const file of peerSessions) {
+    // Too much for the excerpt means unexamined work, see below.
+    for (const line of readTailUtf8Bounded(file, MAX_DREAM_SESSION_READ_BYTES).text.split("\n")) {
+      try {
+        const { role, text } = JSON.parse(line);
+        lines.push(`[peer ${role}]: ${text.slice(0, MAX_PEER_EXCERPT_CHARS)}`);
+        if (text.length > MAX_PEER_EXCERPT_CHARS) hasUnexaminedWork = true;
+      } catch { /* the first line of a tail can be cut, the last is empty */ }
+    }
+  }
+
   // Include compact summary of the pending preference queue if present
   const memDir = getProjectMemoryDir(cwd);
   for (const queueFile of DREAM_CANDIDATE_QUEUES) {
@@ -367,6 +386,7 @@ export function extractDreamSessionDeltaExcerpt(
     hasDelta: excerpt.trim().length > 0,
     watermarkIso,
     hasUnexaminedWork,
+    peerSessions,
   };
 }
 
@@ -444,7 +464,7 @@ export async function evaluateWorthDreaming(
 
   const delta =
     options?.excerpt !== undefined
-      ? { excerpt: options.excerpt, hasDelta: options.excerpt.trim().length > 0, watermarkIso: null, hasUnexaminedWork: false }
+      ? { excerpt: options.excerpt, hasDelta: options.excerpt.trim().length > 0, watermarkIso: null, hasUnexaminedWork: false, peerSessions: [] }
       : extractDreamSessionDeltaExcerpt(cwd, { sessionFile: options?.sessionFile });
 
   // Never skip and advance the project-wide .dream-watermark when earlier turns
@@ -477,6 +497,7 @@ export async function evaluateWorthDreaming(
     };
   }
 
+  const examinedAt = Date.now();
   const decisionCtx: DecisionCallContext = options?.decisionCtx ?? { cwd };
   const pi = options?.decisionOpts?.pi ?? decisionCtx.pi;
   const statsStore = options?.decisionOpts?.stats;
@@ -531,6 +552,7 @@ export async function evaluateWorthDreaming(
     let watermarkAdvancedTo: string;
     try {
       watermarkAdvancedTo = advanceDreamWatermark(cwd);
+      deletePeerSessions(delta.peerSessions, examinedAt);
     } catch (err) {
       log.warn("dream_watermark_advance_failed", {
         cwd,
@@ -586,6 +608,7 @@ export async function evaluateWorthDreaming(
 export function buildDreamPrompt(
   lastSessionFile: string | undefined,
   topicsDir: string,
+  peerSessions: readonly string[] = [],
 ): string {
   return (
     `Memory dreaming — analyze session and maintain topic files.\n` +
@@ -619,6 +642,11 @@ export function buildDreamPrompt(
     `   appends — never truncate); drop oldest if >200 lines.\n` +
     `4. Past sessions: read ${topicsDir}/../.dream-watermark (if present) and process only newer .jsonl\n` +
     `   files in the pi sessions dir per step 3 (max 5 sessions/cycle).\n` +
+    (peerSessions.length > 0
+      ? `4b. Peer sessions: read ALL of these text-only files per step 3, whatever the watermark says. The "user" in\n` +
+        `   them is mostly the main session, so take no preferences from them. Do not edit or delete the files:\n` +
+        peerSessions.map((file) => `   ${file}\n`).join("")
+      : "") +
     `5. Reorganize each topic file (<20 entries/topic): remove duplicates, near-duplicates, stale\n` +
     `   entries, rule-violating artifacts, and Remove entries that restate git/GitHub/Jira history\n` +
     `   (if mixed with a non-derivable finding, keep only the finding).\n` +
@@ -748,11 +776,13 @@ export function registerDreaming(
     // Snapshot before the dream touches anything: pinned/enforced entries removed
     // by mistake are restored below, while unpinned/unenforced entries remain
     // consolidatable and prunable by Dream (issue #1974).
-    const pendingDream = savePendingDream(cwd, { startedAt: Date.now(), topics: snapshotTopicLines(topicsDir) });
+    const startedAt = Date.now();
+    const peerSessions = claimPeerSessions(cwd, startedAt);
+    const pendingDream = savePendingDream(cwd, { startedAt, topics: snapshotTopicLines(topicsDir), peerSessions });
     let dreamId = "";
     const { id, error } = spawnAsyncAgent(
       "background-job",
-      buildDreamPrompt(sessionFile, topicsDir),
+      buildDreamPrompt(sessionFile, topicsDir, peerSessions),
       cwd,
       agents,
       {

@@ -31,7 +31,9 @@ export interface SharedMemoryInput {
 export type MemoryChange =
   | { op: "add"; input: SharedMemoryInput }
   | { op: "edit"; category: string; text: string; newText: string; sourceSession?: string; derivedFrom?: string; informs?: string[] }
-  | { op: "remove" | "invalidate" | "reinforce"; category: string; text: string };
+  | { op: "remove" | "invalidate" | "reinforce"; category: string; text: string }
+  /** What was said in a turn of the session `category`, for the next dream. */
+  | { op: "session"; category: string; text: string };
 
 type Options = { env?: NodeJS.ProcessEnv; post?: typeof postWsHubMemoryChange; wait?: (ms: number) => Promise<unknown> };
 

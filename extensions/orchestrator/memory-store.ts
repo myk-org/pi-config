@@ -99,6 +99,7 @@ import {
 import { SKIP_MUTATE } from "./state-jsonl.js";
 import { getSetting } from "./project-settings.js";
 import { type MemoryChange, type SharedMemoryInput, shareMemoryChange } from "./memory-share.js";
+import { addPeerSessionText } from "./peer-sessions.js";
 
 export { type ConflictCandidate, findContradiction };
 
@@ -2508,6 +2509,8 @@ export async function applyMemoryChange(cwd: string, change: MemoryChange): Prom
       return removeMemoryEntry(cwd, change.category, change.text, { recordTombstone: change.op === "remove" }).status === "removed";
     case "reinforce":
       return reinforceMemoryEntry(cwd, change.category, change.text);
+    case "session":
+      return addPeerSessionText(cwd, change.category, change.text);
     default:
       return false;
   }
