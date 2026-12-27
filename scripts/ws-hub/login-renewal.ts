@@ -15,11 +15,13 @@ import { resolvePiAgentDir } from "../../extensions/shared/pi-agent-dir.ts";
 
 const log = createLogger("login-renewal");
 const execFileAsync = promisify(execFile);
-const PI_TIMEOUT_MS = 60_000;
+const PI_TIMEOUT_MS = 30_000;
+/** A Pi session renews a login only when less than this is left. */
+const SESSION_RENEWS_MS = 5 * 60_000;
 
 export interface LoginRenewalDeps {
   read?: (file: LoginFile) => string | undefined;
-  runPi?: (args: string[], cwd: string) => Promise<unknown>;
+  runPi?: (args: string[], cwd: string, env?: Record<string, string>) => Promise<unknown>;
   now?: () => number;
 }
 
@@ -32,19 +34,19 @@ function readLoginFile(file: LoginFile): string | undefined {
 }
 
 /** Its output contains the login, so it is neither returned nor logged. */
-async function runPi(args: string[], cwd: string): Promise<void> {
+async function runPi(args: string[], cwd: string, env: Record<string, string> = {}): Promise<void> {
   // The project of the peer has its own MCP servers. It may be gone, for example a removed worktree.
-  await execFileAsync("pi", args, { cwd: fs.existsSync(cwd) ? cwd : resolvePiAgentDir(), timeout: PI_TIMEOUT_MS, maxBuffer: 16 * 1024 * 1024 });
+  await execFileAsync("pi", args, { cwd: fs.existsSync(cwd) ? cwd : resolvePiAgentDir(), env: { ...process.env, ...env }, timeout: PI_TIMEOUT_MS, maxBuffer: 16 * 1024 * 1024 });
 }
 
 /** Several peers ask at the same time, because their logins end at the same time. */
 const running = new Map<string, Promise<void>>();
 
-function renewOnce(args: string[], cwd: string, run: NonNullable<LoginRenewalDeps["runPi"]>): Promise<void> {
-  const id = JSON.stringify([args, cwd]);
+function renewOnce(args: string[], cwd: string, run: NonNullable<LoginRenewalDeps["runPi"]>, env?: Record<string, string>): Promise<void> {
+  const id = JSON.stringify([args, cwd, env]);
   let renewal = running.get(id);
   if (!renewal) {
-    renewal = run(args, cwd)
+    renewal = run(args, cwd, env)
       .then(() => {})
       // `pi mcp list` also fails when another server is down, so the file says whether it worked.
       .catch((error) => log.warn("pi_failed", { command: args.slice(0, 2).join(" "), code: error?.code ?? null }))
@@ -70,16 +72,20 @@ export async function newerLogins(
     const logins = parseLogins(read(file));
     return Object.hasOwn(logins, key) ? logins[key] : undefined;
   };
-  const endsSoon = (request: LoginRequest): boolean => {
+  const endsWithin = (request: LoginRequest, ms: number): boolean => {
     const entry = entryOf(request);
     const expires = entry && loginExpiry(request.file, entry);
-    return expires !== undefined && expires - now() < RENEW_BEFORE_MS[request.file];
+    return expires !== undefined && expires - now() < ms;
   };
-  const due = requests.filter(endsSoon);
+  const renewAuth = async (request: LoginRequest): Promise<void> => {
+    await renewOnce(["auth", "print-bearer-token", "--provider", request.key, "--min-expiry", `${RENEW_BEFORE_MS["auth.json"] / 60_000}m`], cwd, run);
+    if (!endsWithin(request, SESSION_RENEWS_MS)) return;
+    const extension = path.join(import.meta.dirname, "renew-login-extension.ts");
+    await renewOnce(["--mode", "rpc", "--no-session", "-e", extension], cwd, run, { PI_RENEW_LOGIN: request.key, PI_SUBAGENT_CHILD: "1" });
+  };
+  const due = requests.filter((request) => endsWithin(request, RENEW_BEFORE_MS[request.file]));
   await Promise.all([
-    ...due
-      .filter(({ file }) => file === "auth.json")
-      .map(({ key }) => renewOnce(["auth", "print-bearer-token", "--provider", key, "--min-expiry", `${RENEW_BEFORE_MS["auth.json"] / 60_000}m`], cwd, run)),
+    ...due.filter(({ file }) => file === "auth.json").map(renewAuth),
     // Connecting to the servers is what renews their logins.
     ...(due.some(({ file }) => file === "mcp-auth.json") ? [renewOnce(["mcp", "list", "--json"], cwd, run)] : []),
   ]);

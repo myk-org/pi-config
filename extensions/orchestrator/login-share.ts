@@ -90,14 +90,15 @@ export function createLoginShare({
     const logins = await fetch({ ...target, logins: requests });
     if (!logins) return log.debug("hub_unreachable", { count: requests.length });
     save(logins);
-    for (const { file, key } of requests) {
+    for (const { file, key, expires } of requests) {
       const id = `${file} ${key}`;
       if (logins.some((login) => login.file === file && login.key === key)) {
         retries.delete(id);
         log.info("login_renewed", { file, key });
         continue;
       }
-      const delay = Math.min((retries.get(id)?.delay ?? CHECK_MS / 2) * 2, MAX_RETRY_MS);
+      // Some logins can be renewed only in their last minutes, so it keeps asking until the end.
+      const delay = expires > now() ? CHECK_MS * 4 : Math.min((retries.get(id)?.delay ?? CHECK_MS / 2) * 2, MAX_RETRY_MS);
       retries.set(id, { at: now() + delay, delay });
       log.warn("login_not_renewed", { file, key });
     }

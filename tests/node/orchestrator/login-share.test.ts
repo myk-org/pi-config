@@ -25,11 +25,11 @@ function setUp(expires: number) {
   const clock = { now: NOW };
   const commands: string[] = [];
   let online = true;
-  let renews = true;
+  let renews: boolean | "session" = true;
   let asked = 0;
-  const runPi = async (args: string[]) => {
-    commands.push(args.join(" "));
-    if (renews) Object.assign(host, files("new", clock.now + 60 * MINUTE, "next-key"));
+  const runPi = async (args: string[], _cwd: string, runEnv?: Record<string, string>) => {
+    commands.push(runEnv ? `session for ${runEnv.PI_RENEW_LOGIN}` : args.join(" "));
+    if (renews === true || (renews === "session" && runEnv)) Object.assign(host, files("new", clock.now + 60 * MINUTE, "next-key"));
   };
   const check = createLoginShare({
     env, now: () => clock.now,
@@ -41,7 +41,7 @@ function setUp(expires: number) {
       return online ? newerLogins(parseLoginRequests(logins)!, "/repo", { read: (file) => host[file], runPi, now: () => clock.now }) : undefined;
     },
   })!;
-  return { host, peer, clock, commands, check, asked: () => asked, set: (state: { online?: boolean; renews?: boolean }) => { online = state.online ?? online; renews = state.renews ?? renews; } };
+  return { host, peer, clock, commands, check, asked: () => asked, set: (state: { online?: boolean; renews?: typeof renews }) => { online = state.online ?? online; renews = state.renews ?? renews; } };
 }
 
 const access = (peer: Files) => [JSON.parse(peer["auth.json"]).subscription.access, JSON.parse(peer["mcp-auth.json"])[SERVER].tokens.access_token];
@@ -98,9 +98,19 @@ describe("logins of a remote peer", () => {
     await check();
     assert.equal(asked(), 3);
     set({ renews: true });
-    clock.now += 15_000;
+    clock.now += MINUTE;
     await check();
     assert.equal(access(peer)[0], "new");
+  });
+
+  it("starts a session for a provider that only an extension knows, in the last minutes", async () => {
+    const { peer, clock, commands, check, set } = setUp(NOW + 6 * MINUTE);
+    set({ renews: "session" });
+    await check();
+    assert.deepEqual([commands.length, access(peer)[0]], [1, "old"]);
+    clock.now += 2 * MINUTE;
+    await check();
+    assert.deepEqual([commands.at(-1), access(peer)[0]], ["session for subscription", "new"]);
   });
 
   it("leaves a login alone that was made on the peer, also while the answer is on its way", async () => {
