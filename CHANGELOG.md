@@ -1,5 +1,26 @@
 # Changelog
 
+## [8.21.0] - 2026-12-27
+
+- **Podman Peers Have What Your Own Pi Has** — A peer now gets your Pi folder, keys, logins (`.ssh`,
+  `.kube`, `gh` and others), tool settings, Git config, environment variables, and the SSH agent. A
+  local peer uses your own files; for a remote one they are copied to that machine and deleted when
+  the peer stops. The remote peer also gets commits that you did not push, and its memory changes are
+  saved on your machine. Use remote machines that you trust (#2324).
+- **Default Model In Our Settings** — `default_provider`, `default_model` and `default_thinking`
+  choose what a new session starts with, instead of Pi's own `settings.json`. Leave them empty to keep
+  Pi's default. `--model` and `--thinking` still win, a continued session keeps its own model, and a
+  settings file that is tracked in Git cannot set the model (#2326).
+- **Variables For The Service** — `/pi-service env` gives the service the variables of your shell that
+  its servers need, such as `GITHUB_TOKEN`. They are saved in `~/.pi/service.env`, readable only by
+  you, and `/pi-service off` deletes the file (#2323).
+- **Settings Show Their Scope** — The settings screen is green for project settings and blue for
+  global ones, in the terminal and in PiDash (#2327).
+- **Long Context For Codex Models** — `codex_acp_long_context` lets `codex-acp` models use about 828K
+  tokens instead of 272K. Off by default, because input above 272K tokens costs more (#2325).
+- **Service Starts In An npm Install** — After `/pi-service on` the hub and PiDash ended at once.
+  Services that are already set up recover with this update (#2320, #2323).
+
 ## [8.20.0] - 2026-12-26
 
 - **Scripts Of Your Own Skills** — Pi no longer asks before `bash <script>` when the script is in a
