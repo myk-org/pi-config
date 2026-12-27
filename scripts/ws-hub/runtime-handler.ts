@@ -251,6 +251,20 @@ export function createRuntimeHandler(opts: RuntimeHandlerOptions = {}): RuntimeD
   // Socket-owned async worker connection tracking (replaces /ws/async)
   const clientConnTokens = new Map<string, { connId: string }>();
   const clientConnAgents = new Map<string, Set<string>>();
+  /** Agents that a Pi reports itself (`reportMovedAgent`), so nobody can take over a worker's entry. */
+  const movedAgentIds = new Set<string>();
+
+  /** What a connection reported ends with it. */
+  function releaseConnectionAgents(connId: string): void {
+    const token = clientConnTokens.get(connId);
+    const owned = clientConnAgents.get(connId);
+    clientConnTokens.delete(connId);
+    clientConnAgents.delete(connId);
+    if (!token || !owned) return;
+    for (const agentId of owned) {
+      asyncRegistry.disconnect(token, agentId);
+    }
+  }
 
   function getClientConnToken(connId: string): { connId: string } {
     let token = clientConnTokens.get(connId);
@@ -808,6 +822,11 @@ export function createRuntimeHandler(opts: RuntimeHandlerOptions = {}): RuntimeD
       );
     }
 
+    if (parsed.type === "moved-agent") {
+      reportMovedAgent(connId, sid, parsed);
+      return;
+    }
+
     if (parsed.type === "cron-status") {
       const rawTasks = Array.isArray(parsed.tasks) ? parsed.tasks.slice(0, MAX_CRON_TASKS_PER_SESSION) : [];
       const tasks: RuntimeCronTaskView[] = rawTasks
@@ -951,6 +970,31 @@ export function createRuntimeHandler(opts: RuntimeHandlerOptions = {}): RuntimeD
       log.warn("runtime_rejected_remote_async_worker", { action });
       return { ok: false };
     }
+    return applyAsyncWorkerAction(connId, action, payload);
+  }
+
+  /** An agent that its Pi moved to the background: the Pi itself reports it, for its own session only. */
+  function reportMovedAgent(connId: string, sessionId: string, frame: Record<string, unknown>): void {
+    const { action } = frame;
+    const payload = frame.payload as Record<string, unknown> | undefined;
+    if (!connId || typeof payload?.id !== "string") return;
+    if (action !== "register" && action !== "event" && action !== "complete") return;
+    const known = asyncRegistry.agents.get(payload.id);
+    if (!known) movedAgentIds.delete(payload.id);
+    else if (known.sessionId !== sessionId || !movedAgentIds.has(payload.id)) {
+      log.warn("runtime_rejected_moved_agent", { action, sessionId });
+      return;
+    }
+    const { ok } = applyAsyncWorkerAction(connId, action, { ...payload, mode: "async", sessionId });
+    if (ok && action === "register") movedAgentIds.add(payload.id);
+    if (ok && action === "complete") movedAgentIds.delete(payload.id);
+  }
+
+  function applyAsyncWorkerAction(
+    connId: string,
+    action: "register" | "event" | "complete",
+    payload: Record<string, unknown>,
+  ): { ok: boolean; id?: string } {
     const token = getClientConnToken(connId);
 
     if (action === "register") {
@@ -1194,6 +1238,7 @@ export function createRuntimeHandler(opts: RuntimeHandlerOptions = {}): RuntimeD
       peerHelloMeta.delete(peerSessionId);
       const socketRef = peerSocketRefs.get(peerSessionId);
       peerSocketRefs.delete(peerSessionId);
+      if (socketRef) releaseConnectionAgents(socketRef.connId);
 
       const runtimeSid = peerSessionToRuntimeId.get(peerSessionId);
       peerSessionToRuntimeId.delete(peerSessionId);
@@ -1239,14 +1284,7 @@ export function createRuntimeHandler(opts: RuntimeHandlerOptions = {}): RuntimeD
     },
 
     onClientDisconnect(connId: string): void {
-      const token = clientConnTokens.get(connId);
-      const owned = clientConnAgents.get(connId);
-      clientConnTokens.delete(connId);
-      clientConnAgents.delete(connId);
-      if (!token || !owned) return;
-      for (const agentId of owned) {
-        asyncRegistry.disconnect(token, agentId);
-      }
+      releaseConnectionAgents(connId);
     },
 
     onEvent(ctx: WsHubEventContext, ev: WsHubEventMessage): boolean | void {

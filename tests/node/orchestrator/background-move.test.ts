@@ -67,6 +67,7 @@ describe("moving running work to the background", () => {
     assert.ok(isMovedResult(first) && isMovedResult(await b.result));
     assert.match((first.content[0] as any).text, /moved this to the background/);
     assert.deepEqual([background.canMove(), sent], [false, []]);
+    assert.deepEqual(background.pending().map((work) => work.id), ["a", "b"]);
 
     // The turn is over for this call: neither its updates nor Esc reach the work.
     a.update(text("late"));
@@ -77,6 +78,7 @@ describe("moving running work to the background", () => {
     b.fail(new Error("Command timed out"));
     await settle();
     assert.deepEqual([sent.length, ended], [2, ["bash ok", "bash failed"]]);
+    assert.deepEqual(background.pending(), []);
     assert.match(sent[0]!.content, /✅ completed[\s\S]*make a[\s\S]*done \*\*\*\na rule ran/);
     assert.match(sent[1]!.content, /❌ failed[\s\S]*Command timed out/);
     assert.deepEqual(sent.map((message) => message.triggerTurn), [true, true]);

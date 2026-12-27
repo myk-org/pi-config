@@ -32,7 +32,7 @@ Full-screen overlay listing all adoptable skills (showing `maintained` vs `unmar
 
 - **Description:** Move the running command or agents to the background. The same as the key `background_key` (default `Ctrl+B`), and also usable from PiDash.
 - **Arguments:** none
-- **What happens:** The work keeps running and the agent goes on at once. It is listed in `/async`, where it can be stopped, and its result arrives as a message. A `timeout` of the command still counts.
+- **What happens:** The work keeps running and the agent goes on at once. It is listed in `/async` and in PiDash like any async agent, with its live output, and can be stopped in both. Its result arrives as a message. A `timeout` of the command still counts.
 - **Limits:** The work belongs to this Pi: it ends when Pi quits, and on `/reload`, which says what it stopped. Calls inside a codemode script cannot be moved, because the script needs their output. `/undo` does not cover files that change after the move.
 
 ### /async

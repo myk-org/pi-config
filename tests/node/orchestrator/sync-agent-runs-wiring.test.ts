@@ -16,6 +16,7 @@ import {
   beginSyncAgentRun,
   listSyncAgentRuns,
   listSyncAgentRunsWithFinished,
+  notifySyncAgentRunsChanged,
   syncAgentRunCount,
 } from "../../../extensions/orchestrator/sync-agent-runs.js";
 import { createLogger } from "../../../extensions/shared/logger.js";
@@ -241,6 +242,44 @@ describe("sync runs in the async surfaces", () => {
     h.events.emit("pidash:async-kill", "code-reviewer-wiring");
     assert.equal(aborts, 0, "an async-name kill must not stop a sync child");
     assert.equal(syncAgentRunCount(), 1);
+    abortAllSyncAgentRuns();
+  });
+
+  it("an agent moved to the background is an async agent for the footer and pidash, with its live output", () => {
+    const h = harness();
+    const reports: string[] = [];
+    h.events.on("pidash:moved-agent", ({ action, payload }: any) => {
+      reports.push([action, payload.id, payload.event?.assistantMessageEvent?.delta ?? payload.event?.type ?? payload.success ?? payload.agent].join(" "));
+    });
+    let moved = false;
+    const waited = beginSyncAgentRun({ agent: "waited", task: "t", cwd: h.cwd });
+    const run = beginSyncAgentRun({ agent: "worker", task: "t", cwd: h.cwd, isMoved: () => moved });
+    const stopped: string[] = [];
+    waited.setAbort(() => { stopped.push("waited"); });
+    run.setAbort(() => { stopped.push("worker"); });
+    run.appendOutput("before");
+    run.emitEvent({ type: "tool_execution_start" });
+    assert.deepEqual(reports, [], "an agent that the turn waits for is not reported");
+
+    moved = true;
+    notifySyncAgentRunsChanged();
+    run.emitEvent({ type: "tool_execution_end" });
+    run.setOutput("before and after");
+    assert.equal(h.footer(), "⏳ 2 agents (1 async)");
+    assert.deepEqual(h.pidash().jobs.map((job: any) => `${job.name} ${job.mode}`), ["waited sync", "worker async"]);
+
+    // A new connection to the hub starts from nothing.
+    h.events.emit("pidash:request-async-status");
+    h.events.emit("pidash:async-kill", run.id.slice(0, -1));
+    assert.deepEqual(stopped, [], "the start of an id is not the id");
+    h.events.emit("pidash:async-kill", "all");
+    assert.deepEqual(stopped, ["worker"]);
+    assert.equal(reports.at(-1), `event ${run.id} before and after`, "it runs until its process is gone");
+    run.end(false);
+    assert.deepEqual(reports, [
+      `register ${run.id} worker`, `event ${run.id} before`, `event ${run.id} tool_execution_end`, `event ${run.id}  and after`,
+      `register ${run.id} worker`, `event ${run.id} before and after`, `complete ${run.id} false`,
+    ]);
     abortAllSyncAgentRuns();
   });
 

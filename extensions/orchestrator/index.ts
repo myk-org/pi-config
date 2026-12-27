@@ -576,7 +576,11 @@ export default function (pi: ExtensionAPI) {
     }
     workloadSessionKey = nextKey;
     unregisterWorkload = publishWorkloadSources(
-      { agents: getAsyncJobs, crons: getCronTasks, pendingAsyncAgents: getPendingAsyncJobs },
+      {
+        agents: () => [...getAsyncJobs(), ...background.pending()],
+        crons: getCronTasks,
+        pendingAsyncAgents: () => [...getPendingAsyncJobs(), ...background.pending()],
+      },
       workloadSessionKey,
     );
   };

@@ -3674,6 +3674,11 @@ export function registerPidash(
       client.send({ type: "async-status", ...(data as any) });
     });
 
+    // What this Pi reports for an agent that was moved to the background (`moved-agents-report.ts`)
+    pi.events.on("pidash:moved-agent", (data: unknown) => {
+      client.send({ type: "moved-agent", ...(data as object) });
+    });
+
     // Forward cron status to browser
     pi.events.on("pidash:cron-status", (data: unknown) => {
       lastCronStatus = (data ?? {}) as Record<string, unknown>;

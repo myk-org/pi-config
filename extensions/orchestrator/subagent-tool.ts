@@ -51,7 +51,7 @@ import { unknownAgentMessage } from "./unknown-agent.js";
 import type { AsyncChainState } from "./async-agents.js";
 import { createAsyncStreamParser, formatStreamChunkText } from "./async-status-parse.js";
 import type { BackgroundMove } from "./background-move.js";
-import { beginSyncAgentRun } from "./sync-agent-runs.js";
+import { beginSyncAgentRun, notifySyncAgentRunsChanged } from "./sync-agent-runs.js";
 
 // Task store access via the pitasks module.
 // `taskStore` is `export let` — a live binding the pitasks extension assigns when it
@@ -491,6 +491,7 @@ export async function runSingleAgent(
   thinkingContext?: SubagentThinkingContext,
   issueConfirmBridgeToken?: SyncConfirmBridgeIssuer,
   parentAfkState?: SessionAfkState | (() => SessionAfkState),
+  isMoved?: () => boolean,
 ): Promise<SingleResult> {
   const agent = agents.find((a) => a.name === agentName);
   if (!agent) {
@@ -597,7 +598,7 @@ export async function runSingleAgent(
   // and cleared in the finally below so abort, throw and error paths cannot leak it.
   let syncRun: ReturnType<typeof beginSyncAgentRun>;
   try {
-    syncRun = beginSyncAgentRun({ agent: agentName, task, cwd });
+    syncRun = beginSyncAgentRun({ agent: agentName, task, cwd, isMoved });
   } catch (err) {
     issuedConfirmBridge?.revoke();
     throw err;
@@ -657,6 +658,7 @@ export async function runSingleAgent(
           return;
         }
         watch.observe(ev);
+        syncRun.emitEvent(ev);
         appendParsedEvent(ev, true);
         if (ev.type === "message_end" && ev.message) {
           const msg = ev.message as Message;
@@ -674,10 +676,9 @@ export async function runSingleAgent(
                 .map((p) => p.text)
                 .join("");
               if (textParts) {
-                appendParsedEvent({
-                  type: "message_update",
-                  assistantMessageEvent: { type: "text_delta", delta: textParts },
-                });
+                const textEvent = { type: "message_update", assistantMessageEvent: { type: "text_delta", delta: textParts } };
+                syncRun.emitEvent(textEvent);
+                appendParsedEvent(textEvent);
               }
             }
             cur.usage.turns++;
@@ -1589,6 +1590,7 @@ export function registerSubagentTool(
     stepExplicits?: Array<ModelOverride | undefined>,
     issueConfirmBridgeToken?: SyncConfirmBridgeIssuer,
     getParentAfkState?: () => SessionAfkState,
+    isMoved?: () => boolean,
   ) {
     const results: SingleResult[] = [];
     let prev = "";
@@ -1672,6 +1674,7 @@ export function registerSubagentTool(
         thinkingContext,
         issueConfirmBridgeToken,
         getParentAfkState,
+        isMoved,
       );
       activeAgents.delete(s.agent);
       updateWorking();
@@ -1729,6 +1732,7 @@ export function registerSubagentTool(
     taskExplicits?: Array<ModelOverride | undefined>,
     issueConfirmBridgeToken?: SyncConfirmBridgeIssuer,
     getParentAfkState?: () => SessionAfkState,
+    isMoved?: () => boolean,
   ) {
     if (params.tasks.length > MAX_PARALLEL_TASKS)
       return {
@@ -1838,6 +1842,7 @@ export function registerSubagentTool(
           thinkingContext,
           issueConfirmBridgeToken,
           getParentAfkState,
+          isMoved,
         );
         all[i] = r;
         activeAgents.delete(t.name || t.agent);
@@ -1893,6 +1898,7 @@ export function registerSubagentTool(
     thinkingContext?: SubagentThinkingContext,
     issueConfirmBridgeToken?: SyncConfirmBridgeIssuer,
     getParentAfkState?: () => SessionAfkState,
+    isMoved?: () => boolean,
   ) {
     if (!params.cwd) {
       return {
@@ -1944,6 +1950,7 @@ export function registerSubagentTool(
       thinkingContext,
       issueConfirmBridgeToken,
       getParentAfkState,
+      isMoved,
     );
     log.info("sync_execute_done", params.agent, "exitCode", r.exitCode, "stopReason", r.stopReason, "elapsed", Date.now() - syncStartTime);
     activeAgents.delete(label);
@@ -2165,6 +2172,7 @@ export function registerSubagentTool(
       // Every agent has its own row in `/async` already.
       onMoved: () => {
         if (ctx.hasUI) ctx.ui.setWorkingMessage();
+        notifySyncAgentRunsChanged();
         return {};
       },
     }) as ReturnType<Execute>;
@@ -2190,8 +2198,9 @@ export function registerSubagentTool(
     execute: movable(async (callId, params, signal, onUpdate, ctx) => {
       // Track active subagents for working indicator
       const activeAgents = new Set<string>();
+      const isMoved = () => options?.background?.isMoved(callId) === true;
       const updateWorking = () => {
-        if (!ctx.hasUI || options?.background?.isMoved(callId)) return;
+        if (!ctx.hasUI || isMoved()) return;
         if (activeAgents.size === 0) {
           ctx.ui.setWorkingMessage();
           return;
@@ -2540,17 +2549,17 @@ export function registerSubagentTool(
 
       // Chain mode
       if (params.chain && params.chain.length > 0) {
-        return await executeChain(params, agents, mkd, signal, onUpdate, activeAgents, updateWorking, parentModelId, parentProvider, sessionId, explicit, projectCwd, thinkingContext, stepExplicits, issueConfirmBridgeToken, getParentAfkState);
+        return await executeChain(params, agents, mkd, signal, onUpdate, activeAgents, updateWorking, parentModelId, parentProvider, sessionId, explicit, projectCwd, thinkingContext, stepExplicits, issueConfirmBridgeToken, getParentAfkState, isMoved);
       }
 
       // Parallel mode
       if (params.tasks && params.tasks.length > 0) {
-        return await executeParallel(params, agents, mkd, signal, onUpdate, activeAgents, updateWorking, parentModelId, parentProvider, sessionId, explicit, projectCwd, thinkingContext, stepExplicits, issueConfirmBridgeToken, getParentAfkState);
+        return await executeParallel(params, agents, mkd, signal, onUpdate, activeAgents, updateWorking, parentModelId, parentProvider, sessionId, explicit, projectCwd, thinkingContext, stepExplicits, issueConfirmBridgeToken, getParentAfkState, isMoved);
       }
 
       // Single mode
       if (params.agent && params.task) {
-        return await executeSingle(params, agents, mkd, signal, onUpdate, activeAgents, updateWorking, parentModelId, parentProvider, sessionId, explicit, projectCwd, thinkingContext, issueConfirmBridgeToken, getParentAfkState);
+        return await executeSingle(params, agents, mkd, signal, onUpdate, activeAgents, updateWorking, parentModelId, parentProvider, sessionId, explicit, projectCwd, thinkingContext, issueConfirmBridgeToken, getParentAfkState, isMoved);
       }
 
       return {
