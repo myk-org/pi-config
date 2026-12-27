@@ -7,6 +7,7 @@ import {
   InOverlayConfirmView,
   InOverlayFormView,
   InOverlayInputView,
+  fitSubmenuLines,
   wrapFooterHints,
 } from "../../../extensions/shared/tui-overlay-primitives.ts";
 import {
@@ -16,7 +17,7 @@ import {
 } from "../../../extensions/orchestrator/overlay-dashboard.ts";
 import { OverlayActivityView } from "../../../extensions/orchestrator/overlay-activity-log.ts";
 import { QaListOverlay } from "../../../extensions/orchestrator/qa-overlay.ts";
-import { fitSubmenuLines, SettingsOverlay } from "../../../extensions/orchestrator/settings-tui.ts";
+import { SettingsOverlay } from "../../../extensions/orchestrator/settings-tui.ts";
 import {
   AgentOverridesSubmenu,
   InputSubmenu,
@@ -367,6 +368,18 @@ describe("overlay footer multiline wiring", () => {
     assert.ok(joined.includes("Agent Overrides"), "submenu header stays visible");
     assert.ok(joined.includes("❯ agent-18"), `selected middle agent hidden:\n${joined}`);
     assert.ok(joined.includes("Esc close"), `wrapped footer hidden:\n${joined}`);
+  });
+
+  it("fitSubmenuLines keeps the selected row, then the search line, when almost nothing fits", () => {
+    const items = Array.from({ length: 20 }, (_, i) => ({ value: `m${i}`, label: `m${i}` }));
+    const raw = new PickerSubmenu("Select model", items, fakeTheme(), () => {}, "m9").render(60);
+    const shown = (rows: number) => {
+      const text = fitSubmenuLines(raw, rows).join("\n");
+      return { selected: /→ m9\b/.test(text), search: text.includes("🔍"), title: text.includes("Select model"), hints: text.includes("Esc cancel") };
+    };
+    assert.deepEqual(shown(1), { selected: true, search: false, title: false, hints: false });
+    assert.deepEqual(shown(2), { selected: true, search: true, title: false, hints: false });
+    assert.deepEqual(shown(6), { selected: true, search: true, title: true, hints: true });
   });
 });
 

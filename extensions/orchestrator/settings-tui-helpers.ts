@@ -24,6 +24,7 @@ import {
 } from "./project-settings.js";
 import { projectSettingsTrust } from "./bash-policy.js";
 import { resolveEffectiveRestrictedFoldersScopesReadOnly } from "./restricted-folders.js";
+import type { ModelRegistry } from "@earendil-works/pi-coding-agent";
 import { createLogger } from "../shared/logger.js";
 
 const log = createLogger("settings_tui");
@@ -596,6 +597,18 @@ export type ModelPickerPairedSettings = {
   decision_model_provider?: string;
 };
 
+/** Picker items for the models that can be used now: every provider once, and each model with its provider as description. */
+export function registryModelItems(
+  registry: Pick<ModelRegistry, "getAvailable" | "getAll"> | undefined,
+): { providers: ModelSelectItem[]; models: ModelSelectItem[] } {
+  const available = registry?.getAvailable?.() || registry?.getAll?.() || [];
+  const providers = [...new Set(available.map((m) => m.provider).filter(Boolean))].sort();
+  return {
+    providers: providers.map((p) => ({ value: p, label: p })),
+    models: available.map((m) => ({ value: m.id, label: m.id, description: m.provider })),
+  };
+}
+
 /** Filter model SelectItems by provider. Returns all models if provider is empty/undefined. */
 export function filterModelsByProvider(
   allModels: ModelSelectItem[],
@@ -632,8 +645,6 @@ export function resolveModelPickerProvider(
 
 /**
  * Models shown in the settings TUI picker for a key.
- * advisor_model: formats items as explicit `provider/model-id` pairs across all providers,
- *   with a leading empty option to inherit the session model.
  * decision_model_id: filters strictly by provider (no fallback to unrelated providers).
  * agent_model / internal_operations_model: fall back to all models when filter is empty.
  */
@@ -641,40 +652,7 @@ export function resolveModelPickerItems(
   key: string,
   allModels: ModelSelectItem[],
   provider?: string,
-  currentValue?: string,
 ): ModelSelectItem[] {
-  if (key === "advisor_model") {
-    const normalizedCurrent =
-      currentValue === undefined || currentValue === EMPTY_VALUE_SENTINEL ? "" : currentValue.trim();
-    const qualified: ModelSelectItem[] = [];
-    const seen = new Set<string>();
-    for (const m of allModels) {
-      const prov = m.description?.trim();
-      const id = m.value?.trim();
-      if (!prov || !id) continue;
-      const ref = `${prov}/${id}`;
-      if (seen.has(ref)) continue;
-      seen.add(ref);
-      qualified.push({ value: ref, label: ref, description: prov });
-    }
-    if (normalizedCurrent !== "" && !seen.has(normalizedCurrent)) {
-      qualified.push({
-        value: normalizedCurrent,
-        label: normalizedCurrent,
-        description: "configured",
-      });
-    }
-    qualified.sort((a, b) => a.value.localeCompare(b.value));
-    if (qualified.length > 0) {
-      qualified.unshift({
-        value: "",
-        label: "(inherit session model)",
-        description: "Use the active session model",
-      });
-    }
-    log.debug("resolveModelPickerItems advisor_model", { count: qualified.length });
-    return qualified;
-  }
   if (key === "decision_model_id") {
     const trimmedProvider = provider?.trim() || undefined;
     const result = filterModelsByProvider(allModels, trimmedProvider);
@@ -695,11 +673,10 @@ export function resolveModelKeySubmenu(
   key: string,
   allModels: ModelSelectItem[],
   paired: ModelPickerPairedSettings = {},
-  currentValue?: string,
 ): ModelKeySubmenu {
   const provider = resolveModelPickerProvider(key, paired);
-  const models = resolveModelPickerItems(key, allModels, provider, currentValue);
-  if ((key === "advisor_model" || key === "decision_model_id") && models.length === 0) {
+  const models = resolveModelPickerItems(key, allModels, provider);
+  if (key === "decision_model_id" && models.length === 0) {
     log.debug("resolveModelKeySubmenu", { key, mode: "input", provider });
     return { mode: "input", provider };
   }

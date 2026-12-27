@@ -557,6 +557,75 @@ function renderOverlayFrame(
   return lines;
 }
 
+/**
+ * Fit submenu output into `bodyHeight` while preserving:
+ * 1. The submenu title and search line at the top,
+ * 2. A scroll window centered around the active selection (`❯` / `→`) so middle rows never vanish,
+ * 3. The trailing wrapped footer hints after the last blank separator line.
+ */
+export function fitSubmenuLines(
+  rawSubmenuLines: readonly string[],
+  bodyHeight: number,
+): readonly string[] {
+  if (bodyHeight <= 0) return [];
+  if (rawSubmenuLines.length <= bodyHeight) return rawSubmenuLines;
+
+  // First try dropping blank spacer lines — preserves every content + wrapped footer line on compact forms.
+  const compacted = rawSubmenuLines.filter((line) => line.trim().length > 0);
+  if (compacted.length <= bodyHeight) return compacted;
+
+  // Identify trailing footer block (lines after the last blank line, else last 1–2 lines).
+  let lastBlankIdx = -1;
+  for (let i = rawSubmenuLines.length - 1; i >= 0; i--) {
+    if (rawSubmenuLines[i].trim().length === 0) {
+      lastBlankIdx = i;
+      break;
+    }
+  }
+  // With three rows or less, the search line and the selected row matter more than the key hints.
+  const maxFooter = bodyHeight <= 3 ? 0 : Math.min(3, Math.floor(bodyHeight / 2));
+  let footerLines: string[];
+  let bodyContent: string[];
+  if (lastBlankIdx >= 0 && lastBlankIdx < rawSubmenuLines.length - 1) {
+    const rawFooter = rawSubmenuLines
+      .slice(lastBlankIdx + 1)
+      .filter((line) => line.trim().length > 0);
+    footerLines = rawFooter.slice(Math.max(0, rawFooter.length - maxFooter));
+    bodyContent = rawSubmenuLines
+      .slice(0, lastBlankIdx)
+      .filter((line) => line.trim().length > 0);
+  } else {
+    const fallbackFooterCount = Math.min(2, maxFooter);
+    footerLines = compacted.slice(compacted.length - fallbackFooterCount);
+    bodyContent = compacted.slice(0, compacted.length - fallbackFooterCount);
+  }
+
+  // One row is for the selection. The search line goes before the title when only one of them fits.
+  const spare = bodyHeight - footerLines.length - 1;
+  const searchIdx = bodyContent.findIndex((line) => line.includes("🔍"));
+  const pinned = new Set([searchIdx, 0].filter((i) => i >= 0 && i < bodyContent.length).slice(0, Math.max(0, spare)));
+  const head = bodyContent.filter((_, i) => pinned.has(i));
+  const scrollable = bodyContent.filter((_, i) => !pinned.has(i));
+  const middleBudget = Math.max(0, bodyHeight - head.length - footerLines.length);
+
+  if (middleBudget === 0 || scrollable.length === 0) {
+    return [...head, ...footerLines].slice(0, bodyHeight);
+  }
+
+  const selectedIdx = scrollable.findIndex((line) => {
+    const plain = stripTerminalSequences(line);
+    return /^\s*(?:[❯→]|> )/.test(plain); // a list row, or the line of a text input
+  });
+  let start = 0;
+  if (scrollable.length > middleBudget && selectedIdx >= 0) {
+    start = Math.min(
+      Math.max(0, selectedIdx - Math.floor(middleBudget / 2)),
+      scrollable.length - middleBudget,
+    );
+  }
+  return [...head, ...scrollable.slice(start, start + middleBudget), ...footerLines];
+}
+
 function toMessageLines(message: string | readonly string[] | undefined): string[] {
   if (!message) return [];
   if (typeof message === "string") return message.split("\n");
@@ -600,6 +669,8 @@ export interface FormFieldDef {
   secret?: boolean;
   /** Read-only field; cannot be edited or toggled. */
   disabled?: boolean;
+  /** Opens in place of the inline editor of a text field. `done(undefined)` keeps the value. */
+  openPicker?: (current: string, theme: Theme, done: (value?: string) => void) => Component;
   /** Custom validator returning an error message, or null/undefined/"" when valid. */
   validate?: (
     value: FormFieldValue,
@@ -670,6 +741,7 @@ export class InOverlayFormView implements Component {
   private focusedIndex = 0;
   private editingIndex = -1;
   private editInput: Input | null = null;
+  private picker: Component | null = null;
   private fallbackGetRows: (() => number) | undefined;
 
   constructor(
@@ -830,6 +902,16 @@ export class InOverlayFormView implements Component {
   private startInlineEdit(index: number): void {
     const field = this.options.fields[index];
     if (!field || field.disabled) return;
+    if (field.openPicker) {
+      this.picker = field.openPicker(String(this.values[field.key] ?? ""), this.theme, (value) => {
+        this.picker = null;
+        if (value === undefined) return;
+        this.values[field.key] = value.trim();
+        this.formError = undefined;
+        this.validateField(field);
+      });
+      return;
+    }
     const input = new Input({
       placeholder: field.placeholder,
       placeholderStyle: (s) => this.theme.fg("dim", s),
@@ -887,6 +969,12 @@ export class InOverlayFormView implements Component {
 
   handleInput(data: string): void {
     if (isKeyRelease(data)) return;
+
+    if (this.picker) {
+      if (matchesKey(data, Key.ctrl("c"))) this.options.onCancel();
+      else this.picker.handleInput?.(data);
+      return;
+    }
 
     // Inline editing mode: route typing to Input, while honoring Ctrl+S (save form), Enter (commit field), Esc (cancel field).
     if (this.editingIndex >= 0 && this.editInput) {
@@ -1008,6 +1096,18 @@ export class InOverlayFormView implements Component {
     const safeWidth = Math.max(10, width);
     const innerWidth = Math.max(10, safeWidth - 2);
     const dirty = this.isDirty();
+    if (this.picker) {
+      const rows = this.resolveRows();
+      // The picker brings its own key hints.
+      return renderOverlayFrame(t, safeWidth, {
+        title: this.options.title,
+        headerRight: "",
+        borderTitle: this.options.fields[this.focusedIndex]?.label ?? "",
+        bodyLines: [...fitSubmenuLines(this.picker.render(innerWidth), computeOverlayBodyHeight(rows, 0, 0))],
+        footerHints: "",
+        maxRows: rows,
+      });
+    }
     const editing = this.editingIndex >= 0;
 
     const footerHints = editing

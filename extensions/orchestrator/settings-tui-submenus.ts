@@ -843,21 +843,102 @@ export class StringListSubmenu implements Component {
   invalidate(): void {}
 }
 
-// ── Model list submenu (backup_models) ──────────────────────────────
+// ── Provider, then model ────────────────────────────────────────────
 
 const MODEL_REF_HINT = "Enter provider/model-id (e.g. google/gemini-2.5-flash)";
 
+export interface ModelRefPickerOptions {
+  /** What the model is for, as in "Select provider for <label>". */
+  label: string;
+  providers: SelectItem[];
+  /** Models with their provider as `description`. */
+  models: SelectItem[];
+  /** The configured `provider/model-id`, or "". */
+  current: string;
+  /** First entry of the list, for "no own model". Picking it returns "". */
+  empty?: { label: string; description: string };
+  theme: Theme;
+  /** Gets the reference, "" for the empty entry, or undefined when cancelled. A typed reference is not checked. */
+  done: (value?: string) => void;
+}
+
+/**
+ * The one way to choose a `provider/model-id` in the TUI: pick the provider, then one of its
+ * models. Any other reference can still be typed. Esc goes back one step.
+ */
+export class ModelRefPicker implements Component {
+  private active!: InputSubmenu | PickerSubmenu;
+
+  constructor(private readonly options: ModelRefPickerOptions) {
+    this.pickProvider();
+  }
+
+  private pickProvider(): void {
+    const { label, providers, current, empty, theme, done } = this.options;
+    if (providers.length === 0) {
+      this.active = new InputSubmenu(`Model for ${label}`, current, MODEL_REF_HINT, theme, done);
+      return;
+    }
+    const configured = parseAdvisorModelSpec(current)?.provider;
+    this.active = new PickerSubmenu(
+      `Select provider for ${label}`,
+      empty ? [{ value: "", ...empty }, ...providers] : providers,
+      theme,
+      (val) => {
+        if (val && (val === configured || providers.some((p) => p.value === val))) this.pickModel(val);
+        else done(val); // cancelled, no own model, or a full reference was typed
+      },
+      configured ?? current,
+      {
+        label: "(type provider/model-id…)",
+        description: "Enter a model that is not in the list",
+        hint: MODEL_REF_HINT,
+        initialValue: current,
+      },
+    );
+  }
+
+  private pickModel(provider: string): void {
+    const { models, current, theme, done } = this.options;
+    const configured = parseAdvisorModelSpec(current);
+    this.active = new PickerSubmenu(
+      `Select ${provider} model`,
+      models.filter((m) => m.description === provider),
+      theme,
+      (val) => {
+        if (val === undefined) this.pickProvider();
+        else done(`${provider}/${val}`);
+      },
+      configured?.provider === provider ? configured.model : "",
+    );
+  }
+
+  render(width: number): string[] {
+    return this.active.render(width);
+  }
+
+  handleInput(data: string): void {
+    this.active.handleInput(data);
+  }
+
+  invalidate(): void {
+    this.active.invalidate();
+  }
+}
+
+// ── Model list submenu (backup_models) ──────────────────────────────
+
 /**
  * Edits an ordered list of `provider/model-id` entries. Enter on an entry (or on the trailing
- * "add" row) opens the provider picker, then the model picker of that provider. `d` deletes,
- * Esc commits the list (done receives JSON). Any other reference can still be typed.
+ * "add" row) opens the provider and model picker. `d` deletes, Esc commits the list (done receives
+ * JSON).
  */
 export class ModelListSubmenu implements Component {
   private entries: string[];
   private dirty = false;
   private selectedIndex = 0;
   private error = "";
-  private active: InputSubmenu | PickerSubmenu | null = null;
+  private active: ModelRefPicker | null = null;
 
   constructor(
     private readonly label: string,
@@ -904,55 +985,18 @@ export class ModelListSubmenu implements Component {
     } else if (matchesKey(data, Key.down)) {
       this.selectedIndex = (this.selectedIndex + 1) % rowCount;
     } else if (matchesKey(data, Key.enter)) {
-      this.pickProvider();
+      this.active = new ModelRefPicker({
+        label: this.selectedIndex < this.entries.length ? `model ${this.selectedIndex + 1}` : "a new model",
+        providers: this.providers,
+        models: this.models,
+        current: this.entries[this.selectedIndex] ?? "",
+        theme: this.theme,
+        done: (val) => this.commit(val),
+      });
     } else if (data === "d" && this.selectedIndex < this.entries.length) {
       this.entries.splice(this.selectedIndex, 1);
       this.dirty = true;
     }
-  }
-
-  /** The entry being changed, or null when a new one is added. */
-  private get current(): { provider: string; model: string } | null {
-    return parseAdvisorModelSpec(this.entries[this.selectedIndex] ?? "");
-  }
-
-  private pickProvider(): void {
-    if (this.providers.length === 0) {
-      this.active = new InputSubmenu(this.label, this.entries[this.selectedIndex] ?? "", MODEL_REF_HINT, this.theme, (val) => this.commit(val));
-      return;
-    }
-    this.active = new PickerSubmenu(
-      "Select provider for the backup model",
-      this.providers,
-      this.theme,
-      (val) => {
-        const isProvider = val !== undefined
-          && (val === this.current?.provider || this.providers.some((p) => p.value === val));
-        if (isProvider) this.pickModel(val);
-        else this.commit(val); // cancelled, or a full reference was typed
-      },
-      this.current?.provider ?? "",
-      {
-        label: "(type provider/model-id…)",
-        description: "Enter a model that is not in the list",
-        hint: MODEL_REF_HINT,
-        initialValue: this.entries[this.selectedIndex] ?? "",
-      },
-    );
-  }
-
-  private pickModel(provider: string): void {
-    const configured = this.current?.provider === provider ? this.current.model : "";
-    this.active = new PickerSubmenu(
-      `Select ${provider} model`,
-      this.models.filter((m) => m.description === provider),
-      this.theme,
-      (val) => {
-        if (val === undefined) this.pickProvider();
-        else this.commit(`${provider}/${val}`);
-      },
-      configured,
-    );
   }
 
   private commit(val: string | undefined): void {

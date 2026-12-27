@@ -37,8 +37,11 @@ import {
   type OverlayStackComponent,
   type OverlayViewContext,
 } from "./overlay-dashboard.js";
+import { registryModelItems } from "./settings-tui-helpers.js";
+import { ModelRefPicker } from "./settings-tui-submenus.js";
 import { hasInteractiveTui } from "../shared/live-ctx.js";
 import { createLogger } from "../shared/logger.js";
+import type { FormFieldDef } from "../shared/tui-overlay-primitives.js";
 import { detailRow, stateMark } from "../shared/tui-frame.js";
 
 const log = createLogger("cron_status_ui");
@@ -151,9 +154,31 @@ function setGroupScope(
 
 const taskOrCommand = (val: unknown, values: Record<string, unknown>): string | undefined =>
   String(val ?? "").trim() || String(values.precheck ?? "").trim() ? undefined : "Enter a prompt or a command.";
+/** The model field of both forms: the shared picker, with "no own model" as its first entry. */
+function modelField(ctx: ExtensionCommandContext, value: string): FormFieldDef {
+  return {
+    key: "model",
+    label: "Model",
+    type: "text",
+    value,
+    placeholder: "default: your low_tier_models",
+    hint: "Without low_tier_models: your agent settings, then the session model",
+    openPicker: (current, theme, done) =>
+      new ModelRefPicker({
+        label: "this cron",
+        ...registryModelItems(ctx.modelRegistry),
+        current,
+        empty: { label: "(default)", description: "Your low_tier_models" },
+        theme,
+        done,
+      }),
+  };
+}
+
 const COMMAND_PLACEHOLDER = "Optional — runs first; without a prompt, its new output lines are the message";
 
 function pushAddCronForm(
+  ctx: ExtensionCommandContext,
   deps: CronStatusUiDeps,
   scopeFilter: CronScopeFilter,
   viewCtx: OverlayViewContext,
@@ -204,13 +229,7 @@ function pushAddCronForm(
               { value: "project", label: "project", description: "persist across sessions" },
             ],
           },
-          {
-            key: "model",
-            label: "Model",
-            type: "text",
-            value: "",
-            placeholder: "Optional — provider/model-id or leave empty to inherit",
-          },
+          modelField(ctx, ""),
           {
             key: "precheck",
             label: "Command",
@@ -256,6 +275,7 @@ function pushAddCronForm(
 }
 
 function pushEditCronForm(
+  ctx: ExtensionCommandContext,
   deps: CronStatusUiDeps,
   task: CronStatusTaskView,
   viewCtx: OverlayViewContext,
@@ -317,13 +337,7 @@ function pushEditCronForm(
               { value: "project", label: "project", description: "persist across sessions" },
             ],
           },
-          {
-            key: "model",
-            label: "Model",
-            type: "text",
-            value: task.model ?? "",
-            placeholder: "provider/model-id or empty to inherit",
-          },
+          modelField(ctx, task.model ?? ""),
           {
             key: "precheck",
             label: "Command",
@@ -576,7 +590,7 @@ export async function openCronStatusOverlay(
           notify("Add works without a selection — clear the selection (Esc) first.", "warning");
           return "redraw";
         }
-        pushAddCronForm(deps, scopeFilter, viewCtx);
+        pushAddCronForm(ctx, deps, scopeFilter, viewCtx);
         return;
       }
       if (matchesOverlayKey(key, "e")) {
@@ -586,7 +600,7 @@ export async function openCronStatusOverlay(
           return "redraw";
         }
         if (!task) return false;
-        pushEditCronForm(deps, task, viewCtx);
+        pushEditCronForm(ctx, deps, task, viewCtx);
         return;
       }
       if (matchesOverlayKey(key, "t")) {

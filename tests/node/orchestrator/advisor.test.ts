@@ -28,7 +28,6 @@ import {
   validateSetting,
 } from "../../../extensions/orchestrator/project-settings.ts";
 import { buildCategoryItems, CATEGORIES } from "../../../extensions/orchestrator/settings-tui.ts";
-import { resolveModelKeySubmenu } from "../../../extensions/orchestrator/settings-tui-helpers.ts";
 import { SYSTEM_NOTE_MARKER } from "../../../extensions/shared/system-note.ts";
 import { makeTempDir } from "../helpers/temp-dirs.js";
 
@@ -158,14 +157,6 @@ describe("advisor / watchdog (#1419, #1471)", () => {
   });
 
   it("preserves or clears advisor_model via the settings TUI picker", () => {
-    const sub = resolveModelKeySubmenu("advisor_model", [
-      { value: "claude-sonnet-4-5", label: "claude-sonnet-4-5", description: "anthropic" },
-      { value: "gemini-2.5-flash", label: "gemini-2.5-flash", description: "google" },
-    ]);
-    assert.equal(sub.mode, "picker");
-    assert.deepEqual(sub.models.map((m) => m.value), ["", "anthropic/claude-sonnet-4-5", "google/gemini-2.5-flash"]);
-    assert.equal(resolveModelKeySubmenu("advisor_model", []).mode, "input");
-
     writeProjectSettings({ advisor_model: "google/gemini-2.5-flash" });
     const reviewIdx = CATEGORIES.findIndex((c) => c.keys.includes("advisor_model"));
     const advisorItem = buildCategoryItems(reviewIdx, tmpRoot, "project", stubTheme, undefined, {
@@ -178,7 +169,9 @@ describe("advisor / watchdog (#1419, #1471)", () => {
       }),
     }).find((i) => i.id === "advisor_model")!;
     let submitted: string | undefined;
-    advisorItem.submenu!("google/gemini-2.5-flash", (v) => { submitted = v; }).handleInput?.("\r");
+    const keepSub = advisorItem.submenu!("google/gemini-2.5-flash", (v) => { submitted = v; });
+    keepSub.handleInput?.("\r"); // provider
+    keepSub.handleInput?.("\r"); // model
     assert.equal(submitted, "google/gemini-2.5-flash");
     const clearSub = advisorItem.submenu!("google/gemini-2.5-flash", (v) => { submitted = v; });
     clearSub.handleInput?.("\x1b[A");

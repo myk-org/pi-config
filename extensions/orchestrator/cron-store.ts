@@ -82,7 +82,7 @@ export interface DurableCronTask {
   intervalMs?: number;
   atHour?: number;
   atMinute?: number;
-  /** "provider/model-id" or bare "model-id"; absent means inherit. */
+  /** "provider/model-id" or bare "model-id"; absent means the low tier, see `cron.ts`. */
   model?: string;
   createdAt: number;
   lastRun?: number;
