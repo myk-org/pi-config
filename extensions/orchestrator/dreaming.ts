@@ -609,6 +609,8 @@ export function buildDreamPrompt(
   topicsDir: string,
   peerSessions?: string,
 ): string {
+  // Written without `..`, because the guard refuses to write to such a path below .pi.
+  const memoryDir = path.dirname(topicsDir);
   return (
     `Memory dreaming — analyze session and maintain topic files.\n` +
     `Session file: ${lastSessionFile || "none"}\n` +
@@ -635,11 +637,11 @@ export function buildDreamPrompt(
     `   - Corrections → [lesson] → lessons.md | Preferences → [preference] → preferences.md\n` +
     `   - Mistakes/repeated fixes → [mistake] → mistakes.md | Outcome knowledge → [done] → completions.md\n` +
     `   - Patterns/conventions → [pattern] → patterns.md | Design decisions → [decision] → decisions.md\n` +
-    `3b. Preference queue (${topicsDir}/../preference-candidates.jsonl, if present): distill durable\n` +
+    `3b. Preference queue (${memoryDir}/preference-candidates.jsonl, if present): distill durable\n` +
     `   standing preferences from verbatim user sentences (#961) into preferences.md; discard the rest.\n` +
     `   Then RE-READ the file and rewrite keeping ONLY entries appended after your first read (concurrent\n` +
     `   appends — never truncate); drop oldest if >200 lines.\n` +
-    `4. Past sessions: read ${topicsDir}/../.dream-watermark (if present) and process only newer .jsonl\n` +
+    `4. Past sessions: read ${memoryDir}/.dream-watermark (if present) and process only newer .jsonl\n` +
     `   files in the pi sessions dir per step 3 (max 5 sessions/cycle).\n` +
     (peerSessions
       ? `4b. Peer sessions: read ALL of ${peerSessions}\n` +
@@ -668,8 +670,8 @@ export function buildDreamPrompt(
     `   same skill dir before saving). Helper scripts and commands in skills must stay quiet/summary-only:\n` +
     `   log verbose output to a temp file, print a short summary on success and the full log only on failure,\n` +
     `   and TTY-gate progress tickers with [[ -t 2 ]].\n` +
-    `8. Write current ISO timestamp to ${topicsDir}/../.dream-watermark.\n` +
-    `9. Provenance sidecar (optional): write newly extracted entries to ${topicsDir}/../provenance-pending.jsonl\n` +
+    `8. Write current ISO timestamp to ${memoryDir}/.dream-watermark.\n` +
+    `9. Provenance sidecar (optional): write newly extracted entries to ${memoryDir}/provenance-pending.jsonl\n` +
     `   as one JSON line: {"entries":[{"category":"lesson","text":"<exact>","sourceSession":"<basename>","derivedFrom":"<opt>","informs":["opt"]}]}\n` +
     `   Do NOT edit state.db or memory-scores.jsonl — onComplete merges the sidecar.`
   );

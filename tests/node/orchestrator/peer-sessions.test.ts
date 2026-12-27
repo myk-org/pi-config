@@ -69,6 +69,7 @@ describe("sessions of Podman peers", () => {
     const file = takePeerSessions(cwd, NOW)!;
     assert.ok(buildDreamPrompt(undefined, "/topics", file).includes(`4b. Peer sessions: read ALL of ${file}\n`));
     assert.doesNotMatch(buildDreamPrompt(undefined, "/topics"), /Peer sessions/);
+    assert.doesNotMatch(buildDreamPrompt(undefined, "/repo/.pi/memory/topics"), /\/\.\.\//, "the guard refuses such a path");
     assert.equal(takePeerSessions(cwd, NOW), undefined, "another dream does not read them too");
 
     returnPeerSessions(file, true);
