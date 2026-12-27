@@ -23,6 +23,7 @@ import { registerBackgroundCommand } from "./background-command-tool.js";
 import { registerBackgroundMove } from "./background-move.js";
 import { registerLoginShare } from "./login-share.js";
 import { registerDreaming } from "./dreaming.js";
+import { registerPeerSessions } from "./peer-sessions.js";
 import { finishBackgroundCommand, registerEnforcement } from "./enforcement.js";
 import { registerMalformedResponseRecovery } from "./malformed-response-recovery.js";
 import { registerStreamLoopGuard } from "./stream-loop-guard.js";
@@ -609,6 +610,7 @@ export default function (pi: ExtensionAPI) {
   });
   registerSessionValidation(pi);
   registerLoginShare(pi);
+  registerPeerSessions(pi);
   registerGithubAutocomplete(pi);
   registerStatus(pi, IN_CONTAINER, getAsyncJobs, getCronTasks);
   registerWorktree(pi);
