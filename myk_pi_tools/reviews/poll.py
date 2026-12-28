@@ -41,7 +41,7 @@ from myk_pi_tools.reviews.fetch import (
     print_approval_summary,
 )
 from myk_pi_tools.reviews.fetch import run as fetch_run
-from myk_pi_tools.reviews.qodo_parser import is_qodo_crash_comment
+from myk_pi_tools.reviews.qodo_parser import is_qodo_crash_comment, is_qodo_sticky_comment
 from myk_pi_tools.utils import atomic_write_json, print_stderr
 
 log = create_logger(__name__)
@@ -204,17 +204,19 @@ def _is_qodo_reviewing(owner: str, repo: str, pr_number: str, comments: list | N
 
 
 def _qodo_review_crashed(owner: str, repo: str, head_sha: str | None, comments: list[dict[str, Any]] | None) -> bool:
-    """Check if the Qodo review of the head crashed and nobody asked for a new one since."""
-    crashed_at = asked_at = ""
+    """Check if the Qodo review of the head crashed, with no newer review or request for one."""
+    crashed_at = answered_at = ""
     for comment in comments or []:
         body = comment.get("body") or ""
         created_at = comment.get("created_at") or ""
         if (comment.get("user") or {}).get("login") in QODO_USERS:
             if is_qodo_crash_comment(body):
                 crashed_at = max(crashed_at, created_at)
+            elif is_qodo_sticky_comment(body):
+                answered_at = max(answered_at, comment.get("updated_at") or "")
         elif body.startswith(("/agentic_review", "/qodo-review")):
-            asked_at = max(asked_at, created_at)
-    if not head_sha or crashed_at <= asked_at:
+            answered_at = max(answered_at, created_at)
+    if not head_sha or crashed_at <= answered_at:
         return False
     commit = run_gh_api(f"/repos/{owner}/{repo}/commits/{head_sha}")
     if not isinstance(commit, dict):
@@ -291,12 +293,19 @@ def _run_qodo_poll(
     """
     owner_repo = f"{owner}/{repo}"
     _qodo_reviewing_since: float | None = None  # Track when Qodo's transient "reviewing" comment first appeared
-    _crash_retriggered_at: float = 0  # Timestamp of the last new review after a crash (0 = never)
+    _retriggered_at: float = 0  # Timestamp of the last request for a new review (0 = never)
     _cleanup_last_requested_at: float = 0  # Timestamp of last cleanup request (0 = never)
     _CLEANUP_RETRY_COOLDOWN_SECONDS = 300  # 5 min cooldown between cleanup retries
     _cleanup_response = ""  # Qodo's reply to our cleanup request
     cycle = 0
     _result: dict | None = None
+
+    def _retrigger() -> bool:
+        nonlocal _retriggered_at
+        ok = _retrigger_qodo_review(owner, repo, pr_number)
+        if ok:
+            _retriggered_at = time.time()
+        return ok
 
     while True:
         cycle += 1
@@ -313,6 +322,19 @@ def _run_qodo_poll(
             assert isinstance(fetch_result, dict)
             _print_poll_summary(pr_number, output_dir, data=fetch_result)
             has_actionable = _has_actionable_qodo_comments(pr_number, output_dir, data=fetch_result)
+            # Qodo reports a crash only in a PR comment; the CLI session just never completes (#2352).
+            _cli_state = fetch_result.get("qodo_cli_state")
+            if (
+                fetch_ctx is not None
+                and not fetch_result.get("approved")
+                and (_cli_state is None or _cli_state.get("reviewing"))
+                and _qodo_review_crashed(owner, repo, fetch_ctx.get("head_sha"), fetch_ctx.get("issue_comments"))
+            ):
+                print_stderr("[poll] The Qodo review crashed.")
+                if time.time() - _retriggered_at > _QODO_RETRIGGER_COOLDOWN_SECONDS and _retrigger():
+                    _qodo_reviewing_since = None
+                time.sleep(_POLL_SLEEP_SECONDS)
+                continue
             # Findings of an older commit stay open until Qodo has reviewed the head, also when it fixed them.
             if (fetch_result.get("qodo_cli_state") or {}).get("reviewing"):
                 log.debug("[poll] Qodo has not finished the review of the head yet, findings may be old.")
@@ -334,27 +356,13 @@ def _run_qodo_poll(
             # its review_session is authoritative for in-progress detection
             # and the approval summary — no comment-churn heuristics needed.
             _cli_state = fetch_result.get("qodo_cli_state")
-            # Qodo reports a crash only in a PR comment; the CLI session just never completes (#2352).
-            if (
-                fetch_ctx is not None
-                and not fetch_result.get("approved")
-                and (_cli_state is None or _cli_state.get("reviewing"))
-                and time.time() - _crash_retriggered_at > _QODO_RETRIGGER_COOLDOWN_SECONDS
-                and _qodo_review_crashed(owner, repo, fetch_ctx.get("head_sha"), fetch_ctx.get("issue_comments"))
-            ):
-                print_stderr("[poll] The Qodo review crashed.")
-                if _retrigger_qodo_review(owner, repo, pr_number):
-                    _crash_retriggered_at = time.time()
-                    _qodo_reviewing_since = None
-                time.sleep(_POLL_SLEEP_SECONDS)
-                continue
             if _cli_state is not None:
                 if _cli_state.get("reviewing"):
                     if _qodo_reviewing_since is None:
                         _qodo_reviewing_since = time.time()
                     elif time.time() - _qodo_reviewing_since > _QODO_STUCK_TIMEOUT_SECONDS:
                         print_stderr("[poll] Qodo has been reviewing for over 1 hour — likely stuck.")
-                        if _retrigger_qodo_review(owner, repo, pr_number):
+                        if _retrigger():
                             _qodo_reviewing_since = time.time()
                         else:
                             _qodo_reviewing_since = (
@@ -389,7 +397,7 @@ def _run_qodo_poll(
                         _qodo_reviewing_since = time.time()
                     elif time.time() - _qodo_reviewing_since > _QODO_STUCK_TIMEOUT_SECONDS:
                         print_stderr("[poll] Qodo has been reviewing for over 1 hour — likely stuck.")
-                        if _retrigger_qodo_review(owner, repo, pr_number):
+                        if _retrigger():
                             _qodo_reviewing_since = time.time()
                         else:
                             _qodo_reviewing_since = (
@@ -453,7 +461,7 @@ def _run_qodo_poll(
                                         "[poll] Cleanup timed out — triggering /agentic_review"
                                         " to force fresh Qodo review."
                                     )
-                                    _retrigger_qodo_review(owner, repo, pr_number)
+                                    _retrigger()
 
                         except Exception as e:
                             print_stderr(f"[poll] Cleanup check failed: {e}")
