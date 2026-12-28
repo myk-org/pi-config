@@ -7,10 +7,11 @@ import type { AccountInfo, Options } from "@anthropic-ai/claude-agent-sdk";
 import { type PlanLimitWindows, type PlanUsage, readPlanWindows } from "../shared/plan-limits.js";
 import { askClaude, type QueryFunction } from "./models.js";
 
-/** Whose limits these are. Undefined when Claude does not say, as with CLAUDE_CODE_OAUTH_TOKEN. */
-export function accountKey(account: AccountInfo | undefined): string | undefined {
-	if (!account?.email) return undefined;
-	return createHash("sha256").update(JSON.stringify([account.email, account.organization ?? ""])).digest("hex");
+/** Whose limits these are. With CLAUDE_CODE_OAUTH_TOKEN Claude names no account, and the token stands for it. */
+export function accountKey(account: AccountInfo | undefined, env: Options["env"]): string | undefined {
+	const token = env?.CLAUDE_CODE_OAUTH_TOKEN?.trim();
+	const owner = account?.email ? [account.email, account.organization ?? ""] : token ? ["token", token, ""] : undefined;
+	return owner && createHash("sha256").update(JSON.stringify(owner)).digest("hex");
 }
 
 /** A `rate_limit_event`: fractions (0.04 = 4%) and Unix seconds. The SDK's types do not have `unifiedWindows`. */
@@ -34,7 +35,7 @@ export function readPlanUsage(query: QueryFunction, options: Options, signal?: A
 	return askClaude(query, options, async (session) => {
 		const usage = await session.usage_EXPERIMENTAL_MAY_CHANGE_DO_NOT_RELY_ON_THIS_API_YET({ skipBehaviors: true });
 		const windows = windowsFromUsage(usage.rate_limits);
-		const account = accountKey(await session.accountInfo());
+		const account = accountKey(await session.accountInfo(), options.env);
 		return windows && account ? { account, windows } : undefined;
 	}, signal);
 }

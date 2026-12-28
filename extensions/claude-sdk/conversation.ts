@@ -12,8 +12,9 @@ import type { CallToolResult } from "@modelcontextprotocol/sdk/types.js";
 import type { Tool, ToolResultMessage } from "@earendil-works/pi-ai";
 import { settlesWithin, toolsByApiName } from "../shared/live-transcript.js";
 import { createLogger } from "../shared/logger.js";
+import type { PlanLimitsReporter } from "../shared/plan-limits-reporter.js";
 import { TOOL_TIMEOUT_MS } from "./environment.js";
-import { accountKey } from "./limits.js";
+import { accountKey, windowsFromEvent } from "./limits.js";
 import type { Runtime } from "./runtime.js";
 import type { PromptBlock } from "./transcript.js";
 
@@ -110,7 +111,12 @@ export class ClaudeConversation {
 	#stopWatchingAbort = () => {};
 	#account: Promise<string | undefined> | undefined;
 
-	constructor(runtime: Runtime, options: Options, settings: ConversationSettings) {
+	readonly #env: Options["env"];
+	readonly #limits: Pick<PlanLimitsReporter, "update">;
+
+	constructor(runtime: Runtime, options: Options, settings: ConversationSettings, limits: Pick<PlanLimitsReporter, "update">) {
+		this.#env = options.env;
+		this.#limits = limits;
 		this.#settings = settings;
 		this.#setTools(settings.tools);
 		this.#server = this.#createServer(runtime);
@@ -140,13 +146,20 @@ export class ClaudeConversation {
 		return this.#toolList.length > 0;
 	}
 
-	/** The account this process signed in with when it started. Undefined when Claude does not say. */
-	account(): Promise<string | undefined> {
-		this.#account ??= this.#query.accountInfo().then(accountKey).catch((error) => {
+	/** The account this process signed in with when it started. Undefined when nobody says. */
+	#readAccount(): Promise<string | undefined> {
+		this.#account ??= this.#query.accountInfo().then((account) => accountKey(account, this.#env)).catch((error) => {
 			log.warn("claude did not tell its account", { error: String(error) });
 			return undefined;
 		});
 		return this.#account;
+	}
+
+	#reportLimits(info: unknown): void {
+		const windows = windowsFromEvent(info);
+		// Not awaited: the answer does not wait for this.
+		const at = Date.now();
+		if (windows) void this.#readAccount().then((account) => this.#limits.update(windows, account, at));
 	}
 
 	/** Pi's name of a tool Claude called, or undefined for a tool that Pi does not have. */
@@ -305,6 +318,8 @@ export class ClaudeConversation {
 		let failure: Error | undefined;
 		try {
 			for await (const message of this.#query) {
+				// Claude sends the limits once, often right after an answer, when nobody listens any more.
+				if (message.type === "rate_limit_event") this.#reportLimits(message.rate_limit_info);
 				if (this.#interrupted) {
 					// What is left of the interrupted turn; its result message ends it.
 					if (message.type !== "result") continue;

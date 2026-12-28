@@ -56,16 +56,16 @@ To go on by itself when the plan is used up, turn on [`auto_resume_after_limit`]
 
 `pi-ws-server` keeps the newest value from two sources:
 
-- **Every Claude answer** carries the limits. This works with the login and with a token.
+- **`claude` itself** reports the limits with the first answer of a session, and may report them again later. This works with the login and with a token.
 - **Every 5 minutes**, while a `claude-sdk` session is connected, `pi-ws-server` asks the `claude` on its machine for the data behind `/usage`. This sends no prompt and uses no tokens. It needs `claude auth login`.
 
-Values of different plans and accounts are never mixed. Sessions share a value only when `claude` names the same account for them. With `CLAUDE_CODE_OAUTH_TOKEN`, `claude` does not name the account, so such a session shows only the limits from its own answers, and nothing before the first one. A limit that has not started yet, because nothing was used, is not shown.
+Values of different plans and accounts are never mixed. Sessions of the same account share the newest value. With `CLAUDE_CODE_OAUTH_TOKEN`, `claude` does not name the account, so sessions with the same token share it, and there is nothing before the first answer of one of them. Two tokens of one account count as two accounts. A limit that has not started yet, because nothing was used, is not shown.
 
 External tools find the same value, with its `plan` (`claude` or `codex`), as `planLimits` of a session in `GET /api/status` ([Daemon and WebSockets](daemon-and-websockets.html)). The account is never part of it.
 
 ## Your account and Anthropic's terms
 
-- You sign in with `claude` itself. The provider never reads, stores, or sends your credentials. pi-config does not copy your login into [Podman peers](#sign-in-with-a-token) either.
+- You sign in with `claude` itself. The provider never stores or sends your credentials. If you use a token, it computes a hash of it, so that `pi-ws-server` can tell which sessions share [plan limits](#plan-limits). pi-config does not copy your login into [Podman peers](#sign-in-with-a-token) either.
 - Usage counts against your plan's limits. The prices Pi shows are what the same tokens would cost on the API, not a bill.
 - `ANTHROPIC_*` variables (API keys, gateways) and the Vertex and Bedrock switches are not passed on, so requests cannot end up on another account by accident.
 

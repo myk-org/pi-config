@@ -87,7 +87,7 @@ export function createExtension(overrides: Partial<Dependencies> = {}) {
 			const found = await discoverModels(query, options);
 			const models = toProviderModels(found.models, getBuiltinModels("anthropic"));
 			if (models.length === 0) return { status: "failed", reason: "claude listed no models" };
-			if (!isStopped()) limits.setAccount(accountKey(found.account));
+			if (!isStopped()) limits.setAccount(accountKey(found.account, env));
 			return { status: "ready", models };
 		};
 		const provider = new PlanProvider(pi, {

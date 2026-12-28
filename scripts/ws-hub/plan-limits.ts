@@ -2,8 +2,7 @@
  * The only owner of the plan limits (Claude, ChatGPT): newest value per account and window, expiry
  * at the reset time, the warning level, and the 5-minute request to `claude` or `codex`.
  *
- * Plans and accounts are never mixed. A session whose account is unknown (CLAUDE_CODE_OAUTH_TOKEN) sees only
- * the values from its own answers. Account keys stay in this module: not in events, `/api` or logs.
+ * Plans and accounts are never mixed. A session whose account is unknown sees only the values from its own answers. Account keys stay in this module: not in events, `/api` or logs.
  *
  * Zero `@earendil-works/*` or `typebox` runtime imports.
  */

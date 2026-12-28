@@ -26,7 +26,6 @@ import { planLimitError } from "../shared/plan-limits.js";
 import type { PlanLimitsReporter } from "../shared/plan-limits-reporter.js";
 import { continuation, fingerprint } from "../shared/live-transcript.js";
 import { createLogger } from "../shared/logger.js";
-import { windowsFromEvent } from "./limits.js";
 import type { Runtime } from "./runtime.js";
 import { openingBlocks, type PromptBlock, updateBlocks } from "./transcript.js";
 
@@ -126,10 +125,6 @@ class ResponseBuilder {
 		if (message.type === "rate_limit_event") {
 			const { status, resetsAt } = message.rate_limit_info;
 			this.#rejected = status === "rejected" ? { resetsAt: resetsAt === undefined ? undefined : resetsAt * 1000 } : undefined;
-			const windows = windowsFromEvent(message.rate_limit_info);
-			// Not awaited: the answer does not wait for this.
-			const at = Date.now();
-			if (windows) void this.#conversation.account().then((account) => this.#limits.update(windows, account, at));
 			return undefined;
 		}
 		if (message.type !== "result") return undefined;
@@ -451,7 +446,7 @@ export class ClaudeSessions {
 	}
 
 	#start(runtime: Runtime, settings: ConversationSettings, options: SimpleStreamOptions | undefined): ClaudeConversation {
-		const conversation = new ClaudeConversation(runtime, this.#processOptions(options), settings);
+		const conversation = new ClaudeConversation(runtime, this.#processOptions(options), settings, this.#limits);
 		this.#all.add(conversation);
 		const id = isSideRequest(options) ? undefined : options?.sessionId;
 		const previous = id ? this.#sessions.get(id) : undefined;
