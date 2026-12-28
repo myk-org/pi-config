@@ -5821,6 +5821,25 @@ function takeOutPrintedSubstitutions(
   return { rest, inner };
 }
 
+/**
+ * Put the text of plain `NAME=text` assignments at the start of `command`, which always run, in place of `$NAME`, so
+ * that the checks see the real path. A name that is mentioned in any other way could change, so it stays.
+ */
+function inlineLeadingAssignments(command: string): string {
+  const dollars = (text: string): number => text.split("$").length;
+  if (/\bIFS\b/.test(command) || dollars(stripSingleQuotedRegions(command)) !== dollars(command)) return command;
+  const assignment = /\s*([A-Za-z_]\w*)=(?:([\w@%+:,./-]+)|"([\w @%+:,./-]+)")[ \t]*(?:;(?!;)|&&|\n)/y;
+  let out = command;
+  for (let m = assignment.exec(command); m; m = assignment.exec(command)) {
+    const name = m[1]!;
+    const mentions = command.match(new RegExp(`(?<!\\w|\\$|\\$\\{)${name}(?!\\w)`, "g")) ?? [];
+    if (mentions.length !== 1 || SHELL_CONTROL_VAR_RE.test(name)) continue;
+    const value = m[2] ?? m[3]!;
+    out = out.replace(new RegExp(`\\$(?:\\{${name}\\}|${name}(?!\\w))`, "g"), () => value);
+  }
+  return out;
+}
+
 /** Replace `$(...)` and the `names` inside double quotes with `x`, and add the commands to `inner`. */
 function takeOutOfDoubleQuotes(text: string, names: ReadonlySet<string>, inner: string[]): string {
   let out = "";
@@ -5841,7 +5860,7 @@ function takeOutOfDoubleQuotes(text: string, names: ReadonlySet<string>, inner: 
         i = end;
         continue;
       }
-      const ref = /^\$(?:\{(\w+)\}|(\w+))/.exec(text.slice(i));
+      const ref = /^\$(?:\{(\w+)(?::?-[\w .,:@%+/-]*)?\}|(\w+))/.exec(text.slice(i));
       if (ref && names.has(ref[1] ?? ref[2]!)) {
         out += "x";
         i += ref[0].length - 1;
@@ -5879,7 +5898,7 @@ function isCommandStrictlyInsideWorkspaceOrExempt(
   homeDir: string,
 ): boolean {
   if (rawScan.unresolved.length > 0) return false;
-  const printed = takeOutPrintedSubstitutions(command, env);
+  const printed = takeOutPrintedSubstitutions(inlineLeadingAssignments(command), env);
   if (!printed) return false;
   for (const inner of printed.inner) {
     const innerScan = scanBashOutsideCwdTargets(inner, cwd, boundaryRoot, homeDir);

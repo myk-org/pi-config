@@ -3050,6 +3050,10 @@ describe("a flagged command with $(...) that stays inside the project (#2348)", 
       'R="$(git rev-parse HEAD)" && printf "%s\\n" "${R}"',
       'echo "head: $(git rev-parse HEAD)"',
       'echo "a $(cat "sub/a b.txt") b"',
+      'FILE=./inside; echo "$(cat "$FILE")"',
+      'A=1 && FILE="a b.txt"; R=$(cat "${FILE}"); echo "$A $R"',
+      'FILE=./inside; cat "$FILE"',
+      'R=$(some-tool); echo "${R:-none}"',
       `cd ${root}/sub && sleep 60; for i in $(seq 40); do R=$(some-tool poll --dir ${root}/.pi/tmp https://example.com/pull/1 2>/dev/null | tail -1); echo "$R" | jq -e '.ok == true or (.a == .b)' >/dev/null 2>&1 && { echo "$R"; exit 0; }; sleep 60; done; echo "last: $R"; exit 1`,
     ]) {
       assert.equal(await flagged(command), "allow", command);
@@ -3057,9 +3061,28 @@ describe("a flagged command with $(...) that stays inside the project (#2348)", 
   });
 
   it("still blocks output that can become a path or a command, and outside paths inside $(...)", async (t) => {
-    stubFileSystem(t, { [`${root}/link`]: "/virtual/other" });
+    stubFileSystem(t, { [`${root}/link`]: "/virtual/other", [`${root}/sub/link2`]: "/virtual/other" });
     for (const command of [
       'R=$(cat /etc/hostname); echo "$R"',
+      'FILE=/etc/hostname; echo "$(cat "$FILE")"',
+      'FILE=./a; FILE=/etc/hostname; echo "$(cat "$FILE")"',
+      'FILE=./a; read FILE < sub/list; echo "$(cat "$FILE")"',
+      'false && DIR=.; echo "$(cat "$DIR/etc/hostname")"',
+      'DIR=..; echo "$(cat "$DIR/a")"',
+      'FILE=link/a; echo "$(cat "$FILE")"',
+      'A=/et; echo "$(cat "${A}c/hostname")"',
+      'A=.; echo "$(cat "$A$A/a")"',
+      'E=ev; echo "$(${E}al ls)"',
+      'FILE="a /etc/hostname"; echo "$(cat $FILE)"',
+      'FILE=a:/etc/hostname; IFS=:; echo "$(cat $FILE)"',
+      'for x in 1; do FILE=./a; done; echo "$(cat "$FILE")"',
+      'cd sub && echo "$(cat link2/a)"',
+      'echo "$(eval ls)"',
+      'R=$(some-tool); eval "$R"',
+      'echo "$(base64 -d sub/a)"',
+      'F=$(echo L2V0Yw== | base64 -d); cat "$F"',
+      'R=$(some-tool); echo "${R:=a}"',
+      'R=$(some-tool); echo "${R:-$(cat /etc/hostname)}"',
       'R=$(cat ../other/a); echo "$R"',
       'echo "$(cat ~/.netrc)"',
       'echo "$(cat link/a)"',
