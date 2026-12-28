@@ -5,9 +5,8 @@
  */
 import { describe, it, afterEach } from "node:test";
 import assert from "node:assert/strict";
-import childProcess, { execFileSync } from "node:child_process";
-import fs, { existsSync, mkdirSync, readFileSync, symlinkSync, writeFileSync } from "node:fs";
-import { syncBuiltinESMExports } from "node:module";
+import { execFileSync } from "node:child_process";
+import { existsSync, mkdirSync, readFileSync, symlinkSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import {
@@ -36,6 +35,7 @@ import { scanBashOutsideCwdTargets } from "../../../extensions/orchestrator/cwd-
 import { clearSettingsCache, setGlobalSettingsPath } from "../../../extensions/orchestrator/project-settings.js";
 import { clearLogLevelCache, getPiLogPath, setGlobalSessionId } from "../../../extensions/shared/file-logger.js";
 import { isolatedGitEnv } from "../helpers/isolated-env.js";
+import { stubFileSystem } from "../helpers/stub-file-system.js";
 import { makeTempDir } from "../helpers/temp-dirs.js";
 
 const GIT_ENV = isolatedGitEnv();
@@ -51,25 +51,6 @@ function writeProjectSettings(dir: string, settings: Record<string, unknown>): v
   mkdirSync(join(dir, ".pi"), { recursive: true });
   writeFileSync(join(dir, ".pi", "pi-config-settings.json"), JSON.stringify(settings));
   clearSettingsCache();
-}
-
-/** Replaces the file system and `git`: no file exists, and only `links` lead somewhere else. */
-function stubFileSystem(t: any, links: Record<string, string> = {}): void {
-  const missing = (target: unknown): never => {
-    throw Object.assign(new Error(`ENOENT: ${String(target)}`), { code: "ENOENT" });
-  };
-  for (const name of ["lstatSync", "statSync", "readFileSync", "readdirSync", "openSync"] as const) {
-    t.mock.method(fs, name, missing);
-  }
-  for (const name of ["execFileSync", "spawnSync"] as const) t.mock.method(childProcess, name, missing);
-  for (const name of ["mkdirSync", "writeFileSync", "appendFileSync"] as const) t.mock.method(fs, name, () => undefined);
-  t.mock.method(fs, "existsSync", () => false);
-  t.mock.method(fs, "realpathSync", (target: unknown) => links[String(target)] ?? String(target));
-  syncBuiltinESMExports();
-  t.after(() => {
-    t.mock.restoreAll();
-    syncBuiltinESMExports();
-  });
 }
 
 afterEach(() => {
@@ -245,6 +226,7 @@ describe("evaluateBashPolicy quoting, dangerous commands & workflow guards", () 
       "P=.pi; printf x > .pi/tmp/x",
       `cd ${dir} && A=$(cat .pi/tmp/a); echo hi > .pi/tmp/b`,
       "cd ./sub && P=.pi; echo x > .pi/alias",
+      `cd "${dir}/sub" && P=.pi; echo x > .pi/tmp/b`,
     ]) {
       assert.equal((await evaluateBashPolicy({ command, cwd: dir, ui: null })).action, "allow", command);
     }
@@ -253,11 +235,20 @@ describe("evaluateBashPolicy quoting, dangerous commands & workflow guards", () 
   it("still blocks a write that can reach the settings file after such a variable (#2346)", async (t) => {
     const dir = "/virtual/project";
     const settings = `${dir}/.pi/pi-config-settings.json`;
-    stubFileSystem(t, { [`${dir}/.pi/tmp/old-link`]: settings, [`${dir}/sub/.pi/alias`]: settings });
+    stubFileSystem(t, {
+      [`${dir}/.pi/tmp/old-link`]: settings,
+      [`${dir}/sub/.pi/alias`]: settings,
+      "/virtual/a;b/.pi/alias": "/virtual/a;b/.pi/pi-config-settings.json",
+      "/virtual/other/.pi/tmp/alias": "/virtual/other/.pi/pi-config-settings.json",
+    });
     for (const command of [
       "cd ./sub && P=.pi; echo x > .pi/alias",
       `cd ${dir}/sub; P=.pi; echo x > .pi/alias`,
       "cd ./missing; P=.pi; echo x > .pi/tmp/old-link",
+      'cd "/virtual/a;b" && P=.pi; echo x > .pi/alias',
+      "cd /virtual/a\\;b && P=.pi; echo x > .pi/alias",
+      'cd "~/a" && P=.pi; echo x > .pi/tmp/b',
+      "P=.pi; echo x > /virtual/other/.pi/tmp/alias",
     ]) {
       assert.equal((await evaluateBashPolicy({ command, cwd: dir, ui: null })).action, "block", command);
     }

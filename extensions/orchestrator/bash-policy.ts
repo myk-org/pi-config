@@ -15137,20 +15137,24 @@ export async function evaluateBashStageA(input: BashPolicyInput): Promise<BashSt
           ) {
             return false;
           }
-          const plain = command.replace(/\\\r?\n|["'\\]/g, "");
-          const leadingCd = /^\s*cd\s+((?:~?\/|\.\/)[^\s;&|]*)\s*(?:&&|;|\n)/.exec(plain);
-          if (leadingCd && !isStaticPath(leadingCd[1]!)) return false;
+          // Only a folder name without special characters is followed; any other `cd` is refused below.
+          const leadingCd =
+            /^\s*cd\s+(?:(["'])(\.?\/[\w@%+=:,./-]*)\1|((?:~|\.)?\/[\w@%+=:,./-]*))\s*(?:&&|;|\n)/.exec(command);
+          const cdFolder = leadingCd?.[2] ?? leadingCd?.[3];
           if (
             /\b(?:cd|pushd|popd|ln|cp|mv|rsync|tar|cpio|unzip)\b|link|\b(?:python|node|deno|bun|perl|ruby|php)/i.test(
-              plain.slice(leadingCd?.[0].length ?? 0),
+              command.slice(leadingCd?.[0].length ?? 0).replace(/\\\r?\n|["'\\]/g, ""),
             )
           ) {
             return false;
           }
           const folders = [input.cwd];
-          if (leadingCd) folders.push(resolve(input.cwd, leadingCd[1]!.replace(/^~/, homedir())));
+          if (cdFolder) folders.push(resolve(input.cwd, cdFolder.replace(/^~/, homedir())));
           return folders.every((folder) => {
-            const real = realpathNearestExisting(resolve(folder, target));
+            const path = resolve(folder, target);
+            // The stamp ends with isSymbolicLink. A link may lead to the settings of any project, or to none yet.
+            if (lstatStamp(path).endsWith(":true")) return false;
+            const real = realpathNearestExisting(path);
             return real !== null && folders.every((base) => !getProtectedSettingsTargets(base).has(real));
           });
         };
