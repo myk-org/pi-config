@@ -5599,7 +5599,7 @@ const TILDE_HOME_RE = /(?:^|[\s"'`=:(/<>|;&])~(?:\/|$|[\s"'`;|&)])/;
 const SAFE_DEV_NULL_PATHS = new Set(["/dev/null", "/dev/stdin", "/dev/stdout", "/dev/stderr"]);
 
 /**
- * Strip single-quoted literal spans (which do not perform `$VAR` expansion in shell)
+ * Strip single-quoted literal spans and escaped `\$` (which do not perform `$VAR` expansion in shell)
  * so variable-resolution checks inspect only expandable regions.
  */
 function stripSingleQuotedRegions(command: string): string {
@@ -5609,7 +5609,7 @@ function stripSingleQuotedRegions(command: string): string {
   for (let i = 0; i < command.length; i++) {
     const ch = command[i]!;
     if (ch === "\\" && !inSingle && i + 1 < command.length) {
-      out += ch + command[i + 1]!;
+      out += command[i + 1] === "$" ? "  " : ch + command[i + 1]!;
       i++;
       continue;
     }
