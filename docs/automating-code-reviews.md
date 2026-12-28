@@ -60,7 +60,7 @@ Run this inside Pi to start the automatic loop for the current PR. It watches bo
    - the reviewer approves the PR (`"approved": true` from `reviews poll`)
    - you explicitly stop it (`Ctrl+C`, or `stop` / `exit` / `done` / `quit`)
 
-   Each poll is a background command, not an LLM agent, so waiting costs no tokens. It sleeps 300s between checks and can run for 30+ minutes. With the `qodo` CLI installed, the Qodo poll waits until the newest commit is reviewed, so it does not return findings that your last push already fixed.
+   Each poll is a background command, not an LLM agent, so waiting costs no tokens. It sleeps 300s between checks and can run for 30+ minutes. With the `qodo` CLI installed, the Qodo poll waits until the newest commit is reviewed, so it does not return findings that your last push already fixed. When a Qodo review crashes ("Sorry, something went wrong"), the poll asks for a new one with `/agentic_review`, at most once every 30 minutes.
 
    > **Tip:** The loop can run for a long time while waiting for new bot comments. See [Running Background Agents and Scheduled Tasks](async-agents-and-cron.html) for details on monitoring long-running background work.
 

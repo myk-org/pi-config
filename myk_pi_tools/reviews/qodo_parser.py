@@ -20,6 +20,11 @@ if TYPE_CHECKING:
 # Header that identifies a Qodo sticky comment
 QODO_STICKY_HEADER = "Code Review by Qodo"
 
+# A crashed review has the sticky header too, directly followed by this heading.
+_CRASHED_REVIEW_RE = re.compile(
+    rf"<h3>{QODO_STICKY_HEADER}</h3>\s*(?:<img\b[^>]*>\s*)*<h3>Sorry, something went wrong</h3>"
+)
+
 # Pattern matching individual finding summary lines
 # Captures: number, optional strikethrough, title, codes (type, category)
 _FINDING_SUMMARY_RE = re.compile(
@@ -93,7 +98,12 @@ def is_qodo_sticky_comment(body: str) -> bool:
     Matches the <h3>Code Review by Qodo</h3> header that only appears
     in the real sticky comment, not in Qodo replies or PR summaries.
     """
-    return f"<h3>{QODO_STICKY_HEADER}</h3>" in body
+    return f"<h3>{QODO_STICKY_HEADER}</h3>" in body and not is_qodo_crash_comment(body)
+
+
+def is_qodo_crash_comment(body: str) -> bool:
+    """Check if a comment body says that a Qodo review crashed."""
+    return bool(_CRASHED_REVIEW_RE.search(body))
 
 
 def parse_qodo_sticky_comment(body: str) -> list[dict[str, Any]]:
