@@ -6,7 +6,7 @@
 import { describe, it, afterEach } from "node:test";
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { existsSync, mkdirSync, readFileSync, symlinkSync, writeFileSync } from "node:fs";
+import fs, { existsSync, mkdirSync, readFileSync, symlinkSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import {
@@ -35,6 +35,7 @@ import { scanBashOutsideCwdTargets } from "../../../extensions/orchestrator/cwd-
 import { clearSettingsCache, setGlobalSettingsPath } from "../../../extensions/orchestrator/project-settings.js";
 import { clearLogLevelCache, getPiLogPath, setGlobalSessionId } from "../../../extensions/shared/file-logger.js";
 import { isolatedGitEnv } from "../helpers/isolated-env.js";
+import { stubFileSystem } from "../helpers/stub-file-system.js";
 import { makeTempDir } from "../helpers/temp-dirs.js";
 
 const GIT_ENV = isolatedGitEnv();
@@ -213,6 +214,79 @@ describe("evaluateBashPolicy quoting, dangerous commands & workflow guards", () 
     ]) {
       assert.equal((await evaluateBashPolicy({ command, cwd: dir, ui: null })).action, "block", command);
     }
+  });
+
+  it("allows a write to a literal .pi/tmp path after a variable was read from .pi/ (#2346)", async (t) => {
+    stubFileSystem(t);
+    const dir = "/virtual/project";
+    for (const command of [
+      "A=$(base64 -w0 .pi/tmp/a.pem)\necho hi > .pi/tmp/b",
+      "A=$(base64 -w0 .pi/tmp/a.pem)\ncat > .pi/tmp/b <<EOF\ndata: ${A}\nEOF\nKUBECONFIG=.pi/tmp/b oc whoami 2>&1 | head -4",
+      "A=$(cat .pi/tmp/a); echo hi | tee .pi/tmp/b",
+      "P=.pi; printf x > .pi/tmp/x",
+      `cd ${dir} && A=$(cat .pi/tmp/a); echo hi > .pi/tmp/b`,
+      "cd ./sub && P=.pi; echo x > .pi/alias",
+      `cd "${dir}/sub" && P=.pi; echo x > .pi/tmp/b`,
+    ]) {
+      assert.equal((await evaluateBashPolicy({ command, cwd: dir, ui: null })).action, "allow", command);
+    }
+  });
+
+  it("still blocks a write that can reach the settings file after such a variable (#2346)", async (t) => {
+    const dir = "/virtual/project";
+    const settings = `${dir}/.pi/pi-config-settings.json`;
+    stubFileSystem(t, {
+      [`${dir}/.pi/tmp/old-link`]: settings,
+      [`${dir}/sub/.pi/alias`]: settings,
+      "/virtual/a;b/.pi/alias": "/virtual/a;b/.pi/pi-config-settings.json",
+      "/virtual/other/.pi/tmp/alias": "/virtual/other/.pi/pi-config-settings.json",
+    });
+    for (const command of [
+      "cd ./sub && P=.pi; echo x > .pi/alias",
+      `cd ${dir}/sub; P=.pi; echo x > .pi/alias`,
+      "cd ./missing; P=.pi; echo x > .pi/tmp/old-link",
+      'cd "/virtual/a;b" && P=.pi; echo x > .pi/alias',
+      "cd /virtual/a\\;b && P=.pi; echo x > .pi/alias",
+      'cd "~/a" && P=.pi; echo x > .pi/tmp/b',
+      "P=.pi; echo x > /virtual/other/.pi/tmp/alias",
+    ]) {
+      assert.equal((await evaluateBashPolicy({ command, cwd: dir, ui: null })).action, "block", command);
+    }
+    for (const write of [
+      "echo x > .pi/pi-config-settings.json",
+      "echo x > .pi/$A",
+      'echo x > .pi/""$A',
+      "echo x > .pi/''$A",
+      "echo x > .pi/tmp/$A",
+      "echo x > .pi/tmp/../$A",
+      "echo x | tee .pi/$A",
+      'echo x | tee .pi/tmp/ok .pi/"$A"',
+      "echo x > .pi/tmp/ok 2> .pi/$A",
+      "echo x > .pi/pi-con*",
+      "echo x > .pi/tmp/old-link",
+      "echo x | tee .pi/tmp/old-link",
+      'ln -s "$A" .pi/tmp/x; echo x > .pi/tmp/x',
+      'l"n" -s "$A" .pi/tmp/x; echo x > .pi/tmp/x',
+      'cp -s "$A" .pi/tmp/x; echo x > .pi/tmp/x',
+      `ln -s "$A" .pi/tmp/x; bash -c 'echo x > .pi/tmp/x'`,
+      "cd sub; echo x > .pi/alias",
+      "env -C sub bash -c 'echo x > .pi/alias'",
+      `python3 -c 'import os,sys; os.symlink(sys.argv[1], ".pi/tmp/x")' "$A"; echo x > .pi/tmp/x`,
+      "mv other .pi/tmp/x; echo x > .pi/tmp/x",
+    ]) {
+      const command = `A=$(cat .pi/tmp/name)\n${write}`;
+      assert.equal((await evaluateBashPolicy({ command, cwd: dir, ui: null })).action, "block", command);
+    }
+  });
+
+  it("still blocks a write to a hard link after such a variable (#2346)", async (t) => {
+    stubFileSystem(t);
+    let nlink = 1;
+    (fs.lstatSync as any).mock.mockImplementation(() => ({ isSymbolicLink: () => false, nlink }));
+    const command = "P=.pi; echo x > .pi/tmp/alias";
+    assert.equal((await evaluateBashPolicy({ command, cwd: "/virtual/project", ui: null })).action, "allow");
+    nlink = 2;
+    assert.equal((await evaluateBashPolicy({ command, cwd: "/virtual/project", ui: null })).action, "block");
   });
 
   it("blocks a link that gives the settings file a second name", async () => {

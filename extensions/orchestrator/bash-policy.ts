@@ -15110,7 +15110,7 @@ export async function evaluateBashStageA(input: BashPolicyInput): Promise<BashSt
           const text = expandShellVars(seg.text, known);
           return extractWriteTargets(text, tokenize(text), effectiveCmdIdx, cmdWord);
         };
-        const literalTargets = provenVars.size > 0 ? targetsWith(new Map()) : [];
+        const literalTargets = writeTargets.length > 0 ? targetsWith(new Map()) : [];
         const provenTargets = provenVars.size > 0 ? targetsWith(provenVars) : [];
         const isProvenNonSettingsTarget = (i: number): boolean => {
           const target = provenTargets[i];
@@ -15121,6 +15121,47 @@ export async function evaluateBashStageA(input: BashPolicyInput): Promise<BashSt
             isStaticPath(target) &&
             !/\.pi\/.*(?:pi-config|settings\.json)/i.test(target)
           );
+        };
+        // A path written out in full can't depend on a variable, but a link can still lead it to the
+        // settings file: one on disk, or one made by an earlier program in the command. Only a `cd` at
+        // the start is followed; it may fail, so the target is checked from both folders.
+        const isLiteralNonSettingsTarget = (i: number): boolean => {
+          const target = literalTargets[i];
+          if (
+            depth > 0 ||
+            target === undefined ||
+            target !== writeTargets[i] ||
+            !isStaticPath(target) ||
+            target.startsWith("~") ||
+            /pi-config|settings\.json/i.test(target)
+          ) {
+            return false;
+          }
+          // Only a folder name without special characters is followed; any other `cd` is refused below.
+          const leadingCd =
+            /^\s*cd\s+(?:(["'])(\.?\/[\w@%+=:,./-]*)\1|((?:~|\.)?\/[\w@%+=:,./-]*))\s*(?:&&|;|\n)/.exec(command);
+          const cdFolder = leadingCd?.[2] ?? leadingCd?.[3];
+          if (
+            /\b(?:cd|pushd|popd|ln|cp|mv|rsync|tar|cpio|unzip)\b|link|\b(?:python|node|deno|bun|perl|ruby|php)/i.test(
+              command.slice(leadingCd?.[0].length ?? 0).replace(/\\\r?\n|["'\\]/g, ""),
+            )
+          ) {
+            return false;
+          }
+          const folders = [input.cwd];
+          if (cdFolder) folders.push(resolve(input.cwd, cdFolder.replace(/^~/, homedir())));
+          return folders.every((folder) => {
+            const path = resolve(folder, target);
+            // A file with a second name may be the settings of any project, or a link to one that does not exist yet.
+            try {
+              const stat = lstatSync(path);
+              if (stat.isSymbolicLink() || stat.nlink > 1) return false;
+            } catch (err) {
+              if ((err as NodeJS.ErrnoException).code !== "ENOENT") return false;
+            }
+            const real = realpathNearestExisting(path);
+            return real !== null && folders.every((base) => !getProtectedSettingsTargets(base).has(real));
+          });
         };
         for (const [targetIdx, clean] of writeTargets.entries()) {
           if (
@@ -15141,7 +15182,12 @@ export async function evaluateBashStageA(input: BashPolicyInput): Promise<BashSt
             enfLog.debug("protected_settings_param_transform_redirect_blocked", "target", clean);
             return "settings";
           }
-          if (sawPiFragmentVar && /(?:\.pi\/|\$)/i.test(clean) && !isProvenNonSettingsTarget(targetIdx)) {
+          if (
+            sawPiFragmentVar &&
+            /(?:\.pi\/|\$)/i.test(clean) &&
+            !isProvenNonSettingsTarget(targetIdx) &&
+            !isLiteralNonSettingsTarget(targetIdx)
+          ) {
             enfLog.debug("protected_settings_fragment_var_redirect_blocked", "target", clean);
             return "settings";
           }
