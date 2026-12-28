@@ -66,6 +66,10 @@ export const STRIP_ENV_KEYS = Object.freeze([
   "PI_OUTSIDE_CWD_ACCESS",
   "PI_CWD_BOUNDARY_MODE",
   "PI_CWD_BOUNDARY_ROOT",
+  // Set by the Pi session that runs the tests.
+  "PI_MODEL",
+  "PI_PRIMARY_MODEL",
+  "PI_COMMENT_SIGNATURE",
   "PI_COMS_SUPERVISED_PEER",
   "PI_COMS_CONTAINER_NAME",
   "PI_COMS_PARENT_SESSION_ID",

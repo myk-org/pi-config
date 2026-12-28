@@ -1,7 +1,7 @@
 /** The plan limits at the edge of each source: units, bad data, the account, and the request without a prompt. */
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
-import type { Api, Model } from "@earendil-works/pi-ai";
+import type { Api, Message, Model } from "@earendil-works/pi-ai";
 import { accountKey, readPlanUsage, windowsFromEvent, windowsFromUsage } from "../../../extensions/claude-sdk/limits.js";
 import { ClaudeSessions } from "../../../extensions/claude-sdk/stream.js";
 import { planLimitDetails } from "../../../extensions/shared/plan-limits.js";
@@ -59,14 +59,18 @@ describe("bad data", () => {
 
 describe("the account", () => {
   it("is the same for the same login and different for another organization", () => {
-    const key = accountKey({ email: "a@example.com", organization: "A" });
-    assert.equal(key, accountKey({ email: "a@example.com", organization: "A" }));
-    assert.notEqual(key, accountKey({ email: "a@example.com", organization: "B" }));
+    const key = accountKey({ email: "a@example.com", organization: "A" }, {});
+    assert.equal(key, accountKey({ email: "a@example.com", organization: "A" }, {}));
+    assert.notEqual(key, accountKey({ email: "a@example.com", organization: "B" }, {}));
     assert.doesNotMatch(key!, /example/);
   });
 
-  it("is unknown with a token", () => {
-    assert.equal(accountKey({ tokenSource: "CLAUDE_CODE_OAUTH_TOKEN" }), undefined);
+  it("is the token when Claude names no account", () => {
+    const key = (token?: string) => accountKey({ tokenSource: "CLAUDE_CODE_OAUTH_TOKEN" }, { CLAUDE_CODE_OAUTH_TOKEN: token });
+    assert.match(key("one")!, /^[0-9a-f]{64}$/);
+    assert.equal(key("one"), key("one"));
+    assert.notEqual(key("one"), key("two"));
+    assert.deepEqual([key(), key(" ")], [undefined, undefined]);
   });
 });
 
@@ -76,7 +80,7 @@ describe("the usage request", () => {
     claude.login.account = { email: "a@example.com" };
     claude.login.usage = async () => ({ rate_limits: { five_hour: { utilization: 5, resets_at: RESET_ISO } } });
     const usage = await readPlanUsage(claude.query, {});
-    assert.deepEqual(usage, { account: accountKey({ email: "a@example.com" }), windows: { five_hour: { percent: 5, resetsAt: RESET * 1000 } } });
+    assert.deepEqual(usage, { account: accountKey({ email: "a@example.com" }, {}), windows: { five_hour: { percent: 5, resetsAt: RESET * 1000 } } });
     assert.deepEqual([claude.processes[0]!.prompts, claude.processes[0]!.closed], [[], true]);
   });
 
@@ -93,18 +97,30 @@ describe("the usage request", () => {
   });
 });
 
-it("an answer reports its limits together with the account of its process", async () => {
-  const claude = createFakeClaude([{ text: "hello", limits: EVENT }, { text: "again", limits: {} }]);
+it("reports the limits that arrive after an answer, also when it ended in a tool call", async () => {
+  const claude = createFakeClaude([{ tools: [{ id: "t1", name: "lookup" }], limits: EVENT }, { text: "done", limits: {} }]);
   claude.login.account = { email: "a@example.com" };
   const reports: unknown[] = [];
   const sessions = new ClaudeSessions(async () => claude.runtime, {}, { update: (windows, account) => reports.push([windows, account]), reached() {} });
   try {
     const model = { id: "claude-opus-5-6", api: "claude-agent-sdk", provider: "claude-sdk", cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 } } as unknown as Model<Api>;
-    for (const content of ["one", "two"]) {
-      const answer = await sessions.stream(model, { messages: [{ role: "user", content, timestamp: 1 }] }).result();
-      assert.equal(answer.stopReason, "stop");
-    }
-    assert.deepEqual(reports, [[windowsFromEvent(EVENT), accountKey(claude.login.account)]]);
+    const messages = [
+      { role: "system", content: "", toolsAdded: [{ name: "lookup", description: "", parameters: { type: "object" } }], timestamp: 1 },
+      { role: "user", content: "one", timestamp: 1 },
+    ] as unknown as Message[];
+    const ask = async () => {
+      const answer = await sessions.stream(model, { messages }, { sessionId: "s1" }).result();
+      messages.push(answer);
+      return answer.stopReason;
+    };
+    assert.equal(await ask(), "toolUse");
+    // The tool runs, and nobody listens to Claude.
+    for (let i = 0; i < 5; i++) await new Promise((resolve) => setImmediate(resolve));
+    assert.equal(reports.length, 1);
+    messages.push({ role: "toolResult", toolCallId: "t1", toolName: "lookup", content: [{ type: "text", text: "x" }], isError: false, timestamp: 1 });
+    assert.equal(await ask(), "stop");
+    assert.equal(claude.processes.length, 1);
+    assert.deepEqual(reports, [[windowsFromEvent(EVENT), accountKey(claude.login.account, {})]]);
   } finally {
     sessions.closeAll();
   }

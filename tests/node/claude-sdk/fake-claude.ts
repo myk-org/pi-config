@@ -24,7 +24,7 @@ export interface Reply {
   /** The process dies. */
   crashes?: string;
   usage?: Record<string, unknown>;
-  /** Sent as the `rate_limit_info` of a `rate_limit_event`. */
+  /** Sent as the `rate_limit_info` of a `rate_limit_event`, like Claude Code after the answer, or before an error. */
   limits?: unknown;
 }
 
@@ -97,12 +97,15 @@ export function createFakeClaude(replies: Reply[], models: ModelInfo[] = MODELS)
 
     /** Returns false when the turn ended early. */
     const say = async (reply: Reply): Promise<boolean> => {
-      if (reply.limits) emit({ type: "rate_limit_event", rate_limit_info: reply.limits });
+      const sendLimits = () => {
+        if (reply.limits) emit({ type: "rate_limit_event", rate_limit_info: reply.limits });
+      };
       if (reply.crashes) {
         end(new Error(reply.crashes));
         return false;
       }
       if (reply.error) {
+        sendLimits();
         emit({ type: "assistant", parent_tool_use_id: null, error: reply.error.kind, message: { content: [{ type: "text", text: reply.error.text }] } });
         emit({ type: "result", subtype: "success", is_error: true, result: reply.error.result ?? reply.error.text });
         return false;
@@ -127,6 +130,9 @@ export function createFakeClaude(replies: Reply[], models: ModelInfo[] = MODELS)
       }
       event({ type: "message_delta", delta: { stop_reason: reply.stopReason ?? (reply.tools ? "tool_use" : "end_turn") }, usage: { output_tokens: 7 } });
       event({ type: "message_stop" });
+      // Pi stops listening after a tool call, and only then the limits arrive.
+      await new Promise<void>((resolve) => setImmediate(resolve));
+      sendLimits();
       // Like Claude Code, one call after the other.
       for (const tool of reply.tools ?? []) {
         try {
