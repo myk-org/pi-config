@@ -215,6 +215,46 @@ describe("evaluateBashPolicy quoting, dangerous commands & workflow guards", () 
     }
   });
 
+  it("allows a write to a literal .pi/tmp path after a variable was read from .pi/ (#2346)", async () => {
+    const dir = makeTempDir("pi-bash-policy-literal-");
+    for (const command of [
+      "A=$(base64 -w0 .pi/tmp/a.pem)\necho hi > .pi/tmp/b",
+      "A=$(base64 -w0 .pi/tmp/a.pem)\ncat > .pi/tmp/b <<EOF\ndata: ${A}\nEOF\nKUBECONFIG=.pi/tmp/b oc whoami 2>&1 | head -4",
+      "A=$(cat .pi/tmp/a); echo hi | tee .pi/tmp/b",
+      "P=.pi; printf x > .pi/tmp/x",
+    ]) {
+      assert.equal((await evaluateBashPolicy({ command, cwd: dir, ui: null })).action, "allow", command);
+    }
+  });
+
+  it("still blocks a write that can reach the settings file after such a variable (#2346)", async () => {
+    const dir = makeTempDir("pi-bash-policy-literal-");
+    mkdirSync(join(dir, ".pi", "tmp"), { recursive: true });
+    writeFileSync(join(dir, ".pi", "pi-config-settings.json"), "{}");
+    symlinkSync("../pi-config-settings.json", join(dir, ".pi", "tmp", "old-link"));
+    for (const write of [
+      "echo x > .pi/pi-config-settings.json",
+      "echo x > .pi/$A",
+      'echo x > .pi/""$A',
+      "echo x > .pi/''$A",
+      "echo x > .pi/tmp/$A",
+      "echo x > .pi/tmp/../$A",
+      "echo x | tee .pi/$A",
+      'echo x | tee .pi/tmp/ok .pi/"$A"',
+      "echo x > .pi/tmp/ok 2> .pi/$A",
+      "echo x > .pi/pi-con*",
+      "echo x > .pi/tmp/old-link",
+      "echo x | tee .pi/tmp/old-link",
+      'ln -s "$A" .pi/tmp/x; echo x > .pi/tmp/x',
+      'l"n" -s "$A" .pi/tmp/x; echo x > .pi/tmp/x',
+      'cp -s "$A" .pi/tmp/x; echo x > .pi/tmp/x',
+      `ln -s "$A" .pi/tmp/x; bash -c 'echo x > .pi/tmp/x'`,
+    ]) {
+      const command = `A=$(cat .pi/tmp/name)\n${write}`;
+      assert.equal((await evaluateBashPolicy({ command, cwd: dir, ui: null })).action, "block", command);
+    }
+  });
+
   it("blocks a link that gives the settings file a second name", async () => {
     const dir = makeTempDir("pi-bash-policy-link-");
     const run = async (command: string) => (await evaluateBashPolicy({ command, cwd: dir, ui: null })).action;

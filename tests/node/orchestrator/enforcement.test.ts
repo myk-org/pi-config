@@ -1942,7 +1942,6 @@ describe("dangerous command allowlist — gate level (#949 / #963 / #1664 / #166
       `echo x > ".pi/tmp/$X"`,
       `P=.pi; echo x > ".pi/tmp/x$F.log"`,
       `D=.pi/tmp; echo x > "$D/x$F.log"`,
-      `P=.pi; printf x > .pi/tmp/x`,
       `echo x > ".pi/tmp/sub/$F"`,
       `HTTPD="$HOME/.pi/agent/npm/node_modules/pi-orchestrator-config/scripts/httpd.py"; F=$(printf '../../pi-%s-%s.%s' config settings json); echo x > ".pi/tmp/sub/$F"`,
     ]) {

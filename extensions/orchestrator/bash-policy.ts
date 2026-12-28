@@ -15110,7 +15110,7 @@ export async function evaluateBashStageA(input: BashPolicyInput): Promise<BashSt
           const text = expandShellVars(seg.text, known);
           return extractWriteTargets(text, tokenize(text), effectiveCmdIdx, cmdWord);
         };
-        const literalTargets = provenVars.size > 0 ? targetsWith(new Map()) : [];
+        const literalTargets = writeTargets.length > 0 ? targetsWith(new Map()) : [];
         const provenTargets = provenVars.size > 0 ? targetsWith(provenVars) : [];
         const isProvenNonSettingsTarget = (i: number): boolean => {
           const target = provenTargets[i];
@@ -15120,6 +15120,21 @@ export async function evaluateBashStageA(input: BashPolicyInput): Promise<BashSt
             Boolean(literalTargets[i]?.includes("$")) &&
             isStaticPath(target) &&
             !/\.pi\/.*(?:pi-config|settings\.json)/i.test(target)
+          );
+        };
+        // A path written out in full can't depend on a variable, but a link made earlier in the command
+        // or already on disk can still lead to the settings file.
+        const isLiteralNonSettingsTarget = (i: number): boolean => {
+          const target = literalTargets[i];
+          return (
+            target !== undefined &&
+            target === writeTargets[i] &&
+            isStaticPath(target) &&
+            !/pi-config|settings\.json/i.test(target) &&
+            !/\b(?:ln|link|cp)\b/.test(command.replace(/\\\r?\n|["'\\]/g, "")) &&
+            !getProtectedSettingsTargets(input.cwd).has(
+              realpathNearestExisting(resolve(input.cwd, target.replace(/^~(?=\/)/, homedir()))) ?? "",
+            )
           );
         };
         for (const [targetIdx, clean] of writeTargets.entries()) {
@@ -15141,7 +15156,12 @@ export async function evaluateBashStageA(input: BashPolicyInput): Promise<BashSt
             enfLog.debug("protected_settings_param_transform_redirect_blocked", "target", clean);
             return "settings";
           }
-          if (sawPiFragmentVar && /(?:\.pi\/|\$)/i.test(clean) && !isProvenNonSettingsTarget(targetIdx)) {
+          if (
+            sawPiFragmentVar &&
+            /(?:\.pi\/|\$)/i.test(clean) &&
+            !isProvenNonSettingsTarget(targetIdx) &&
+            !isLiteralNonSettingsTarget(targetIdx)
+          ) {
             enfLog.debug("protected_settings_fragment_var_redirect_blocked", "target", clean);
             return "settings";
           }
