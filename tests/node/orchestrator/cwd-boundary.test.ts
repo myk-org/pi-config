@@ -17,6 +17,7 @@ import {
   evaluateCwdBoundaryAccess,
   evaluateCwdBoundaryStageAForFileTools,
   findEscapingSymlinkInCwd,
+  handleDecisionFlaggedOutsideCwd,
   isBundledPiConfigAssetPath,
   isInstalledSkillPath,
   isReadOnlyPiInternalPath,
@@ -34,6 +35,7 @@ import {
   resolveEffectiveOutsideCwdAccess,
 } from "../../../extensions/orchestrator/project-settings.js";
 import { withIsolatedHome } from "../helpers/isolated-env.js";
+import { stubFileSystem } from "../helpers/stub-file-system.js";
 import { makeTempDir } from "../helpers/temp-dirs.js";
 
 const cleanups: Array<() => void> = [];
@@ -3014,4 +3016,83 @@ describe("scanBashOutsideCwdTargets false positives (#2137)", () => {
   ]) {
     it(`still blocks: ${command}`, () => assert.notDeepEqual(reported(command), []));
   }
+});
+
+describe("a flagged command with $(...) that stays inside the project (#2348)", () => {
+  const root = "/virtual/project";
+  const flagged = async (command: string) =>
+    (await handleDecisionFlaggedOutsideCwd({
+      toolName: "bash",
+      input: { command },
+      cwd: root,
+      boundaryRoot: root,
+      mode: "deny",
+      allowlists: { outsidePaths: [], outsideSymlinks: [] },
+      ui: null,
+      homeDir: "/virtual/home",
+      env: { HOME: "/virtual/home", EXPORTED: "1" },
+      provider: "p",
+      model: "m",
+      probability: 0.52,
+      escapingSymlinks: [
+        { symlinkPath: "link", realpath: "/virtual/other", inside_cwd: false, dangling: false, allowlist_mode: "not_allowlisted" },
+      ],
+    } as Parameters<typeof handleDecisionFlaggedOutsideCwd>[0])) === undefined
+      ? "allow"
+      : "block";
+
+  it("allows output that is only printed", async (t) => {
+    stubFileSystem(t);
+    for (const command of [
+      "for i in $(seq 40); do echo hi; done",
+      'for i in $(seq 1 3); do echo "try $i"; done',
+      `R=$(some-tool --output-dir ${root}/.pi/tmp | tail -1); echo "$R"`,
+      'R="$(git rev-parse HEAD)" && printf "%s\\n" "${R}"',
+      'echo "head: $(git rev-parse HEAD)"',
+      'echo "a $(cat "sub/a b.txt") b"',
+      `cd ${root}/sub && sleep 60; for i in $(seq 40); do R=$(some-tool poll --dir ${root}/.pi/tmp https://example.com/pull/1 2>/dev/null | tail -1); echo "$R" | jq -e '.ok == true or (.a == .b)' >/dev/null 2>&1 && { echo "$R"; exit 0; }; sleep 60; done; echo "last: $R"; exit 1`,
+    ]) {
+      assert.equal(await flagged(command), "allow", command);
+    }
+  });
+
+  it("still blocks output that can become a path or a command, and outside paths inside $(...)", async (t) => {
+    stubFileSystem(t, { [`${root}/link`]: "/virtual/other" });
+    for (const command of [
+      'R=$(cat /etc/hostname); echo "$R"',
+      'R=$(cat ../other/a); echo "$R"',
+      'echo "$(cat ~/.netrc)"',
+      'echo "$(cat link/a)"',
+      'echo "$(cat "$OUTSIDE/a")"',
+      `echo "$(python3 -c 'print(1)')"`,
+      'echo "$(echo "$(cat /etc/hostname)")"',
+      'cat "$(some-tool)"',
+      "$(some-tool)",
+      'R=$(some-tool); cat "$R"',
+      'R=$(some-tool); cat ${R}/a',
+      'R=$(some-tool); cat "${R:-a}"',
+      "R=$(some-tool); $R",
+      'R=$(some-tool); P=a; P="$R"; cat "$P"',
+      'P=a; P=$(some-tool); cat "$P"',
+      'R=$(some-tool); P=a; printf -v P "$R"; cat "$P"',
+      'R=$(some-tool); echo x > "$R"',
+      'R=$(some-tool); echo "$R" > "$R"',
+      'echo "a" > "$(some-tool)"',
+      'R=$(some-tool); echo "$R" | xargs cat',
+      'R=$(some-tool); echo "$R" | head -1 | xargs cat',
+      'R=$(some-tool); echo "$R" | sh',
+      'R=$(some-tool); cat < <(echo "$R")',
+      "R=$(some-tool); echo $R",
+      "for i in $(some-tool); do echo \"$i\"; done",
+      'R=$(some-tool); echo() { cat "$1"; }; echo "$R"',
+      `R=$(some-tool); trap 'cat "$R"' EXIT`,
+      "CDPATH=$(some-tool); cd sub && cat a",
+      "EXPORTED=$(some-tool); git status",
+      "GIT_DIR=$(some-tool) git status",
+      "R=$(some-tool); cat <<EOF\n$R\nEOF",
+      "echo `some-tool`",
+    ]) {
+      assert.equal(await flagged(command), "block", command);
+    }
+  });
 });
