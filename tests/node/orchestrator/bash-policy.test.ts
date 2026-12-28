@@ -6,7 +6,7 @@
 import { describe, it, afterEach } from "node:test";
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { existsSync, mkdirSync, readFileSync, symlinkSync, writeFileSync } from "node:fs";
+import fs, { existsSync, mkdirSync, readFileSync, symlinkSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import {
@@ -277,6 +277,16 @@ describe("evaluateBashPolicy quoting, dangerous commands & workflow guards", () 
       const command = `A=$(cat .pi/tmp/name)\n${write}`;
       assert.equal((await evaluateBashPolicy({ command, cwd: dir, ui: null })).action, "block", command);
     }
+  });
+
+  it("still blocks a write to a hard link after such a variable (#2346)", async (t) => {
+    stubFileSystem(t);
+    let nlink = 1;
+    (fs.lstatSync as any).mock.mockImplementation(() => ({ isSymbolicLink: () => false, nlink }));
+    const command = "P=.pi; echo x > .pi/tmp/alias";
+    assert.equal((await evaluateBashPolicy({ command, cwd: "/virtual/project", ui: null })).action, "allow");
+    nlink = 2;
+    assert.equal((await evaluateBashPolicy({ command, cwd: "/virtual/project", ui: null })).action, "block");
   });
 
   it("blocks a link that gives the settings file a second name", async () => {

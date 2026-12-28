@@ -15152,8 +15152,13 @@ export async function evaluateBashStageA(input: BashPolicyInput): Promise<BashSt
           if (cdFolder) folders.push(resolve(input.cwd, cdFolder.replace(/^~/, homedir())));
           return folders.every((folder) => {
             const path = resolve(folder, target);
-            // The stamp ends with isSymbolicLink. A link may lead to the settings of any project, or to none yet.
-            if (lstatStamp(path).endsWith(":true")) return false;
+            // A file with a second name may be the settings of any project, or a link to one that does not exist yet.
+            try {
+              const stat = lstatSync(path);
+              if (stat.isSymbolicLink() || stat.nlink > 1) return false;
+            } catch (err) {
+              if ((err as NodeJS.ErrnoException).code !== "ENOENT") return false;
+            }
             const real = realpathNearestExisting(path);
             return real !== null && folders.every((base) => !getProtectedSettingsTargets(base).has(real));
           });
