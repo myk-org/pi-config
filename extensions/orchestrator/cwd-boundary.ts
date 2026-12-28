@@ -5599,7 +5599,7 @@ const TILDE_HOME_RE = /(?:^|[\s"'`=:(/<>|;&])~(?:\/|$|[\s"'`;|&)])/;
 const SAFE_DEV_NULL_PATHS = new Set(["/dev/null", "/dev/stdin", "/dev/stdout", "/dev/stderr"]);
 
 /**
- * Strip single-quoted literal spans (which do not perform `$VAR` expansion in shell)
+ * Strip single-quoted literal spans and escaped `\$` (which do not perform `$VAR` expansion in shell)
  * so variable-resolution checks inspect only expandable regions.
  */
 function stripSingleQuotedRegions(command: string): string {
@@ -5609,7 +5609,7 @@ function stripSingleQuotedRegions(command: string): string {
   for (let i = 0; i < command.length; i++) {
     const ch = command[i]!;
     if (ch === "\\" && !inSingle && i + 1 < command.length) {
-      out += ch + command[i + 1]!;
+      out += command[i + 1] === "$" ? "  " : ch + command[i + 1]!;
       i++;
       continue;
     }
@@ -5745,6 +5745,133 @@ function allShellVarsLocallyResolved(
 
 const UNQUOTED_GLOB_OR_BRACE_RE = /[*?[\]{}]/;
 
+const LEADING_KEYWORDS_RE = /^\s*(?:(?:do|then|else|if|while|until|!|\{)\s+)*/;
+const SEQ_LOOP_RE = /^\s*for\s+([A-Za-z_]\w*)\s+in\s+\$\(\s*seq(?:\s+-?\d+){1,3}\s*\)\s*$/;
+/** Can turn a printed value into a path or a command, or change what `echo` or a plain assignment does. */
+const VALUE_ESCAPE_RE = /[()`]|<<|\[\[|(?<![\w./-])(?:export|declare|typeset|readonly|local|set|shopt|alias|function|let|trap)(?![\w./-])/;
+const SHELL_CONTROL_VAR_RE = /^(?:PATH|CDPATH|HOME|PWD|OLDPWD|IFS|ENV|BASH.*|SHELLOPTS|LD_.*|GIT_.*|TMPDIR)$/;
+/** Read stdin only as data. `xargs`, `sort` and `wc` can read file names from it. */
+const DATA_ONLY_PIPE_READERS = new Set(["jq", "grep", "head", "tail", "cut", "tr"]);
+
+/**
+ * Take every `$(...)` out of `command` when its output is only printed: `NAME=$(...)`, `for NAME in $(seq N)`,
+ * or inside double quotes of `echo`/`printf`. A `NAME` set this way may only be used in such double quotes.
+ * Returns the command without them and the commands inside them, or null when the output could become a path,
+ * a command or a redirect target.
+ */
+function takeOutPrintedSubstitutions(
+  command: string,
+  env: NodeJS.ProcessEnv,
+): { rest: string; inner: string[] } | null {
+  if (!command.includes("$(")) return { rest: command, inner: [] };
+  const cleaned = stripUnquotedShellComments(preprocessAnsiCQuotes(command));
+  const inner: string[] = [];
+  const printedVars = new Set<string>();
+  const segments = unquotedSegments(cleaned, { preserveCommandSubstitutions: true }).map((seg) => {
+    const lead = LEADING_KEYWORDS_RE.exec(seg.text)![0];
+    const body = seg.text.slice(lead.length).trimEnd();
+    const loop = SEQ_LOOP_RE.exec(body);
+    if (loop) {
+      printedVars.add(loop[1]!);
+      return { start: seg.start, length: seg.text.length, lead, body: "for x in 1", prints: false };
+    }
+    const assign = /^([A-Za-z_]\w*)=("?)(?=\$\()/.exec(body);
+    if (assign) {
+      const open = assign[0].length;
+      const end = findBalancedCommandSubstEnd(body, open);
+      if (end !== -1 && body.slice(end + 1) === assign[2]) {
+        printedVars.add(assign[1]!);
+        inner.push(body.slice(open + 2, end));
+        return { start: seg.start, length: seg.text.length, lead, body: "true", prints: false };
+      }
+    }
+    return { start: seg.start, length: seg.text.length, lead, body, prints: /^(?:echo|printf)\s/.test(body) };
+  });
+  for (const name of printedVars) {
+    if (name in env || SHELL_CONTROL_VAR_RE.test(name)) return null;
+  }
+
+  let rest = "";
+  let cursor = 0;
+  for (const seg of segments) {
+    rest += cleaned.slice(cursor, seg.start) + seg.lead;
+    cursor = seg.start + seg.length;
+    const printed = seg.prints ? takeOutOfDoubleQuotes(seg.body, printedVars, inner) : seg.body;
+    if (printed !== seg.body) {
+      const redirects = stripAllQuotedRegions(printed).replace(/\d?>&\d|\d?>\s*\/dev\/null(?=\s|$)/g, "");
+      if (/[<>]/.test(redirects) || tokenize(printed).some((tok) => tok.startsWith("-v"))) return null;
+    }
+    // What is left must not use a value that only printing may use.
+    SHELL_VAR_TOKEN_RE.lastIndex = 0;
+    for (const m of stripSingleQuotedRegions(printed).matchAll(SHELL_VAR_TOKEN_RE)) {
+      const name = /^[!#]?(\w+)/.exec(m[1] ?? m[2] ?? "")?.[1];
+      if (name && printedVars.has(name)) return null;
+    }
+    rest += printed;
+  }
+  rest += cleaned.slice(cursor);
+
+  const shellOnly = stripAllQuotedRegions(rest);
+  if (rest.includes("$(") || VALUE_ESCAPE_RE.test(shellOnly)) return null;
+  for (const m of shellOnly.matchAll(/(?<![|>])\|(?!\|)&?\s*(\S*)/g)) {
+    if (!DATA_ONLY_PIPE_READERS.has(m[1]!)) return null;
+  }
+  // A line break could end a comment inside the parentheses, so the closing one would be a guess.
+  if (inner.some((text) => text.startsWith("(") || text.includes("\n"))) return null;
+  return { rest, inner };
+}
+
+/**
+ * Put the text of plain `NAME=text` assignments at the start of `command`, which always run, in place of `$NAME`, so
+ * that the checks see the real path. A name that is mentioned in any other way could change, so it stays.
+ */
+function inlineLeadingAssignments(command: string): string {
+  const dollars = (text: string): number => text.split("$").length;
+  if (/\bIFS\b/.test(command) || dollars(stripSingleQuotedRegions(command)) !== dollars(command)) return command;
+  const assignment = /\s*([A-Za-z_]\w*)=(?:([\w@%+:,./-]+)|"([\w @%+:,./-]+)")[ \t]*(?:;(?!;)|&&|\n)/y;
+  let out = command;
+  for (let m = assignment.exec(command); m; m = assignment.exec(command)) {
+    const name = m[1]!;
+    const mentions = command.match(new RegExp(`(?<!\\w|\\$|\\$\\{)${name}(?!\\w)`, "g")) ?? [];
+    if (mentions.length !== 1 || SHELL_CONTROL_VAR_RE.test(name)) continue;
+    const value = m[2] ?? m[3]!;
+    out = out.replace(new RegExp(`\\$(?:\\{${name}\\}|${name}(?!\\w))`, "g"), () => value);
+  }
+  return out;
+}
+
+/** Replace `$(...)` and the `names` inside double quotes with `x`, and add the commands to `inner`. */
+function takeOutOfDoubleQuotes(text: string, names: ReadonlySet<string>, inner: string[]): string {
+  let out = "";
+  let quote = "";
+  for (let i = 0; i < text.length; i++) {
+    const ch = text[i]!;
+    if (ch === "\\" && quote !== "'") {
+      out += text.slice(i, i + 2);
+      i++;
+      continue;
+    }
+    if ((ch === '"' || ch === "'") && (quote === "" || quote === ch)) quote = quote ? "" : ch;
+    if (ch === "$" && quote === '"') {
+      const end = text[i + 1] === "(" ? findBalancedCommandSubstEnd(text, i) : -1;
+      if (end !== -1) {
+        inner.push(text.slice(i + 2, end));
+        out += "x";
+        i = end;
+        continue;
+      }
+      const ref = /^\$(?:\{(\w+)(?::?-[\w .,:@%+/-]*)?\}|(\w+))/.exec(text.slice(i));
+      if (ref && names.has(ref[1] ?? ref[2]!)) {
+        out += "x";
+        i += ref[0].length - 1;
+        continue;
+      }
+    }
+    out += ch;
+  }
+  return out;
+}
+
 /**
  * Deterministic Stage-A verification that every explicit path/token in `command`
  * stays strictly inside `workspace_cwd` (or Stage-A allowlists / read-only installed
@@ -5758,6 +5885,7 @@ const UNQUOTED_GLOB_OR_BRACE_RE = /[*?[\]{}]/;
  * as well as allowlisted local-var commands like `FILE=/opt/data/input; cat "$FILE"`,
  * while keeping `git -C/etc`, `tar -C/etc`, `awk system(...)`, `python3 -c`, `node -e`,
  * unassigned `$VAR`, `..`, escaping symlinks, and outside paths 100% enforced by Stage B.
+ * The command inside a `$(...)` that is only printed must pass the same check (#2348).
  */
 function isCommandStrictlyInsideWorkspaceOrExempt(
   command: string,
@@ -5770,6 +5898,19 @@ function isCommandStrictlyInsideWorkspaceOrExempt(
   homeDir: string,
 ): boolean {
   if (rawScan.unresolved.length > 0) return false;
+  const printed = takeOutPrintedSubstitutions(inlineLeadingAssignments(command), env);
+  if (!printed) return false;
+  for (const inner of printed.inner) {
+    const innerScan = scanBashOutsideCwdTargets(inner, cwd, boundaryRoot, homeDir);
+    if (
+      !isCommandStrictlyInsideWorkspaceOrExempt(
+        inner, innerScan, cwd, boundaryRoot, allowlists, escapingSymlinks, env, homeDir,
+      )
+    ) {
+      return false;
+    }
+  }
+  command = printed.rest;
   if (INLINE_OR_OBFUSCATED_EXEC_RE.test(command)) return false;
   if (!allShellVarsLocallyResolved(command, rawScan)) return false;
   if (DOTDOT_TRAVERSAL_RE.test(command)) return false;
@@ -5888,7 +6029,9 @@ function isCommandStrictlyInsideWorkspaceOrExempt(
   // Guard against wildcard/glob expansion (`cat *`, `cat ?`, `cat [a-z]*`) matching a
   // non-read_write escaping symlink (e.g. `z -> /etc/hostname`) inside the workspace.
   const hasRestrictedEscapingSymlink = escapingSymlinks.some((sym) => sym.allowlist_mode !== "read_write");
-  if (hasRestrictedEscapingSymlink && UNQUOTED_GLOB_OR_BRACE_RE.test(stripAllQuotedRegions(cleaned))) {
+  // A brace that stands alone groups commands (`{ a; b; }`) and never expands to file names.
+  const globbable = stripAllQuotedRegions(cleaned).replace(/(?<=^|[\s;])[{}](?=[\s;]|$)/g, "");
+  if (hasRestrictedEscapingSymlink && UNQUOTED_GLOB_OR_BRACE_RE.test(globbable)) {
     return false;
   }
 

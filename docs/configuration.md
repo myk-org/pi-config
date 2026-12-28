@@ -1070,6 +1070,7 @@ A link or `..` that leads out of these folders is checked like any other path. T
 - `/dev/tcp/<host>/<port>` and `/dev/udp/<host>/<port>` in a Bash redirect are network sockets, not files.
 - `for d in x y; do ls ~/.pi/logs/$d; done` is checked once for each listed value.
 - Text that `echo` or `printf` only prints is not a path, unless another command then runs or reads it.
+- With the decision model on, a flagged command passes when its `$(...)` output is only printed (`R=$(cmd); echo "$R"`) and the command inside stays in the project. Output used as a path or a command stays blocked.
 - `ssh host '...'` runs on the other machine, so a `cd` in it is not a local one. Local redirects and `$(...)` are still checked.
 - Arguments of a function that only puts them in a `curl` or `wget` URL are not paths.
 
