@@ -222,6 +222,7 @@ describe("evaluateBashPolicy quoting, dangerous commands & workflow guards", () 
       "A=$(base64 -w0 .pi/tmp/a.pem)\ncat > .pi/tmp/b <<EOF\ndata: ${A}\nEOF\nKUBECONFIG=.pi/tmp/b oc whoami 2>&1 | head -4",
       "A=$(cat .pi/tmp/a); echo hi | tee .pi/tmp/b",
       "P=.pi; printf x > .pi/tmp/x",
+      `cd ${dir} && A=$(cat .pi/tmp/a); echo hi > .pi/tmp/b`,
     ]) {
       assert.equal((await evaluateBashPolicy({ command, cwd: dir, ui: null })).action, "allow", command);
     }
@@ -232,6 +233,15 @@ describe("evaluateBashPolicy quoting, dangerous commands & workflow guards", () 
     mkdirSync(join(dir, ".pi", "tmp"), { recursive: true });
     writeFileSync(join(dir, ".pi", "pi-config-settings.json"), "{}");
     symlinkSync("../pi-config-settings.json", join(dir, ".pi", "tmp", "old-link"));
+    mkdirSync(join(dir, "sub", ".pi"), { recursive: true });
+    symlinkSync("../../.pi/pi-config-settings.json", join(dir, "sub", ".pi", "alias"));
+    for (const command of [
+      "cd ./sub && P=.pi; echo x > .pi/alias",
+      `cd ${dir}/sub; P=.pi; echo x > .pi/alias`,
+      "cd ./missing; P=.pi; echo x > .pi/tmp/old-link",
+    ]) {
+      assert.equal((await evaluateBashPolicy({ command, cwd: dir, ui: null })).action, "block", command);
+    }
     for (const write of [
       "echo x > .pi/pi-config-settings.json",
       "echo x > .pi/$A",
@@ -249,6 +259,10 @@ describe("evaluateBashPolicy quoting, dangerous commands & workflow guards", () 
       'l"n" -s "$A" .pi/tmp/x; echo x > .pi/tmp/x',
       'cp -s "$A" .pi/tmp/x; echo x > .pi/tmp/x',
       `ln -s "$A" .pi/tmp/x; bash -c 'echo x > .pi/tmp/x'`,
+      "cd sub; echo x > .pi/alias",
+      "env -C sub bash -c 'echo x > .pi/alias'",
+      `python3 -c 'import os,sys; os.symlink(sys.argv[1], ".pi/tmp/x")' "$A"; echo x > .pi/tmp/x`,
+      "mv other .pi/tmp/x; echo x > .pi/tmp/x",
     ]) {
       const command = `A=$(cat .pi/tmp/name)\n${write}`;
       assert.equal((await evaluateBashPolicy({ command, cwd: dir, ui: null })).action, "block", command);

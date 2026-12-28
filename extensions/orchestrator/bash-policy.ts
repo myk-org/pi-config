@@ -15122,20 +15122,37 @@ export async function evaluateBashStageA(input: BashPolicyInput): Promise<BashSt
             !/\.pi\/.*(?:pi-config|settings\.json)/i.test(target)
           );
         };
-        // A path written out in full can't depend on a variable, but a link made earlier in the command
-        // or already on disk can still lead to the settings file.
+        // A path written out in full can't depend on a variable, but a link can still lead it to the
+        // settings file: one on disk, or one made by an earlier program in the command. Only a `cd` at
+        // the start is followed; it may fail, so the target is checked from both folders.
         const isLiteralNonSettingsTarget = (i: number): boolean => {
           const target = literalTargets[i];
-          return (
-            target !== undefined &&
-            target === writeTargets[i] &&
-            isStaticPath(target) &&
-            !/pi-config|settings\.json/i.test(target) &&
-            !/\b(?:ln|link|cp)\b/.test(command.replace(/\\\r?\n|["'\\]/g, "")) &&
-            !getProtectedSettingsTargets(input.cwd).has(
-              realpathNearestExisting(resolve(input.cwd, target.replace(/^~(?=\/)/, homedir()))) ?? "",
+          if (
+            depth > 0 ||
+            target === undefined ||
+            target !== writeTargets[i] ||
+            !isStaticPath(target) ||
+            target.startsWith("~") ||
+            /pi-config|settings\.json/i.test(target)
+          ) {
+            return false;
+          }
+          const plain = command.replace(/\\\r?\n|["'\\]/g, "");
+          const leadingCd = /^\s*cd\s+((?:~?\/|\.\/)[^\s;&|]*)\s*(?:&&|;|\n)/.exec(plain);
+          if (leadingCd && !isStaticPath(leadingCd[1]!)) return false;
+          if (
+            /\b(?:cd|pushd|popd|ln|cp|mv|rsync|tar|cpio|unzip)\b|link|\b(?:python|node|deno|bun|perl|ruby|php)/i.test(
+              plain.slice(leadingCd?.[0].length ?? 0),
             )
-          );
+          ) {
+            return false;
+          }
+          const folders = [input.cwd];
+          if (leadingCd) folders.push(resolve(input.cwd, leadingCd[1]!.replace(/^~/, homedir())));
+          return folders.every((folder) => {
+            const real = realpathNearestExisting(resolve(folder, target));
+            return real !== null && folders.every((base) => !getProtectedSettingsTargets(base).has(real));
+          });
         };
         for (const [targetIdx, clean] of writeTargets.entries()) {
           if (
