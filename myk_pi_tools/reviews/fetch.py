@@ -1656,6 +1656,7 @@ def run(
 
     _LAST_FETCH_CONTEXT = {
         "key": (owner, repo, str(pr_number)),
+        "head_sha": head_sha,
         "issue_comments": issue_comments,
         "approval_detail": _approval,
     }

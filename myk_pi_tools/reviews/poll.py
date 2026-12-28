@@ -34,13 +34,14 @@ from myk_pi_tools.coderabbit.utils import SUMMARY_MARKER, find_summary_comment, 
 from myk_pi_tools.github import get_pr_info, post_issue_comment, run_gh_api
 from myk_pi_tools.logger import create_logger
 from myk_pi_tools.reviews.ask_qodo import post_and_wait_for_qodo_reply
-from myk_pi_tools.reviews.constants import QODO_STICKY_TYPES
+from myk_pi_tools.reviews.constants import QODO_STICKY_TYPES, QODO_USERS
 from myk_pi_tools.reviews.fetch import (
     consume_fetch_context,
     is_qodo_approved,
     print_approval_summary,
 )
 from myk_pi_tools.reviews.fetch import run as fetch_run
+from myk_pi_tools.reviews.qodo_parser import is_qodo_crash_comment
 from myk_pi_tools.utils import atomic_write_json, print_stderr
 
 log = create_logger(__name__)
@@ -202,6 +203,25 @@ def _is_qodo_reviewing(owner: str, repo: str, pr_number: str, comments: list | N
     return False
 
 
+def _qodo_review_crashed(owner: str, repo: str, head_sha: str | None, comments: list[dict[str, Any]] | None) -> bool:
+    """Check if the Qodo review of the head crashed and nobody asked for a new one since."""
+    crashed_at = asked_at = ""
+    for comment in comments or []:
+        body = comment.get("body") or ""
+        created_at = comment.get("created_at") or ""
+        if (comment.get("user") or {}).get("login") in QODO_USERS:
+            if is_qodo_crash_comment(body):
+                crashed_at = max(crashed_at, created_at)
+        elif body.startswith(("/agentic_review", "/qodo-review")):
+            asked_at = max(asked_at, created_at)
+    if not head_sha or crashed_at <= asked_at:
+        return False
+    commit = run_gh_api(f"/repos/{owner}/{repo}/commits/{head_sha}")
+    if not isinstance(commit, dict):
+        return False
+    return crashed_at > commit["commit"]["committer"]["date"]
+
+
 def _retrigger_qodo_review(owner: str, repo: str, pr_number: str) -> bool:
     """Post /agentic_review comment to re-trigger a stuck Qodo review.
 
@@ -271,6 +291,7 @@ def _run_qodo_poll(
     """
     owner_repo = f"{owner}/{repo}"
     _qodo_reviewing_since: float | None = None  # Track when Qodo's transient "reviewing" comment first appeared
+    _crash_retriggered_at: float = 0  # Timestamp of the last new review after a crash (0 = never)
     _cleanup_last_requested_at: float = 0  # Timestamp of last cleanup request (0 = never)
     _CLEANUP_RETRY_COOLDOWN_SECONDS = 300  # 5 min cooldown between cleanup retries
     _cleanup_response = ""  # Qodo's reply to our cleanup request
@@ -313,6 +334,20 @@ def _run_qodo_poll(
             # its review_session is authoritative for in-progress detection
             # and the approval summary — no comment-churn heuristics needed.
             _cli_state = fetch_result.get("qodo_cli_state")
+            # Qodo reports a crash only in a PR comment; the CLI session just never completes (#2352).
+            if (
+                fetch_ctx is not None
+                and not fetch_result.get("approved")
+                and (_cli_state is None or _cli_state.get("reviewing"))
+                and time.time() - _crash_retriggered_at > _QODO_RETRIGGER_COOLDOWN_SECONDS
+                and _qodo_review_crashed(owner, repo, fetch_ctx.get("head_sha"), fetch_ctx.get("issue_comments"))
+            ):
+                print_stderr("[poll] The Qodo review crashed.")
+                if _retrigger_qodo_review(owner, repo, pr_number):
+                    _crash_retriggered_at = time.time()
+                    _qodo_reviewing_since = None
+                time.sleep(_POLL_SLEEP_SECONDS)
+                continue
             if _cli_state is not None:
                 if _cli_state.get("reviewing"):
                     if _qodo_reviewing_since is None:
