@@ -265,7 +265,7 @@ def _run_qodo_poll(
     """Poll for Qodo reviews in a loop until approved or new comments.
 
     Flow per cycle:
-    1. Fetch reviews — if actionable comments found, return them
+    1. Fetch reviews — if actionable comments found and the review of the head is done, return them
     2. If 0 new comments, check approval (sticky all resolved + commit match)
     3. If not approved, sleep and retry
     """
@@ -292,7 +292,10 @@ def _run_qodo_poll(
             assert isinstance(fetch_result, dict)
             _print_poll_summary(pr_number, output_dir, data=fetch_result)
             has_actionable = _has_actionable_qodo_comments(pr_number, output_dir, data=fetch_result)
-            if has_actionable:
+            # Findings of an older commit stay open until Qodo has reviewed the head, also when it fixed them.
+            if (fetch_result.get("qodo_cli_state") or {}).get("reviewing"):
+                log.debug("[poll] Qodo has not finished the review of the head yet, findings may be old.")
+            elif has_actionable:
                 fetch_result["approved"] = False
                 fetch_result["qodo_cleanup_response"] = _cleanup_response
                 print_stderr("[poll] Found actionable Qodo comments.")

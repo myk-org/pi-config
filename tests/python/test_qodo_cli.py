@@ -574,6 +574,33 @@ def test_poll_cli_state_reviewing_then_approved(
     assert cycles["n"] == 2
 
 
+def test_poll_returns_findings_only_when_the_head_is_reviewed(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Open findings of an older commit are not returned while the review of the head is owed (#2350)."""
+    from myk_pi_tools.reviews import poll as poll_mod
+
+    def result(title: str, *, reviewing: bool) -> dict[str, Any]:
+        return {
+            "metadata": {"pr_number": 956, "json_path": ""},
+            "human": [],
+            "qodo": [{"title": title, "status": "pending"}],
+            "coderabbit": [],
+            "approved": False,
+            "qodo_cli_state": {"status": "completed", "reviewing": reviewing, "approved": False},
+        }
+
+    results = iter([result("old", reviewing=True), result("new", reviewing=False)])
+    sleeps: list[float] = []
+    monkeypatch.setattr(poll_mod, "fetch_run", lambda *_a, **_kw: next(results))
+    monkeypatch.setattr(poll_mod, "atomic_write_json", lambda *_a, **_kw: None)
+    monkeypatch.setattr(poll_mod.time, "sleep", sleeps.append)
+
+    assert poll_mod._run_qodo_poll(PR_URL, "myk-org", "pi-config", "956", str(tmp_path)) == 0
+    assert [f["title"] for f in json.loads(capsys.readouterr().out)["qodo"]] == ["new"]
+    assert len(sleeps) == 1
+
+
 def test_poll_github_branch_when_no_cli_state(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     """No qodo_cli_state (CLI unavailable) → GitHub heuristics run as before."""
     from myk_pi_tools.reviews import poll as poll_mod
