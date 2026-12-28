@@ -5,8 +5,9 @@
  */
 import { describe, it, afterEach } from "node:test";
 import assert from "node:assert/strict";
-import { execFileSync } from "node:child_process";
-import { existsSync, mkdirSync, readFileSync, symlinkSync, writeFileSync } from "node:fs";
+import childProcess, { execFileSync } from "node:child_process";
+import fs, { existsSync, mkdirSync, readFileSync, symlinkSync, writeFileSync } from "node:fs";
+import { syncBuiltinESMExports } from "node:module";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import {
@@ -50,6 +51,25 @@ function writeProjectSettings(dir: string, settings: Record<string, unknown>): v
   mkdirSync(join(dir, ".pi"), { recursive: true });
   writeFileSync(join(dir, ".pi", "pi-config-settings.json"), JSON.stringify(settings));
   clearSettingsCache();
+}
+
+/** Replaces the file system and `git`: no file exists, and only `links` lead somewhere else. */
+function stubFileSystem(t: any, links: Record<string, string> = {}): void {
+  const missing = (target: unknown): never => {
+    throw Object.assign(new Error(`ENOENT: ${String(target)}`), { code: "ENOENT" });
+  };
+  for (const name of ["lstatSync", "statSync", "readFileSync", "readdirSync", "openSync"] as const) {
+    t.mock.method(fs, name, missing);
+  }
+  for (const name of ["execFileSync", "spawnSync"] as const) t.mock.method(childProcess, name, missing);
+  for (const name of ["mkdirSync", "writeFileSync", "appendFileSync"] as const) t.mock.method(fs, name, () => undefined);
+  t.mock.method(fs, "existsSync", () => false);
+  t.mock.method(fs, "realpathSync", (target: unknown) => links[String(target)] ?? String(target));
+  syncBuiltinESMExports();
+  t.after(() => {
+    t.mock.restoreAll();
+    syncBuiltinESMExports();
+  });
 }
 
 afterEach(() => {
@@ -215,26 +235,25 @@ describe("evaluateBashPolicy quoting, dangerous commands & workflow guards", () 
     }
   });
 
-  it("allows a write to a literal .pi/tmp path after a variable was read from .pi/ (#2346)", async () => {
-    const dir = makeTempDir("pi-bash-policy-literal-");
+  it("allows a write to a literal .pi/tmp path after a variable was read from .pi/ (#2346)", async (t) => {
+    stubFileSystem(t);
+    const dir = "/virtual/project";
     for (const command of [
       "A=$(base64 -w0 .pi/tmp/a.pem)\necho hi > .pi/tmp/b",
       "A=$(base64 -w0 .pi/tmp/a.pem)\ncat > .pi/tmp/b <<EOF\ndata: ${A}\nEOF\nKUBECONFIG=.pi/tmp/b oc whoami 2>&1 | head -4",
       "A=$(cat .pi/tmp/a); echo hi | tee .pi/tmp/b",
       "P=.pi; printf x > .pi/tmp/x",
       `cd ${dir} && A=$(cat .pi/tmp/a); echo hi > .pi/tmp/b`,
+      "cd ./sub && P=.pi; echo x > .pi/alias",
     ]) {
       assert.equal((await evaluateBashPolicy({ command, cwd: dir, ui: null })).action, "allow", command);
     }
   });
 
-  it("still blocks a write that can reach the settings file after such a variable (#2346)", async () => {
-    const dir = makeTempDir("pi-bash-policy-literal-");
-    mkdirSync(join(dir, ".pi", "tmp"), { recursive: true });
-    writeFileSync(join(dir, ".pi", "pi-config-settings.json"), "{}");
-    symlinkSync("../pi-config-settings.json", join(dir, ".pi", "tmp", "old-link"));
-    mkdirSync(join(dir, "sub", ".pi"), { recursive: true });
-    symlinkSync("../../.pi/pi-config-settings.json", join(dir, "sub", ".pi", "alias"));
+  it("still blocks a write that can reach the settings file after such a variable (#2346)", async (t) => {
+    const dir = "/virtual/project";
+    const settings = `${dir}/.pi/pi-config-settings.json`;
+    stubFileSystem(t, { [`${dir}/.pi/tmp/old-link`]: settings, [`${dir}/sub/.pi/alias`]: settings });
     for (const command of [
       "cd ./sub && P=.pi; echo x > .pi/alias",
       `cd ${dir}/sub; P=.pi; echo x > .pi/alias`,
