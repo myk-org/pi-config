@@ -425,6 +425,8 @@ describe("evaluateBashPolicy quoting, dangerous commands & workflow guards", () 
           `Path(d) / Path("${F}").resolve()`,
           `Path(d).parent / "pi-config-settings.json"`,
           `d and "${F}"`,
+          `Path(d).joinpath(".pi").name + "/pi-config-settings.json"`,
+          `myjoin(d, "pi-config-settings.json")`,
           `f"{d}/{up}/pi-config-settings.json"`,
         ].map((path) => py(`d = tempfile.mkdtemp()\nopen(${path}, "w").write("{}")`)),
         js(`const d = mkdtempSync("/tmp/x-");\nwriteFileSync(resolve(d, resolve("${F}")), "{}");`),

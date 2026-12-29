@@ -46,9 +46,9 @@ const NOT_THE_PATH =
   /\.parents?(?!\w)|(?:\.read\w*|\bread(?:File|Text|JSON)\w*|\bjson\.loads?|\bJSON\.parse|\bdirname)\s*\(/g;
 const READ_MODE = /^(?:r[bts]*|rU)$/;
 /** `join(`, `Path(` … before the first part of a path. */
-const PATH_BUILDER = /^(?:(?:await\s+)?[\w$.]*(?:join|resolve|realpath\w*|Path|str)\s*\(\s*)*/;
+const PATH_BUILDER = /^(?:(?:await\s+)?(?:[\w$]+\.)*(?:join|resolve|realpath(?:Sync)?|Path|str)\s*\(\s*)*/;
 /** Only folders with a new random name: a fixed one such as `/tmp/x` can already be a link. */
-const MAKES_TEMP_FOLDER = /^(?:await\s+)?[\w$.]*(?:mkdtemp(?:Sync)?|TemporaryDirectory|makeTempDir)\s*\(/;
+const MAKES_TEMP_FOLDER = /^(?:await\s+)?(?:[\w$]+\.)*(?:mkdtemp(?:Sync)?|TemporaryDirectory|makeTempDir)\s*\(/;
 const MAKES_LINK = /(?<!un)link|(?<![\w-])ln(?![\w-])/i;
 
 function maskStrings(source: string, language: CodeLanguage): { code: string; values: string[] } {
@@ -213,7 +213,7 @@ export function codeWritesTarget(source: string, language: CodeLanguage, check: 
       rest = first.slice(start[0].length);
     }
     // Only plain names may follow: an absolute path, `..` or a value that is not known can lead out of the folder.
-    const parts = /\s*(?:\)|\.name\b|,(?=\s*\))|(\+|[,/]|\.joinpath\s*\()\s*\u0001(\d+)\u0002)/y;
+    const parts = /\s*(?:\)|,(?=\s*\))|(\+|[,/]|\.joinpath\s*\()\s*\u0001(\d+)\u0002)/y;
     let end = 0;
     for (let part = parts.exec(rest); part; part = parts.exec(rest)) {
       end = parts.lastIndex;
