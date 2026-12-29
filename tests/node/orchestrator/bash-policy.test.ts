@@ -409,35 +409,23 @@ describe("evaluateBashPolicy quoting, dangerous commands & workflow guards", () 
         `cat > a.py <<'EOF'\nopen("${F}", "w").write("{}")\nEOF\npython3 a.py`,
         `bash -c "python3 -c 'open(\\"${F}\\", \\"w\\").write(1)'"`,
         py(`import tempfile\nt = tempfile.mkdtemp()\nopen(t + "/../../${F}", "w").write("{}")`),
+        js(`const dir = mkdtempSync(join(tmpdir(), "x-"));\nwriteFileSync(join(dir, ".pi", "pi-config-settings.json"), "{}");`),
         py(`import os\nos.symlink(".pi", "/tmp/x")\nopen("/tmp/x/pi-config-settings.json", "w").write("{}")`),
         py(`open("/tmp/x/pi-config-settings.json", "w").write("{}")`),
-        py(`import os, tempfile\nt = tempfile.mkdtemp()\nos.symlink("/virtual/project/.pi", t + "/x")\nopen(t + "/x/pi-config-settings.json", "w").write("{}")`),
         py(`from pathlib import Path\np = Path("${F}").parent / "pi-config-settings.json"\np.write_text("x")`),
         js(`const file = path.join(path.dirname("${F}"), "pi-config-settings.json");\nfs.writeFileSync(file, "x");`),
         js(`const [other, file] = ["unrelated", "${F}"];\nfs.writeFileSync(file, "x");`),
         py(`def save(a, target, c):\n    open(target, "w").write(c)\nsave(1, target="${F}", c="x")`),
         py(`import subprocess\nsubprocess.run(["cat a > $0", "${F}"], shell=True)`),
         py(`import subprocess\nsubprocess.run(["cp a ${F}"], shell=True)`),
-        // An absolute part replaces the folder before it, and an unknown one may be absolute.
-        ...[
-          `os.path.join(d, os.path.abspath("${F}"))`,
-          `os.path.join(d, "/virtual/project/${F}")`,
-          `Path(d) / Path("${F}").resolve()`,
-          `Path(d).parent / "pi-config-settings.json"`,
-          `d and "${F}"`,
-          `Path(d).joinpath(".pi").name + "/pi-config-settings.json"`,
-          `myjoin(d, "pi-config-settings.json")`,
-          `f"{d}/{up}/pi-config-settings.json"`,
-        ].map((path) => py(`d = tempfile.mkdtemp()\nopen(${path}, "w").write("{}")`)),
-        js(`const d = mkdtempSync("/tmp/x-");\nwriteFileSync(resolve(d, resolve("${F}")), "{}");`),
-        py(`d = tempfile.mkdtemp()\nd += "/../../virtual/project/${F}"\nopen(d, "w").write("{}")`),
+        py(`d = tempfile.mkdtemp()\nopen(os.path.join(d, os.path.abspath("${F}")), "w").write("{}")`),
         py(`p = ".pi/"\np += "pi-config-settings.json"\nopen(p, "w").write("{}")`),
       ]) {
         assert.equal(await isRefused(command), true, command);
       }
     });
 
-    it("allows code that reads it, only mentions it, or writes one in a new temporary folder", async (t) => {
+    it("allows code that reads it or only mentions it", async (t) => {
       stubFileSystem(t);
       for (const command of [
         py(`import json\nd = json.load(open("${F}"))\nopen("report.txt", "w").write(str(d))`),
@@ -447,12 +435,7 @@ describe("evaluateBashPolicy quoting, dangerous commands & workflow guards", () 
         py(`# open("${F}", "w")\nprint(1)`),
         py(`import shutil, subprocess\nshutil.copy("${F}", "backup.json")\nsubprocess.run(["cp", "${F}", "backup.json"])`),
         js(`const d = JSON.parse(fs.readFileSync("${F}", "utf8"));\nfs.writeFileSync("out.json", JSON.stringify(d));`),
-        js(`const dir = mkdtempSync(join(tmpdir(), "x-"));\nwriteFileSync(join(dir, ".pi", "pi-config-settings.json"), "{}");`),
         `python3 -c 'import json; print(json.load(open("${F}"))["dco"])'`,
-        ...[`d + "/${F}"`, `f"{d}/${F}"`, `Path(d) / ".pi" / "pi-config-settings.json"`, `os.path.join(d, "pi-config-settings.json")`].map(
-          (path) => py(`d = tempfile.mkdtemp()\nopen(${path}, "w").write("{}")`),
-        ),
-        py(`with tempfile.TemporaryDirectory() as d:\n    p = Path(d).joinpath("pi-config-settings.json")\n    p.write_text("{}")`),
         js(`const [other, safe] = ["unrelated", "${F}"];\nfs.writeFileSync(other, "x");`),
         py(`other, safe = "unrelated", "${F}"\nopen(other, "w").write("x")`),
         py(`from pathlib import Path\nlog = Path("${F}").parent / "notes.txt"\nlog.write_text("x")`),

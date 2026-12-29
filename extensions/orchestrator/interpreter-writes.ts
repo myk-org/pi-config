@@ -45,11 +45,6 @@ const PROGRAM_CALL =
 const NOT_THE_PATH =
   /\.parents?(?!\w)|(?:\.read\w*|\bread(?:File|Text|JSON)\w*|\bjson\.loads?|\bJSON\.parse|\bdirname)\s*\(/g;
 const READ_MODE = /^(?:r[bts]*|rU)$/;
-/** `join(`, `Path(` … before the first part of a path. */
-const PATH_BUILDER = /^(?:(?:await\s+)?(?:[\w$]+\.)*(?:join|resolve|realpath(?:Sync)?|Path|str)\s*\(\s*)*/;
-/** Only folders with a new random name: a fixed one such as `/tmp/x` can already be a link. */
-const MAKES_TEMP_FOLDER = /^(?:await\s+)?(?:[\w$]+\.)*(?:mkdtemp(?:Sync)?|TemporaryDirectory|makeTempDir)\s*\(/;
-const MAKES_LINK = /(?<!un)link|(?<![\w-])ln(?![\w-])/i;
 
 function maskStrings(source: string, language: CodeLanguage): { code: string; values: string[] } {
   const text = source.replace(/[\u0001\u0002]/g, "");
@@ -195,36 +190,7 @@ export function codeWritesTarget(source: string, language: CodeLanguage, check: 
   const holders = new Set<string>();
   const expressions = new Map<string, string>();
 
-  /** Names of new temporary folders and paths in them: a file there is not the protected one. */
-  const scratch = new Set<string>();
-  const makesLink = MAKES_LINK.test(source);
-  const isScratch = (expression: string): boolean => {
-    if (makesLink || argumentsAt(expression, 0).length > 1) return false;
-    const first = expression.trim().replace(PATH_BUILDER, "");
-    const call = MAKES_TEMP_FOLDER.exec(first);
-    let rest: string;
-    if (call) rest = first.slice(endOfCall(first, call[0].length));
-    else {
-      const start = /^(?:\u0001(\d+)\u0002|[A-Za-z_$][\w$]*)/.exec(first);
-      if (!start) return false;
-      // f"{folder}/name" and `${folder}/name`
-      const text = start[1] === undefined ? undefined : /^\$?\{\s*([\w$]+)\s*\}([^{}]*)$/.exec(values[Number(start[1])]!);
-      if (text === null || text?.[2]!.includes("..") || !scratch.has(text?.[1] ?? start[0])) return false;
-      rest = first.slice(start[0].length);
-    }
-    // Only plain names may follow: an absolute path, `..` or a value that is not known can lead out of the folder.
-    const parts = /\s*(?:\)|,(?=\s*\))|(\+|[,/]|\.joinpath\s*\()\s*\u0001(\d+)\u0002)/y;
-    let end = 0;
-    for (let part = parts.exec(rest); part; part = parts.exec(rest)) {
-      end = parts.lastIndex;
-      const value = part[2] === undefined ? "" : values[Number(part[2])]!;
-      if (/\.\.|[{}\\]/.test(value) || (part[1] !== "+" && value.startsWith("/"))) return false;
-    }
-    return rest.slice(end).trim() === "";
-  };
-
   const isPath = (whole: string): boolean => {
-    if (isScratch(whole)) return false;
     const expression = withoutOtherValues(whole);
     for (const [, index] of expression.matchAll(LITERAL)) {
       const value = values[Number(index)]!;
@@ -299,14 +265,6 @@ export function codeWritesTarget(source: string, language: CodeLanguage, check: 
         if (parameters[i]) assignments.push({ names: [parameters[i]!], value });
       }
     }
-  }
-  const valuesOf = new Map<string, string[]>();
-  for (const { names, value } of assignments) {
-    for (const name of names) valuesOf.set(name, [...(valuesOf.get(name) ?? []), names.length === 1 ? value : ""]);
-  }
-  for (let before = -1; before !== scratch.size; ) {
-    before = scratch.size;
-    for (const [name, given] of valuesOf) if (given.every(isScratch)) scratch.add(name);
   }
   for (let before = -1; before !== holders.size; ) {
     before = holders.size;
