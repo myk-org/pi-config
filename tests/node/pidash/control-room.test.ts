@@ -219,3 +219,15 @@ describe("prompt rail (#2357)", () => {
     assert.equal(elements(container, "nav").length, 0);
   });
 });
+
+describe("chat text (#2357)", () => {
+  it("shows web links, and code and links inside bold text, but no other link target", async () => {
+    const container = await render(MessageList, { messages: [{
+      id: "a1", role: "assistant", text: "See [#1](https://example.com/1). **Press `+` or [help](https://example.com/h)** [no](javascript:alert)",
+    }] });
+    assert.deepEqual(elements(container, "a").map((a) => [a.textContent, a.getAttribute("href")]), [["#1", "https://example.com/1"], ["help", "https://example.com/h"]]);
+    assert.ok(elements(container, "strong").some((b) => b.textContent === "Press + or help"));
+    assert.ok(elements(container, "code").some((c) => c.textContent === "+"));
+    assert.ok(container.textContent!.includes("[no](javascript:alert)"));
+  });
+});
