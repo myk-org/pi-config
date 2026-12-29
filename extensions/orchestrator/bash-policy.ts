@@ -28,6 +28,7 @@ import {
   SETTINGS_FILENAMES,
 } from "./project-settings.js";
 import { resolveTierModels } from "./model-tiers.js";
+import { type CodeLanguage, codeWritesTarget } from "./interpreter-writes.js";
 import { runsOwnSkillScript } from "./own-skill-script.js";
 import {
   type AllowlistSettingKey,
@@ -3209,6 +3210,58 @@ export function bashWritesToPath(command: string, maskedCommand: string, targetS
   return result;
 }
 
+
+const RUNS_PYTHON = /(?<![\w.-])(?:python[\d.]*|pypy3?|uv)(?=[\s<"';|&)]|$)|\.py(?!\w)/;
+const RUNS_JS = /(?<![\w.-])(?:node|nodejs|tsx|ts-node|bun|deno)(?=[\s<"';|&)]|$)|\.\/\S+\.[mc]?[jt]s(?!\w)/;
+const PYTHON_FILE = /\.py(?!\w)/;
+const JS_FILE = /\.[mc]?[jt]sx?(?!\w)/;
+/** Programs that change a file they name, and programs that change the last one. */
+const CHANGES_SETTINGS =
+  /(?:^|[\s;&|(/])(?:mv|rm|truncate|unlink|shred|sed\s(?:[^;&|]*\s)?(?:-\w*i|--in-place)|dd\s[^;&|]*\bof=)[^;&|]*pi-config-settings|(?:^|[\s;&|(/])(?:cp|install|rsync|ln)\s[^;&|]*pi-config-settings[\w.]*\s*(?:$|[;&|)])/;
+/** The settings file itself, not a file such as `pi-config-settings.test.ts`. */
+const SETTINGS_FILE = /pi-config-settings(?![\w-])(?!\.(?!json))/;
+
+/** True when Python or Node code in `command`, inline or as a heredoc, writes the settings file. */
+function codeWritesSettings(command: string, depth = 0): boolean {
+  if (depth > 3 || !command.includes("pi-config-settings")) return false;
+  const script = withCommandVarValues(preprocessAnsiCQuotes(command));
+  const { stripped, heredocs } = stripHeredocBodiesPreservingOpeners(script);
+  const languagesOf = (text: string): CodeLanguage[] => {
+    const plain = withoutQuoteMarks(text);
+    return [...(RUNS_PYTHON.test(plain) ? (["python"] as const) : []), ...(RUNS_JS.test(plain) ? (["js"] as const) : [])];
+  };
+  const commandAt = (line: string, column: number): string =>
+    unquotedSegments(line).filter((seg) => seg.start <= column).at(-1)?.text ?? line;
+  const languages = languagesOf(stripped);
+  if (languages.length === 0) return false;
+
+  const segments = unquotedSegments(stripped).map((seg) => seg.text).filter((text) => SETTINGS_FILE.test(text));
+  const check = {
+    target: SETTINGS_FILE,
+    argvHasTarget: segments.some((text) => RUNS_PYTHON.test(text) || RUNS_JS.test(text)),
+    envHasTarget: segments.some((text) => /^\s*(?:(?:export|env)\s+)?\w+=/.test(text)),
+    shellWrites: (text: string) =>
+      CHANGES_SETTINGS.test(withoutQuoteMarks(text)) ||
+      bashWritesToPath(text, maskQuotedRegions(text), "pi-config-settings") || codeWritesSettings(text, depth + 1),
+  };
+  // Inline code is one quoted word: `-c '…'`, `<<< '…'` or `echo '…' |`.
+  const sources = unquotedSegments(stripped).flatMap(({ text }) => {
+    const words = tokenizeDelegationWords(text);
+    const runner = words.filter((word) => !word.includes("(")).join(" ");
+    return words.filter((word) => word.includes("(")).map((code) => ({ code, runner }));
+  });
+  return (
+    [...sources, ...heredocs.map(({ body, openerLine, openerCol }) => ({ code: body, runner: commandAt(openerLine, openerCol) }))].some(
+      ({ code, runner }) => {
+        // `cat > file.py <<EOF` names the language by its file; `echo … |` does not name it at all.
+        const own = languagesOf(runner);
+        if (own.length === 0 && PYTHON_FILE.test(runner)) own.push("python");
+        if (own.length === 0 && JS_FILE.test(runner)) own.push("js");
+        return (own.length > 0 ? own : languages).some((language) => codeWritesTarget(code, language, check));
+      },
+    ) || sources.some(({ code, runner }) => languagesOf(runner).length === 0 && code !== command && codeWritesSettings(code, depth + 1))
+  );
+}
 
 const IDENTITY_TARGETS: GitOverrideTargets = {
   env: GIT_IDENTITY_VARS,
@@ -15216,7 +15269,9 @@ export async function evaluateBashStageA(input: BashPolicyInput): Promise<BashSt
             const eq = tok.indexOf("=");
             const name = tok.slice(0, eq);
             const val = expandShellVars(tok.slice(eq + 1), provenVars);
-            if (isStaticPath(withPid(withHome(withoutPwd(val)))) && isShellVarSetOnce(withoutQuotedHeredocs, name)) {
+            // `isNotLinked` follows `../` at the start of a target from each folder.
+            const path = withPid(withHome(withoutPwd(val))).replace(/^(?:\.\.\/)+/, "");
+            if (isStaticPath(path) && isShellVarSetOnce(withoutQuotedHeredocs, name)) {
               provenVars.set(name, val);
               provenAt.set(name, { value: val, at: seg.start });
             }
@@ -15458,8 +15513,8 @@ export async function evaluateBashStageA(input: BashPolicyInput): Promise<BashSt
           continue;
         }
 
-        // Direct file-mutating commands targeting state.db (note: settings `cp`/interpreter
-        // co-occurrence is intentionally kept out of the narrow text guard per PR #950;
+        // Direct file-mutating commands targeting state.db (note: a shell `cp` to the settings
+        // is intentionally kept out of the narrow text guard per PR #950, code is checked in `codeWritesSettings`;
         // restricted_folders enforces a monotonic in-process floor against external tampering).
         if (fileMutateOps.has(cmdWord)) {
           if (mentionsStateDb || (sawStateDbFragmentVar && unresolvedVarOrPositionalRe.test(expandedSeg))) {
@@ -15681,9 +15736,10 @@ export async function evaluateBashStageA(input: BashPolicyInput): Promise<BashSt
         STARTS_A_PROGRAM.test(command));
     if (
       maybeSettingsWrite &&
-      (mayRunHeredoc ? [command] : [stripped, ...expandedSubs]).some((text) =>
+      ((mayRunHeredoc ? [command] : [stripped, ...expandedSubs]).some((text) =>
         bashWritesToPath(text, maskQuotedRegions(text), "pi-config-settings"),
-      )
+      ) ||
+        codeWritesSettings(command))
     ) {
       return {
         action: "block",
