@@ -1,5 +1,25 @@
 # Changelog
 
+## [8.23.0] - 2026-12-29
+
+- **New PiDash Design** — A new Overview page lists all sessions by state and lets you answer waiting
+  questions there. The sidebar groups sessions by state or project, the panels are tabs, and the chat
+  uses the full width and has a rail to jump to your own prompts. You can type your own answer to a
+  question, choose the Pi for a new session, and a refresh returns to where you were. PiDiff and the
+  Status Page share the new colours, and all existing controls are still there (#2359).
+- **One Diff Viewer For All Projects** — A single PiDiff server next to the hub shows the diffs of all
+  sessions, also remote ones. It uses the new setting `pidiff_port` (default 19290);
+  `pidiff_stale_lock_timeout_ms` is gone. If you use `/pi-service`, run `/pi-service on` once to add
+  PiDiff (#2358).
+- **Mandatory Skills Survive A Compaction** — The text of a loaded mandatory skill is sent again right
+  after a compaction, so the next edit is no longer refused first (#2355).
+- **Agent Costs Are Complete** — The session cost and usage statistics now include agents that keep
+  their session, and the compactions, safety checks and paid tools of every agent (#2354).
+- **Fewer False Blocks** — Writing known files in `.pi/tmp` and printing a `$(...)` that stays inside
+  the project are no longer blocked in many harmless commands (#2347, #2349, #2356).
+- **Claude Plan Limits Show Up** — Limits that arrive after a tool call are no longer lost, and
+  sessions that use the same `CLAUDE_CODE_OAUTH_TOKEN` share them (#2345).
+
 ## [8.22.0] - 2026-12-27
 
 - **Dreaming Reads Peer Sessions** — Dreaming still runs only in your own session, but it now also
