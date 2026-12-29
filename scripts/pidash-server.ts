@@ -1098,7 +1098,8 @@ export async function startPidashServer(opts: StartPidashServerOptions = {}): Pr
         ws.send(JSON.stringify({ type: "pending-prompts", sessionId, requests }));
       })
       .catch((err: any) => {
-        serverLog.warn("pending_prompts_failed", { sessionId, error: err?.message ?? String(err) });
+        serverLog.error("pending_prompts_failed", { sessionId, error: err?.stack ?? String(err) });
+        ws.send(JSON.stringify({ type: "pending-prompts", sessionId, requests: null }));
       });
   }
 

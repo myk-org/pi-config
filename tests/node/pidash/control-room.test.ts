@@ -104,6 +104,24 @@ describe("Overview (#2357)", () => {
     assert.ok(option, "expected the second option");
     await act(async () => option.dispatchEvent(new Event("click", { bubbles: true })));
     assert.deepEqual(answers, [["one", "q1", "B"]]);
+
+    await act(async () => receive({ type: "pending-prompts", sessionId: "one", requests: null }));
+    assert.match(container.textContent, /could not be loaded/);
+  });
+
+  it("lists and counts subagents, and does not answer for them", async () => {
+    globalThis.fetch = (async () => ({ ok: false, status: 503, json: async () => ({}) })) as any;
+    const sent: any[] = [];
+    const sub = (id: string, parentSessionId: string, extra = {}) => session(id, { subagentChild: true, subagentAgent: id, parentSessionId, ...extra });
+    const sessions = [session("parent"), sub("asking", "parent", { activity: "waiting_for_input" }), sub("orphan", "gone", { activity: "working" })];
+    const container = await render(Overview, {
+      byState: byState(sessions), activeCwd: null, statsRevision: "", connected: true, hasSession: true, hotkeysPaused: false,
+      onOpen: () => {}, onAnswer: () => {}, send: (m: any) => sent.push(m), onMessage: () => () => {},
+    });
+    assert.match(container.textContent, /1 session needs you/);
+    assert.match(container.textContent, /Peers and subagents of these sessions.*asking/);
+    assert.match(container.textContent, /orphan/);
+    assert.deepEqual(sent, []);
   });
 });
 

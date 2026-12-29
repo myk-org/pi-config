@@ -86,18 +86,18 @@ export function SessionHeader({
 
   return (
     <header data-testid="pidash-session-header" className="shrink-0 border-b border-border">
-      <div className="flex h-[50px] min-w-0 items-center gap-2 px-3.5 max-md:gap-0.5 max-md:px-1.5">
+      <div className="@container flex h-[50px] min-w-0 items-center gap-2 px-3.5 max-md:gap-0.5 max-md:px-1.5">
         {onOpenSidebar && (
           <button type="button" className={ICON_BUTTON} onClick={onOpenSidebar} title="Show sessions" aria-label="Show sessions">
             <PanelLeftOpen className="size-4" />
           </button>
         )}
         <ProjectTile cwd={session.cwd} />
-        <span className="shrink-0 text-sm text-muted-foreground max-lg:hidden" title={session.cwd}>{projectName(session.cwd)} /</span>
+        <span className="shrink-0 text-sm text-muted-foreground @max-2xl:hidden" title={session.cwd}>{projectName(session.cwd)} /</span>
         <h1 className="ml-1 min-w-0 flex-1 truncate text-sm font-semibold" title={`${sessionRowDisplayLabel(session)} (${session.cwd})`}>
           {sessionRowDisplayLabel(session)}
         </h1>
-        <div className="flex shrink-0 items-center gap-5 px-2 max-lg:hidden">
+        <div className="flex shrink-0 items-center gap-5 px-2 @max-2xl:hidden">
           <Meter label="Context" percent={ctx.pct} warn={ctx.pct > 50} title={ctx.title} />
           {limits && (
             <Popover>

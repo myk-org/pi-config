@@ -50,7 +50,7 @@ function SessionRow({ s, nested, onOpen }: { s: SessionInfo; nested: boolean; on
         <span className="min-w-0">
           <span className="block truncate font-medium">{sessionRowDisplayLabel(s)}</span>
           <span className="block truncate text-xs text-muted-foreground" title={s.cwd}>
-            {projectName(s.cwd)}{s.supervisedPeer ? ", peer" : ""}{s.active ? "" : ", offline"}
+            {projectName(s.cwd)}{s.subagentChild ? ", subagent" : s.supervisedPeer ? ", peer" : ""}{s.active ? "" : ", offline"}
           </span>
         </span>
       </span>
@@ -78,12 +78,15 @@ export function Overview({
   byState, activeCwd, statsRevision, extraAttentionIds, connected, hasSession, hotkeysPaused,
   onOpen, onAnswer, onNewSession, send, onMessage,
 }: Props) {
-  const sessions = useMemo(() => byState.groups.flatMap((g) => g.nodes.flatMap((n) => [n.session, ...n.children])), [byState]);
+  const sessions = useMemo(() => [...byState.groups.flatMap((g) => g.sessions), ...byState.orphanSubagents], [byState]);
   const waiting = useMemo(() => sessions.filter((s) => isSessionWaitingForInput(s, extraAttentionIds)), [sessions, extraAttentionIds]);
-  const prompts = usePendingPrompts(connected, waiting, send, onMessage);
+  // Subagents are read-only in PiDash: they are listed, not answered.
+  const answerable = useMemo(() => waiting.filter((s) => s.subagentChild !== true), [waiting]);
+  const prompts = usePendingPrompts(connected, answerable, send, onMessage);
+  const subagentsOf = (s: SessionInfo) => byState.subagentsByParent.get(s.sessionId) ?? [];
   const size = (id: string) => byState.groups.find((g) => g.id === id)?.nodes.length ?? 0;
-  const spent = sessions.reduce((sum, s) => sum + (s.active ? s.sessionCostUsd ?? 0 : 0), 0);
-  const hotkeyPrompt = waiting.flatMap((s) => prompts.get(s.sessionId) ?? []).find((r) => r.method === "select")?.id;
+  const spent = sessions.reduce((sum, s) => sum + (s.active && !s.subagentChild ? s.sessionCostUsd ?? 0 : 0), 0);
+  const hotkeyPrompt = answerable.flatMap((s) => prompts.get(s.sessionId) ?? []).find((r) => r.method === "select")?.id;
   const heading = waiting.length > 0
     ? `${plural(waiting.length, "session")} ${waiting.length === 1 ? "needs" : "need"} you`
     : "Nothing needs you";
@@ -120,6 +123,9 @@ export function Overview({
                     </span>
                     <Button size="sm" variant="outline" onClick={() => onOpen(s)}>Open chat</Button>
                   </div>
+                  {prompts.get(s.sessionId) === null && (
+                    <p role="alert" className="mt-2 text-xs text-muted-foreground">The question could not be loaded. Open the chat to see it.</p>
+                  )}
                   {(prompts.get(s.sessionId) ?? []).map((req) => (
                     <div key={req.id} className="mt-2.5">
                       <AskPromptCard
@@ -136,17 +142,25 @@ export function Overview({
           </section>
         )}
 
-        {byState.groups.filter((g) => g.id !== "state:needs-you" || g.nodes.some((n) => n.children.length > 0)).map((g) => (
+        {byState.groups.filter((g) => g.id !== "state:needs-you" || g.sessions.length > g.nodes.length).map((g) => (
           <section key={g.id} aria-label={g.name}>
-            <h2 className="mb-1 text-sm font-semibold">{g.id === "state:needs-you" ? "Peers of these sessions" : g.name}</h2>
+            <h2 className="mb-1 text-sm font-semibold">{g.id === "state:needs-you" ? "Peers and subagents of these sessions" : g.name}</h2>
             {g.nodes.map((n) => (
               <div key={n.session.sessionId}>
                 {g.id !== "state:needs-you" && <SessionRow s={n.session} nested={false} onOpen={onOpen} />}
-                {n.children.map((c) => <SessionRow key={c.sessionId} s={c} nested onOpen={onOpen} />)}
+                {[...subagentsOf(n.session), ...n.children.flatMap((c) => [c, ...subagentsOf(c)])].map((c) => (
+                  <SessionRow key={c.sessionId} s={c} nested onOpen={onOpen} />
+                ))}
               </div>
             ))}
           </section>
         ))}
+        {byState.orphanSubagents.length > 0 && (
+          <section aria-label="Subagents">
+            <h2 className="mb-1 text-sm font-semibold">Subagents</h2>
+            {byState.orphanSubagents.map((s) => <SessionRow key={s.sessionId} s={s} nested={false} onOpen={onOpen} />)}
+          </section>
+        )}
         {sessions.length === 0 && <p className="text-sm text-muted-foreground">No sessions. Start pi in a project and it shows up here.</p>}
 
         <section aria-label="System">
