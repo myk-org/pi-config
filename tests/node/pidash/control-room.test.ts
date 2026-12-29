@@ -211,6 +211,14 @@ describe("prompt rail (#2357)", () => {
     for (const el of elements(container, "div") as any[]) el.querySelectorAll = () => rows;
     await act(async () => ticks[1].dispatchEvent(new Event("click", { bubbles: true })));
     assert.ok(jumped.length > 0 && jumped.every((id) => id === "u2"), jumped.join());
+
+    // The place is held while rows get their real height, but not against the next jump.
+    await act(async () => ticks[0].dispatchEvent(new Event("click", { bubbles: true })));
+    await act(async () => { await new Promise((resolve) => setTimeout(resolve, 100)); });
+    jumped.length = 0;
+    await act(async () => ticks[1].dispatchEvent(new Event("click", { bubbles: true })));
+    await act(async () => { await new Promise((resolve) => setTimeout(resolve, 100)); });
+    assert.ok(jumped.length > 3 && jumped.every((id) => id === "u2"), jumped.join());
   });
 
   it("is not there for a single prompt", async () => {

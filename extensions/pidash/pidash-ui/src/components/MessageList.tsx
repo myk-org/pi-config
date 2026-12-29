@@ -218,13 +218,20 @@ export function MessageList({ messages, searchQuery, searchType, streaming, scro
     const el = viewportRef.current;
     if (el) setAutoScroll(el.scrollTop + el.clientHeight >= el.scrollHeight - 50);
   }, []);
+  const jumpFrameRef = useRef(0);
   const jumpToPrompt = useCallback((id: string) => {
     const target = [...(viewportRef.current?.querySelectorAll<HTMLElement>("[data-prompt-id]") ?? [])].find((el) => el.dataset.promptId === id);
     if (!target) return;
     log.debug("jump to prompt", { id });
     target.scrollIntoView({ block: "start" });
-    // Rows outside the view have an estimated height until they are drawn: correct the place after that.
-    requestAnimationFrame(() => requestAnimationFrame(() => target.scrollIntoView({ block: "start" })));
+    // Rows outside the view have an estimated height until they are drawn, some frames later: hold the place until then.
+    const until = performance.now() + 300;
+    const hold = () => {
+      target.scrollIntoView({ block: "start" });
+      if (performance.now() < until) jumpFrameRef.current = requestAnimationFrame(hold);
+    };
+    cancelAnimationFrame(jumpFrameRef.current);
+    jumpFrameRef.current = requestAnimationFrame(hold);
     // Now, not at the scroll event: new text before it would pull the chat back to the end.
     syncAutoScroll();
   }, [syncAutoScroll]);
