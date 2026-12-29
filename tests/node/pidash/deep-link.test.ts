@@ -866,10 +866,13 @@ describe("New session dialog (#2357)", () => {
     const { container, ws } = await mountApp({ search: "", initialSessions: sessions, storage: saved });
     await click(button(container, "New session"));
     const models = (id: string, name: string) => ({ type: "models-list", sourceSessionId: id, models: [{ id: name, name, provider: "p" }] });
-    await act(async () => { ws.emitMessage(models("a1", "Mine")); ws.emitMessage(models("b1", "Late answer")); });
     const dialog = elements(container, "select").find((el) => el.getAttribute("id") === "new-session-target")!.parentNode!.parentNode as any;
+    assert.match(dialog.textContent, /Loading models/);
+    await act(async () => { ws.emitMessage(models("a1", "Mine")); ws.emitMessage(models("b1", "Late answer")); });
     assert.match(dialog.textContent, /Mine/);
     assert.doesNotMatch(dialog.textContent, /Late answer/);
+    await act(async () => { ws.emitMessage({ type: "models-list", sourceSessionId: "a1", models: [] }); });
+    assert.match(dialog.textContent, /No models found/);
   });
 
   it("leaves no session open when it is cancelled on an overview without one", async () => {

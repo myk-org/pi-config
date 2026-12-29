@@ -31,7 +31,7 @@ function targetLabel(s: SessionInfo): string {
 /** #968 D — new session creation: the Pi it runs in, name and initial model. */
 export function NewSessionDialog({ send, onMessage, sessionId, targets, onTarget, onCreated, onClose }: Props) {
   const [name, setName] = useState("");
-  const [models, setModels] = useState<ModelInfo[]>([]);
+  const [models, setModels] = useState<ModelInfo[] | null>(null);
   const [modelId, setModelId] = useState("");
   const [filter, setFilter] = useState("");
 
@@ -40,7 +40,7 @@ export function NewSessionDialog({ send, onMessage, sessionId, targets, onTarget
 
   useEffect(() => {
     // Each Pi has its own models.
-    setModels([]);
+    setModels(null);
     setModelId("");
     send({ type: "pidash-command", command: "list-models", sessionId });
     return onMessage((ev: any) => {
@@ -61,7 +61,7 @@ export function NewSessionDialog({ send, onMessage, sessionId, targets, onTarget
     onCreated();
   };
 
-  const filtered = models.filter((m) => {
+  const filtered = (models ?? []).filter((m) => {
     if (!filter) return true;
     const f = filter.toLowerCase();
     return m.name?.toLowerCase().includes(f) || m.id?.toLowerCase().includes(f) || m.provider?.toLowerCase().includes(f);
@@ -114,7 +114,7 @@ export function NewSessionDialog({ send, onMessage, sessionId, targets, onTarget
             onChange={(e) => setFilter(e.target.value)}
           />
           <div className="mt-1 max-h-48 overflow-y-auto rounded border border-border">
-            {models.length === 0 && <div className="px-2 py-2 text-xs text-muted-foreground">Loading models…</div>}
+            {filtered.length === 0 && <div className="px-2 py-2 text-xs text-muted-foreground">{models ? "No models found" : "Loading models…"}</div>}
             {filtered.map((m) => (
               <button
                 key={m.id}
