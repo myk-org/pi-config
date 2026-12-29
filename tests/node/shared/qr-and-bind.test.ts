@@ -293,14 +293,14 @@ describe("lan-host — bind address validation & reachable URL resolution", () =
 
   it("links Discord to the session in PiDiff, and only in a Git repo", () => {
     const interfaces = {
-      eth0: [{ address: "192.168.50.8", netmask: "255.255.255.0", family: "IPv4" as const, mac: "aa:bb:cc:dd:ee:ff", internal: false, cidr: "192.168.50.8/24" }],
+      eth0: [{ address: "192.0.2.10", netmask: "255.255.255.0", family: "IPv4" as const, mac: "aa:bb:cc:dd:ee:ff", internal: false, cidr: "192.0.2.10/24" }],
     };
     const saved = process.env.PI_WS_BIND;
     try {
       process.env.PI_WS_BIND = "0.0.0.0";
       clearSettingsCache();
       const session = { sessionId: "s 1", cwd: "/repo", branch: "main" };
-      assert.equal(resolveDiscordDiffUrl(session, interfaces)?.url, "http://192.168.50.8:19290/?session=s+1&worktree=%2Frepo");
+      assert.equal(resolveDiscordDiffUrl(session, interfaces)?.url, "http://192.0.2.10:19290/?session=s+1&worktree=%2Frepo");
       assert.equal(resolveDiscordDiffUrl({ ...session, branch: "" }, interfaces), null);
       process.env.PI_WS_BIND = "127.0.0.1";
       clearSettingsCache();

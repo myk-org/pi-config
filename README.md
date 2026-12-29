@@ -717,7 +717,7 @@ Pidiff shows branch diffs of all your sessions in the browser, with inline revie
 - One server (`pidiff-server.ts`) for all projects, on the machine of the hub. The first interactive Pi starts it, or [`/pi-service`](docs/daemon-and-websockets.md#keep-the-servers-running-without-pi)
 - It gets the diffs from the sessions through the hub, so sessions on other machines and in Podman peers work too
 - The `pi-diff` link opens your session; a list in the page switches between projects
-- Everyone who can open the page can read the diffs of all projects. It listens only on this machine unless you change `pi_ws_bind` or `pidiff_bind`
+- Everyone who can open the page can read the diffs of all projects and send review comments to their sessions. It listens only on this machine unless you change `pi_ws_bind` or `pidiff_bind`
 
 **Features:**
 

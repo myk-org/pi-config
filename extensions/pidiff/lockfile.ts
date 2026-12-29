@@ -1,5 +1,6 @@
 /** `~/.pi/pidiff-server.lock`: where the one pidiff server of this machine runs. The Status Page reads it too. */
 
+import { execFileSync } from "node:child_process";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
@@ -22,6 +23,9 @@ export interface PidiffLock {
 }
 
 export const pidiffLockPath = (): string => path.join(os.homedir(), ".pi", "pidiff-server.lock");
+
+/** Exists after `/pidiff stop`, until the next start. */
+export const pidiffStoppedPath = (): string => path.join(os.homedir(), ".pi", "run", "pidiff.stopped");
 
 function readSmallFile(file: string): string | null {
   try {
@@ -58,10 +62,12 @@ export function writePidiffLock(lock: PidiffLock, file = pidiffLockPath()): () =
 /** The number of an ended process can belong to another program by now. */
 function isPidiffServer(pid: number): boolean {
   try {
-    return fs.readFileSync(`/proc/${pid}/cmdline`, "utf8").includes("pidiff-server");
+    const command = process.platform === "linux"
+      ? fs.readFileSync(`/proc/${pid}/cmdline`, "utf8")
+      : execFileSync("ps", ["-o", "command=", "-p", String(pid)], { encoding: "utf8", timeout: STOP_WAIT_MS });
+    return command.includes("pidiff-server");
   } catch {
-    // No /proc on macOS.
-    return process.platform !== "linux" && isPidAlive(pid);
+    return false;
   }
 }
 

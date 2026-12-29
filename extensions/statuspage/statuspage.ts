@@ -35,7 +35,7 @@ import {
   resolveLocalProbeHost,
   resolveReachableUrl,
 } from "../shared/lan-host.js";
-import { fetchHubPort, resolveRemoteHubHttpTarget } from "../shared/hub-http.js";
+import { fetchHubPort, resolveHubAddress, resolveRemoteHubHttpTarget } from "../shared/hub-http.js";
 import { createLogger } from "../shared/logger.js";
 import { findNetworkMount } from "../shared/network-mounts.js";
 import { shouldSkipOneshotRegister } from "../shared/oneshot.js";
@@ -647,10 +647,11 @@ export function registerStatuspage(pi: ExtensionAPI, opts: StatuspageRegisterOpt
     if (!remote?.url) return null;
     const hubTarget = resolveRemoteHubHttpTarget(remote.url);
     if (!hubTarget) return null;
+    const address = await resolveHubAddress(hubTarget.host);
     const fallbackPort = resolveConfiguredPort(lastCtx);
     let discoveredPort: number | null = null;
     try {
-      discoveredPort = await fetchRemoteStatuspagePort(hubTarget.host, hubTarget.port, hubTarget.secure);
+      discoveredPort = await fetchRemoteStatuspagePort(hubTarget.secure ? hubTarget.host : address, hubTarget.port, hubTarget.secure);
     } catch (err: any) {
       log.debug("statuspage_remote_port_discovery_failed", {
         host: hubTarget.host,
@@ -665,7 +666,7 @@ export function registerStatuspage(pi: ExtensionAPI, opts: StatuspageRegisterOpt
       discoveredPort <= 65535
         ? discoveredPort
         : fallbackPort;
-    return resolveRemoteStatuspageTarget(remote.url, statuspagePort);
+    return resolveRemoteStatuspageTarget(`ws://${formatHostForUrl(address)}`, statuspagePort);
   };
   const watchDir =
     opts.watchDirFn ??

@@ -1,7 +1,9 @@
 /** Plain HTTP questions to a remote hub (`pi_ws_remote_url`): where the web pages of its machine are. */
 
+import { lookup } from "node:dns/promises";
 import * as http from "node:http";
 import * as https from "node:https";
+import * as net from "node:net";
 
 export interface RemoteHubHttpTarget {
   host: string;
@@ -28,6 +30,18 @@ export function resolveRemoteHubHttpTarget(remoteHubUrl: string): RemoteHubHttpT
   } catch {
     return null;
   }
+}
+
+/** The IP address of the hub's machine: against DNS rebinding, its pages refuse other host names. */
+export async function resolveHubAddress(host: string, find: typeof lookup = lookup): Promise<string> {
+  if (net.isIP(host)) return host;
+  // First IPv4: a server that listens on `0.0.0.0` has nothing else.
+  for (const family of [4, 6]) {
+    try {
+      return (await find(host, { family })).address;
+    } catch {}
+  }
+  return host;
 }
 
 /** The port of another server on the hub's machine, as the hub reports it. The local setting can differ from it. */

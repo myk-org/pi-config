@@ -18,7 +18,7 @@ import {
   slugifyRepoLabel,
   type StatuspageHealth,
 } from "../../../extensions/statuspage/statuspage.ts";
-import { fetchHubPort, resolveRemoteHubHttpTarget } from "../../../extensions/shared/hub-http.ts";
+import { fetchHubPort, resolveHubAddress, resolveRemoteHubHttpTarget } from "../../../extensions/shared/hub-http.ts";
 import { registerDaemonManageTool } from "../../../extensions/shared/daemon-manager.ts";
 import {
   clearSettingsCache,
@@ -2223,6 +2223,15 @@ describe("extensions/statuspage", () => {
     } finally {
       await new Promise<void>((resolve) => server.close(() => resolve()));
     }
+  });
+
+  it("uses the address of a hub with a name, because the pages of its machine refuse names", async () => {
+    const find = (async (_host: string, { family }: { family: number }) => {
+      if (family === 4) throw new Error("no IPv4 address");
+      return { address: "2001:db8::10", family };
+    }) as unknown as typeof import("node:dns/promises").lookup;
+    assert.equal(await resolveHubAddress("hub.example.com", find), "2001:db8::10");
+    assert.equal(await resolveHubAddress("192.0.2.10", find), "192.0.2.10");
   });
 
   it("finds the repo that the hub lists for this session", () => {

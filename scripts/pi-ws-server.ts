@@ -27,6 +27,7 @@ import { RUNNING_VERSION } from "../extensions/shared/daemon-version.ts";
 import { runDailyLogSweep } from "../extensions/shared/log-retention.ts";
 import { createLogger } from "../extensions/shared/logger.ts";
 import { getSetting } from "../extensions/orchestrator/project-settings.ts";
+import { readPidiffLock } from "../extensions/pidiff/lockfile.ts";
 import { normalizePeerPlacementPreference, type RemoteMachineRecord } from "../extensions/shared/remote-machines.ts";
 import {
   rexCopyToRemote,
@@ -87,7 +88,7 @@ const { WebSocketServer } = _require("ws");
 /** Where the other pages of this machine are, for sessions on other machines. */
 const advertisedPorts = () => ({
   statuspagePort: Number(getSetting(process.cwd(), "statuspage_port")),
-  pidiffPort: Number(getSetting(process.cwd(), "pidiff_port")),
+  pidiffPort: readPidiffLock()?.port ?? Number(getSetting(process.cwd(), "pidiff_port")),
 });
 
 const MAX_JSON_BODY_BYTES = 16 * 1024;

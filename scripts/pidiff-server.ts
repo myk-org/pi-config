@@ -35,7 +35,7 @@ import {
   type WsHubEventMessage,
   type WsHubSessionRecord,
 } from "../extensions/shared/ws-hub-protocol.ts";
-import { writePidiffLock } from "../extensions/pidiff/lockfile.ts";
+import { pidiffStoppedPath, writePidiffLock } from "../extensions/pidiff/lockfile.ts";
 import { getSetting } from "../extensions/orchestrator/project-settings.ts";
 import { checkHealth } from "../extensions/shared/daemon-health.ts";
 import { normalizeRemoteMachinesList } from "../extensions/shared/remote-machines.ts";
@@ -1287,6 +1287,11 @@ if (isDirectExecution()) {
   void startPidiffServer({
     writeLock: true,
     registerSignalHandlers: true,
+  }).then(async (server) => {
+    // `/pidiff stop` came while this server started, so it could not find it yet.
+    if (!fs.existsSync(pidiffStoppedPath())) return;
+    await server.stop();
+    process.exit(0);
   }).catch(async (err: any) => {
     if (err?.code === "EADDRINUSE") {
       const port = parseInt(process.env.PI_PIDIFF_PORT || "", 10) || DEFAULT_PORT;

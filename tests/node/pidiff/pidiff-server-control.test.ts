@@ -146,15 +146,15 @@ describe("the pidiff server of this machine", () => {
 
 describe("with the hub on another machine", () => {
   beforeEach(() => {
-    process.env.PI_WS_REMOTE_URL = "ws://hub.example.com:19192/ws/peer";
+    process.env.PI_WS_REMOTE_URL = "ws://192.0.2.10:19192/ws/peer";
     process.env.PI_WS_REMOTE_TOKEN = "sample";
   });
 
   it("links to pidiff there and controls nothing", async () => {
-    const shared = world("hub.example.com:19300");
+    const shared = world("192.0.2.10:19300");
     const one = session(shared, { hubPort: 19300 });
     await one.emit("session_start");
-    assert.ok(one.link()?.includes("http://hub.example.com:19300/?session=s1"), one.link());
+    assert.ok(one.link()?.includes("http://192.0.2.10:19300/?session=s1"), one.link());
     const status = await one.run("status");
     assert.deepEqual([status.running, status.remote, status.port], [true, true, 19300]);
     for (const action of ["start", "stop", "restart"]) assert.match((await one.run(action)).text, /only on that machine/);
@@ -165,7 +165,7 @@ describe("with the hub on another machine", () => {
     const one = session(world(), { hubPort: 19300 });
     await one.emit("session_start");
     assert.equal(one.link(), undefined);
-    assert.match((await one.run("status")).text, /hub\.example\.com.*pi_ws_bind/);
+    assert.match((await one.run("status")).text, /192\.0\.2\.10.*pi_ws_bind/);
   });
 });
 
