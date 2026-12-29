@@ -22,10 +22,10 @@ export function Popover({ children, open: controlledOpen, onOpenChange }: Popove
   return <PopoverContext.Provider value={{ open, setOpen, triggerRef }}>{children}</PopoverContext.Provider>;
 }
 
-export function PopoverTrigger({ children, className }: { children: React.ReactNode; className?: string; asChild?: boolean }) {
+export function PopoverTrigger({ children, className, title }: { children: React.ReactNode; className?: string; title?: string; asChild?: boolean }) {
   const { open, setOpen, triggerRef } = React.useContext(PopoverContext);
   return (
-    <button ref={triggerRef} className={className} onClick={(e) => { e.stopPropagation(); setOpen(!open); }} type="button">
+    <button ref={triggerRef} className={className} title={title} aria-label={title} aria-expanded={open} onClick={(e) => { e.stopPropagation(); setOpen(!open); }} type="button">
       {children}
     </button>
   );
@@ -71,7 +71,11 @@ export function PopoverContent({ children, className, side = "top" }: { children
 
     window.addEventListener("scroll", updatePosition, true);
     window.addEventListener("resize", updatePosition);
+    // Content that loads after opening changes the height, and so the position.
+    const observer = typeof ResizeObserver === "undefined" ? null : new ResizeObserver(updatePosition);
+    if (ref.current) observer?.observe(ref.current);
     return () => {
+      observer?.disconnect();
       window.removeEventListener("scroll", updatePosition, true);
       window.removeEventListener("resize", updatePosition);
     };
@@ -88,12 +92,19 @@ export function PopoverContent({ children, className, side = "top" }: { children
       setOpen(false);
     };
 
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key !== "Escape") return;
+      setOpen(false);
+      triggerRef.current?.focus();
+    };
+    document.addEventListener("keydown", onKey);
     const timer = setTimeout(() => {
       document.addEventListener("mousedown", handler);
     }, 10);
 
     return () => {
       clearTimeout(timer);
+      document.removeEventListener("keydown", onKey);
       document.removeEventListener("mousedown", handler);
     };
   }, [open, setOpen, triggerRef]);

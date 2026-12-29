@@ -12,11 +12,13 @@ interface Props {
   send: (data: object) => void;
   onMessage: (handler: (data: any) => void) => () => void;
   sessionId: string;
+  /** Name of the session that Pi leaves for the new one. */
+  sessionLabel: string;
   onClose: () => void;
 }
 
 /** #968 D — new session creation: name + initial model. */
-export function NewSessionDialog({ send, onMessage, sessionId, onClose }: Props) {
+export function NewSessionDialog({ send, onMessage, sessionId, sessionLabel, onClose }: Props) {
   const [name, setName] = useState("");
   const [models, setModels] = useState<ModelInfo[]>([]);
   const [modelId, setModelId] = useState("");
@@ -51,8 +53,9 @@ export function NewSessionDialog({ send, onMessage, sessionId, onClose }: Props)
       <div className="w-[380px] max-w-[90vw] rounded-lg bg-card border border-border shadow-xl p-4 space-y-3" onClick={(e) => e.stopPropagation()}>
         <div className="flex items-center justify-between">
           <span className="text-sm font-bold text-foreground">New session</span>
-          <button className="text-muted-foreground hover:text-foreground" onClick={onClose}><X className="h-4 w-4" /></button>
+          <button className="text-muted-foreground hover:text-foreground" onClick={onClose} aria-label="Close"><X className="h-4 w-4" /></button>
         </div>
+        <p className="text-xs text-muted-foreground">Opens in the same Pi as “{sessionLabel}”, in its place.</p>
 
         <div>
           <label className="text-xs text-muted-foreground">Session name (optional)</label>

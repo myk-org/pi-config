@@ -1,5 +1,5 @@
-import { useCallback, useEffect, useRef, useState } from "react";
-import { ExternalLink, GitBranch, GitFork, Brain, Bot, Check, ChevronDown, Folder, ListTodo, Radio, Database, Plug, Settings2, Archive, MessageSquareText, BarChart3 } from "lucide-react";
+import { useCallback, useEffect, useRef, useState, type ReactNode } from "react";
+import { Activity, Bot, Brain, Check, ChevronDown, ExternalLink, FileDiff, GitBranch, GitFork, Radio, Timer } from "lucide-react";
 import { Popover, PopoverContent, PopoverTrigger } from "@ui/popover";
 import { CopyButton } from "@/components/CopyButton";
 import { cn } from "@/lib/utils";
@@ -8,6 +8,7 @@ import type { PanelTab } from "@/components/SidePanel";
 import { formatCompactTotal, formatExactTotal } from "@/lib/format-total";
 import { formatPlanLimits, PLAN_NAMES, planLimitDetails } from "../../../../shared/plan-limits.ts";
 import { formatSessionCostTooltip, formatSessionCostUsd } from "../../../../shared/session-usage.ts";
+import { contextUsage } from "@/lib/context-usage";
 import { createLogger } from "@/lib/create-logger";
 import { supportsReasoning, THINKING_LEVELS } from "@/lib/model-capabilities";
 import {
@@ -40,16 +41,8 @@ interface Props {
   onMessage: (handler: (data: any) => void) => () => void;
   activePanel: PanelTab | null;
   onOpenPanel: (tab: PanelTab) => void;
-  onCompact: () => void;
-}
-
-interface ProjectSession {
-  path: string;
-  id: string;
-  name?: string;
-  cwd?: string;
-  firstMessage?: string;
-  modified?: string;
+  /** Draws the message box around the model, thinking, context and limit controls. */
+  composer?: (controls: ReactNode) => ReactNode;
 }
 
 /** Build the pidiff deep-link URL targeting the active session's worktree and branch (null if unreachable remotely). */
@@ -72,11 +65,10 @@ export function buildPidiffUrl(
   return `http://${host}:${session.diffPort}/${parts.length ? `?${parts.join("&")}` : ""}`;
 }
 
-export function InfoBar({ session, model, tokens, send, onMessage, activePanel, onOpenPanel, onCompact }: Props) {
+export function InfoBar({ session, model, tokens, send, onMessage, activePanel, onOpenPanel, composer }: Props) {
   const inactive = !session.active;
   const isReadOnlySubagent = session.subagentChild === true;
   const [models, setModels] = useState<ModelInfo[]>([]);
-  const [projectSessions, setProjectSessions] = useState<ProjectSession[]>([]);
   const [thinkingLevel, setThinkingLevel] = useState(session.thinkingLevel || "medium");
 
   // Sync thinkingLevel from session prop when it changes
@@ -186,16 +178,11 @@ export function InfoBar({ session, model, tokens, send, onMessage, activePanel, 
   const thinkingButtonRef = useRef<HTMLButtonElement>(null);
   const thinkingOptionRefs = useRef<Array<HTMLButtonElement | null>>([]);
 
-  const ctxWin = session.contextWindow || 1000000;
   const input = tokens?.input || 0;
   const output = tokens?.output || 0;
   const cache = tokens?.cacheRead || 0;
   const cacheWrite = tokens?.cacheWrite || 0;
-  // Prompt size = everything that entered the window this turn. `input` is the
-  // FRESH tokens only (cache reads are reported separately), so in a cached
-  // session it is a few dozen tokens and the gauge read 0% everywhere.
-  const promptTokens = input + cache + cacheWrite;
-  const pct = (promptTokens / ctxWin) * 100;
+  const { ctxWin, promptTokens, pct, title: ctxTitle } = contextUsage(session, tokens);
   // Token accounting is the one place where a wrong number is invisible (a
   // percentage looks plausible at any value), so record the inputs whenever they
   // change — debug level, ordered, no per-render spam.
@@ -237,9 +224,6 @@ export function InfoBar({ session, model, tokens, send, onMessage, activePanel, 
       }
       if (ev.type === "update_info") {
         if (ev.thinkingLevel) setThinkingLevel(ev.thinkingLevel);
-      }
-      if (ev.type === "sessions-list" && ev.sessions) {
-        setProjectSessions(ev.sessions);
       }
       if (ev.type === "async-status") {
         const newCount = ev.count || 0;
@@ -292,7 +276,6 @@ export function InfoBar({ session, model, tokens, send, onMessage, activePanel, 
     if (openMenu === name) { setOpenMenu(null); return; }
     setOpenMenu(name);
     if (name === "models") send({ type: "pidash-command", command: "list-models", sessionId: session.sessionId });
-    if (name === "sessions") send({ type: "pidash-command", command: "list-sessions", sessionId: session.sessionId });
   }, [openMenu, send, session.sessionId]);
 
   const pausedCronCount = cronTasks.tasks.filter((t) => t.paused).length;
@@ -306,25 +289,40 @@ export function InfoBar({ session, model, tokens, send, onMessage, activePanel, 
     ? formatSessionCostTooltip(session.sessionCostUsd!, session.sessionUsageTotals)
     : undefined;
 
-  return (
+  const controls = (
     <div
-      data-testid="pidash-infobar"
+      data-testid="pidash-infobar-controls"
       className={cn(
-        "flex flex-col border-t border-border text-xs text-muted-foreground relative whitespace-nowrap shrink-0",
-        inactive && "opacity-65 pointer-events-none",
+        "flex min-h-7 min-w-0 flex-wrap items-center justify-end gap-x-3 gap-y-1 text-xs text-muted-foreground",
+        inactive && "pointer-events-none opacity-65",
       )}
     >
-      {/* Row 1 — Primary controls & pinned actions. Wrapping cleanly on narrow
-          center panes (e.g. 1280×800 with Sidebar + SidePanel open) prevents
-          context stats from painting over the right-hand actions while staying
-          single-line on wider viewports. */}
-      <div
-        data-testid="pidash-infobar-controls"
-        className="flex flex-wrap items-center gap-x-2 gap-y-1 max-md:gap-x-1.5 min-h-7 max-md:min-h-10 py-1 px-3 max-md:px-2 min-w-0"
-      >
-      <div className="flex flex-wrap items-center gap-x-2 gap-y-1 min-w-0 max-w-full">
+      {/* Plan limits — the hub sends them only for sessions on a Claude or ChatGPT plan (#2134). */}
+      {session.planLimits && (
+        <div data-testid="pidash-plan-limits" className="shrink-0">
+          <Popover>
+            <PopoverTrigger className={cn("cursor-pointer text-xs tabular-nums", session.planLimits.warning ? "text-amber-700 dark:text-amber-400" : "hover:text-foreground")}>
+              {formatPlanLimits(session.planLimits)}
+            </PopoverTrigger>
+            <PopoverContent className="w-72">
+              <div className="text-xs space-y-1.5 whitespace-normal">
+                <div className="flex items-center justify-between">
+                  <span className="font-bold text-foreground">{PLAN_NAMES[session.planLimits.plan]} plan limits</span>
+                  <CopyButton text={planLimitDetails(session.planLimits).join("\n")} title="Copy plan limits" />
+                </div>
+                {planLimitDetails(session.planLimits).map((line) => <div key={line}>{line}</div>)}
+              </div>
+            </PopoverContent>
+          </Popover>
+        </div>
+      )}
+
+      {/* Same shape as the TUI footer, e.g. "ctx 32.0%/1.0M". The percentage is the SESSION's
+          context: the prompt the model received last turn (fresh + cache). */}
+      <span className={cn("inline-flex items-center tabular-nums shrink-0", pctColor)} title={ctxTitle}>ctx {pct.toFixed(1)}%/{fk(ctxWin)}</span>
+
       {/* Model */}
-      <div className="relative min-w-[4.5rem] max-w-[16rem] shrink max-md:min-w-0 max-md:max-w-[90px]">
+      <div className="relative min-w-0 max-w-[14rem] shrink max-md:max-w-[9rem]">
         {isReadOnlySubagent ? (
           <span
             className="flex items-center gap-1 font-semibold text-foreground min-w-0 w-full cursor-default"
@@ -349,7 +347,7 @@ export function InfoBar({ session, model, tokens, send, onMessage, activePanel, 
             id="model-menu"
             role="dialog"
             aria-label="Select model"
-            className="absolute bottom-full left-0 mb-1 z-50 bg-card border border-border rounded-lg shadow-xl py-1 min-w-[200px] max-h-60 overflow-y-auto"
+            className="absolute bottom-full right-0 mb-2 z-50 bg-popover border border-border rounded-lg shadow-xl py-1 w-72 max-w-[80vw] max-h-72 overflow-y-auto"
             onClick={(e) => e.stopPropagation()}
           >
             <div className="px-2 py-1">
@@ -386,9 +384,8 @@ export function InfoBar({ session, model, tokens, send, onMessage, activePanel, 
         )}
       </div>
 
-      {/* Thinking — compact on phones (icon + short level text) instead of
-          hidden: it is the only browser control for set-thinking (Qodo R3). */}
-      {supportsReasoning(session) && <div className="relative shrink-0 border-l border-border pl-2 max-md:border-l-0 max-md:pl-0">
+      {/* The only browser control for set-thinking, so it stays visible on phones. */}
+      {supportsReasoning(session) && <div className="relative shrink-0">
         {isReadOnlySubagent ? (
           <span className="flex items-center gap-1 min-w-[3.75rem] cursor-default">
             <Brain className="h-3.5 w-3.5" /> <span className="max-md:text-[10px]">{thinkingLevel}</span>
@@ -416,7 +413,7 @@ export function InfoBar({ session, model, tokens, send, onMessage, activePanel, 
             id="thinking-level-menu"
             role="menu"
             aria-label="Thinking level"
-            className="absolute bottom-full left-0 mb-1 z-50 w-max min-w-28 bg-card border border-border rounded-lg shadow-xl py-1"
+            className="absolute bottom-full right-0 mb-2 z-50 w-max min-w-32 bg-popover border border-border rounded-lg shadow-xl py-1"
             onClick={(e) => e.stopPropagation()}
             onKeyDown={(e) => {
               const index = thinkingOptionRefs.current.indexOf(document.activeElement as HTMLButtonElement);
@@ -454,65 +451,22 @@ export function InfoBar({ session, model, tokens, send, onMessage, activePanel, 
         )}
       </div>}
 
-      {/* Context gauge — stays in Row 1 so compaction proximity is always visible. */}
-      {/* Same shape as the TUI footer: one decimal plus the window, e.g.
-          "ctx 32.0%/1.0M". The percentage is the SESSION's context — the prompt
-          the model actually received last turn (fresh + cache), not the running
-          turn's fresh-token count. */}
-      <span className={cn("inline-flex items-center tabular-nums shrink-0 border-l border-border pl-2", pctColor)} title={`Context window usage: ${promptTokens.toLocaleString()} / ${ctxWin.toLocaleString()} tokens (${input.toLocaleString()} fresh + ${cache.toLocaleString()} cache-read${cacheWrite ? ` + ${cacheWrite.toLocaleString()} cache-write` : ""})`}>ctx {pct.toFixed(1)}%/{fk(ctxWin)}</span>
+    </div>
+  );
 
-      {/* Plan limits — the hub sends them only for sessions on a Claude or ChatGPT plan (#2134). */}
-      {session.planLimits && (
-        <div data-testid="pidash-plan-limits" className="shrink-0 border-l border-border pl-2">
-          <Popover>
-            <PopoverTrigger className={cn("cursor-pointer text-xs tabular-nums", session.planLimits.warning ? "text-orange-400 hover:text-orange-300" : "hover:text-foreground")}>
-              {formatPlanLimits(session.planLimits)}
-            </PopoverTrigger>
-            <PopoverContent className="w-72">
-              <div className="text-xs space-y-1.5 whitespace-normal">
-                <div className="flex items-center justify-between">
-                  <span className="font-bold text-foreground">{PLAN_NAMES[session.planLimits.plan]} plan limits</span>
-                  <CopyButton text={planLimitDetails(session.planLimits).join("\n")} title="Copy plan limits" />
-                </div>
-                {planLimitDetails(session.planLimits).map((line) => <div key={line}>{line}</div>)}
-              </div>
-            </PopoverContent>
-          </Popover>
-        </div>
-      )}
-
-      {/* Live cumulative session cost — compact mobile display (Row 2 is hidden on max-md). */}
-      {sessionCostLabel && (
-        isReadOnlySubagent ? (
-          <span
-            data-testid="pidash-session-cost-mobile"
-            className="hidden max-md:inline-flex items-center tabular-nums font-mono text-green-600 dark:text-green-400 shrink-0 border-l border-border pl-1.5"
-            title={sessionCostTooltip}
-          >
-            {sessionCostLabel}
-          </span>
-        ) : (
-          <button
-            type="button"
-            data-testid="pidash-session-cost-mobile"
-            className={cn(
-              "hidden max-md:inline-flex items-center tabular-nums font-mono shrink-0 border-l border-border pl-1.5 transition-colors cursor-pointer",
-              activePanel === "usage" ? "text-primary" : "text-green-600 dark:text-green-400 hover:underline",
-            )}
-            onClick={() => onOpenPanel?.("usage")}
-            aria-label={`Session cost ${sessionCostLabel} — click to open Usage panel`}
-            title={sessionCostTooltip}
-          >
-            {sessionCostLabel}
-          </button>
-        )
-      )}
-      </div>
-
-      {/* Actions zone — right-aligned via ml-auto; wraps cleanly onto a second
-          line instead of overlapping Row 1 stats on narrow center panes. */}
-      <div className="flex flex-wrap items-center gap-x-2 gap-y-1 ml-auto max-w-full">
-      {isReadOnlySubagent ? (
+  return (
+    <div data-testid="pidash-infobar" className="mx-auto w-full max-w-[46rem] shrink-0">
+      {composer ? composer(controls) : controls}
+      {/* One line about where the session runs. It wraps, and scrolls sideways on a phone. */}
+      <div
+        data-testid="pidash-infobar-stats"
+        className={cn(
+          "flex min-w-0 flex-wrap items-center gap-x-3.5 gap-y-1 whitespace-nowrap px-2 pt-2 text-xs text-muted-foreground",
+          "scrollbar-none max-md:flex-nowrap max-md:overflow-x-auto",
+          inactive && "pointer-events-none opacity-65",
+        )}
+      >
+        {isReadOnlySubagent && (
         <span
           data-testid="pidash-subagent-badge"
           className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-amber-500/15 text-amber-700 dark:text-amber-300 text-[10px] font-medium shrink-0"
@@ -521,39 +475,125 @@ export function InfoBar({ session, model, tokens, send, onMessage, activePanel, 
           <span aria-hidden="true">⚡</span>
           <span>{session.subagentName || session.subagentAgent || "subagent"} (read-only)</span>
         </span>
-      ) : (
-      <>
-      {/* Cron — hidden on phones while idle (count 0): the bar must keep the
-          action icons reachable on a phone-width column (Qodo R2). */}
-      <div className={cn("relative inline-block shrink-0", cronTasks.count === 0 && "max-md:hidden")}>
+        )}
+        {/* Git branch */}
+        {session.branch && (
+          <span
+            className="flex items-center gap-1 max-w-[14rem] shrink max-md:min-w-[4.5rem]"
+            title={`Git branch: ${session.branch}${session.gitDirty ? " — dirty (uncommitted changes)" : " — clean"}${session.gitChanges ? ` — ${session.gitChanges} changed files` : ""}`}
+          >
+            <GitBranch className="h-3.5 w-3.5 shrink-0" />
+            <span className={cn("shrink-0", session.gitDirty ? "text-red-500" : "text-green-500")}>
+              {session.gitDirty ? "●" : "✓"}
+            </span>
+            <span className="truncate">{session.branch}{session.gitChanges ? ` ~${session.gitChanges}` : ""}</span>
+          </span>
+        )}
+
+        {/* Worktrees indicator — compact count only; click opens Worktrees panel for full details. */}
+        {((session.worktreeCount ?? 0) > 0 || session.inLinkedWorktree) && (
+          <button
+            type="button"
+            className={cn(
+              "inline-flex items-center gap-1 shrink-0 tabular-nums transition-colors cursor-pointer",
+              activePanel === "worktrees"
+                ? "text-primary"
+                : "text-muted-foreground hover:text-foreground",
+            )}
+            onClick={() => onOpenPanel("worktrees")}
+            aria-label={`Worktrees: ${session.worktreeCount ?? 0} linked — click to open Worktrees panel`}
+            title={`Worktrees: ${session.worktreeCount ?? 0} linked — click to open Worktrees panel`}
+          >
+            <GitFork className="h-3.5 w-3.5 shrink-0" />
+            <span>{session.worktreeCount ?? 0}</span>
+          </button>
+        )}
+
+        {/* Diff viewer — mount only when diffPort is active and reachable from this browser host. */}
+        {pidiffUrl && (
+          <a
+            href={pidiffUrl}
+            target="_blank"
+            rel="noreferrer"
+            className="flex items-center gap-0.5 text-primary hover:underline shrink-0"
+            title="Open the pidiff diff viewer for this session's working tree"
+          >
+            <FileDiff className="h-3.5 w-3.5 mr-0.5" aria-hidden="true" />diff <ExternalLink className="h-3 w-3" />
+          </a>
+        )}
+
+        {/* Built-in Status Page — mount only when statuspage daemon is running (#1550). */}
+        {statuspageUrl && (
+          <a
+            data-testid="pidash-statuspage-link"
+            href={statuspageUrl}
+            target="_blank"
+            rel="noreferrer"
+            onMouseEnter={() => fetchDaemons({ minIntervalMs: 1500 })}
+            onFocus={() => fetchDaemons({ minIntervalMs: 1500 })}
+            className={cn(
+              "flex items-center gap-0.5 text-primary hover:underline shrink-0",
+            )}
+            title={
+              daemonStatuspageAutoRefresh
+                ? `Open the built-in PR & work Status Page for this repository (auto-refresh: ${
+                    daemonStatuspageAutoRefresh.enabled && daemonStatuspageAutoRefresh.intervalMinutes > 0
+                      ? `${daemonStatuspageAutoRefresh.intervalMinutes}m`
+                      : "off"
+                  })`
+                : "Open the built-in PR & work Status Page for this repository"
+            }
+          >
+            <Activity className="h-3.5 w-3.5 mr-0.5" aria-hidden="true" />status <ExternalLink className="h-3 w-3" />
+          </a>
+        )}
+
+        {/* Coms identity — mount only when connected to Coms. */}
+        {session.comsName && (
+          <span
+            className="flex items-center gap-1 max-w-[14rem] shrink max-md:min-w-[4.5rem] cursor-default"
+            title={[
+              `Coms: ${session.comsName}`,
+              session.comsProject ? `Project: ${session.comsProject}` : "",
+              session.comsPurpose ? `Purpose: ${session.comsPurpose}` : "",
+            ].filter(Boolean).join(" · ")}
+          >
+            <Radio className="size-3.5 shrink-0" aria-hidden="true" />
+            <span className="shrink-0">Coms:</span>
+            <span className="truncate">{session.comsName}</span>
+          </span>
+        )}
+        {!isReadOnlySubagent && (
+          <>
         <Popover>
           <PopoverTrigger className={cn(
             "cursor-pointer text-xs",
             cronTasks.count === 0
               ? "text-muted-foreground/75"
               : pausedCronCount === 0
-                ? "text-blue-400 hover:text-blue-300"
+                ? "text-blue-600 dark:text-blue-400"
                 : activeCronCount === 0
-                  ? "text-amber-400 hover:text-amber-300"
+                  ? "text-amber-700 dark:text-amber-400"
                   : ""
           )}>
             {cronTasks.count === 0 || pausedCronCount === 0 ? (
-              <>⏰ {cronTasks.count} cron{cronTasks.count !== 1 ? "s" : ""}</>
+              <><Timer className="mr-1 inline size-3.5" aria-hidden="true" />{cronTasks.count} cron{cronTasks.count !== 1 ? "s" : ""}</>
             ) : activeCronCount === 0 ? (
-              <>⏸ {pausedCronCount} cron{pausedCronCount !== 1 ? "s" : ""}</>
+              <><Timer className="mr-1 inline size-3.5" aria-hidden="true" />{pausedCronCount} cron{pausedCronCount !== 1 ? "s" : ""} paused</>
             ) : (
               <>
-                <span className="text-blue-400 hover:text-blue-300">⏰ {activeCronCount}</span>
+                <span className="text-blue-600 dark:text-blue-400"><Timer className="mr-1 inline size-3.5" aria-hidden="true" />{activeCronCount} cron{activeCronCount !== 1 ? "s" : ""}</span>
                 <span className="text-muted-foreground/75"> · </span>
-                <span className="text-amber-400 hover:text-amber-300">⏸ {pausedCronCount}</span>
+                <span className="text-amber-700 dark:text-amber-400">{pausedCronCount} paused</span>
               </>
             )}
           </PopoverTrigger>
           {cronTasks.count > 0 && (
-            <PopoverContent className="w-72 max-h-60 overflow-y-auto">
+            <PopoverContent className="w-80 max-w-[94vw] max-h-[50vh] overflow-y-auto">
               <div className="text-xs space-y-1.5">
                 <div className="flex items-center justify-between mb-1">
-                  <span className="font-bold text-foreground">Scheduled Tasks ({cronTasks.count})</span>
+                  <span className="font-bold text-foreground mr-auto">Scheduled Tasks ({cronTasks.count})</span>
+                  <CopyButton text={JSON.stringify(cronTasks.tasks, null, 2)} title="Copy scheduled tasks" className="mr-1" />
                   {cronTasks.count > 1 && (
                     <button
                       onClick={() => {
@@ -593,22 +633,19 @@ export function InfoBar({ session, model, tokens, send, onMessage, activePanel, 
             </PopoverContent>
           )}
         </Popover>
-      </div>
-
-      {/* Async agents — hidden on phones while idle (count 0) */}
-      <div className={cn("relative inline-block shrink-0", asyncAgents.count === 0 && "max-md:hidden")}>
         <Popover>
           <PopoverTrigger className={cn(
             "cursor-pointer text-xs",
-            asyncAgents.count > 0 ? "text-yellow-400 hover:text-yellow-300" : "text-muted-foreground/75"
+            asyncAgents.count > 0 ? "text-green-700 dark:text-green-400" : "text-muted-foreground/75"
           )}>
-            ⏳ {asyncAgents.count} agent{asyncAgents.count === 1 ? "" : "s"}
+            <Bot className="mr-1 inline size-3.5" aria-hidden="true" />{asyncAgents.count} agent{asyncAgents.count === 1 ? "" : "s"}
           </PopoverTrigger>
           {asyncAgents.count > 0 && (
-            <PopoverContent className="w-72 max-h-60 overflow-y-auto">
+            <PopoverContent className="w-80 max-w-[94vw] max-h-[50vh] overflow-y-auto">
               <div className="text-xs space-y-1.5">
                 <div className="flex items-center justify-between mb-1">
-                  <span className="font-bold text-foreground">Running Agents ({asyncAgents.count})</span>
+                  <span className="font-bold text-foreground mr-auto">Running Agents ({asyncAgents.count})</span>
+                  <CopyButton text={asyncAgents.jobs.length ? JSON.stringify(asyncAgents.jobs, null, 2) : asyncAgents.agents} title="Copy running agents" className="mr-1" />
                   {asyncAgents.jobs.filter((j) => j.mode !== "sync").length > 1 && (
                     <button
                       onClick={() => {
@@ -675,98 +712,9 @@ export function InfoBar({ session, model, tokens, send, onMessage, activePanel, 
             </PopoverContent>
           )}
         </Popover>
-      </div>
+          </>
+        )}
 
-      {/* #968 D + parity panels — action icons. Compact is an icon here (not
-          a text button at the far end) so it stays compact and always visible. */}
-      <div className="flex items-center gap-0.5 shrink-0">
-        <button
-          className={cn("p-1 rounded transition-colors", "text-muted-foreground hover:text-foreground hover:bg-accent/30")}
-          onClick={onCompact}
-          title="Compact session context (summarize history to free context window)"
-        >
-          <Archive className="h-3.5 w-3.5" />
-        </button>
-        {([
-          ["tasks", ListTodo, "Tasks panel"],
-          ["worktrees", GitFork, "Worktrees panel"],
-          ["coms", Radio, "Coms peers"],
-          ["memory", Database, "Memory status"],
-          ["mcp", Plug, "MCP servers"],
-          ["qa", MessageSquareText, "Human Q&A reader"],
-          ["usage", BarChart3, "Usage analytics"],
-          ["settings", Settings2, "Settings"],
-        ] as Array<[PanelTab, typeof ListTodo, string]>).map(([tab, Icon, title]) => (
-          <button
-            key={tab}
-            className={cn("p-1 rounded transition-colors", activePanel === tab ? "text-primary bg-accent/50" : "text-muted-foreground hover:text-foreground hover:bg-accent/30")}
-            onClick={() => onOpenPanel(tab)}
-            title={title}
-          >
-            <Icon className="h-3.5 w-3.5" />
-          </button>
-        ))}
-      </div>
-
-      {/* Sessions — icon-only on phones (full label + chevron on desktop):
-          the sidebar only WATCHES sessions; this dropdown is the only way to
-          switch/resume the live session from the browser (Qodo R3). */}
-      <>
-        <div className="relative shrink-0">
-          <button
-            className="flex items-center gap-1 hover:text-primary transition-colors"
-            onClick={(e) => toggleMenu("sessions", e)}
-            title="Switch session"
-          >
-            <Folder className="h-3.5 w-3.5" /> <span className="max-md:hidden">sessions</span> <ChevronDown className="h-3 w-3 max-md:hidden" />
-          </button>
-          {openMenu === "sessions" && (
-            <div className="absolute bottom-full right-0 mb-1 z-50 bg-card border border-border rounded-lg shadow-xl py-1 w-[320px] max-h-[300px] overflow-y-auto" onClick={(e) => e.stopPropagation()}>
-              <div className="px-3 py-1 text-xs text-muted-foreground font-medium">Switch session ({projectSessions.length})</div>
-              {projectSessions.length === 0 && <div className="px-3 py-2 text-xs text-muted-foreground">Loading...</div>}
-              {projectSessions.slice(0, 30).map((s) => {
-                const currentFile = session.sessionFile;
-                const isCurrent = s.path === currentFile;
-                const displayName = s.name || s.firstMessage?.slice(0, 50) || s.id?.slice(0, 12) || "unnamed";
-                return (
-                  <button
-                    key={s.path}
-                    className={cn(
-                      "w-full text-left px-3 py-1.5 text-xs hover:bg-accent transition-colors block",
-                      isCurrent && "bg-accent/50",
-                    )}
-                    onClick={() => {
-                      if (!isCurrent) {
-                        send({ type: "pidash-command", sessionId: session.sessionId, command: "switch-session", sessionFile: s.path });
-                      }
-                      setOpenMenu(null);
-                    }}
-                    disabled={isCurrent}
-                  >
-                    <div className="flex items-center gap-2 overflow-hidden">
-                      <span className="truncate font-medium text-foreground flex-1 min-w-0">{displayName}</span>
-                      {isCurrent && <span className="text-[10px] text-primary shrink-0">current</span>}
-                    </div>
-                  </button>
-                );
-              })}
-            </div>
-          )}
-        </div>
-      </>
-      </>
-      )}
-      </div>
-      </div>
-
-      {/* Row 2 — Desktop telemetry & workspace strip (tokens, Trail, git branch,
-          compact worktree count, diff, container, coms). Dedicated fixed-height row
-          eliminates horizontal clipping at 1280×800 / 1440×900 / 110% zoom while
-          preventing mid-turn height jumps. */}
-      <div
-        data-testid="pidash-infobar-stats"
-        className="flex items-center gap-2.5 h-7 px-3 border-t border-border/50 min-w-0 overflow-x-auto scrollbar-none max-md:hidden"
-      >
         {/* Tokens — render optional cache/reasoning segments only when non-zero. */}
         <span className="tabular-nums shrink-0 inline-flex items-center gap-1.5">
           <span title={`Input tokens: ${input.toLocaleString()}`}>↑{fk(input)}</span>
@@ -784,7 +732,7 @@ export function InfoBar({ session, model, tokens, send, onMessage, activePanel, 
           isReadOnlySubagent ? (
             <span
               data-testid="pidash-session-cost"
-              className="tabular-nums font-mono text-green-600 dark:text-green-400 shrink-0 border-l border-border pl-2.5"
+              className="tabular-nums text-green-600 dark:text-green-400 shrink-0"
               title={sessionCostTooltip}
             >
               {sessionCostLabel}
@@ -794,7 +742,7 @@ export function InfoBar({ session, model, tokens, send, onMessage, activePanel, 
               type="button"
               data-testid="pidash-session-cost"
               className={cn(
-                "inline-flex items-center tabular-nums font-mono shrink-0 border-l border-border pl-2.5 transition-colors cursor-pointer",
+                "inline-flex items-center tabular-nums shrink-0 transition-colors cursor-pointer",
                 activePanel === "usage" ? "text-primary" : "text-green-600 dark:text-green-400 hover:underline",
               )}
               onClick={() => onOpenPanel?.("usage")}
@@ -809,85 +757,11 @@ export function InfoBar({ session, model, tokens, send, onMessage, activePanel, 
         {/* Trail savings — mount only when reported (no dead invisible spacer). */}
         {session.trailTokenSavings !== undefined && (
           <span
-            className="tabular-nums text-green-500 shrink-0 border-l border-border pl-2.5"
+            className="tabular-nums text-green-500 shrink-0"
             title={`${formatExactTotal(session.trailTokenSavings)} Trail tokens saved (retrieval instead of full-file reads)`}
           >
             ◤ {formatCompactTotal(session.trailTokenSavings)} saved
           </span>
-        )}
-
-        {/* Git branch — min-w ensures short branch names never crush to 0px. */}
-        {session.branch && (
-          <span
-            className="flex items-center gap-1 min-w-[4.5rem] max-w-[14rem] shrink border-l border-border pl-2.5"
-            title={`Git branch: ${session.branch}${session.gitDirty ? " — dirty (uncommitted changes)" : " — clean"}${session.gitChanges ? ` — ${session.gitChanges} changed files` : ""}`}
-          >
-            <GitBranch className="h-3.5 w-3.5 shrink-0" />
-            <span className={cn("shrink-0", session.gitDirty ? "text-red-500" : "text-green-500")}>
-              {session.gitDirty ? "●" : "✓"}
-            </span>
-            <span className="truncate">{session.branch}{session.gitChanges ? ` ~${session.gitChanges}` : ""}</span>
-          </span>
-        )}
-
-        {/* Worktrees indicator — compact count only; click opens Worktrees panel for full details. */}
-        {((session.worktreeCount ?? 0) > 0 || session.inLinkedWorktree) && (
-          <button
-            type="button"
-            className={cn(
-              "inline-flex items-center gap-1 shrink-0 tabular-nums transition-colors cursor-pointer",
-              !session.branch && "border-l border-border pl-2.5",
-              activePanel === "worktrees"
-                ? "text-primary"
-                : "text-muted-foreground hover:text-foreground",
-            )}
-            onClick={() => onOpenPanel("worktrees")}
-            aria-label={`Worktrees: ${session.worktreeCount ?? 0} linked — click to open Worktrees panel`}
-            title={`Worktrees: ${session.worktreeCount ?? 0} linked — click to open Worktrees panel`}
-          >
-            <GitFork className="h-3.5 w-3.5 shrink-0" />
-            <span>{session.worktreeCount ?? 0}</span>
-          </button>
-        )}
-
-        {/* Diff viewer — mount only when diffPort is active and reachable from this browser host. */}
-        {pidiffUrl && (
-          <a
-            href={pidiffUrl}
-            target="_blank"
-            rel="noreferrer"
-            className="flex items-center gap-0.5 text-primary hover:underline shrink-0 border-l border-border pl-2.5"
-            title="Open the pidiff diff viewer for this session's working tree"
-          >
-            diff <ExternalLink className="h-3 w-3" />
-          </a>
-        )}
-
-        {/* Built-in Status Page — mount only when statuspage daemon is running (#1550). */}
-        {statuspageUrl && (
-          <a
-            data-testid="pidash-statuspage-link"
-            href={statuspageUrl}
-            target="_blank"
-            rel="noreferrer"
-            onMouseEnter={() => fetchDaemons({ minIntervalMs: 1500 })}
-            onFocus={() => fetchDaemons({ minIntervalMs: 1500 })}
-            className={cn(
-              "flex items-center gap-0.5 text-primary hover:underline shrink-0",
-              !pidiffUrl && "border-l border-border pl-2.5",
-            )}
-            title={
-              daemonStatuspageAutoRefresh
-                ? `Open the built-in PR & work Status Page for this repository (auto-refresh: ${
-                    daemonStatuspageAutoRefresh.enabled && daemonStatuspageAutoRefresh.intervalMinutes > 0
-                      ? `${daemonStatuspageAutoRefresh.intervalMinutes}m`
-                      : "off"
-                  })`
-                : "Open the built-in PR & work Status Page for this repository"
-            }
-          >
-            status <ExternalLink className="h-3 w-3" />
-          </a>
         )}
 
         {/* AFK mode indicator (#1540, #1784) — mount only when session AFK mode is active. */}
@@ -954,20 +828,6 @@ export function InfoBar({ session, model, tokens, send, onMessage, activePanel, 
           </span>
         )}
 
-        {/* Coms identity — mount only when connected to Coms. */}
-        {session.comsName && (
-          <span
-            className="flex items-center gap-1 min-w-[5rem] max-w-[14rem] shrink cursor-default border-l border-border pl-2.5"
-            title={[
-              `Coms: ${session.comsName}`,
-              session.comsProject ? `Project: ${session.comsProject}` : "",
-              session.comsPurpose ? `Purpose: ${session.comsPurpose}` : "",
-            ].filter(Boolean).join(" · ")}
-          >
-            <span className="shrink-0">📡 Coms:</span>
-            <span className="truncate">{session.comsName}</span>
-          </span>
-        )}
       </div>
     </div>
   );

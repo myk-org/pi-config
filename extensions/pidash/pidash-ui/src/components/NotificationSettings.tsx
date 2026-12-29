@@ -29,10 +29,10 @@ export function NotificationSettings({ permission, supported, preferences, setPr
     <div className="relative inline-block">
       <Popover>
         <PopoverTrigger className={cn(
-          "cursor-pointer flex items-center gap-1 text-xs transition-colors",
-          active ? "text-primary hover:text-primary/80" : "text-muted-foreground/75 hover:text-muted-foreground"
-        )}>
-          {active ? <Bell className="h-3.5 w-3.5" /> : <BellOff className="h-3.5 w-3.5" />}
+          "inline-flex size-8 max-md:size-10 cursor-pointer items-center justify-center rounded-md transition-colors hover:bg-accent",
+          active ? "text-primary hover:text-primary/80" : "text-muted-foreground hover:text-foreground"
+        )} title="Notifications">
+          {active ? <Bell className="size-4" /> : <BellOff className="size-4" />}
         </PopoverTrigger>
         <PopoverContent className="w-56" side="bottom">
           <div className="text-xs space-y-2">

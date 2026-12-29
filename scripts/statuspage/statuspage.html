@@ -1096,8 +1096,8 @@ function attentionSection(entries, repo) {
       ? `<a href="https://github.com/${esc(repo)}/issues/${numText}">#${numText}</a>`
       : `#${numText}`;
     return `<li style="margin:0 0 10px"><div><b>${link}</b> ${title} ` +
-      `<code style="background:none;border:none;color:#8b949e">[${kind}]</code></div>` +
-      `<div style="color:#8b949e;margin:2px 0 0 0">${why}</div>` +
+      `<code style="background:none;border:none;color:#9599a1">[${kind}]</code></div>` +
+      `<div style="color:#9599a1;margin:2px 0 0 0">${why}</div>` +
       `<div style="color:#d29922;margin:2px 0 0 0"><b>Needs:</b> ${needs}</div></li>`;
   }).join("");
   return `<details class="card" data-key="attention" open>` +

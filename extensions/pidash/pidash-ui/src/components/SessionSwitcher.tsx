@@ -1,6 +1,8 @@
 import { useEffect, useRef, useState } from "react";
 import type { SessionInfo } from "@/types";
+import { ProjectTile } from "@/components/ProjectTile";
 import { sessionActivityDisplay } from "@/lib/activity-display";
+import { sessionRowDisplayLabel } from "@/lib/pidash-ux-helpers";
 
 interface Props {
   sessions: SessionInfo[];
@@ -19,7 +21,7 @@ export function SessionSwitcher({ sessions, activeSessionId, onSelect, onClose }
     if (!query) return true;
     const q = query.toLowerCase();
     const name = (s.cwd || "").split("/").pop() || "";
-    return name.toLowerCase().includes(q) || (s.model || "").toLowerCase().includes(q) || (s.branch || "").toLowerCase().includes(q);
+    return sessionRowDisplayLabel(s).toLowerCase().includes(q) || name.toLowerCase().includes(q) || (s.model || "").toLowerCase().includes(q) || (s.branch || "").toLowerCase().includes(q);
   });
 
   useEffect(() => {
@@ -49,17 +51,18 @@ export function SessionSwitcher({ sessions, activeSessionId, onSelect, onClose }
 
   return (
     <div className="fixed inset-0 bg-black/60 flex items-start justify-center pt-[15vh] z-50" onClick={onClose} role="dialog" aria-modal="true" aria-label="Session switcher">
-      <div className="w-[520px] bg-card border border-border rounded-lg shadow-2xl overflow-hidden" onClick={e => e.stopPropagation()} onKeyDown={handleKey}>
+      <div className="w-[620px] max-w-[94vw] bg-popover border border-border rounded-xl shadow-2xl overflow-hidden" onClick={e => e.stopPropagation()} onKeyDown={handleKey}>
         <div className="p-3 border-b border-border">
           <input
             ref={inputRef}
-            className="w-full bg-transparent text-sm outline-none placeholder:text-muted-foreground font-mono"
+            className="w-full bg-transparent text-sm outline-none placeholder:text-muted-foreground max-md:text-base"
+            aria-label="Find a session"
             placeholder="Switch session..."
             value={query}
             onChange={e => setQuery(e.target.value)}
           />
         </div>
-        <div ref={listRef} className="max-h-[300px] overflow-y-auto">
+        <div ref={listRef} className="max-h-[50vh] overflow-y-auto">
           {filtered.length === 0 && (
             <div className="p-4 text-center text-muted-foreground text-sm">No matching sessions</div>
           )}
@@ -78,8 +81,9 @@ export function SessionSwitcher({ sessions, activeSessionId, onSelect, onClose }
                 onMouseEnter={() => setSelectedIdx(i)}
               >
                 <span className={`w-2 h-2 rounded-full flex-shrink-0 ${status.indicatorClassName}`} aria-label={status.label} />
-                <span className="text-sm font-medium flex-1 truncate">{name}</span>
-                <span className="text-xs text-muted-foreground truncate max-w-[200px]">
+                <ProjectTile cwd={s.cwd} />
+                <span className="min-w-0 flex-1 truncate text-sm"><span className="font-medium">{sessionRowDisplayLabel(s)}</span> <span className="text-muted-foreground">{name}</span></span>
+                <span className="text-xs text-muted-foreground truncate max-w-[200px] max-md:hidden">
                   {s.model || "—"}{s.branch ? ` · ${s.branch}` : ""}
                 </span>
                 <span className={`text-[10px] px-1.5 py-0.5 rounded ${status.badgeClassName}`}>

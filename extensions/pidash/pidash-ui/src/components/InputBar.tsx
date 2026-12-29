@@ -1,6 +1,6 @@
-import { useRef, useCallback, useState, useEffect, useMemo } from "react";
+import { useRef, useCallback, useState, useEffect, useMemo, type ReactNode } from "react";
 import { Button } from "@ui/button";
-import { Send, Square, Paperclip, Mic, X, Check, Loader2 } from "lucide-react";
+import { ArrowUp, Square, Paperclip, Mic, X, Check, Loader2 } from "lucide-react";
 import { createLogger } from "@/lib/create-logger";
 import {
   clampVoiceDurationSec,
@@ -26,9 +26,11 @@ interface Props {
   onSend: (text: string, images?: Array<{ data: string; mimeType: string; filename: string }>) => void;
   onAbort?: () => void;
   commands?: Array<{ name: string; description: string }>;
+  /** Model, thinking, context and limits, shown next to the send button. */
+  controls?: ReactNode;
 }
 
-export function InputBar({ sessionId, disabled, streaming, readOnly, readOnlyLabel, voiceInputEnabled = false, voiceAuthToken = null, onJumpToParent, onSend, onAbort, commands = [] }: Props) {
+export function InputBar({ sessionId, disabled, streaming, readOnly, readOnlyLabel, voiceInputEnabled = false, voiceAuthToken = null, onJumpToParent, onSend, onAbort, commands = [], controls }: Props) {
   const ref = useRef<HTMLTextAreaElement>(null);
   const [pendingFiles, setPendingFiles] = useState<Array<{ data: string; mimeType: string; filename: string; preview?: string }>>([]);
   const fileInputRef = useRef<HTMLInputElement>(null);
@@ -461,12 +463,13 @@ export function InputBar({ sessionId, disabled, streaming, readOnly, readOnlyLab
     return (
       <div
         data-testid="subagent-readonly-banner"
-        className="flex items-center justify-between gap-2 px-3 py-2 border-t border-border bg-muted/30 text-xs text-muted-foreground min-w-0 shrink-0"
+        className="flex flex-wrap items-center justify-between gap-2 rounded-2xl border border-border bg-card px-4 py-2.5 text-xs text-muted-foreground min-w-0 shrink-0"
       >
         <span className="flex items-center gap-1.5 min-w-0 truncate">
           <span aria-hidden="true" className="text-amber-500 dark:text-amber-400 shrink-0">⚡</span>
           <span className="truncate">{readOnlyLabel || "Subagent session (read-only)"}</span>
         </span>
+        {controls}
         {onJumpToParent && (
           <Button variant="ghost" size="sm" className="h-6 px-2 text-xs shrink-0" onClick={onJumpToParent}>
             Back to parent
@@ -477,7 +480,7 @@ export function InputBar({ sessionId, disabled, streaming, readOnly, readOnlyLab
   }
 
   return (
-    <div className="relative">
+    <div className="relative rounded-[17px] border border-border bg-card shadow-sm focus-within:border-muted-foreground/60">
       <input
         ref={fileInputRef}
         type="file"
@@ -487,7 +490,7 @@ export function InputBar({ sessionId, disabled, streaming, readOnly, readOnlyLab
         onChange={(e) => { handleFiles(e.target.files); e.target.value = ""; }}
       />
       {showSuggestions && suggestions.length > 0 && (
-        <div ref={suggestionsRef} className="absolute bottom-full left-0 right-0 mx-3 mb-1 bg-card border border-border rounded-lg shadow-xl py-1 max-h-48 overflow-y-auto z-50">
+        <div ref={suggestionsRef} className="absolute bottom-full left-0 right-0 mb-2 bg-popover border border-border rounded-xl shadow-xl py-1 max-h-60 overflow-y-auto z-50">
           {suggestions.map((cmd, i) => (
             <button
               key={cmd.name}
@@ -501,7 +504,7 @@ export function InputBar({ sessionId, disabled, streaming, readOnly, readOnlyLab
         </div>
       )}
       {pendingFiles.length > 0 && (
-        <div className="flex gap-2 px-3 pt-2 flex-wrap border-t border-border">
+        <div className="flex gap-2 px-3 pt-3 flex-wrap">
           {pendingFiles.map((f, i) => (
             <div key={i} className="relative group">
               {f.preview ? (
@@ -510,7 +513,8 @@ export function InputBar({ sessionId, disabled, streaming, readOnly, readOnlyLab
                 <div className="h-16 w-16 flex items-center justify-center rounded border border-border bg-muted text-xs text-muted-foreground">{f.filename.split('.').pop()}</div>
               )}
               <button
-                className="absolute -top-1 -right-1 bg-destructive text-destructive-foreground rounded-full w-4 h-4 text-xs flex items-center justify-center opacity-0 group-hover:opacity-100 transition-opacity"
+                className="absolute -top-1 -right-1 bg-destructive text-destructive-foreground rounded-full w-4 h-4 text-xs flex items-center justify-center opacity-0 group-hover:opacity-100 focus-visible:opacity-100 max-md:opacity-100 transition-opacity"
+                aria-label={`Remove ${f.filename}`}
                 onClick={() => setPendingFiles(prev => prev.filter((_, j) => j !== i))}
               >×</button>
             </div>
@@ -521,21 +525,70 @@ export function InputBar({ sessionId, disabled, streaming, readOnly, readOnlyLab
         <div
           role="alert"
           data-testid="voice-error-toast"
-          className="flex items-center justify-between gap-2 px-3 py-1.5 border-t border-red-500/30 bg-red-500/10 text-xs text-red-400"
+          className="flex items-center justify-between gap-2 rounded-t-2xl border-b border-red-500/30 bg-red-500/10 px-4 py-2 text-xs text-red-600 dark:text-red-400"
         >
           <span className="break-words min-w-0">{voiceError}</span>
           <button
             type="button"
             aria-label="Dismiss voice error"
-            className="text-red-300 hover:text-red-100 shrink-0 px-1"
+            className="hover:opacity-70 shrink-0 px-1"
             onClick={() => setVoiceError(null)}
           >
             ×
           </button>
         </div>
       )}
-      <div className="flex items-end gap-2 p-3 border-t border-border">
-        <Button size="sm" variant="ghost" onClick={() => fileInputRef.current?.click()} disabled={disabled} className="h-[38px] w-[38px] shrink-0 p-0" title="Attach file">
+      <textarea
+        ref={ref}
+        rows={1}
+        placeholder={disabled ? "Session inactive" : streaming ? "Working... press ■ to stop" : "Send a message... (/ for commands)"}
+        disabled={disabled}
+        autoComplete="off"
+        aria-label="Message"
+        className="block w-full min-h-[44px] resize-none bg-transparent px-4 pt-3 pb-1 text-base outline-none placeholder:text-muted-foreground md:text-sm"
+        onKeyDown={(e) => {
+          if (showSuggestions) {
+            if (e.key === "ArrowDown") { e.preventDefault(); setSelectedIdx(i => Math.min(i + 1, suggestions.length - 1)); return; }
+            if (e.key === "ArrowUp") { e.preventDefault(); setSelectedIdx(i => Math.max(i - 1, 0)); return; }
+            if (e.key === "Tab" || (e.key === "Enter" && !e.shiftKey)) {
+              e.preventDefault();
+              if (suggestions[selectedIdx]) selectSuggestion(suggestions[selectedIdx]);
+              return;
+            }
+            if (e.key === "Escape") { setShowSuggestions(false); return; }
+          }
+          if (e.key === "ArrowUp" && !showSuggestions && ref.current?.selectionStart === 0) {
+            e.preventDefault();
+            if (historyIdx === -1) setSavedInput(ref.current?.value || "");
+            const newIdx = Math.min(historyIdx + 1, history.length - 1);
+            setHistoryIdx(newIdx);
+            if (ref.current && history[newIdx]) ref.current.value = history[newIdx];
+            return;
+          }
+          if (e.key === "ArrowDown" && !showSuggestions && ref.current?.selectionStart === (ref.current?.value.length || 0)) {
+            e.preventDefault();
+            if (historyIdx <= 0) {
+              setHistoryIdx(-1);
+              if (ref.current) ref.current.value = savedInput;
+            } else {
+              const newIdx = historyIdx - 1;
+              setHistoryIdx(newIdx);
+              if (ref.current && history[newIdx]) ref.current.value = history[newIdx];
+            }
+            return;
+          }
+          if (e.key === "Enter" && !e.shiftKey) {
+            e.preventDefault();
+            handleSend();
+          }
+        }}
+        onInput={() => { autoResize(); updateSuggestions(); }}
+        onDrop={(e) => { e.preventDefault(); handleFiles(e.dataTransfer.files); }}
+        onDragOver={(e) => e.preventDefault()}
+        onBlur={() => setTimeout(() => setShowSuggestions(false), 200)}
+      />
+      <div className="flex min-w-0 items-center gap-1 px-2 pb-2">
+        <Button size="sm" variant="ghost" onClick={() => fileInputRef.current?.click()} disabled={disabled} className="size-8 max-md:size-10 shrink-0 p-0" title="Attach file">
           <Paperclip className="h-4 w-4" />
         </Button>
         {voiceCapability.visible && (voiceState === "idle" || voiceState === "requesting") && (
@@ -545,7 +598,7 @@ export function InputBar({ sessionId, disabled, streaming, readOnly, readOnlyLab
             variant="ghost"
             onClick={() => void startVoiceRecording()}
             disabled={disabled || voiceState === "requesting"}
-            className="h-[38px] w-[38px] shrink-0 p-0"
+            className="size-8 max-md:size-10 shrink-0 p-0"
             data-testid="voice-mic-button"
             aria-label={voiceState === "requesting" ? "Requesting microphone access" : "Record voice note"}
             title={voiceState === "requesting" ? "Requesting microphone access..." : "Record voice note"}
@@ -560,7 +613,7 @@ export function InputBar({ sessionId, disabled, streaming, readOnly, readOnlyLab
         {voiceState === "recording" && (
           <div
             data-testid="voice-recording-controls"
-            className="flex items-center gap-1.5 h-[38px] px-2 rounded-md border border-red-500/40 bg-red-500/10 shrink-0"
+            className="flex items-center gap-1.5 h-8 max-md:h-10 px-2 rounded-md border border-red-500/40 bg-red-500/10 shrink-0"
           >
             <span aria-hidden="true" className="h-2 w-2 rounded-full bg-red-500 animate-pulse shrink-0" />
             <span
@@ -600,68 +653,21 @@ export function InputBar({ sessionId, disabled, streaming, readOnly, readOnlyLab
           <div
             data-testid="voice-transcribing-indicator"
             aria-live="polite"
-            className="flex items-center gap-1.5 h-[38px] px-2.5 rounded-md border border-border bg-muted/40 text-xs text-muted-foreground shrink-0"
+            className="flex items-center gap-1.5 h-8 max-md:h-10 px-2.5 rounded-md border border-border bg-muted/40 text-xs text-muted-foreground shrink-0"
             title="Transcribing voice note..."
           >
             <Loader2 className="h-3.5 w-3.5 animate-spin shrink-0" />
             <span className="hidden sm:inline">Transcribing…</span>
           </div>
         )}
-        <textarea
-          ref={ref}
-          rows={1}
-          placeholder={disabled ? "Session inactive" : streaming ? "Working... press ■ to stop" : "Send a message... (/ for commands)"}
-          disabled={disabled}
-          autoComplete="off"
-          className="flex-1 min-h-[38px] font-mono text-sm bg-card border border-border rounded-md px-3 py-2 outline-none focus:border-primary resize-none text-base md:text-sm"
-          onKeyDown={(e) => {
-            if (showSuggestions) {
-              if (e.key === "ArrowDown") { e.preventDefault(); setSelectedIdx(i => Math.min(i + 1, suggestions.length - 1)); return; }
-              if (e.key === "ArrowUp") { e.preventDefault(); setSelectedIdx(i => Math.max(i - 1, 0)); return; }
-              if (e.key === "Tab" || (e.key === "Enter" && !e.shiftKey)) {
-                e.preventDefault();
-                if (suggestions[selectedIdx]) selectSuggestion(suggestions[selectedIdx]);
-                return;
-              }
-              if (e.key === "Escape") { setShowSuggestions(false); return; }
-            }
-            if (e.key === "ArrowUp" && !showSuggestions && ref.current?.selectionStart === 0) {
-              e.preventDefault();
-              if (historyIdx === -1) setSavedInput(ref.current?.value || "");
-              const newIdx = Math.min(historyIdx + 1, history.length - 1);
-              setHistoryIdx(newIdx);
-              if (ref.current && history[newIdx]) ref.current.value = history[newIdx];
-              return;
-            }
-            if (e.key === "ArrowDown" && !showSuggestions && ref.current?.selectionStart === (ref.current?.value.length || 0)) {
-              e.preventDefault();
-              if (historyIdx <= 0) {
-                setHistoryIdx(-1);
-                if (ref.current) ref.current.value = savedInput;
-              } else {
-                const newIdx = historyIdx - 1;
-                setHistoryIdx(newIdx);
-                if (ref.current && history[newIdx]) ref.current.value = history[newIdx];
-              }
-              return;
-            }
-            if (e.key === "Enter" && !e.shiftKey) {
-              e.preventDefault();
-              handleSend();
-            }
-          }}
-          onInput={() => { autoResize(); updateSuggestions(); }}
-          onDrop={(e) => { e.preventDefault(); handleFiles(e.dataTransfer.files); }}
-          onDragOver={(e) => e.preventDefault()}
-          onBlur={() => setTimeout(() => setShowSuggestions(false), 200)}
-        />
+        <div className="ml-auto min-w-0 px-1">{controls}</div>
         {streaming ? (
-          <Button size="sm" variant="destructive" onClick={onAbort} title="Stop the running turn" aria-label="Stop" className="h-[38px] w-[38px] shrink-0 p-0">
-            <Square className="h-4 w-4" />
+          <Button size="sm" onClick={onAbort} title="Stop the running turn" aria-label="Stop" className="size-8 max-md:size-10 shrink-0 rounded-full bg-red-600 p-0 text-white hover:bg-red-700">
+            <Square className="h-3.5 w-3.5 fill-current" />
           </Button>
         ) : (
-          <Button size="sm" onClick={handleSend} disabled={disabled} title="Send" aria-label="Send" className="h-[38px] w-[38px] shrink-0 p-0">
-            <Send className="h-4 w-4" />
+          <Button size="sm" onClick={handleSend} disabled={disabled} title="Send" aria-label="Send" className="size-8 max-md:size-10 shrink-0 rounded-full bg-blue-600 p-0 text-white hover:bg-blue-700">
+            <ArrowUp className="h-4 w-4" />
           </Button>
         )}
       </div>

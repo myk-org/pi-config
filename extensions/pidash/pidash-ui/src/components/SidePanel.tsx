@@ -17,15 +17,15 @@ import { MachinesPanel } from "./MachinesPanel";
 
 export type PanelTab = "tasks" | "worktrees" | "coms" | "memory" | "mcp" | "qa" | "usage" | "settings";
 
-const TABS: Array<{ id: PanelTab; label: string }> = [
-  { id: "tasks", label: "Tasks" },
-  { id: "worktrees", label: "Worktrees" },
-  { id: "coms", label: "Coms" },
-  { id: "memory", label: "Memory" },
-  { id: "mcp", label: "MCP" },
-  { id: "qa", label: "Q&A" },
-  { id: "usage", label: "Usage" },
-  { id: "settings", label: "Settings" },
+export const PANEL_TABS: Array<{ id: PanelTab; label: string; title: string }> = [
+  { id: "tasks", label: "Tasks", title: "Tasks panel" },
+  { id: "worktrees", label: "Worktrees", title: "Worktrees panel" },
+  { id: "coms", label: "Coms", title: "Coms peers" },
+  { id: "memory", label: "Memory", title: "Memory status" },
+  { id: "mcp", label: "MCP", title: "MCP servers" },
+  { id: "qa", label: "Q&A", title: "Human Q&A reader" },
+  { id: "usage", label: "Usage", title: "Usage analytics" },
+  { id: "settings", label: "Settings", title: "Settings" },
 ];
 
 interface Props {
@@ -62,7 +62,7 @@ export function SidePanel({ session, activeTab, onTabChange, onClose, send, onMe
   // user is reading — settings descriptions, task lists, peer cards.
   const MIN_W = 320;
   const MAX_W = 760;
-  const DEFAULT_W = 340;
+  const DEFAULT_W = 420;
   const [width, setWidth] = useState(() => {
     // Blocked/quota-limited storage must not crash the panel (Qodo R3)
     try {
@@ -116,6 +116,12 @@ export function SidePanel({ session, activeTab, onTabChange, onClose, send, onMe
     log.debug("panel resize started", { from: widthRef.current });
   };
 
+  // The tab strip scrolls on a phone: keep the open tab in view.
+  const tabsRef = useRef<HTMLDivElement>(null);
+  useEffect(() => {
+    tabsRef.current?.querySelector?.('[aria-pressed="true"]')?.scrollIntoView?.({ inline: "center", block: "nearest" });
+  }, [activeTab]);
+
   const sendCmd = useCallback((command: string, extra?: Record<string, unknown>) => {
     send({ type: "pidash-command", sessionId: session.sessionId, command, ...extra });
   }, [send, session.sessionId]);
@@ -137,14 +143,18 @@ export function SidePanel({ session, activeTab, onTabChange, onClose, send, onMe
         onMouseDown={startResize}
         title="Drag to resize panel"
       />
-      <div className="flex items-start border-b border-border min-w-0">
-        <div className="flex flex-1 flex-wrap items-center min-w-0">
-          {TABS.map((t) => (
+      <div className="flex min-h-[50px] min-w-0 items-center border-b border-border max-md:min-h-0">
+        <h2 className="flex-1 truncate px-4 text-sm font-semibold max-md:hidden">{PANEL_TABS.find((t) => t.id === activeTab)?.label}</h2>
+        {/* The panel covers the header tabs on a phone, so it carries them there. */}
+        <div ref={tabsRef} className="scrollbar-none hidden min-w-0 flex-1 items-center overflow-x-auto max-md:flex">
+          {PANEL_TABS.map((t) => (
             <button
               key={t.id}
+              type="button"
+              aria-pressed={activeTab === t.id}
               className={cn(
-                "px-1.5 py-1.5 text-[11px] font-medium whitespace-nowrap transition-colors",
-                activeTab === t.id ? "text-foreground border-b-2 border-primary bg-accent/30" : "text-muted-foreground hover:text-foreground hover:bg-accent/20",
+                "shrink-0 border-b-2 px-2.5 py-3 text-[13px] transition-colors",
+                activeTab === t.id ? "border-ring text-foreground" : "border-transparent text-muted-foreground",
               )}
               onClick={() => onTabChange(t.id)}
             >
@@ -152,8 +162,8 @@ export function SidePanel({ session, activeTab, onTabChange, onClose, send, onMe
             </button>
           ))}
         </div>
-        <button className="px-2 py-1.5 text-muted-foreground hover:text-foreground shrink-0 self-start" onClick={onClose} title="Close panel">
-          <X className="h-3.5 w-3.5" />
+        <button className="mr-2 inline-flex size-8 shrink-0 cursor-pointer items-center justify-center rounded-md text-muted-foreground hover:bg-accent hover:text-foreground max-md:size-11" onClick={onClose} title="Close panel" aria-label="Close panel">
+          <X className="size-4" />
         </button>
       </div>
       <div className={cn("flex-1 min-h-0", activeTab === "settings" ? "overflow-hidden" : "overflow-y-auto")}>

@@ -369,7 +369,9 @@ describe("MessageItem trailing blank line display (#1534)", () => {
     await act(async () => root.render(createElement(MessageItem, { msg })));
 
     const body = elements(container, "div").find((d) => (d.getAttribute("class") ?? "").includes("whitespace-pre-wrap"));
-    assert.equal(body?.textContent, expected);
+    // The fence becomes a code block; its text and the paragraphs stay as written.
+    assert.equal(body?.textContent, "Para 1\n\n  const x = 1;\n\nPara 2");
+    assert.equal(elements(container, "pre")[0]?.textContent, "  const x = 1;");
   });
 
   it("keeps trailing newlines verbatim in rendered ToolGroup results", async () => {

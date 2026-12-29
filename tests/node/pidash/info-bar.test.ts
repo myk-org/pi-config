@@ -293,13 +293,13 @@ describe("InfoBar cron status trigger", () => {
       session: value, model: value.model, tokens: null, send: () => {},
       onMessage: (handler: any) => { emit = handler; return () => {}; },
     })));
-    const cronTrigger = () => elements(container, "button").find((item) => /cron|⏸/.test(item.textContent || ""));
+    const cronTrigger = () => elements(container, "button").find((item) => /cron/.test(item.textContent || ""));
     return { emit, cronTrigger };
   }
 
   it("renders muted cron trigger when no crons exist", async () => {
     const { cronTrigger } = await renderCronBar();
-    assert.equal(cronTrigger()!.textContent.trim(), "⏰ 0 crons");
+    assert.equal(cronTrigger()!.textContent.trim(), "0 crons");
     assert.match(String(cronTrigger()!.getAttribute("class") || ""), /text-muted-foreground\/75/);
   });
 
@@ -313,7 +313,7 @@ describe("InfoBar cron status trigger", () => {
         { id: "session:2", description: "b", schedule: "every 5m" },
       ],
     }));
-    assert.equal(cronTrigger()!.textContent.trim(), "⏰ 2 crons");
+    assert.equal(cronTrigger()!.textContent.trim(), "2 crons");
     assert.match(String(cronTrigger()!.getAttribute("class") || ""), /text-blue-400/);
   });
 
@@ -324,7 +324,7 @@ describe("InfoBar cron status trigger", () => {
       count: 1,
       tasks: [{ id: "session:1", description: "a", schedule: "every 1m", paused: true }],
     }));
-    assert.equal(cronTrigger()!.textContent.trim(), "⏸ 1 cron");
+    assert.equal(cronTrigger()!.textContent.trim(), "1 cron paused");
     assert.match(String(cronTrigger()!.getAttribute("class") || ""), /text-amber-400/);
   });
 
@@ -340,7 +340,7 @@ describe("InfoBar cron status trigger", () => {
       ],
     }));
     const mixed = cronTrigger()!;
-    assert.equal(mixed.textContent.trim(), "⏰ 1 · ⏸ 2");
+    assert.equal(mixed.textContent.trim(), "1 cron · 2 paused");
     const spans = elements(mixed, "span");
     assert.equal(spans.length, 3);
     assert.match(String(spans[0].getAttribute("class") || ""), /text-blue-400/);

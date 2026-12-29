@@ -1,6 +1,7 @@
 import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { Collapsible, CollapsibleContent, CollapsibleTrigger } from "@ui/collapsible";
-import { ChevronRight, ChevronDown, Copy, Check } from "lucide-react";
+import { Bot, Brain, ChevronRight, ChevronDown, CircleHelp, Copy, Check, FilePen, FileText, Info, Terminal, Wrench, type LucideIcon } from "lucide-react";
+import { MessageText } from "@/components/MessageText";
 import { cn } from "@/lib/utils";
 import type { ChatMessage, CompactCustomSummary } from "@/types";
 import {
@@ -34,23 +35,13 @@ function formatClock(ts?: number): string {
   return `${String(d.getHours()).padStart(2, "0")}:${String(d.getMinutes()).padStart(2, "0")}`;
 }
 
-const roleColors: Record<string, string> = {
-  user: "text-green-500",
-  assistant: "text-blue-400",
-  thinking: "text-purple-400",
-  system: "text-cyan-400",
-  // Tool types
-  bash: "text-orange-400",
-  read: "text-yellow-500",
-  edit: "text-yellow-400",
-  write: "text-yellow-300",
-  subagent: "text-pink-400",
-  ask_user: "text-cyan-300",
-  tool: "text-orange-400",
+const ROLE_ICONS: Record<string, LucideIcon> = {
+  thinking: Brain, system: Info, bash: Terminal, read: FileText, edit: FilePen, write: FilePen, subagent: Bot, ask_user: CircleHelp,
 };
 
-function getRoleColor(role: string): string {
-  return roleColors[role] || "text-orange-400";
+function RoleIcon({ role }: { role: string }) {
+  const Icon = ROLE_ICONS[role] ?? Wrench;
+  return <Icon className={cn("size-3.5 shrink-0", role === "thinking" ? "text-violet-500 dark:text-violet-400" : "text-muted-foreground")} aria-hidden="true" />;
 }
 
 function fk(n: number): string {
@@ -73,6 +64,40 @@ function getSearchableMessageText(msg: ChatMessage): string {
     !msg.className?.startsWith("ask|") &&
     !msg.className?.startsWith("ask-answered|");
   return isOrdinaryChatCard ? trimMessageDisplayText(msg.text) : msg.text;
+}
+
+type Item = { call: ChatMessage; result: ChatMessage } | ChatMessage;
+
+function isStep(item: Item): boolean {
+  if ("call" in item) return true;
+  return item.role !== "user" && item.role !== "assistant" && item.role !== "system" && !item.meta?.compactCustom
+    && !item.className?.startsWith("ask|") && !item.className?.startsWith("ask-answered|");
+}
+
+const MAX_OPEN_STEPS = 6;
+
+/** The steps of one turn. A long turn shows its last ones, and all of them after a click or while searching. */
+function Steps({ items, searchQuery }: { items: Item[]; searchQuery?: string }) {
+  const [showAll, setShowAll] = useState(false);
+  const hidden = showAll || searchQuery || items.length <= MAX_OPEN_STEPS ? 0 : items.length - MAX_OPEN_STEPS;
+  return (
+    <div data-testid="chat-steps" className="min-w-0 border-y border-border py-1.5">
+      {(hidden > 0 || (showAll && items.length > MAX_OPEN_STEPS)) && (
+        <button
+          type="button"
+          aria-expanded={hidden === 0}
+          onClick={() => setShowAll(!showAll)}
+          className="flex w-full cursor-pointer items-center gap-2 rounded-md px-1.5 py-1 text-left text-xs text-muted-foreground hover:bg-accent/50 hover:text-foreground"
+        >
+          {hidden > 0 ? <ChevronRight className="size-3.5" /> : <ChevronDown className="size-3.5" />}
+          {hidden > 0 ? `Show ${hidden} earlier step${hidden === 1 ? "" : "s"}` : `Show only the last ${MAX_OPEN_STEPS} steps`}
+        </button>
+      )}
+      {items.slice(hidden).map((item) => "call" in item
+        ? <ToolGroup key={item.call.id} call={item.call} result={item.result} searchQuery={searchQuery} />
+        : <MessageItem key={item.id} msg={item} searchQuery={searchQuery} />)}
+    </div>
+  );
 }
 
 export function MessageList({ messages, searchQuery, searchType, streaming, scrollKey, onAskResponse, promptHotkeysPaused = false }: Props) {
@@ -107,7 +132,7 @@ export function MessageList({ messages, searchQuery, searchType, streaming, scro
       }
     }
     const usedResults = new Set<string>();
-    const out: Array<{ call?: ChatMessage; result?: ChatMessage } | ChatMessage> = [];
+    const out: Item[] = [];
     for (const msg of filtered) {
       if (msg.className === "tool-call" && msg.meta?.callId) {
         const result = resultByCallId.get(msg.meta.callId);
@@ -123,6 +148,18 @@ export function MessageList({ messages, searchQuery, searchType, streaming, scro
     }
     return out;
   }, [messages, searchQuery, searchType]);
+
+  // Thinking and tool calls between two messages are the steps of one turn.
+  const blocks = useMemo(() => {
+    const out: Array<Item | Item[]> = [];
+    for (const item of grouped) {
+      if (!isStep(item)) { out.push(item); continue; }
+      const last = out[out.length - 1];
+      if (Array.isArray(last)) last.push(item);
+      else out.push([item]);
+    }
+    return out;
+  }, [grouped]);
 
   const [locallyAnsweredIds, setLocallyAnsweredIds] = useState<Set<string>>(() => new Set());
 
@@ -239,9 +276,9 @@ export function MessageList({ messages, searchQuery, searchType, streaming, scro
         <div className="absolute inset-0 z-10 flex items-center justify-center bg-background">
           <div className="flex flex-col items-center gap-2 text-muted-foreground">
             <div className="flex gap-1">
-              <span className="w-2 h-2 bg-cyan-400 rounded-full animate-bounce" style={{ animationDelay: "0ms" }} />
-              <span className="w-2 h-2 bg-cyan-400 rounded-full animate-bounce" style={{ animationDelay: "150ms" }} />
-              <span className="w-2 h-2 bg-cyan-400 rounded-full animate-bounce" style={{ animationDelay: "300ms" }} />
+              <span className="w-2 h-2 bg-ring rounded-full animate-bounce" style={{ animationDelay: "0ms" }} />
+              <span className="w-2 h-2 bg-ring rounded-full animate-bounce" style={{ animationDelay: "150ms" }} />
+              <span className="w-2 h-2 bg-ring rounded-full animate-bounce" style={{ animationDelay: "300ms" }} />
             </div>
             <span className="text-xs">Loading session...</span>
           </div>
@@ -255,10 +292,11 @@ export function MessageList({ messages, searchQuery, searchType, streaming, scro
         if (el) setAutoScroll(el.scrollTop + el.clientHeight >= el.scrollHeight - 50);
       }}
     >
-      <div className="p-4 space-y-2">
-        {grouped.map((item) => {
-          if ('call' in item) {
-            return <ToolGroup key={item.call!.id} call={item.call!} result={item.result!} searchQuery={searchQuery} />;
+      <div className="mx-auto w-full max-w-[46rem] space-y-4 px-4 py-5">
+        {blocks.map((item) => {
+          if (Array.isArray(item)) {
+            const first = item[0];
+            return <Steps key={"call" in first ? first.call.id : first.id} items={item} searchQuery={searchQuery} />;
           }
           const msg = item as ChatMessage;
           return (
@@ -275,9 +313,9 @@ export function MessageList({ messages, searchQuery, searchType, streaming, scro
         {streaming && (
           <div className="flex items-center gap-2 py-2 text-muted-foreground text-xs">
             <div className="flex gap-1">
-              <span className="w-1.5 h-1.5 bg-cyan-400 rounded-full animate-bounce" style={{ animationDelay: "0ms" }} />
-              <span className="w-1.5 h-1.5 bg-cyan-400 rounded-full animate-bounce" style={{ animationDelay: "150ms" }} />
-              <span className="w-1.5 h-1.5 bg-cyan-400 rounded-full animate-bounce" style={{ animationDelay: "300ms" }} />
+              <span className="w-1.5 h-1.5 bg-ring rounded-full animate-bounce" style={{ animationDelay: "0ms" }} />
+              <span className="w-1.5 h-1.5 bg-ring rounded-full animate-bounce" style={{ animationDelay: "150ms" }} />
+              <span className="w-1.5 h-1.5 bg-ring rounded-full animate-bounce" style={{ animationDelay: "300ms" }} />
             </div>
             AI is working...
           </div>
@@ -325,9 +363,9 @@ export function CopyOutputButton({
     <button
       type="button"
       className={cn(
-        "inline-flex items-center gap-1 rounded text-[10px] font-medium transition-colors cursor-pointer shrink-0",
+        "inline-flex items-center gap-1 rounded text-[11px] font-medium transition-colors cursor-pointer shrink-0",
         compact
-          ? "px-1.5 py-0.5 text-muted-foreground hover:text-foreground hover:bg-accent/60"
+          ? "px-1.5 py-1 text-muted-foreground hover:text-foreground hover:bg-accent/60"
           : "px-1.5 py-0.5 bg-background/80 border border-border/70 text-muted-foreground hover:text-foreground hover:bg-accent/60 absolute top-1.5 right-1.5",
         copied && "text-green-500 hover:text-green-500",
       )}
@@ -346,11 +384,14 @@ export function AskPromptCard({
   onAskResponse,
   onLocalAskAnswer,
   hotkeyEnabled = true,
+  framed = true,
 }: {
   msg: ChatMessage;
   onAskResponse?: (id: string, value: string) => void;
   onLocalAskAnswer?: (msgId: string) => void;
   hotkeyEnabled?: boolean;
+  /** Off when the card already stands inside another card. */
+  framed?: boolean;
 }) {
   const className = msg.className || "";
   const isAnswered = className.startsWith("ask-answered|");
@@ -432,21 +473,19 @@ export function AskPromptCard({
   };
 
   return (
-    <div className="min-w-0">
-      <div className="flex items-center justify-between gap-1.5 min-w-0 mb-0.5">
-        <div className={cn("text-[10px] font-bold uppercase tracking-wider min-w-0 truncate", getRoleColor("ask_user"))}>
-          {msg.timestamp && <span className="text-muted-foreground font-normal normal-case tracking-normal mr-1.5">[{formatClock(msg.timestamp)}]</span>}
-          action required
-        </div>
+    <div className={cn("min-w-0", framed && "rounded-xl border bg-card p-3.5", framed && (isDone ? "border-border" : "border-amber-500/50"))}>
+      <div className="mb-2 flex items-center gap-2 text-xs text-muted-foreground">
+        <CircleHelp className={cn("size-4 shrink-0", !isDone && "text-amber-600 dark:text-amber-400")} aria-hidden="true" />
+        <span className="min-w-0 flex-1 truncate">action required{msg.timestamp ? ` · ${formatClock(msg.timestamp)}` : ""}</span>
         <CopyOutputButton text={msg.text} compact label="Copy prompt" />
       </div>
       <div
         ref={cardRef}
         tabIndex={method === "confirm" && !isDone ? -1 : undefined}
         onKeyDown={method === "confirm" ? handleConfirmCardKeyDown : undefined}
-        className="rounded-md bg-card p-3 text-[13px] whitespace-pre-wrap break-words border-l-2 border-cyan-400 outline-none"
+        className="text-sm whitespace-pre-wrap break-words outline-none"
       >
-        <div className="mb-2">{msg.text}</div>
+        <div className="mb-3 font-medium">{msg.text}</div>
         {isDone ? (
           <div className="text-xs text-muted-foreground whitespace-pre-wrap break-words">✓ Answered: {selectedOpt || "dismissed"}</div>
         ) : method === "input" ? (
@@ -475,8 +514,9 @@ export function AskPromptCard({
                 }
               }}
               placeholder="Type your answer... (Enter to send, Shift+Enter for new line)"
-              className="flex-1 min-w-0 px-2.5 py-1.5 text-sm rounded-md bg-background border border-border outline-none focus:border-primary font-mono resize-y max-h-40"
-              autoFocus
+              className="flex-1 min-w-0 px-2.5 py-1.5 text-sm rounded-md bg-background border border-border outline-none focus:border-ring resize-y max-h-40 max-md:text-base"
+              aria-label="Your answer"
+              autoFocus={framed}
             />
             <button
               type="submit"
@@ -486,12 +526,12 @@ export function AskPromptCard({
             </button>
           </form>
         ) : (
-          <div className="flex flex-wrap gap-2 mt-2">
+          <div className={cn("flex gap-1.5", framed ? "flex-col" : "flex-wrap")}>
             {options.map((opt, idx) => (
               <button
                 key={opt}
                 type="button"
-                className="inline-flex items-center gap-1.5 px-3 py-1.5 text-sm rounded-md bg-accent/50 hover:bg-accent transition-colors cursor-pointer max-w-full"
+                className="inline-flex items-center gap-2.5 px-3 py-2 text-sm rounded-lg bg-secondary/70 hover:bg-accent focus-visible:bg-accent transition-colors cursor-pointer max-w-full"
                 onClick={() => submitOption(opt)}
               >
                 {idx < 9 && (
@@ -541,21 +581,21 @@ export const MessageItem = memo(function MessageItem({
   }
 
   const displayText = trimMessageDisplayText(msg.text);
+  const isUser = msg.role === "user";
 
   return (
     <div className="min-w-0" style={{ contentVisibility: "auto", containIntrinsicSize: "auto 90px" }}>
-      <div className="flex items-center justify-between gap-1.5 min-w-0 mb-0.5">
-        <div className={cn("text-[10px] font-bold uppercase tracking-wider min-w-0 truncate", getRoleColor(msg.role))}>
-          {msg.timestamp && <span className="text-muted-foreground font-normal normal-case tracking-normal mr-1.5">[{formatClock(msg.timestamp)}]</span>}
-          {msg.role}
-        </div>
-        <CopyOutputButton text={displayText} compact label="Copy message" />
-      </div>
       <div className={cn(
-        "rounded-md bg-card p-2.5 text-[13px] whitespace-pre-wrap break-words [overflow-wrap:anywhere] min-w-0",
-        msg.className === "streaming" && "border-l-2 border-cyan-400",
+        "text-sm leading-relaxed whitespace-pre-wrap break-words [overflow-wrap:anywhere] min-w-0",
+        isUser && "ml-auto w-fit max-w-[85%] rounded-2xl bg-secondary px-4 py-2.5",
       )}>
-        <HighlightText text={displayText} query={searchQuery} />
+        <MessageText text={displayText} render={(part) => <HighlightText text={part} query={searchQuery} />} />
+        {msg.className === "streaming" && <span aria-hidden="true" className="ml-0.5 inline-block h-3.5 w-1.5 animate-pulse rounded-sm bg-ring align-text-bottom" />}
+      </div>
+      <div className={cn("mt-1 flex items-center gap-1.5 text-[11px] text-muted-foreground", isUser && "justify-end")}>
+        <span className="sr-only">{msg.role}</span>
+        {msg.timestamp && <span>{formatClock(msg.timestamp)}</span>}
+        <CopyOutputButton text={displayText} compact label="Copy message" />
       </div>
     </div>
   );
@@ -568,7 +608,6 @@ export const ToolGroup = memo(function ToolGroup({ call, result, searchQuery }: 
     result.text.toLowerCase().includes(searchQuery.toLowerCase())
   );
   const isExpanded = open || !!matchesSearch;
-  const color = getRoleColor(call.role);
   const isError = result.text.startsWith("✗");
   const borderColor = isError ? "border-red-500" : "border-green-600";
   const cv = { contentVisibility: "auto" as const, containIntrinsicSize: "auto 40px" };
@@ -598,31 +637,31 @@ export const ToolGroup = memo(function ToolGroup({ call, result, searchQuery }: 
     <Collapsible open={isExpanded} onOpenChange={setOpen} style={cv}>
       <div className="flex items-center gap-1.5 min-w-0">
         <CollapsibleTrigger className={cn(
-          "flex items-center gap-1 text-[10px] font-bold uppercase tracking-wider cursor-pointer select-none hover:opacity-80 flex-1 min-w-0 text-left",
-          color,
+          "flex items-center gap-2 rounded-md px-1.5 py-1 text-[13px] cursor-pointer select-none hover:bg-accent/50 flex-1 min-w-0 text-left",
         )}>
           {isExpanded ? <ChevronDown className="h-3 w-3 flex-shrink-0" /> : <ChevronRight className="h-3 w-3 flex-shrink-0" />}
-          {call.timestamp && <span className="font-normal normal-case tracking-normal text-muted-foreground flex-shrink-0">[{formatClock(call.timestamp)}]</span>}
-          <span className="flex-shrink-0">{call.role}</span>
+          {call.timestamp && <span className="text-[11px] tabular-nums text-muted-foreground flex-shrink-0">{formatClock(call.timestamp)}</span>}
+          <RoleIcon role={call.role} />
+          <span className="flex-shrink-0 font-medium">{call.role}</span>
           <span className={cn("flex-shrink-0", statusColor)}>{statusIcon}</span>
           {!isExpanded && statsStr && (
-            <span className="font-normal normal-case tracking-normal text-muted-foreground ml-1 text-[10px] flex-shrink-0">
+            <span className="text-muted-foreground order-2 max-w-[50%] truncate text-[11px] tabular-nums">
               {statsStr}
             </span>
           )}
           {!isExpanded && callSummary && (
-            <span className="font-normal normal-case tracking-normal text-muted-foreground ml-1 truncate">{callSummary}</span>
+            <span className="text-muted-foreground order-1 flex-1 truncate font-mono text-xs">{callSummary}</span>
           )}
         </CollapsibleTrigger>
         {!isExpanded && <CopyOutputButton text={copyableOutput} compact label="Copy output" />}
       </div>
       <CollapsibleContent>
         <div className={cn(
-          "mt-1 rounded-md bg-card p-2.5 text-[11px] whitespace-pre-wrap break-words [overflow-wrap:anywhere] border-l-2 min-w-0",
+          "mt-1 rounded-md bg-card p-2.5 font-mono text-xs whitespace-pre-wrap break-words [overflow-wrap:anywhere] border-l-2 min-w-0",
           "border-orange-500",
         )}>
           <div className="flex items-center justify-between gap-2 mb-1">
-            <span className="text-[9px] font-bold uppercase text-muted-foreground">call</span>
+            <span className="text-[11px] text-muted-foreground">call</span>
             <CopyOutputButton text={call.text} compact label="Copy call" />
           </div>
           {call.text
@@ -630,11 +669,11 @@ export const ToolGroup = memo(function ToolGroup({ call, result, searchQuery }: 
             : <span className="text-muted-foreground italic">(no arguments)</span>}
         </div>
         <div className={cn(
-          "mt-1 rounded-md bg-card p-2.5 text-[11px] whitespace-pre-wrap break-words [overflow-wrap:anywhere] border-l-2 min-w-0",
+          "mt-1 rounded-md bg-card p-2.5 font-mono text-xs whitespace-pre-wrap break-words [overflow-wrap:anywhere] border-l-2 min-w-0",
           borderColor,
         )}>
           <div className="flex items-center justify-between gap-2 mb-1">
-            <span className="text-[9px] font-bold uppercase text-muted-foreground">result</span>
+            <span className="text-[11px] text-muted-foreground">result</span>
             <CopyOutputButton text={copyableOutput} compact label="Copy output" />
           </div>
           <HighlightText text={result.text} query={searchQuery} />
@@ -647,7 +686,7 @@ export const ToolGroup = memo(function ToolGroup({ call, result, searchQuery }: 
 const compactToneStyles: Record<CompactCustomSummary["tone"], { icon: string; border: string; summary: string }> = {
   success: { icon: "text-green-500", border: "border-green-600", summary: "text-muted-foreground" },
   error: { icon: "text-red-500", border: "border-red-500", summary: "text-red-400" },
-  accent: { icon: "text-cyan-400", border: "border-cyan-500", summary: "text-muted-foreground" },
+  accent: { icon: "text-ring", border: "border-ring", summary: "text-muted-foreground" },
   warning: { icon: "text-yellow-500", border: "border-yellow-500", summary: "text-muted-foreground" },
   muted: { icon: "text-muted-foreground", border: "border-border", summary: "text-muted-foreground" },
 };
@@ -693,7 +732,7 @@ export function CompactCustomMessage({
             <ChevronRight className="h-3 w-3 shrink-0 text-muted-foreground" />
           )}
           {msg.timestamp && (
-            <span className="text-[10px] text-muted-foreground shrink-0">[{formatClock(msg.timestamp)}]</span>
+            <span className="text-[10px] text-muted-foreground shrink-0">{formatClock(msg.timestamp)}</span>
           )}
           <span className={cn("shrink-0 font-semibold", toneStyle.icon)}>{compact.icon}</span>
           <span className={cn(compact.summary ? "shrink-0 max-w-[45%] truncate" : "truncate min-w-0", "font-semibold text-foreground")}>
@@ -721,7 +760,7 @@ export function CompactCustomMessage({
       <CollapsibleContent>
         <div
           className={cn(
-            "mt-1 rounded-md bg-card p-2.5 text-[13px] whitespace-pre-wrap break-words [overflow-wrap:anywhere] border-l-2 min-w-0",
+            "mt-1 rounded-md bg-card p-2.5 font-mono text-xs whitespace-pre-wrap break-words [overflow-wrap:anywhere] border-l-2 min-w-0",
             toneStyle.border,
           )}
           data-testid="compact-custom-body"
@@ -742,7 +781,6 @@ export function CollapsibleMessage({ msg, searchQuery }: { msg: ChatMessage; sea
     Boolean(msg.meta?.partialOutput?.toLowerCase().includes(searchQuery.toLowerCase()))
   );
   const isExpanded = open || !!matchesSearch;
-  const color = getRoleColor(msg.role);
   const isResult = msg.className === "tool-result";
   const isCall = msg.className === "tool-call";
   const isError = isResult && msg.text.startsWith("✗");
@@ -761,36 +799,35 @@ export function CollapsibleMessage({ msg, searchQuery }: { msg: ChatMessage; sea
     <Collapsible open={isExpanded} onOpenChange={setOpen} style={cv}>
       <div className="flex items-center gap-1.5 min-w-0">
         <CollapsibleTrigger className={cn(
-          "flex items-center gap-1 text-[10px] font-bold uppercase tracking-wider cursor-pointer select-none hover:opacity-80 flex-1 min-w-0 text-left",
-          color,
+          "flex items-center gap-2 rounded-md px-1.5 py-1 text-[13px] cursor-pointer select-none hover:bg-accent/50 flex-1 min-w-0 text-left",
         )}>
           {isExpanded ? <ChevronDown className="h-3 w-3 shrink-0" /> : <ChevronRight className="h-3 w-3 shrink-0" />}
-          {msg.timestamp && <span className="font-normal normal-case tracking-normal text-muted-foreground shrink-0">[{formatClock(msg.timestamp)}]</span>}
-          <span className="shrink-0">{msg.role}</span>
+          {msg.timestamp && <span className="text-[11px] tabular-nums text-muted-foreground shrink-0">{formatClock(msg.timestamp)}</span>}
+          <RoleIcon role={msg.role} />
+          <span className="shrink-0 font-medium">{msg.role}</span>
           {!isExpanded && msg.meta?.startTs && msg.meta?.endTs && (
-            <span className="font-normal normal-case tracking-normal text-muted-foreground ml-1 flex-shrink-0">
+            <span className="text-muted-foreground order-2 text-[11px] tabular-nums flex-shrink-0">
               {formatDuration(msg.meta.endTs - msg.meta.startTs)}
             </span>
           )}
-          {!isExpanded && summary && <span className="font-normal normal-case tracking-normal text-muted-foreground ml-1 truncate">{summary}</span>}
+          {!isExpanded && summary && <span className="text-muted-foreground order-1 flex-1 truncate font-mono text-xs">{summary}</span>}
         </CollapsibleTrigger>
         <CopyOutputButton text={copyableOutput} compact label={copyLabel} />
       </div>
       <CollapsibleContent>
         <div className={cn(
-          "mt-1 rounded-md bg-card p-2.5 text-[13px] whitespace-pre-wrap break-words [overflow-wrap:anywhere] border-l-2 min-w-0",
+          "mt-1 rounded-md bg-card p-2.5 font-mono text-xs whitespace-pre-wrap break-words [overflow-wrap:anywhere] border-l-2 min-w-0",
           borderColor,
-          msg.role === "thinking" && "text-muted-foreground italic",
-          (isCall || isResult) && "text-[11px]",
-        )}>
+          msg.role === "thinking" && "font-sans text-[13px] text-muted-foreground",
+                  )}>
           {msg.text
             ? <HighlightText text={msg.text} query={searchQuery} />
             : <span className="text-muted-foreground italic">(empty)</span>}
         </div>
         {partialOutput && (
-          <div className="mt-1 rounded-md bg-card p-2.5 text-[11px] whitespace-pre-wrap break-words [overflow-wrap:anywhere] border-l-2 border-cyan-500 min-w-0">
+          <div className="mt-1 rounded-md bg-card p-2.5 font-mono text-xs whitespace-pre-wrap break-words [overflow-wrap:anywhere] border-l-2 border-ring min-w-0">
             <div className="flex items-center justify-between gap-2 mb-1">
-              <span className="text-[9px] font-bold uppercase text-muted-foreground">progress</span>
+              <span className="text-[11px] text-muted-foreground">progress</span>
               <CopyOutputButton text={partialOutput} compact label="Copy output" />
             </div>
             <HighlightText text={partialOutput} query={searchQuery} />

@@ -1,29 +1,29 @@
-/* Canonical pi-config dark palette tokens — single source of truth shared across
+/* Canonical pi-config dark palette tokens (graphite) — single source of truth shared across
  * PiDash, PiDiff, and the built-in Status Page.
  */
 
 :root {
-  --pi-bg: #010409;
-  --pi-fg: #ffffff;
-  --pi-card: #0d1117;
-  --pi-popover: #161b22;
-  --pi-secondary: #161b22;
-  --pi-secondary-fg: #e8ecf1;
-  --pi-muted: #161b22;
-  --pi-muted-fg: #c3cbd4;
-  --pi-accent: #1c2128;
-  --pi-border: #30363d;
-  --pi-ring: #388bfd;
-  --pi-sidebar: #0d1117;
-  --pi-sidebar-accent: #1c2128;
-  --pi-sidebar-border: #30363d;
-  --pi-scrollbar-thumb: #30363d;
-  --pi-scrollbar-thumb-hover: #656d76;
-  --pi-text-subtle: #8b949e;
-  --pi-ok-soft: #17331f;
-  --pi-warn-soft: #2e2410;
-  --pi-bad-soft: #331917;
-  --pi-info-soft: #10243a;
+  --pi-bg: #1b1c1f;
+  --pi-fg: #ececee;
+  --pi-card: #232529;
+  --pi-popover: #232529;
+  --pi-secondary: #2c2e33;
+  --pi-secondary-fg: #ececee;
+  --pi-muted: #2c2e33;
+  --pi-muted-fg: #a9acb3;
+  --pi-accent: #2c2e33;
+  --pi-border: #3a3d43;
+  --pi-ring: #4c8dff;
+  --pi-sidebar: #151619;
+  --pi-sidebar-accent: #2c2e33;
+  --pi-sidebar-border: #33353a;
+  --pi-scrollbar-thumb: #3a3d43;
+  --pi-scrollbar-thumb-hover: #868a92;
+  --pi-text-subtle: #9599a1;
+  --pi-ok-soft: #1d3324;
+  --pi-warn-soft: #362a12;
+  --pi-bad-soft: #3b2020;
+  --pi-info-soft: #1c2c47;
 }
 
 /* :root.dark and :root[data-theme="dark"] carry (0,2,0) specificity so importing

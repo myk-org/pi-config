@@ -178,7 +178,7 @@ same run when the work goes on, or with your next prompt. So the next edit is no
 
 PiDash exposes `requireBeforeWork` on `GET /api/skills` (per-skill boolean plus top-level
 `requireBeforeWork` list and `requireBeforeWorkCount`) and displays a `require-before-work` badge next to
-opted-in skills in the collapsible **Skills** sidebar section.
+opted-in skills in the **Skills** details (sidebar icon and overview page).
 
 ## Related Pages
 

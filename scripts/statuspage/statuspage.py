@@ -4609,8 +4609,8 @@ def attention_html(entries: list[dict[str, Any]], *, repo: str = "") -> str:
             link = f"#{html_escape(str(number))}"
         items.append(
             f'<li style="margin:0 0 10px"><div><b>{link}</b> {title} '
-            f'<code style="background:none;border:none;color:#8b949e">[{kind}]</code></div>'
-            f'<div style="color:#8b949e;margin:2px 0 0 0">{why}</div>'
+            f'<code style="background:none;border:none;color:#9599a1">[{kind}]</code></div>'
+            f'<div style="color:#9599a1;margin:2px 0 0 0">{why}</div>'
             f'<div style="color:#d29922;margin:2px 0 0 0"><b>Needs:</b> {needs}</div></li>'
         )
     return (
