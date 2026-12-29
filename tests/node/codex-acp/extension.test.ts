@@ -19,6 +19,7 @@ beforeEach(() => {
 });
 afterEach(() => {
   for (const run of cleanup.splice(0).reverse()) run();
+  delete (globalThis as Record<symbol, unknown>)[Symbol.for("pi-config.keptPlanLimits")];
   if (savedOffline === undefined) delete process.env.PI_OFFLINE;
   else process.env.PI_OFFLINE = savedOffline;
 });
@@ -74,6 +75,21 @@ describe("registration", () => {
     const codex = createFakeCodex([]);
     codex.state.account = { type: "apiKey" };
     assert.deepEqual((await registered({}, codex)).models, []);
+  });
+
+  it("drops the limits kept over a reload when codex is signed out by then", async () => {
+    (globalThis as Record<symbol, unknown>)[Symbol.for("pi-config.keptPlanLimits")] = {
+      codex: { account: "a".repeat(64), accountSince: 0, known: { five_hour: { window: { percent: 13, resetsAt: 1 }, at: 1 } } },
+    };
+    const codex = createFakeCodex([]);
+    codex.state.account = null;
+    const reports: any[] = [];
+    await createExtension(dependencies(codex))({
+      registerProvider: () => {},
+      on: () => {},
+      events: { on: () => () => {}, emit: (_name: string, event: { payload: unknown }) => reports.push(event.payload) },
+    } as unknown as ExtensionAPI);
+    assert.deepEqual([reports.length, reports[0].account, reports[0].windows], [1, undefined, undefined]);
   });
 
   it("starts nothing when the setting is off or codex is not installed", async () => {

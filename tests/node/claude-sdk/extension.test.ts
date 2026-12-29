@@ -26,6 +26,7 @@ beforeEach(() => {
 });
 afterEach(() => {
   for (const run of cleanup.splice(0).reverse()) run();
+  delete (globalThis as Record<symbol, unknown>)[Symbol.for("pi-config.keptPlanLimits")];
   if (savedOffline === undefined) delete process.env.PI_OFFLINE;
   else process.env.PI_OFFLINE = savedOffline;
 });
@@ -245,6 +246,17 @@ describe("plan limits", () => {
     const pi = await load({}, claude);
     assert.match(pi.reports[0].account, /^[0-9a-f]{64}$/);
   });
+});
+
+it("drops the limits kept over a reload when claude is signed out by then, and keeps them when it can't say", async () => {
+  for (const failed of [undefined, true] as const) {
+    (globalThis as Record<symbol, unknown>)[Symbol.for("pi-config.keptPlanLimits")] = {
+      claude: { account: "a".repeat(64), accountSince: 0, known: { five_hour: { window: { percent: 13, resetsAt: 1 }, at: 1 } } },
+    };
+    const pi = await load({ readLoginStatus: async () => ({ ok: false, reason: "x", failed }) });
+    pi.select(PROVIDER);
+    assert.equal(pi.reports.at(-1).windows?.five_hour.percent, failed ? 13 : undefined);
+  }
 });
 
 describe("in a Pi session", () => {

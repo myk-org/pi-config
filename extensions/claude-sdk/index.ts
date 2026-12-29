@@ -81,7 +81,11 @@ export function createExtension(overrides: Partial<Dependencies> = {}) {
 		const sessions = new ClaudeSessions(() => deps.runtime.load(), options, limits);
 		const discover = async (isStopped: () => boolean): Promise<Discovery> => {
 			const login = await deps.readLoginStatus(binary, env);
-			if (!login.ok) return { status: login.failed ? "failed" : "signed-out", reason: login.reason };
+			if (!login.ok) {
+				// The limits kept over a reload can be from before the sign-out.
+				if (!login.failed && !isStopped()) limits.setAccount(undefined);
+				return { status: login.failed ? "failed" : "signed-out", reason: login.reason };
+			}
 			if (isStopped()) return { status: "failed", reason: "the session ended" };
 			const { query } = await deps.runtime.load();
 			const found = await discoverModels(query, options);
