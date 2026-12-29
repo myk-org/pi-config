@@ -1958,7 +1958,12 @@ function withoutArgumentWords(plain: string): string {
 function isAfterClosedBlocks(prefix: string): boolean {
   const { stripped, unclosed } = stripHeredocBodiesPreservingOpeners(prefix);
   if (unclosed) return false;
-  const text = maskQuotedRegions(stripUnquotedShellComments(stripped));
+  let text = maskQuotedRegions(stripUnquotedShellComments(stripped));
+  // The `;}` of `${x:-;}` closes no block.
+  for (let before = ""; before !== text; ) {
+    before = text;
+    text = text.replace(/\$\{[^{}]*\}/g, "$x");
+  }
   if (/[&|\\]\s*$/.test(text)) return false;
   // An opening word counts everywhere and a closing word only as a command, so an argument can't close a block.
   const opened = text.match(/(?<![\w-])(?:if|case|while|until|for|select)(?![\w-])|(?<!\$)\{/g)?.length ?? 0;
@@ -15553,6 +15558,7 @@ export async function evaluateBashStageA(input: BashPolicyInput): Promise<BashSt
               isStaticPath(scriptFile) &&
               !priorFileWriteNames.has("$") &&
               !priorFileWriteNames.has(basename(scriptFile)) &&
+              isNotLinked(scriptFile, input.cwd, command, withoutQuotedHeredocs, provenAt) &&
               !/(?<![\w.-])(?:cp|mv|install|dd|rsync|tar|cpio|unzip|patch|ln|link)(?![\w-])/.test(plainText);
             for (const [writeIdx, written] of priorFileWriteTexts.entries()) {
               if (hasRawDynamicPiAgentAccess(written) || hasInlineRuntimeDynamicPiAgentAccess(written)) {
@@ -15622,8 +15628,12 @@ export async function evaluateBashStageA(input: BashPolicyInput): Promise<BashSt
     const mayRunHeredoc =
       unclosed ||
       runsShellCode(command) ||
-      /(?<![\w.-])(?:chmod|parallel|ssh|at|batch)(?![\w-])|(?:^|\s)\.\/|(?:^|[;&|({\n])\s*(?:\w+=\S*\s+)*[\w.~$@{}-]*\//.test(
+      /(?<![\w.-])(?:chmod|parallel|ssh|at|batch|fish|t?csh|mksh|rbash|ash|busybox|su|doas)(?![\w-])|(?:^|\s)\.\/|(?:^|[;&|({\n])\s*(?:\w+=\S*\s+)*[\w.~$@{}-]*\//.test(
         withoutQuoteMarks(stripped),
+      ) ||
+      // `$SHELL <<EOF`: a program that is not known can be a shell.
+      /(?:^|[;&|({\n]|(?<![\w-])(?:do|then|else|elif|if|while|until|!)\s|(?<![\w-])(?:exec|command|builtin|env|sudo|nohup|timeout|nice|setsid|time|stdbuf|flock)\s[^;&|\n]*?)\s*(?:\w+=\S*\s+)*[$`]/.test(
+        withoutQuoteMarks(withCommandVarValues(stripped)),
       );
     if (
       maybeSettingsWrite &&

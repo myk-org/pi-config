@@ -316,7 +316,7 @@ describe("evaluateBashPolicy quoting, dangerous commands & workflow guards", () 
 
   it("still blocks a write whose variable, folder or script is not certain (#2361)", async (t) => {
     const settings = "/virtual/project/sub/.pi/pi-config-settings.json";
-    stubFileSystem(t, { "/virtual/project/sub/.pi/tmp/alias": settings });
+    stubFileSystem(t, { "/virtual/project/sub/.pi/tmp/alias": settings, "/virtual/project/linked.sh": "/virtual/project/notes.md" });
     (fs.readdirSync as any).mock.mockImplementation((dir: unknown) => (String(dir) === "/virtual/project/.pi/tmp" ? ["x-41"] : []));
     for (const command of [
       // `$S` can be empty or a shell builtin, so `eval` runs here.
@@ -331,6 +331,11 @@ describe("evaluateBashPolicy quoting, dangerous commands & workflow guards", () 
       'D=.pi/tmp/x; trap "eval D=.pi/$A" DEBUG; echo x > $D',
       "for i in $E; do echo 'a;done'; D=.pi/tmp/x; done; echo x > $D",
       "for i in $E; do echo done\nD=.pi/tmp/x; done; echo x > $D",
+      "if false; then echo ${x:-;}; D=.pi/tmp/x; fi; echo x > $D",
+      "cat > notes.md <<'EOF'\necho x > .pi/$A\nEOF\nbash linked.sh",
+      ...["$SHELL", "${SHELL}", '"$BASH"', "$0", "env -i $SHELL", "timeout 5 $SHELL", "fish"].map(
+        (shell) => `${shell} <<'EOF'\necho x > "pi-config-settings.json"\nEOF`,
+      ),
       "T=sub; P=.pi; cd $T; echo x > .pi/tmp/alias",
       "P=.pi; cd $T; echo x > .pi/tmp/log; T=other",
       "P=.pi; cd sub/a; echo x > ../.pi/tmp/alias",

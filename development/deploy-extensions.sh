@@ -494,22 +494,47 @@ def service_output(*args):
     return res.returncode == 0, (res.stdout if res.returncode == 0 else res.stderr).strip()
 
 
+def unit_is_usable(unit_file):
+    # An update can move Node, jiti or the launcher; the service cannot start then.
+    parts = re.findall(r'"(/[^"]*)"|<string>(/[^<]*)</string>', unit_file.read_text(encoding="utf-8"))
+    missing = [p for p in (a or b for a, b in parts[:3]) if not os.path.exists(p)]
+    if missing:
+        print(
+            f"warning: the statuspage service needs {missing[0]}, which is gone; starting the server "
+            "without its service. Run /pi-service on inside Pi",
+            file=sys.stderr,
+        )
+    return not missing
+
+
 # The unit of extensions/shared/user-service.ts. The service manager must start
 # the server again itself, or it shows the service as stopped.
 service_start = None
 if sys.platform == "darwin":
     service_label = "org.myk-org.pi-config.statuspage"
-    if Path(host_home, "Library", "LaunchAgents", f"{service_label}.plist").exists():
+    unit_file = Path(host_home, "Library", "LaunchAgents", f"{service_label}.plist")
+    if unit_file.exists():
         service_target = f"gui/{my_uid}/{service_label}"
         pid_match = re.search(r"\bpid = (\d+)", service_output("launchctl", "print", service_target)[1])
-        if pid_match and int(pid_match.group(1)) == primary["pid"]:
+        if pid_match and int(pid_match.group(1)) == primary["pid"] and unit_is_usable(unit_file):
             service_start = ("launchctl", "kickstart", service_target)
 else:
     service_unit = "pi-config-statuspage.service"
-    if Path(host_home, ".pi", "run", "service", service_unit).exists():
+    unit_file = Path(host_home, ".pi", "run", "service", service_unit)
+    if unit_file.exists():
         main_pid = service_output("systemctl", "--user", "show", "--property=MainPID", "--value", service_unit)[1]
-        if main_pid == str(primary["pid"]):
+        if main_pid == str(primary["pid"]) and unit_is_usable(unit_file):
             service_start = ("systemctl", "--user", "start", service_unit)
+
+
+def service_ended_cleanly():
+    if sys.platform == "darwin":
+        state = service_output("launchctl", "print", service_target)[1]
+        return "state = running" not in state and re.search(r"last exit code = 0\b", state) is not None
+    state = service_output(
+        "systemctl", "--user", "show", "--property=ActiveState", "--property=ExecMainStatus", service_unit
+    )[1]
+    return "ActiveState=inactive" in state and "ExecMainStatus=0" in state
 
 
 def ps_args_are_canonical_hub(script_args):
@@ -631,7 +656,10 @@ if service_start:
         if lock is not None and isinstance(lock.get("pid"), int) and health_probe_confirms(lock["pid"], lock):
             print(f"   Restarted host statuspage_server.py (pid={lock['pid']}) through its service")
             sys.exit(0)
-        time.sleep(0.1)
+        if service_ended_cleanly():
+            print("   The statuspage service ended at once: statuspage_enable is off, so the server stays stopped")
+            sys.exit(0)
+        time.sleep(0.3)
     print(
         "error: the statuspage service did not become healthy within 15s; "
         "check ~/.pi/statuspage-server.log",
