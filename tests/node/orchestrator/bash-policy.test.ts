@@ -418,6 +418,18 @@ describe("evaluateBashPolicy quoting, dangerous commands & workflow guards", () 
         py(`def save(a, target, c):\n    open(target, "w").write(c)\nsave(1, target="${F}", c="x")`),
         py(`import subprocess\nsubprocess.run(["cat a > $0", "${F}"], shell=True)`),
         py(`import subprocess\nsubprocess.run(["cp a ${F}"], shell=True)`),
+        // An absolute part replaces the folder before it, and an unknown one may be absolute.
+        ...[
+          `os.path.join(d, os.path.abspath("${F}"))`,
+          `os.path.join(d, "/virtual/project/${F}")`,
+          `Path(d) / Path("${F}").resolve()`,
+          `Path(d).parent / "pi-config-settings.json"`,
+          `d and "${F}"`,
+          `f"{d}/{up}/pi-config-settings.json"`,
+        ].map((path) => py(`d = tempfile.mkdtemp()\nopen(${path}, "w").write("{}")`)),
+        js(`const d = mkdtempSync("/tmp/x-");\nwriteFileSync(resolve(d, resolve("${F}")), "{}");`),
+        py(`d = tempfile.mkdtemp()\nd += "/../../virtual/project/${F}"\nopen(d, "w").write("{}")`),
+        py(`p = ".pi/"\np += "pi-config-settings.json"\nopen(p, "w").write("{}")`),
       ]) {
         assert.equal(await isRefused(command), true, command);
       }
@@ -435,6 +447,10 @@ describe("evaluateBashPolicy quoting, dangerous commands & workflow guards", () 
         js(`const d = JSON.parse(fs.readFileSync("${F}", "utf8"));\nfs.writeFileSync("out.json", JSON.stringify(d));`),
         js(`const dir = mkdtempSync(join(tmpdir(), "x-"));\nwriteFileSync(join(dir, ".pi", "pi-config-settings.json"), "{}");`),
         `python3 -c 'import json; print(json.load(open("${F}"))["dco"])'`,
+        ...[`d + "/${F}"`, `f"{d}/${F}"`, `Path(d) / ".pi" / "pi-config-settings.json"`, `os.path.join(d, "pi-config-settings.json")`].map(
+          (path) => py(`d = tempfile.mkdtemp()\nopen(${path}, "w").write("{}")`),
+        ),
+        py(`with tempfile.TemporaryDirectory() as d:\n    p = Path(d).joinpath("pi-config-settings.json")\n    p.write_text("{}")`),
         js(`const [other, safe] = ["unrelated", "${F}"];\nfs.writeFileSync(other, "x");`),
         py(`other, safe = "unrelated", "${F}"\nopen(other, "w").write("x")`),
         py(`from pathlib import Path\nlog = Path("${F}").parent / "notes.txt"\nlog.write_text("x")`),

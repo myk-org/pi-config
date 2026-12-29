@@ -163,6 +163,16 @@ function receiverBefore(code: string, end: number): string {
   return code.slice(i, end);
 }
 
+/** The position behind the bracket that closes the call whose arguments begin at `start`. */
+function endOfCall(code: string, start: number): number {
+  let i = start;
+  for (let depth = 1; i < code.length && depth > 0; i++) {
+    if ("([{".includes(code[i]!)) depth++;
+    else if (")]}".includes(code[i]!)) depth--;
+  }
+  return i;
+}
+
 /** `expression` without the parts that are the content of a file or a parent folder: `Path("a/b").parent / "c"` has only `c`. */
 function withoutOtherValues(expression: string): string {
   let out = "";
@@ -172,11 +182,7 @@ function withoutOtherValues(expression: string): string {
     out += expression.slice(from, match.index);
     out = `${out.slice(0, out.length - receiverBefore(out, out.length).length)} 0`;
     from = match.index + match[0].length;
-    if (!match[0].endsWith("(")) continue;
-    for (let depth = 1; from < expression.length && depth > 0; from++) {
-      if ("([{".includes(expression[from]!)) depth++;
-      else if (")]}".includes(expression[from]!)) depth--;
-    }
+    if (match[0].endsWith("(")) from = endOfCall(expression, from);
   }
   return out + expression.slice(from);
 }
@@ -193,16 +199,28 @@ export function codeWritesTarget(source: string, language: CodeLanguage, check: 
   const scratch = new Set<string>();
   const makesLink = MAKES_LINK.test(source);
   const isScratch = (expression: string): boolean => {
-    if (makesLink || /\.parents?(?!\w)|\bdirname\s*\(/.test(expression)) return false;
-    const literals = [...expression.matchAll(LITERAL)].map((match) => values[Number(match[1])]!);
-    if (literals.some((value) => value.includes("..")) || /\?|\|\||\b(?:or|else)\b/.test(expression)) return false;
-    if (argumentsAt(expression, 0).length > 1) return false;
+    if (makesLink || argumentsAt(expression, 0).length > 1) return false;
     const first = expression.trim().replace(PATH_BUILDER, "");
-    if (MAKES_TEMP_FOLDER.test(first)) return true;
-    const name = first.startsWith("\u0001")
-      ? /^\$?\{\s*([A-Za-z_$][\w$]*)\s*\}/.exec(literals[0] ?? "")?.[1]
-      : /^[A-Za-z_$][\w$]*/.exec(first)?.[0];
-    return name !== undefined && scratch.has(name);
+    const call = MAKES_TEMP_FOLDER.exec(first);
+    let rest: string;
+    if (call) rest = first.slice(endOfCall(first, call[0].length));
+    else {
+      const start = /^(?:\u0001(\d+)\u0002|[A-Za-z_$][\w$]*)/.exec(first);
+      if (!start) return false;
+      // f"{folder}/name" and `${folder}/name`
+      const text = start[1] === undefined ? undefined : /^\$?\{\s*([\w$]+)\s*\}([^{}]*)$/.exec(values[Number(start[1])]!);
+      if (text === null || text?.[2]!.includes("..") || !scratch.has(text?.[1] ?? start[0])) return false;
+      rest = first.slice(start[0].length);
+    }
+    // Only plain names may follow: an absolute path, `..` or a value that is not known can lead out of the folder.
+    const parts = /\s*(?:\)|\.name\b|,(?=\s*\))|(\+|[,/]|\.joinpath\s*\()\s*\u0001(\d+)\u0002)/y;
+    let end = 0;
+    for (let part = parts.exec(rest); part; part = parts.exec(rest)) {
+      end = parts.lastIndex;
+      const value = part[2] === undefined ? "" : values[Number(part[2])]!;
+      if (/\.\.|[{}\\]/.test(value) || (part[1] !== "+" && value.startsWith("/"))) return false;
+    }
+    return rest.slice(end).trim() === "";
   };
 
   const isPath = (whole: string): boolean => {
@@ -265,6 +283,9 @@ export function codeWritesTarget(source: string, language: CodeLanguage, check: 
   }
   for (const match of code.matchAll(/\bwith\s+([^\n]{1,300}?)\s+as\s+([A-Za-z_]\w*)/g)) {
     assignments.push({ names: [match[2]!], value: match[1]! });
+  }
+  for (const match of code.matchAll(/(?<![\w$.])([A-Za-z_$][\w$]*)\s*[+/]=\s*/g)) {
+    assignments.push({ names: [match[1]!], value: expressionAt(code, match.index + match[0].length) });
   }
   // A call gives its arguments to the parameters.
   for (const match of code.matchAll(
