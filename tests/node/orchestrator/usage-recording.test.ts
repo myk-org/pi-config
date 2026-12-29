@@ -161,28 +161,23 @@ describe("createModelUsageAccumulator", () => {
 });
 
 describe("appendSessionUsage", () => {
-  it("skips appending when persistSession double-count guard is set", () => {
-    const appended: any[] = [];
-    const pi = {
-      appendUsage(record: any) {
-        appended.push(record);
-      },
-    };
+  it("counts everything that a child spent, not only its turns", () => {
+    const usage = (total: number) => ({ input: 10, output: 5, totalTokens: 15, cost: { total } });
     const acc = createModelUsageAccumulator();
-    acc.add({
-      provider: "anthropic",
-      model: "claude-sonnet-4-5",
-      usage: { input: 10, output: 5, totalTokens: 15, cost: { total: 0.001 } },
-    });
-    const records = acc.toRecords();
+    for (const event of [
+      { type: "message_end", message: { role: "user" } },
+      { type: "message_end", message: { role: "assistant", provider: "anthropic", model: "big", usage: usage(1) } },
+      { type: "message_end", message: { role: "toolResult", usage: usage(2) } },
+      { type: "compaction_end", result: { summary: "s", usage: usage(4) } },
+      { type: "compaction_end", result: undefined },
+      { type: "entry_appended", entry: { type: "usage", kind: "decision", provider: "google", model: "small", usage: usage(8) } },
+      { type: "entry_appended", entry: { type: "custom" } },
+    ]) acc.addEvent(event, { model: "configured" });
 
-    assert.equal(appendModelUsageRecords(pi, records, { kind: "subagent", note: "worker", skip: true }), 0);
-    assert.equal(appended.length, 0);
-
-    assert.equal(appendModelUsageRecords(pi, records, { kind: "subagent", note: "worker", skip: false }), 1);
-    assert.equal(appended.length, 1);
-    assert.equal(appended[0].kind, "subagent");
-    assert.equal(appended[0].note, "worker");
+    assert.deepEqual(
+      acc.toRecords().map((r) => [r.provider, r.model, r.usage.cost.total]),
+      [["anthropic", "big", 7], ["google", "small", 8]],
+    );
   });
 
   it("returns false when pi.appendUsage is unavailable", () => {
@@ -389,7 +384,7 @@ console.log(JSON.stringify({
     assert.ok(Math.abs(appended[0].usage.cost.total - 0.003) < 1e-9);
   });
 
-  it("skips pi.appendUsage for persisted sync subagents", async () => {
+  it("records persisted sync subagents too", async () => {
     const { cwd, agents } = setupSyncChild();
     const appended: any[] = [];
     const pi = { appendUsage: (rec: any) => appended.push(rec) };
@@ -412,7 +407,7 @@ console.log(JSON.stringify({
     );
 
     assert.equal(res.exitCode, 0);
-    assert.equal(appended.length, 0);
+    assert.deepEqual(appended.map((r) => r.note), ["Persisted Worker"]);
   });
 });
 
@@ -492,7 +487,7 @@ describe("registerAsyncAgents pi.appendUsage wiring", () => {
     ];
   }
 
-  it("records usage for ephemeral subagent, cron, and dream jobs and skips persisted jobs", async () => {
+  it("records usage for subagent, cron, dream and persisted jobs", async () => {
     const cwd = mkdtempSync(join(tmpdir(), "pi-async-usage-"));
     tempDirs.push(cwd);
     mkdirSync(join(cwd, ".pi"), { recursive: true });
@@ -547,16 +542,14 @@ describe("registerAsyncAgents pi.appendUsage wiring", () => {
       }
 
       const deadline = Date.now() + 5000;
-      while (h.appended.length < 3 && Date.now() < deadline) {
+      while (h.appended.length < 4 && Date.now() < deadline) {
         await new Promise((r) => setTimeout(r, 40));
       }
 
-      assert.equal(h.appended.length, 3);
+      assert.equal(h.appended.length, 4);
       const kinds = h.appended.map((r) => r.kind).sort();
-      assert.deepEqual(kinds, ["cron", "dream", "subagent"]);
-
-      // Persisted job must never append usage.
-      assert.equal(h.appended.some((r) => r.note === "Persisted"), false);
+      assert.deepEqual(kinds, ["cron", "dream", "subagent", "subagent"]);
+      assert.equal(h.appended.filter((r) => r.note === "Persisted").length, 1);
 
       // status.json records usageRecorded: true so restarts never double-count.
       const persistedStatus = JSON.parse(readFileSync(join(subWorkerDir, "status.json"), "utf-8"));

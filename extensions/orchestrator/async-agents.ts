@@ -817,7 +817,7 @@ export function registerAsyncAgents(
   }
 
   function recordAsyncJobUsage(job: AsyncJob, data: { usageRecords?: ModelUsageSummary[] }): boolean {
-    if (job.persistSession || job.usageRecorded) return true;
+    if (job.usageRecorded) return true;
     if (!Array.isArray(data?.usageRecords) || data.usageRecords.length === 0) return true;
     const eligible = data.usageRecords.filter((rec) => rec && normalizeUsage(rec.usage) !== null);
     if (eligible.length === 0) return true;

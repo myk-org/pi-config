@@ -660,6 +660,7 @@ export async function runSingleAgent(
         watch.observe(ev);
         syncRun.emitEvent(ev);
         appendParsedEvent(ev, true);
+        usageAcc.addEvent(ev, { provider: cur.provider || parentProvider, model: cur.model || effectiveModel });
         if (ev.type === "message_end" && ev.message) {
           const msg = ev.message as Message;
           cur.messages.push(msg);
@@ -690,7 +691,6 @@ export async function runSingleAgent(
               cur.usage.cacheWrite += u.cacheWrite || 0;
               cur.usage.cost += u.cost?.total || 0;
               cur.usage.contextTokens = u.totalTokens || 0;
-              usageAcc.add(msg, { provider: parentProvider, model: cur.model || effectiveModel });
             }
             if (!cur.provider && msg.provider) cur.provider = msg.provider;
             if (!cur.model && msg.model) cur.model = msg.model;
@@ -814,7 +814,6 @@ export async function runSingleAgent(
       appendModelUsageRecords(appendUsagePi, usageRecords, {
         kind: "subagent",
         note: displayName || agentName,
-        skip: persistSession === true,
       });
     }
     // A zero exit is not success on its own: a JSON child can report an error/aborted stop

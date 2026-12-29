@@ -1,11 +1,11 @@
 /**
  * Off-transcript session usage recording via Pi 1.8.0+ `pi.appendUsage()`.
  *
- * Accumulates per-(provider, model) token and cost totals for ephemeral child
- * runs (sync subagents, async/cron/dream workers) and in-process background
- * calls (advisor), then appends `UsageEntry` records to the parent session.
- * Persisted child sessions (`persistSession: true`) must skip recording so
- * `usage_db.py` does not double-count their own `.jsonl` transcripts.
+ * Accumulates per-(provider, model) token and cost totals for child runs (sync
+ * subagents, async/cron/dream workers) and in-process background calls (advisor),
+ * then appends `UsageEntry` records to the parent session. A child never reports
+ * to the hub, so this is the only place where its cost is counted, also when it
+ * keeps a session file of its own.
  */
 import type { Usage } from "@earendil-works/pi-ai";
 import type { ExtensionAPI, UsageRecord } from "@earendil-works/pi-coding-agent";
@@ -133,14 +133,26 @@ export interface ModelUsageAccumulator {
     message: { provider?: unknown; model?: unknown; usage?: unknown } | null | undefined,
     fallback?: { provider?: unknown; model?: unknown },
   ): void;
+  /** Adds what one event of a child's JSON stream cost: a turn, a tool, a compaction, or a usage entry. */
+  addEvent(event: any, fallback?: { provider?: unknown; model?: unknown }): void;
   toRecords(): ModelUsageSummary[];
 }
 
 /** Accumulate multi-turn assistant usage grouped by `(provider, model)` for accurate attribution. */
 export function createModelUsageAccumulator(): ModelUsageAccumulator {
   const buckets = new Map<string, AccumulatorBucket>();
+  /** The model of the last turn: a compaction and a tool do not name theirs. */
+  let lastTurn: { provider?: unknown; model?: unknown } | undefined;
 
   return {
+    addEvent(event, fallback) {
+      if (event?.type === "message_end") {
+        this.add(event.message, lastTurn ?? fallback);
+        if (event.message?.role === "assistant" && event.message.model) lastTurn = event.message;
+      } else if (event?.type === "compaction_end") this.add(event.result, lastTurn ?? fallback);
+      else if (event?.type === "entry_appended" && event.entry?.type === "usage") this.add(event.entry, fallback);
+    },
+
     add(message, fallback) {
       if (!message || typeof message !== "object") return;
       const usage = normalizeUsage(message.usage);
@@ -279,13 +291,13 @@ export function appendSessionUsage(
   }
 }
 
-/** Append accumulated per-model usage records, skipping when `skip` is true (e.g. `persistSession`). */
+/** Append accumulated per-model usage records. */
 export function appendModelUsageRecords(
   pi: PiAppendUsageTarget,
   records: readonly ModelUsageSummary[] | null | undefined,
-  opts: { kind: string; note?: string; skip?: boolean },
+  opts: { kind: string; note?: string },
 ): number {
-  if (opts.skip || !Array.isArray(records) || records.length === 0) return 0;
+  if (!Array.isArray(records) || records.length === 0) return 0;
   let appended = 0;
   for (const rec of records) {
     if (!rec || typeof rec !== "object") continue;
