@@ -1901,10 +1901,10 @@ export function unquotedSegments(
 
 /**
  * Builtins and syntax that can set a variable without a visible `NAME=`, or hide the command that does.
- * `select(` is a jq filter, and `$(( $(date +%s) - 1 ))` is arithmetic, not a command.
+ * `select(` is a jq filter, and `$(( $(date +%s) - 1 ))` is arithmetic, not a command. A command can only follow `)` in a `case`.
  */
 const HIDDEN_VAR_MUTATION_RE =
-  /(?<![\w./-])(?:eval|source|read|mapfile|readarray|getopts|let|unset|declare|typeset|local|export|readonly|select(?!\()|coproc|IFS)(?![\w-])|(?:^|[;&|({\n])[ \t]*\.\s|(?:^|[;&|){\n]|(?<!\$\()\(|\b(?:do|then|else|elif|if|while|until|exec|command|builtin|env)\s)[ \t]*[$`]/;
+  /(?<![\w./-])(?:eval|source|read|mapfile|readarray|getopts|let|unset|declare|typeset|local|export|readonly|select(?!\()|coproc|IFS)(?![\w-])|(?:^|[;&|({\n])[ \t]*\.\s|(?:^|[;&|{\n]|(?<![\w-])case(?![\w-])[^]*?\)|(?<!\$\()\(|\b(?:do|then|else|elif|if|while|until|exec|command|builtin|env)\s)[ \t]*[$`]/;
 const BASH_MANAGED_VAR_RE =
   /^(?:_|PWD|OLDPWD|S?RANDOM|SECONDS|LINENO|REPLY|HISTCMD|E?UID|PPID|PIPESTATUS|GROUPS|FUNCNAME|EPOCH\w+|BASH\w*)$/;
 
@@ -1927,10 +1927,15 @@ export function isShellVarSetOnce(command: string, name: string): boolean {
 function mayCreateLink(command: string): boolean {
   const plain = command.replace(/\\\r?\n|["'\\]/g, "");
   return (
-    /(?<![\w./-])(?:ln|mv|rsync|tar|cpio|unzip)(?![\w-])|symlink|\blink(?:Sync|at)?\s*\(/i.test(plain) ||
+    /(?<![\w.-])(?:ln|mv|rsync|tar|cpio|unzip)(?![\w-])|symlink|\blink(?:Sync|at)?\s*\(/i.test(plain) ||
     /(?:^|[;&|(){}\n]|\b(?:sudo|env|command|exec|do|then|else|xargs)\s)\s*(?:\S*\/)?link\s/.test(plain) ||
     /(?<![\w.-])cp\b[^;&|\n]*\s(?:-[a-zA-Z]*[sldaR][a-zA-Z]*|--(?:symbolic-)?link|--archive)(?![\w-])/.test(plain)
   );
+}
+
+/** Code in a string or in a file just written can make a link, or set a variable again, unseen. */
+function runsShellCode(command: string): boolean {
+  return /(?<![\w.-])(?:bash|sh|zsh|dash|ksh|eval|source|xargs)(?![\w-])/.test(command.replace(/\\\r?\n|["'\\]/g, ""));
 }
 
 /** True when `path` is no link on disk, seen from each folder in which the command may run. */
@@ -14731,7 +14736,6 @@ export async function evaluateBashStageA(input: BashPolicyInput): Promise<BashSt
       rawScript: string,
       parentVars: Map<string, string>,
       depth = 0,
-      parentProvenVars: ReadonlyMap<string, string> = new Map(),
     ): "hmac" | "settings" | "state_db" | null => {
       const script = preprocessAnsiCQuotes(rawScript);
       const defragFull = collapseFragments(script);
@@ -14904,10 +14908,7 @@ export async function evaluateBashStageA(input: BashPolicyInput): Promise<BashSt
 
       const vars = new Map(parentVars);
       // The subset of `vars` whose value is proven: one plain top-level assignment of a static path.
-      // Code run by this command keeps the proven values that it does not set itself.
-      const provenVars = new Map(
-        [...parentProvenVars].filter(([name]) => isShellVarSetOnce(`${name}=x\n${script}`, name)),
-      );
+      const provenVars = new Map<string, string>();
       const isStaticPath = (val: string): boolean =>
         /^[A-Za-z0-9_.\/~@%+,=:-]+$/.test(val) && !/(?:^|\/)\.\.(?:\/|$)/.test(val);
       const withoutPwd = (path: string): string => path.replace(/^(?:\$PWD|\$\{PWD\})(?=\/)/, "");
@@ -15169,7 +15170,7 @@ export async function evaluateBashStageA(input: BashPolicyInput): Promise<BashSt
         // A known file in a `.pi/tmp/` folder is not the settings file, unless it is a link to it.
         const isTmpTarget = (i: number): boolean => {
           const target = literalTargets[i]?.includes("$") ? provenTargets[i] : literalTargets[i];
-          if (target === undefined || target !== writeTargets[i]) return false;
+          if (depth > 0 || target === undefined || target !== writeTargets[i]) return false;
           const path = withoutPwd(target);
           return (
             isStaticPath(path) &&
@@ -15177,6 +15178,7 @@ export async function evaluateBashStageA(input: BashPolicyInput): Promise<BashSt
             path.match(/\.pi\b/gi)?.length === 1 &&
             !/pi-config-settings|settings\.json/i.test(path) &&
             !mayCreateLink(command) &&
+            !runsShellCode(command) &&
             // `$PWD` was read before or after a `cd`: check it like a relative path, from every folder.
             isNotLinked(target === path ? path : path.slice(1), input.cwd, command)
           );
@@ -15352,7 +15354,7 @@ export async function evaluateBashStageA(input: BashPolicyInput): Promise<BashSt
             }
           }
           for (const inner of nested) {
-            const innerHit = checkProtectedSecurityStorage(inner, vars, depth + 1, provenVars);
+            const innerHit = checkProtectedSecurityStorage(inner, vars, depth + 1);
             if (innerHit) return innerHit;
           }
           // Process substitution (`<(...)`): always inspect what the subshell itself runs, and
@@ -15366,7 +15368,7 @@ export async function evaluateBashStageA(input: BashPolicyInput): Promise<BashSt
               return "hmac";
             }
             for (const sub of procSubs) {
-              const subHit = checkProtectedSecurityStorage(sub, vars, depth + 1, provenVars);
+              const subHit = checkProtectedSecurityStorage(sub, vars, depth + 1);
               if (subHit) return subHit;
             }
             const nestedConsumesProcSubst =
@@ -15386,7 +15388,7 @@ export async function evaluateBashStageA(input: BashPolicyInput): Promise<BashSt
               enfLog.debug("heredoc_nested_shell_dynamic_pi_agent_blocked", "cmd", cmdWord);
               return "hmac";
             }
-            const bodyHit = checkProtectedSecurityStorage(body, vars, depth + 1, provenVars);
+            const bodyHit = checkProtectedSecurityStorage(body, vars, depth + 1);
             if (bodyHit) return bodyHit;
           }
           if (pipedFromPrev) {
@@ -15395,7 +15397,7 @@ export async function evaluateBashStageA(input: BashPolicyInput): Promise<BashSt
                 enfLog.debug("piped_shell_dynamic_pi_agent_blocked", "cmd", cmdWord);
                 return "hmac";
               }
-              const pipeHit = checkProtectedSecurityStorage(src, vars, depth + 1, provenVars);
+              const pipeHit = checkProtectedSecurityStorage(src, vars, depth + 1);
               if (pipeHit) return pipeHit;
             }
           }
@@ -15405,7 +15407,7 @@ export async function evaluateBashStageA(input: BashPolicyInput): Promise<BashSt
                 enfLog.debug("file_fed_shell_dynamic_pi_agent_blocked", "cmd", cmdWord);
                 return "hmac";
               }
-              const fileHit = checkProtectedSecurityStorage(written, vars, depth + 1, provenVars);
+              const fileHit = checkProtectedSecurityStorage(written, vars, depth + 1);
               if (fileHit) return fileHit;
             }
           }

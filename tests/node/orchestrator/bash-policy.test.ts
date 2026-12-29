@@ -286,7 +286,7 @@ describe("evaluateBashPolicy quoting, dangerous commands & workflow guards", () 
       "O=$(cat .pi/tmp/a); git commit -F - > .pi/tmp/commit.log <<'EOF'\nfix: refuse a hard link\n\nA symbolic link is refused.\nEOF",
       "cd sub; P=.pi; make > .pi/tmp/log; cd ..",
       "T=$PWD/.pi/tmp/x; cd /srv; (sleep 1) | make > $T/out.log",
-      "T=.pi/tmp/x; jq '.[]|select(.a)' b > $T/c; (S=$(date +%s); make > $T/o.log; echo $(( $(date +%s)-S )) >> $T/o.log)",
+      "T=.pi/tmp/x; jq '.[]|select(.a)' $T/b > $T/c; (S=$(date +%s); make > $T/o.log; echo $(( $(date +%s)-S )) >> $T/o.log)",
     ]) {
       assert.equal((await evaluateBashPolicy({ command, cwd: "/virtual/project", ui: null })).action, "allow", command);
     }
@@ -306,8 +306,15 @@ describe("evaluateBashPolicy quoting, dangerous commands & workflow guards", () 
       "T=.pi/tmp/x; bash -c 'T=.pi/$A; echo x > $T'",
       "T=.pi/tmp/x; bash <<'EOF'\nT=.pi/$A\necho x > $T\nEOF",
       "T=.pi/tmp/x; select T in $A; do echo x > $T; done",
+      "T=.pi/tmp/x; case x in x) $A;; esac; echo x > $T",
+      "T=$PWD/.pi/tmp/alias; P=.pi; cd sub; echo x > $T",
+      "P=.pi; cd; echo x > .pi/tmp/log",
+      'P=.pi; /bin/ln -s "$A" .pi/tmp/x; echo x > .pi/tmp/x',
+      "P=.pi; echo 'if true; then T=.pi/$A; fi; echo x > $T' > .pi/tmp/s; bash .pi/tmp/s",
     ]) {
-      assert.equal((await evaluateBashPolicy({ command, cwd: "/virtual/project", ui: null })).action, "block", command);
+      const decision = await evaluateBashPolicy({ command, cwd: "/virtual/project", ui: null });
+      // Without a UI a dangerous command is refused too, so check who refused it.
+      assert.match(decision.action === "block" ? decision.reason : "allowed", /pi-config-settings blocked/, command);
     }
   });
 
