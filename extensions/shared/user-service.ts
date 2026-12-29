@@ -212,6 +212,24 @@ function servicePid(name: ServiceName, run: Run): number {
   }
 }
 
+/** Restarts a server that its service runs, for example after a deploy. Anything but "restarted" says why it did not. */
+export function restartThroughService(
+  name: ServiceName,
+  { run = defaultRun, readUnit = readUnitFile, exists = fs.existsSync, isEnabled = () => serviceTarget(name).enabled } = {},
+): "restarted" | "disabled" | "outdated" | "not-running" {
+  const unit = readUnit(name);
+  if (unit === null || !servicePid(name, run)) return "not-running";
+  // Checked before the stop, so that the server is not lost.
+  if (!commandOf(unit).slice(0, 3).every((file) => exists(file))) return "outdated";
+  const enabled = isEnabled();
+  if (MAC) run("launchctl", enabled ? ["kickstart", "-k", macTarget(name)] : ["bootout", macTarget(name)]);
+  else run("systemctl", ["--user", enabled ? "restart" : "stop", unitName(name)]);
+  log.info(enabled ? "service_restarted" : "service_disabled_by_settings", { name });
+  return enabled ? "restarted" : "disabled";
+}
+
+const readUnitFile = (name: ServiceName): string | null => (isServiceInstalled(name) ? fs.readFileSync(unitPath(name), "utf8") : null);
+
 /** Stops a server that its service runs and waits for its end. With `pid` only when that is the service's server. */
 export function stopThroughService(name: ServiceName, pid?: number | null, run: Run = defaultRun): void {
   if (!isServiceInstalled(name) || (pid && servicePid(name, run) !== pid)) return;

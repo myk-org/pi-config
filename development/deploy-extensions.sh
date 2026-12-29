@@ -88,6 +88,8 @@ prune_ts() {
 # deploy FAILS (exit 1) rather than falsely reporting success while a dead
 # daemon still owns the port — then the primary one is respawned directly.
 # With no match the helper exits 0 silently: no daemon is started from nothing.
+# A server that its user service runs (`/pi-service on`) is restarted by that
+# service instead, or the service would show as stopped.
 restart_host_statuspage() {
   local STATUSPAGE_SCRIPT STATUSPAGE_SCRIPT_RAW HOST_LOCKFILE RESOLVED_HOST_LOCKFILE
   STATUSPAGE_SCRIPT="$RESOLVED_PKG_DIR/scripts/statuspage/statuspage_server.py"
@@ -103,6 +105,13 @@ restart_host_statuspage() {
     RESOLVED_HOST_LOCKFILE="$HOST_LOCKFILE"
   fi
   echo "Restarting statuspage_server.py for $PI_PKG_DIR..."
+  if [ -e "$HOME/.pi/run/service/pi-config-statuspage.service" ] ||
+    [ -e "$HOME/Library/LaunchAgents/org.myk-org.pi-config.statuspage.plist" ]; then
+    local SERVICE_STATUS=0
+    (cd "$REPO_DIR" && node --import tsx development/restart-statuspage-service.ts) || SERVICE_STATUS=$?
+    # 3: the service does not run it or cannot start it.
+    [ "$SERVICE_STATUS" -eq 3 ] || return "$SERVICE_STATUS"
+  fi
   uv run --no-project python3 - \
     "$STATUSPAGE_SCRIPT" "$STATUSPAGE_SCRIPT_RAW" \
     "$HOST_LOCKFILE" "$RESOLVED_HOST_LOCKFILE" "$HOME" "$$" <<'PYEOF'
