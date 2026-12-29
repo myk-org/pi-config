@@ -228,7 +228,7 @@ export function InfoBar({ session, model, tokens, send, onMessage, activePanel, 
       if (ev.type === "update_info") {
         if (ev.thinkingLevel) setThinkingLevel(ev.thinkingLevel);
       }
-      if (ev.type === "async-status") {
+      if (ev.type === "async-status" || ev.type === "async-list") {
         const newCount = ev.count || 0;
         const newAgents = ev.agents || "";
         const newJobs = ev.jobs || [];
@@ -239,7 +239,7 @@ export function InfoBar({ session, model, tokens, send, onMessage, activePanel, 
           return { count: newCount, agents: newAgents, jobs: newJobs };
         });
       }
-      if (ev.type === "cron-status") {
+      if (ev.type === "cron-status" || ev.type === "cron-list") {
         setCronTasks({ count: ev.count || 0, tasks: ev.tasks || [] });
       }
       if (ev.type === "podman-build-status") {
@@ -251,6 +251,12 @@ export function InfoBar({ session, model, tokens, send, onMessage, activePanel, 
       }
     });
   }, [onMessage]);
+
+  // The session pushes its agents and crons only now and then: ask, or running ones show as 0 until then.
+  useEffect(() => {
+    if (session.subagentChild === true) return;
+    for (const command of ["async-list", "cron-list"]) send({ type: "pidash-command", sessionId: session.sessionId, command });
+  }, [send, session.sessionId, session.subagentChild]);
 
   // Close menu on outside click or Escape
   useEffect(() => {
