@@ -32,16 +32,23 @@ export function resolveRemoteHubHttpTarget(remoteHubUrl: string): RemoteHubHttpT
   }
 }
 
+const knownAddresses = new Map<string, string>();
+
+/** What `resolveHubAddress` found last, else the name itself. */
+export const knownHubAddress = (host: string): string => knownAddresses.get(host) ?? host;
+
 /** The IP address of the hub's machine: against DNS rebinding, its pages refuse other host names. */
 export async function resolveHubAddress(host: string, find: typeof lookup = lookup): Promise<string> {
   if (net.isIP(host)) return host;
   // First IPv4: a server that listens on `0.0.0.0` has nothing else.
   for (const family of [4, 6]) {
     try {
-      return (await find(host, { family })).address;
+      const { address } = await find(host, { family });
+      knownAddresses.set(host, address);
+      return address;
     } catch {}
   }
-  return host;
+  return knownHubAddress(host);
 }
 
 /** The port of another server on the hub's machine, as the hub reports it. The local setting can differ from it. */

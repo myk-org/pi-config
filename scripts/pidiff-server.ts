@@ -694,8 +694,8 @@ export async function startPidiffServer(opts: StartPidiffServerOptions = {}): Pr
         });
         return;
       }
-      if (err?.code === "unavailable" && !record.branch) {
-        // Not in a Git repo, or not ready yet: the branch then comes with an update of the session.
+      if (err?.code === "unavailable") {
+        // Its folder is no Git repo. When it becomes one, an update of the session brings its branch.
         removeTrackedSession(record.sessionId);
         return;
       }
@@ -1235,6 +1235,8 @@ export async function startPidiffServer(opts: StartPidiffServerOptions = {}): Pr
     if (stopped) return;
     stopped = true;
     clearInterval(pingInterval);
+    // Ends listening at once, before the lock goes: nobody may find a server that is about to end.
+    const closed = new Promise<void>((resolve) => server.close(() => resolve()));
     removeLock?.();
     wsClient.close();
     const browsers = [...browserClients];
@@ -1247,11 +1249,8 @@ export async function startPidiffServer(opts: StartPidiffServerOptions = {}): Pr
       for (const ws of browsers) ws.terminate();
       server.closeAllConnections();
     }, CLOSE_GRACE_MS);
-    await new Promise<void>((resolve) => {
-      browserWss.close(() => {
-        server.close(() => resolve());
-      });
-    });
+    browserWss.close();
+    await closed;
     clearTimeout(cut);
   };
 

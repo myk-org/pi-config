@@ -60,6 +60,7 @@ import {
   resolveLocalProbeHost,
   resolveReachableUrl,
 } from "../shared/lan-host.js";
+import { knownHubAddress, resolveHubAddress, resolveRemoteHubHttpTarget } from "../shared/hub-http.js";
 import { createLogger } from "../shared/logger.js";
 import {
   resetDecisionModelStats,
@@ -1511,7 +1512,9 @@ export function registerPidash(
   const getPidashDisplayUrl = (port: number, ctx?: any): string => {
     if (isRemoteHubMode(getPidashCwd(ctx))) {
       const remoteUrl = resolveExplicitWsHubTarget(ctx)?.url ?? getRemoteHubConfig(getPidashCwd(ctx))?.url;
-      const remoteDisplay = buildPidashRemoteHubDisplayUrl(remoteUrl, port);
+      const hub = resolveRemoteHubHttpTarget(remoteUrl ?? "");
+      const pageHost = hub && !hub.secure ? `ws://${formatHostForUrl(knownHubAddress(hub.host))}` : remoteUrl;
+      const remoteDisplay = buildPidashRemoteHubDisplayUrl(pageHost, port);
       if (remoteDisplay) return remoteDisplay;
     }
     if (explicitTestHost) {
@@ -2846,6 +2849,13 @@ export function registerPidash(
       /* stale ctx */
     }
   };
+  /** The page of a remote hub refuses host names, so the link needs its address. */
+  const linkRemotePidashByAddress = async (ctx: any): Promise<void> => {
+    const hub = isRemoteHubMode(getPidashCwd(ctx)) ? resolveRemoteHubHttpTarget(getRemoteHubConfig(getPidashCwd(ctx))?.url ?? "") : null;
+    if (!hub || hub.secure || isNodeTest || !ctx?.hasUI) return;
+    const before = knownHubAddress(hub.host);
+    if ((await resolveHubAddress(hub.host)) !== before && client.connected) updatePidashFooterStatus(ctx, getPidashPort(ctx));
+  };
 
   let unsubSettingsWatch: (() => void) | null = null;
   let unsubWsClientReady: (() => void) | null = null;
@@ -3291,6 +3301,7 @@ export function registerPidash(
       }
 
       updatePidashFooterStatus(ctx, getPidashPort(ctx));
+      void linkRemotePidashByAddress(ctx);
     },
 
     async onMessage(data, wsClient) {
