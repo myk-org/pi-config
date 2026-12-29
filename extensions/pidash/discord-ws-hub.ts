@@ -686,7 +686,6 @@ export function createWsHubDiscordBridge(opts: WsHubDiscordBridgeOptions = {}): 
       ...(rt ?? {}),
       ...entry.session,
       ...(rt?.supportsImages !== undefined ? { supportsImages: rt.supportsImages } : {}),
-      ...(rt?.diffPort !== undefined ? { diffPort: rt.diffPort } : {}),
       ...(rt?.contextWindow !== undefined ? { contextWindow: rt.contextWindow } : {}),
       ...(rt?.startedAt !== undefined ? { startedAt: rt.startedAt } : {}),
       ...(isSubagent ? { subagentChild: true } : {}),

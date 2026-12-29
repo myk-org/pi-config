@@ -52,13 +52,15 @@ interface ProjectSession {
   modified?: string;
 }
 
-/** Build the pidiff deep-link URL targeting the active session's worktree and branch (null if unreachable remotely). */
+/** Link to this session in PiDiff. Null without a Git repo, or when this browser cannot reach PiDiff. */
 export function buildPidiffUrl(
-  session: Pick<SessionInfo, "diffPort" | "sessionId" | "cwd" | "branch">,
+  session: Pick<SessionInfo, "sessionId" | "cwd" | "branch" | "repo">,
+  port: number | null,
   browserHostname?: string | null,
   targetBind?: string | null,
   lanHost?: string | null,
 ): string | null {
+  if (!port || !(session.branch || session.repo?.worktrees.length)) return null;
   const parts: string[] = [];
   if (session.sessionId) parts.push(`session=${encodeURIComponent(session.sessionId)}`);
   if (session.cwd) parts.push(`worktree=${encodeURIComponent(session.cwd)}`);
@@ -69,7 +71,7 @@ export function buildPidiffUrl(
       : (typeof window !== "undefined" ? window.location?.hostname : undefined);
   const host = resolveCrossDaemonHost(effectiveHostname, "localhost", targetBind, lanHost);
   if (!host) return null;
-  return `http://${host}:${session.diffPort}/${parts.length ? `?${parts.join("&")}` : ""}`;
+  return `http://${host}:${port}/${parts.length ? `?${parts.join("&")}` : ""}`;
 }
 
 export function InfoBar({ session, model, tokens, send, onMessage, activePanel, onOpenPanel, onCompact }: Props) {
@@ -101,6 +103,7 @@ export function InfoBar({ session, model, tokens, send, onMessage, activePanel, 
     enabled: boolean;
     intervalMinutes: number;
   } | null>(null);
+  const [daemonPidiffPort, setDaemonPidiffPort] = useState<number | null>(null);
   const [daemonPidiffBind, setDaemonPidiffBind] = useState<string | null>(null);
   const [daemonLanHost, setDaemonLanHost] = useState<string | null>(null);
   const browserHostname = typeof window !== "undefined" ? window.location?.hostname : undefined;
@@ -143,6 +146,7 @@ export function InfoBar({ session, model, tokens, send, onMessage, activePanel, 
           setDaemonStatuspageAutoRefresh(null);
         }
         const pd = data?.pidiff;
+        setDaemonPidiffPort(pd?.running && typeof pd.port === "number" ? pd.port : null);
         setDaemonPidiffBind(typeof pd?.bind === "string" && pd.bind ? pd.bind : null);
         setDaemonLanHost(typeof data?.lanHost === "string" && data.lanHost ? data.lanHost : null);
       })
@@ -151,6 +155,7 @@ export function InfoBar({ session, model, tokens, send, onMessage, activePanel, 
         setDaemonStatuspagePort(null);
         setDaemonStatuspageBind(null);
         setDaemonStatuspageAutoRefresh(null);
+        setDaemonPidiffPort(null);
         setDaemonPidiffBind(null);
         setDaemonLanHost(null);
       });
@@ -170,7 +175,7 @@ export function InfoBar({ session, model, tokens, send, onMessage, activePanel, 
       window.removeEventListener("focus", onFocus);
       document.removeEventListener("visibilitychange", onVisibility);
     };
-  }, [fetchDaemons, session.statuspagePort, session.diffPort, activePanel]);
+  }, [fetchDaemons, session.statuspagePort, activePanel]);
 
   const statuspageUrl = buildStatuspageUrl(
     session,
@@ -179,9 +184,7 @@ export function InfoBar({ session, model, tokens, send, onMessage, activePanel, 
     daemonStatuspageBind,
     daemonLanHost,
   );
-  const pidiffUrl = session.diffPort
-    ? buildPidiffUrl(session, browserHostname, daemonPidiffBind, daemonLanHost)
-    : null;
+  const pidiffUrl = buildPidiffUrl(session, daemonPidiffPort, browserHostname, daemonPidiffBind, daemonLanHost);
   const filterRef = useRef<HTMLInputElement>(null);
   const thinkingButtonRef = useRef<HTMLButtonElement>(null);
   const thinkingOptionRefs = useRef<Array<HTMLButtonElement | null>>([]);
@@ -850,7 +853,7 @@ export function InfoBar({ session, model, tokens, send, onMessage, activePanel, 
           </button>
         )}
 
-        {/* Diff viewer — mount only when diffPort is active and reachable from this browser host. */}
+        {/* Diff viewer — mount only when PiDiff runs and is reachable from this browser host. */}
         {pidiffUrl && (
           <a
             href={pidiffUrl}

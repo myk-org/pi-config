@@ -702,7 +702,6 @@ export function replaySessionHistory(wsClient: any, ctx: any, pushBuffered: (ev:
   try { wsClient.send(JSON.stringify({ type: "replay_complete" })); } catch {}
 }
 
-let diffPort: number | null = null;
 let statuspagePort: number | null = null;
 let statuspageSlug: string | null = null;
 let isStreaming = false;
@@ -3237,7 +3236,6 @@ export function registerPidash(
         streaming: isStreaming,
         sessionFile: currentSessionFile,
         thinkingLevel: thinking,
-        diffPort,
         statuspagePort,
         statuspageSlug,
         name: subagentChild ? (subagentName || subagentAgent || undefined) : ((pi as any).getSessionName?.() || undefined),
@@ -3600,14 +3598,6 @@ export function registerPidash(
 
     pi.on("session_compact", (_event: any, ctx: any) => {
       publishSessionUsage(ctx ?? client.lastCtx, { reason: "session_compact" });
-    });
-
-    // Track diff viewer port
-    pi.events.on("diff-viewer:port", (port: unknown) => {
-      if (typeof port === "number") {
-        diffPort = port;
-        client.send({ type: "update_info", diffPort: port });
-      }
     });
 
     // Track built-in statuspage daemon port & active repo slug (#1550)

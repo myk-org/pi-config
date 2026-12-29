@@ -1,6 +1,7 @@
 #!/usr/bin/env node
 /**
- * pidiff-server — thin browser UI client consuming `pi-ws-server` (#1892).
+ * pidiff-server — thin browser UI client consuming `pi-ws-server` (#1892). One per machine with a hub: it shows the
+ * sessions of all projects that the hub knows.
  *
  * Serves the `/pidiff` React UI over HTTP and `/ws/browser` WebSockets while
  * sourcing live session discovery, worktrees, git diffs, commits, file contents,
@@ -34,10 +35,9 @@ import {
   type WsHubEventMessage,
   type WsHubSessionRecord,
 } from "../extensions/shared/ws-hub-protocol.ts";
-import { findRunningPidiffPort, readLockfile, registerServerPidFile } from "../extensions/pidiff/lockfile.ts";
+import { writePidiffLock } from "../extensions/pidiff/lockfile.ts";
 import { getSetting } from "../extensions/orchestrator/project-settings.ts";
 import { checkHealth } from "../extensions/shared/daemon-health.ts";
-import { isPidAlive } from "../extensions/shared/file-lock.ts";
 import { normalizeRemoteMachinesList } from "../extensions/shared/remote-machines.ts";
 import { buildRexAttachPlan } from "../extensions/shared/rex-remote.ts";
 import {
@@ -48,7 +48,6 @@ import {
   resolveUiDir,
 } from "./daemon-shared.ts";
 import {
-  createRepoCheckoutMatcher,
   resolveRequestDiffsParams,
   type FileContentsData,
   type GitLogEntry,
@@ -63,7 +62,6 @@ const { WebSocketServer } = _require("ws");
 const DEFAULT_PORT = 19290;
 const WS_OPEN = 1;
 const BROWSER_PING_MS = 30_000;
-const EMPTY_SHUTDOWN_GRACE_MS = 10_000;
 const DIFF_RPC_TIMEOUT_MS = 45_000;
 const HYDRATE_FILE_CONCURRENCY = 8;
 
@@ -128,14 +126,13 @@ interface DiffCommitsRpcResponse {
 export interface StartPidiffServerOptions {
   port?: number;
   bind?: string;
-  projectCwd?: string;
   uiDir?: string;
   wsHubUrl?: string;
   wsHubToken?: string;
   wsLockfilePath?: string;
-  registerPidFile?: boolean;
+  /** Record this server in `~/.pi/pidiff-server.lock`. */
+  writeLock?: boolean;
   registerSignalHandlers?: boolean;
-  autoExitWhenEmpty?: boolean;
   isLocalClient?: (remoteAddress: string | undefined, bind: string, localAddress: string | undefined) => boolean;
 }
 
@@ -161,12 +158,6 @@ function normalizePathSafe(p: string): string {
   return trimmed.replace(/\/+$/, "");
 }
 
-function resolveProjectSlug(projectCwd: string): string {
-  if (!projectCwd) return "";
-  const norm = normalizePathSafe(projectCwd);
-  return norm.replace(/^\/+/, "").replaceAll("/", "__");
-}
-
 function resolveWsHubUrl(opts: StartPidiffServerOptions): string {
   if (opts.wsHubUrl) return opts.wsHubUrl;
   const envUrl = (process.env.PI_WS_URL || "").trim();
@@ -175,7 +166,7 @@ function resolveWsHubUrl(opts: StartPidiffServerOptions): string {
   const envHost = (process.env.PI_WS_HOST || "").trim();
   const envPort = Number.parseInt((process.env.PI_WS_PORT || "").trim(), 10);
   if (envHost || (Number.isInteger(envPort) && envPort > 0 && envPort <= 65535)) {
-    const host = envHost || DEFAULT_BIND_ADDRESS;
+    const host = envHost || resolveLocalProbeHost(parseBindAddress(process.env.PI_WS_BIND) ?? DEFAULT_BIND_ADDRESS);
     const port = Number.isInteger(envPort) && envPort > 0 && envPort <= 65535 ? envPort : DEFAULT_PI_WS_PORT;
     return `ws://${formatHostForUrl(host)}:${port}/ws/client`;
   }
@@ -193,10 +184,11 @@ function resolveWsHubUrl(opts: StartPidiffServerOptions): string {
       }
     }
   } catch {
-    // Fall back to default loopback pi-ws-server address.
+    // The hub has not started yet: it will be where the settings say.
   }
 
-  return `ws://127.0.0.1:${DEFAULT_PI_WS_PORT}/ws/client`;
+  const host = resolveLocalProbeHost(parseBindAddress(getSetting(os.homedir(), "pi_ws_bind")) ?? DEFAULT_BIND_ADDRESS);
+  return `ws://${formatHostForUrl(host)}:${Number(getSetting(os.homedir(), "pi_ws_port")) || DEFAULT_PI_WS_PORT}/ws/client`;
 }
 
 function worktreesFingerprint(worktrees: readonly WorktreeInfo[]): string {
@@ -289,9 +281,8 @@ export async function startPidiffServer(opts: StartPidiffServerOptions = {}): Pr
       : parseInt(process.env.PI_PIDIFF_PORT || "", 10) || DEFAULT_PORT;
   const rawBind =
     opts.bind ??
-    parseBindArgFromArgv(process.argv, process.env.PI_WS_BIND || process.env.PI_PIDIFF_BIND, DEFAULT_BIND_ADDRESS);
+    parseBindArgFromArgv(process.argv, process.env.PI_PIDIFF_BIND || process.env.PI_WS_BIND, DEFAULT_BIND_ADDRESS);
   const listenAddress = parseBindAddress(rawBind) ?? DEFAULT_BIND_ADDRESS;
-  const projectCwd = opts.projectCwd ?? (process.env.PI_PIDIFF_CWD || "");
   const uiDir =
     opts.uiDir ?? resolveUiDir(process.argv[1], import.meta.url, "..", "extensions", "pidiff", "pidiff-ui", "dist");
   const wsHubUrl = resolveWsHubUrl(opts);
@@ -301,15 +292,10 @@ export async function startPidiffServer(opts: StartPidiffServerOptions = {}): Pr
       : opts.wsHubUrl !== undefined
         ? undefined
         : process.env.PI_WS_TOKEN?.trim() || undefined;
-  const autoExitWhenEmpty = opts.autoExitWhenEmpty ?? false;
   const checkLocalClient =
     opts.isLocalClient ??
     ((remote: string | undefined, bind: string, local: string | undefined) =>
       isLocalHostClient(remote, bind, local));
-
-  const projectBasename = projectCwd ? path.basename(normalizePathSafe(projectCwd)) : "";
-  const projectSlug = resolveProjectSlug(projectCwd);
-  const repoCheckoutMatcher = projectCwd ? createRepoCheckoutMatcher(projectCwd) : null;
 
   const sessions = new Map<string, TrackedSession>();
   const activeHubSessionIds = new Set<string>();
@@ -320,8 +306,6 @@ export async function startPidiffServer(opts: StartPidiffServerOptions = {}): Pr
   const browserRequestGen = new WeakMap<any, number>();
 
   let actualPort = requestedPort;
-  let hadSession = false;
-  let emptyShutdownTimer: ReturnType<typeof setTimeout> | null = null;
   let stopped = false;
 
   function bumpSessionGen(sessionId: string): number {
@@ -419,6 +403,9 @@ export async function startPidiffServer(opts: StartPidiffServerOptions = {}): Pr
     for (const other of sessions.values()) {
       if (other === target) continue;
       if (other.record.project !== target.record.project) continue;
+      // Two repos can have the same folder name.
+      const origins = [other.record.repo?.origin, target.record.repo?.origin];
+      if (origins[0] && origins[1] && origins[0] !== origins[1]) continue;
       for (const wt of other.ownWorktrees) {
         const norm = normalizePathSafe(wt.path);
         if (seen.has(norm)) continue;
@@ -448,40 +435,10 @@ export async function startPidiffServer(opts: StartPidiffServerOptions = {}): Pr
     return findOwningSession([...sessions.values()], worktreePath, preferredSessionId);
   }
 
-  async function matchesProjectScope(record: WsHubSessionRecord): Promise<boolean> {
-    if (!Array.isArray(record.capabilities) || !record.capabilities.includes("diff")) {
-      return false;
-    }
-    if (!projectCwd) return true;
-    if (record.project === projectBasename || (projectSlug && record.project === projectSlug)) {
-      return true;
-    }
-    if (repoCheckoutMatcher && record.cwd) {
-      try {
-        if (await repoCheckoutMatcher.matchesAsync(record.cwd)) return true;
-      } catch {}
-    }
-    return false;
-  }
-
-  function cancelEmptyShutdown(): void {
-    if (emptyShutdownTimer) {
-      clearTimeout(emptyShutdownTimer);
-      emptyShutdownTimer = null;
-    }
-  }
-
-  function scheduleEmptyShutdownIfNeeded(): void {
-    if (!autoExitWhenEmpty || !hadSession || sessions.size > 0 || stopped) return;
-    if (emptyShutdownTimer) return;
-    emptyShutdownTimer = setTimeout(() => {
-      emptyShutdownTimer = null;
-      if (!stopped && sessions.size === 0 && browserClients.size === 0) {
-        slog.info("pidiff_empty_shutdown", { port: actualPort });
-        void stop().finally(() => process.exit(0));
-      }
-    }, EMPTY_SHUTDOWN_GRACE_MS);
-    if (typeof emptyShutdownTimer.unref === "function") emptyShutdownTimer.unref();
+  /** The session can answer `diff.*` and works in a Git repo. */
+  function hasDiffs(record: WsHubSessionRecord): boolean {
+    if (!Array.isArray(record.capabilities) || !record.capabilities.includes("diff")) return false;
+    return record.repo?.worktrees.length !== 0;
   }
 
   // ── `pi-ws-server` `/ws/client` connection ────────────────────────
@@ -685,8 +642,8 @@ export async function startPidiffServer(opts: StartPidiffServerOptions = {}): Pr
     const isStillActive = () =>
       !stopped && activeHubSessionIds.has(record.sessionId) && sessionGen.get(record.sessionId) === gen;
 
-    if (!(await matchesProjectScope(record))) {
-      // If a previously tracked session dropped diff capability, remove it cleanly.
+    if (!hasDiffs(record)) {
+      // A session can lose the capability or move to a folder without Git.
       if (sessions.has(record.sessionId)) {
         removeTrackedSession(record.sessionId);
       }
@@ -753,8 +710,6 @@ export async function startPidiffServer(opts: StartPidiffServerOptions = {}): Pr
       ownWorktrees,
     };
     sessions.set(record.sessionId, entry);
-    hadSession = true;
-    cancelEmptyShutdown();
 
     entry.session.worktrees = buildMergedWorktrees(entry);
     syncMergedWorktrees(record.sessionId);
@@ -774,18 +729,6 @@ export async function startPidiffServer(opts: StartPidiffServerOptions = {}): Pr
         type: "session_added",
         session: sanitizeSessionForClient(entry.session, isLocal),
       }));
-      for (const browser of browserClients) {
-        const watchInfo = browserWatchMap.get(browser);
-        if (!watchInfo?.sessionId) {
-          browserWatchMap.set(browser, {
-            sessionId: record.sessionId,
-            targetSessionId: record.sessionId,
-            worktreePath: null,
-          });
-          const gen = nextReqGen(browser);
-          void sendBranchDiffAndCommits(browser, record.sessionId, undefined, entry.session.cwd, gen);
-        }
-      }
     }
   }
 
@@ -794,7 +737,6 @@ export async function startPidiffServer(opts: StartPidiffServerOptions = {}): Pr
     slog.info("pidiff_session_removed", { sessionId });
     broadcastToBrowsers({ type: "session_removed", sessionId });
     syncMergedWorktrees();
-    scheduleEmptyShutdownIfNeeded();
   }
 
   function handleDiffChangedEvent(ev: WsHubEventMessage): void {
@@ -848,15 +790,10 @@ export async function startPidiffServer(opts: StartPidiffServerOptions = {}): Pr
         activeHubSessionIds.add(id);
       }
 
-      const activeIds = new Set<string>();
-      for (const rec of list) {
-        if (!activeHubSessionIds.has(rec.sessionId)) continue;
-        if (await matchesProjectScope(rec)) {
-          if (!activeHubSessionIds.has(rec.sessionId)) continue;
-          activeIds.add(rec.sessionId);
-          await upsertSessionFromRecord(rec);
-        }
-      }
+      const shown = list.filter(hasDiffs);
+      const activeIds = new Set(shown.map((rec) => rec.sessionId));
+      // All at once: a remote session that answers slowly must not hold up the others.
+      await Promise.all(shown.map((rec) => upsertSessionFromRecord(rec)));
       for (const existingId of [...sessions.keys()]) {
         if (!activeIds.has(existingId) || !activeHubSessionIds.has(existingId)) {
           removeTrackedSession(existingId);
@@ -866,7 +803,6 @@ export async function startPidiffServer(opts: StartPidiffServerOptions = {}): Pr
         type: "sessions-list",
         sessions: Array.from(sessions.values()).map((e) => sanitizeSessionForClient(e.session, isLocal)),
       }));
-      if (sessions.size === 0) scheduleEmptyShutdownIfNeeded();
     } catch (err: any) {
       slog.warn("pidiff_hub_session_sync_failed", { error: err?.message ?? String(err) });
     }
@@ -874,7 +810,6 @@ export async function startPidiffServer(opts: StartPidiffServerOptions = {}): Pr
 
   wsClient.onWelcome((welcome) => {
     slog.info("pidiff_ws_hub_connected", { serverId: welcome.serverId, url: wsHubUrl });
-    cancelEmptyShutdown();
     void syncInitialSessionsFromHub();
   });
 
@@ -948,6 +883,7 @@ export async function startPidiffServer(opts: StartPidiffServerOptions = {}): Pr
         JSON.stringify({
           status: "ok",
           version: RUNNING_VERSION,
+          pid: process.pid,
           port: actualPort,
           bind: listenAddress,
           sessions: sessions.size,
@@ -983,7 +919,6 @@ export async function startPidiffServer(opts: StartPidiffServerOptions = {}): Pr
 
   browserWss.on("connection", (ws: any, req?: IncomingMessage) => {
     browserClients.add(ws);
-    cancelEmptyShutdown();
     browserRemoteAddrMap.set(ws, {
       remote: req?.socket?.remoteAddress,
       local: req?.socket?.localAddress,
@@ -994,17 +929,6 @@ export async function startPidiffServer(opts: StartPidiffServerOptions = {}): Pr
     const isLocal = isBrowserLocal(ws);
     const sessionList = Array.from(sessions.values()).map((e) => sanitizeSessionForClient(e.session, isLocal));
     safeBrowserSend(ws, { type: "sessions-list", sessions: sessionList });
-
-    if (projectCwd && sessionList.length > 0) {
-      const first = sessionList[0];
-      browserWatchMap.set(ws, {
-        sessionId: first.sessionId,
-        targetSessionId: first.sessionId,
-        worktreePath: null,
-      });
-      const gen = nextReqGen(ws);
-      void sendBranchDiffAndCommits(ws, first.sessionId, undefined, first.cwd, gen);
-    }
 
     ws.on("message", (rawData: Buffer | string) => {
       let parsed: any;
@@ -1225,7 +1149,6 @@ export async function startPidiffServer(opts: StartPidiffServerOptions = {}): Pr
     ws.on("close", () => {
       browserClients.delete(ws);
       slog.debug("pidiff_browser_disconnected", { total: browserClients.size });
-      scheduleEmptyShutdownIfNeeded();
     });
     ws.on("error", () => {
       browserClients.delete(ws);
@@ -1274,29 +1197,6 @@ export async function startPidiffServer(opts: StartPidiffServerOptions = {}): Pr
   }, BROWSER_PING_MS);
   if (typeof pingInterval.unref === "function") pingInterval.unref();
 
-  let cleanupPidFile: (() => void) | null = null;
-  if (opts.registerPidFile) {
-    if (projectCwd) {
-      const runDir = path.join(projectCwd, ".pi", "run");
-      const probeHost = resolveLocalProbeHost(listenAddress);
-      const existingLock = readLockfile(runDir);
-      if (existingLock && existingLock.pid !== process.pid && (existingLock.pid === null || isPidAlive(existingLock.pid))) {
-        const livePort = await findRunningPidiffPort(runDir, existingLock.port, (p) =>
-          checkHealth(p, probeHost),
-        );
-        if (livePort) {
-          const dupErr = new Error(`pidiff-server already running on port ${livePort}`) as Error & { code: string; existingPort: number; existingPid: number | null };
-          dupErr.code = "PIDIFF_ALREADY_RUNNING";
-          dupErr.existingPort = livePort;
-          dupErr.existingPid = existingLock.pid;
-          throw dupErr;
-        }
-      }
-    }
-    cleanupPidFile = registerServerPidFile(projectCwd, (m) => slog.debug(m));
-    process.on("exit", cleanupPidFile);
-  }
-
   await new Promise<void>((resolve, reject) => {
     const onError = (err: Error) => {
       server.off("listening", onListening);
@@ -1315,18 +1215,19 @@ export async function startPidiffServer(opts: StartPidiffServerOptions = {}): Pr
     server.listen(requestedPort, listenAddress);
   });
 
+  const removeLock = opts.writeLock ? writePidiffLock({ pid: process.pid, port: actualPort, bind: listenAddress }) : null;
+  if (removeLock) process.on("exit", removeLock);
+
   wsClient.connect();
   slog.info("pidiff_server_listening", {
     port: actualPort,
     bind: listenAddress,
-    projectCwd: projectCwd || "(all)",
     wsHubUrl,
   });
 
   const stop = async (): Promise<void> => {
     if (stopped) return;
     stopped = true;
-    cancelEmptyShutdown();
     clearInterval(pingInterval);
     wsClient.close();
     for (const ws of browserClients) {
@@ -1338,10 +1239,7 @@ export async function startPidiffServer(opts: StartPidiffServerOptions = {}): Pr
         server.close(() => resolve());
       });
     });
-    if (cleanupPidFile) {
-      cleanupPidFile();
-      cleanupPidFile = null;
-    }
+    removeLock?.();
   };
 
   if (opts.registerSignalHandlers) {
@@ -1374,22 +1272,14 @@ function isDirectExecution(): boolean {
 
 if (isDirectExecution()) {
   void startPidiffServer({
-    registerPidFile: true,
+    writeLock: true,
     registerSignalHandlers: true,
-    autoExitWhenEmpty: true,
   }).catch(async (err: any) => {
-    if (err?.code === "PIDIFF_ALREADY_RUNNING") {
-      slog.info("pidiff_server_already_running", {
-        port: err.existingPort ?? null,
-        existingPid: err.existingPid ?? null,
-      });
-      process.exit(0);
-    }
     if (err?.code === "EADDRINUSE") {
       const port = parseInt(process.env.PI_PIDIFF_PORT || "", 10) || DEFAULT_PORT;
       const bind =
         parseBindAddress(
-          parseBindArgFromArgv(process.argv, process.env.PI_WS_BIND || process.env.PI_PIDIFF_BIND, DEFAULT_BIND_ADDRESS),
+          parseBindArgFromArgv(process.argv, process.env.PI_PIDIFF_BIND || process.env.PI_WS_BIND, DEFAULT_BIND_ADDRESS),
         ) ?? DEFAULT_BIND_ADDRESS;
       if (await checkHealth(port, resolveLocalProbeHost(bind))) {
         slog.info("pidiff_server_already_running", { port, bind });

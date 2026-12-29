@@ -629,8 +629,7 @@ export function resolveWorktreeRoot(cwd: string): string {
 /** Get project-scoped temp dir under <cwd>/.pi/tmp/
  *  Pure throwaway — everything in it is deletable by construction. Runtime
  *  state that a live daemon owns belongs in getProjectRunDir (issue #1020).
- *  Deliberately NOT worktree-aware: pidiff runs one server per cwd — sharing
- *  that across worktrees would collide (issue #918: tmp stays per-cwd). */
+ *  Deliberately not worktree-aware (issue #918: tmp stays per-cwd). */
 export function getProjectTmpDir(cwd: string): string {
   const dir = path.join(cwd, ".pi", "tmp");
   fs.mkdirSync(dir, { recursive: true });

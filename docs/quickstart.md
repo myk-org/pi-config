@@ -91,7 +91,7 @@ Inside an active `pi` TUI session:
 ```
 
 - `/pidash start` launches the web dashboard (default `http://localhost:19190`).
-- `/pidiff start` launches the per-project diff viewer on a free local port.
+- `/pidiff start` launches the diff viewer for all projects (default `http://localhost:19290`).
 
 Check daemon state anytime:
 

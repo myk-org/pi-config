@@ -58,6 +58,7 @@ import {
   resolveLocalProbeHost,
   resolveReachableUrl,
 } from "../extensions/shared/lan-host.ts";
+import { readPidiffLock } from "../extensions/pidiff/lockfile.ts";
 import { serviceStates } from "../extensions/shared/user-service.ts";
 import { readGlobalAfkPresence, resolveGlobalAfkFilePath } from "../extensions/shared/afk-presence.ts";
 import { readLogLimits } from "../extensions/shared/file-logger.ts";
@@ -122,6 +123,7 @@ import {
   resolveEffectiveOutsideCwdAccess,
   resolveProjectSettingsRoots,
   resolveSetting,
+  resolvePidiffBind,
   resolveStatuspageBind,
   tryResolveMainCheckoutRoot,
   validateSetting,
@@ -2745,7 +2747,7 @@ export async function collectDaemons(deps: PidashApiDeps, cwd: string, opts: { r
         ? String(pidashBindSetting.value || "127.0.0.1")
         : configuredPiWsBind;
   const pidashBind = deps.getBind?.() || resolvedConfiguredPidashBind;
-  const configuredPidiffBind = String(getSetting(cwd, "pidiff_bind") || "127.0.0.1");
+  const configuredPidiffBind = resolvePidiffBind(cwd);
   const configuredStatuspageBind = resolveStatuspageBind(cwd).bind;
   const startupError = deps.getStartupError?.() ?? null;
   const piClients = deps.getPiClients();
@@ -2764,31 +2766,14 @@ export async function collectDaemons(deps: PidashApiDeps, cwd: string, opts: { r
     uptime: process.uptime(),
   };
 
-  const mainRoot = resolveMainRootReadOnly(cwd);
-  const candidateDirs = [
-    path.join(cwd, ".pi", "run"),
-    path.join(cwd, ".pi", "tmp"),
-    ...(path.resolve(mainRoot) !== path.resolve(cwd)
-      ? [path.join(mainRoot, ".pi", "run"), path.join(mainRoot, ".pi", "tmp")]
-      : []),
-  ];
-
-  let pidiffPort: number | null = null;
-  let pidiffPid: number | null = null;
-  for (const dir of candidateDirs) {
-    const portVal = parsePositiveInt(readRegularSmallTextFile(path.join(dir, "pidiff.port"), 32));
-    if (portVal !== null) {
-      pidiffPort = portVal;
-      pidiffPid = parsePositiveInt(readRegularSmallTextFile(path.join(dir, "pidiff.pid"), 32));
-      break;
-    }
-  }
+  const homeDir = deps.homeDir ?? os.homedir();
+  const pidiffLock = readPidiffLock(path.join(homeDir, ".pi", "pidiff-server.lock"));
+  const pidiffPort = pidiffLock?.port ?? Number(getSetting(cwd, "pidiff_port"));
 
   const sidecarPort =
     deps.sidecarPort ??
     (parsePositiveInt(env.SIDECAR_PORT ?? null) ?? DEFAULT_SIDECAR_PORT);
 
-  const homeDir = deps.homeDir ?? os.homedir();
   const statuspageLockRaw = readRegularSmallTextFile(path.join(homeDir, ".pi", "statuspage-server.lock"), 4096);
   let statuspagePort: number | null = deps.statuspagePort ?? null;
   let statuspagePid: number | null = null;
@@ -2869,12 +2854,12 @@ export async function collectDaemons(deps: PidashApiDeps, cwd: string, opts: { r
     }
   }
 
-  const pidiffProbeHost = resolveLocalProbeHost(configuredPidiffBind);
+  const pidiffProbeHost = resolveLocalProbeHost(pidiffLock?.bind ?? configuredPidiffBind);
   const statuspageProbeHost = resolveLocalProbeHost(statuspageLockBind ?? configuredStatuspageBind);
   const piWsProbeHost = resolveLocalProbeHost(piWsLockBind ?? configuredPiWsBind);
 
   const [pidiffProbe, sidecarProbe, statuspageProbe, piWsProbe] = await Promise.all([
-    pidiffPort !== null ? probe(pidiffPort, "/api/health", HEALTH_PROBE_TIMEOUT_MS, pidiffProbeHost) : Promise.resolve(null),
+    probe(pidiffPort, "/api/health", HEALTH_PROBE_TIMEOUT_MS, pidiffProbeHost),
     probe(sidecarPort, "/health", HEALTH_PROBE_TIMEOUT_MS, "127.0.0.1"),
     statuspagePort !== null ? probe(statuspagePort, "/api/health", HEALTH_PROBE_TIMEOUT_MS, statuspageProbeHost) : Promise.resolve(null),
     piWsPort !== null ? probe(piWsPort, "/api/health", HEALTH_PROBE_TIMEOUT_MS, piWsProbeHost) : Promise.resolve(null),
@@ -2979,9 +2964,9 @@ export async function collectDaemons(deps: PidashApiDeps, cwd: string, opts: { r
       status: pidiffStatus,
       port: pidiffRunning ? pidiffPort : null,
       bind: resolvedPidiffBind,
-      pid: pidiffRunning ? pidiffPid : null,
+      pid: pidiffRunning ? (pidiffLock?.pid ?? null) : null,
       url:
-        pidiffRunning && pidiffPort !== null
+        pidiffRunning
           ? resolveReachableUrl({ bind: resolvedPidiffBind, port: pidiffPort, interfaces: deps.interfaces }).url
           : null,
     },

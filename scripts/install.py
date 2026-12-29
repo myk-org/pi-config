@@ -2243,7 +2243,7 @@ def ask_for_service() -> bool:
     }[SYSTEM]
     if (Path.home() / unit).exists():
         return False
-    question = "Keep the hub, PiDash, the Discord bot, and the Status Page running without an open Pi?"
+    question = "Keep the hub, PiDash, the Discord bot, PiDiff, and the Status Page running without an open Pi?"
     return bool(_load_questionary().confirm(question, default=False).ask())
 
 

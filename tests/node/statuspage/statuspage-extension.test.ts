@@ -9,17 +9,16 @@ import * as path from "node:path";
 import { afterEach, beforeEach, describe, it } from "node:test";
 import {
   buildStatuspageRepoUrl,
-  fetchHubStatuspagePort,
   findGitRepoRoot,
   isInsideTempDir,
   readStatuspageLockfile,
   registerStatuspage,
   resolveRegisteredStatuspageSlug,
-  resolveRemoteHubHttpTarget,
   resolveRemoteStatuspageTarget,
   slugifyRepoLabel,
   type StatuspageHealth,
 } from "../../../extensions/statuspage/statuspage.ts";
+import { fetchHubPort, resolveRemoteHubHttpTarget } from "../../../extensions/shared/hub-http.ts";
 import { registerDaemonManageTool } from "../../../extensions/shared/daemon-manager.ts";
 import {
   clearSettingsCache,
@@ -2204,11 +2203,11 @@ describe("extensions/statuspage", () => {
     assert.equal(resolveRemoteStatuspageTarget("not a url", 47145), null);
   });
 
-  it("discovers the hub statuspage port from pi-ws-server health", async () => {
+  it("discovers the ports of the hub's other pages from pi-ws-server health", async () => {
     const server = http.createServer((req, res) => {
       if (req.url === "/api/health") {
         res.writeHead(200, { "Content-Type": "application/json" });
-        res.end(JSON.stringify({ status: "ok", service: "pi-ws-server", statuspagePort: 47999 }));
+        res.end(JSON.stringify({ status: "ok", service: "pi-ws-server", statuspagePort: 47999, pidiffPort: 70000 }));
         return;
       }
       res.writeHead(404);
@@ -2218,7 +2217,9 @@ describe("extensions/statuspage", () => {
     const address = server.address();
     const port = typeof address === "object" && address ? address.port : 0;
     try {
-      assert.equal(await fetchHubStatuspagePort("127.0.0.1", port), 47999);
+      const hub = { host: "127.0.0.1", port, secure: false };
+      assert.equal(await fetchHubPort("statuspagePort", hub), 47999);
+      assert.equal(await fetchHubPort("pidiffPort", hub), null, "not a port");
     } finally {
       await new Promise<void>((resolve) => server.close(() => resolve()));
     }

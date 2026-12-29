@@ -838,7 +838,7 @@ describe("pidash loopback /api/* surface", () => {
     const deps = makeBaseDeps(tmpRoot, {
       sidecarPort: 9100,
       probeLocalHttp: async (port, urlPath) => {
-        if (port === 19291 && urlPath === "/api/health") return { ok: true, status: 200, body: { status: "ok", port: 19291 } };
+        if (port === 19290 && urlPath === "/api/health") return { ok: true, status: 200, body: { status: "ok", port: 19291 } };
         if (port === 9100 && urlPath === "/health") return { ok: true, status: 200, body: { status: "ok" } };
         return null;
       },
@@ -871,9 +871,6 @@ describe("pidash loopback /api/* surface", () => {
     assert.deepEqual(skills.unmarkedAdoptable, ["unmarked-s"]);
 
     // /api/daemons (healthy & degraded)
-    fs.mkdirSync(path.join(repoDir, ".pi", "run"), { recursive: true });
-    fs.writeFileSync(path.join(repoDir, ".pi", "run", "pidiff.port"), "19291\n");
-    fs.writeFileSync(path.join(repoDir, ".pi", "run", "pidiff.pid"), "55555\n");
     const daemons = (await invokeRouter(router, { urlPath: `/api/daemons?cwd=${encodeURIComponent(repoDir)}` })).response.json();
     assert.equal(daemons.pidiff.running, true);
     assert.equal(daemons.piSidecar.running, true);

@@ -43,7 +43,6 @@ import {
 } from "../../../extensions/orchestrator/project-settings.js";
 import { registerPidash } from "../../../extensions/pidash/pidash.js";
 import { resolveDiscordDiffUrl } from "../../../extensions/pidash/discord-bot.js";
-import { registerPidiff } from "../../../extensions/pidiff/pidiff.js";
 import { buildStatuspageRepoUrl, registerStatuspage } from "../../../extensions/statuspage/statuspage.js";
 import {
   isHeadlessChildSession,
@@ -292,52 +291,25 @@ describe("lan-host — bind address validation & reachable URL resolution", () =
     );
   });
 
-  it("resolveDiscordDiffUrl returns LAN IP URL when pidiff_bind is 0.0.0.0", () => {
-    const fakeIfaces = {
+  it("links Discord to the session in PiDiff, and only in a Git repo", () => {
+    const interfaces = {
       eth0: [{ address: "192.168.50.8", netmask: "255.255.255.0", family: "IPv4" as const, mac: "aa:bb:cc:dd:ee:ff", internal: false, cidr: "192.168.50.8/24" }],
     };
-    const res = resolveDiscordDiffUrl(19290, { bind: "0.0.0.0", interfaces: fakeIfaces });
-    assert.equal(res?.url, "http://192.168.50.8:19290");
-    assert.equal(res?.isLoopback, false);
-  });
-
-  it("resolveDiscordDiffUrl returns concrete IP URL when pidiff_bind is a concrete IP", () => {
-    const res = resolveDiscordDiffUrl(19290, { bind: "192.168.99.4" });
-    assert.equal(res?.url, "http://192.168.99.4:19290");
-    assert.equal(res?.isLoopback, false);
-  });
-
-  it("resolveDiscordDiffUrl marks loopback bind as loopback", () => {
-    const res = resolveDiscordDiffUrl(19290, { bind: "127.0.0.1" });
-    assert.equal(res?.url, "http://127.0.0.1:19290");
-    assert.equal(res?.isLoopback, true);
-  });
-
-  it("resolveDiscordDiffUrl falls back to 127.0.0.1 when wildcard has no LAN interface", () => {
-    const loopbackOnly = {
-      lo: [{ address: "127.0.0.1", netmask: "255.0.0.0", family: "IPv4" as const, mac: "00:00:00:00:00:00", internal: true, cidr: "127.0.0.1/8" }],
-    };
-    const res = resolveDiscordDiffUrl(19290, { bind: "0.0.0.0", interfaces: loopbackOnly });
-    assert.equal(res?.url, "http://127.0.0.1:19290");
-    assert.equal(res?.isLoopback, true);
-  });
-
-  it("resolveDiscordDiffUrl honors PI_PIDIFF_HOST over loopback pidiff_bind", () => {
-    const res = resolveDiscordDiffUrl(19290, {
-      bind: "127.0.0.1",
-      env: { PI_PIDIFF_HOST: "192.168.50.9" },
-    });
-    assert.equal(res?.url, "http://192.168.50.9:19290");
-    assert.equal(res?.isLoopback, false);
-  });
-
-  it("resolveDiscordDiffUrl honors non-IP PI_PIDIFF_HOST hostname", () => {
-    const res = resolveDiscordDiffUrl(19290, {
-      bind: "127.0.0.1",
-      env: { PI_PIDIFF_HOST: "workstation.local" },
-    });
-    assert.equal(res?.url, "http://workstation.local:19290");
-    assert.equal(res?.isLoopback, false);
+    const saved = process.env.PI_WS_BIND;
+    try {
+      process.env.PI_WS_BIND = "0.0.0.0";
+      clearSettingsCache();
+      const session = { sessionId: "s 1", cwd: "/repo", branch: "main" };
+      assert.equal(resolveDiscordDiffUrl(session, interfaces)?.url, "http://192.168.50.8:19290/?session=s+1&worktree=%2Frepo");
+      assert.equal(resolveDiscordDiffUrl({ ...session, branch: "" }, interfaces), null);
+      process.env.PI_WS_BIND = "127.0.0.1";
+      clearSettingsCache();
+      assert.equal(resolveDiscordDiffUrl(session, interfaces)?.isLoopback, true);
+    } finally {
+      if (saved === undefined) delete process.env.PI_WS_BIND;
+      else process.env.PI_WS_BIND = saved;
+      clearSettingsCache();
+    }
   });
 });
 
@@ -397,9 +369,7 @@ describe("per-service *_bind settings, PiDash API, and daemon origin/loopback gu
       eth0: [{ address: "192.168.44.5", netmask: "255.255.255.0", family: "IPv4" as const, mac: "aa:bb:cc:dd:ee:ff", internal: false, cidr: "192.168.44.5/24" }],
     };
     try {
-      fs.mkdirSync(path.join(tmp, ".pi", "run"), { recursive: true });
-      fs.writeFileSync(path.join(tmp, ".pi", "run", "pidiff.port"), "19290", "utf8");
-      fs.writeFileSync(path.join(tmp, ".pi", "run", "pidiff.pid"), "2222", "utf8");
+      fs.mkdirSync(path.join(tmp, ".pi"), { recursive: true });
       fs.writeFileSync(
         path.join(tmp, ".pi", "statuspage-server.lock"),
         JSON.stringify({ pid: 3333, port: 47145, bind: "0.0.0.0", hub: true }),
@@ -946,7 +916,7 @@ describe("footer QR code tooltips on pidash, pidiff, and status slots", () => {
   });
 });
 
-describe("live auto-apply on settings-changed across pidash, pidiff, and statuspage", () => {
+describe("live auto-apply on settings-changed across pidash and statuspage", () => {
   const savedEnv = {
     PI_PIDASH_BIND: process.env.PI_PIDASH_BIND,
     PI_PIDASH_PORT: process.env.PI_PIDASH_PORT,
@@ -1120,62 +1090,6 @@ describe("live auto-apply on settings-changed across pidash, pidiff, and statusp
     }
   });
 
-  it("restarts pidiff live on pi-config:settings-changed (pi_ws_bind)", async () => {
-    delete process.env.PI_COMS_SUPERVISED_PEER;
-    delete process.env.PI_SUBAGENT_CHILD;
-    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "pi-live-pidiff-"));
-    try {
-      // Initialize a real git repo so isGitRepo(tmp) returns true
-      execFileSync("git", ["init", "-q"], { cwd: tmp, env: isolatedGitEnv() });
-      const { pi, emitLifecycle } = makeEventPi();
-      const { ctx, notifications } = makeTuiCtx(tmp);
-      const spawns: Array<{ port: number; cwd: string; bind?: string }> = [];
-      let stops = 0;
-
-      process.env.PI_WS_BIND = "127.0.0.1";
-      clearSettingsCache();
-
-      registerPidiff(pi, {
-        resolveSpawnPortFn: async () => 19555,
-        spawnServerFn: (port, cwd, bind) => spawns.push({ port, cwd, bind }),
-        stopDaemonFn: () => { stops++; },
-        probeHealthFn: async () => true,
-        waitReadyFn: async () => true,
-        createWebSocketFn: () => {
-          const ws = makeFakeWs();
-          queueMicrotask(() => ws.triggerOpen());
-          return ws;
-        },
-        settingsDebounceMs: 0,
-        restartWaitMs: 0,
-        reconnectPollIntervalMs: 60_000,
-      });
-
-      await emitLifecycle("session_start", { reason: "startup" }, ctx);
-
-      process.env.PI_WS_BIND = "0.0.0.0";
-      clearSettingsCache();
-      pi.events.emit("pi-config:settings-changed", { key: "pi_ws_bind", cwd: tmp });
-      await waitFor(() => notifications.some((n) => n.msg.includes("pidiff rebound to")));
-
-      assert.equal(stops, 1);
-      assert.equal(spawns.length, 1);
-      assert.equal(spawns[0].port, 19555);
-      assert.equal(spawns[0].bind, "0.0.0.0");
-      assert.ok(notifications.some((n) => n.msg.includes("pidiff rebound to 0.0.0.0:19555")));
-
-      const expectedUrl = resolveReachableUrl({ bind: "0.0.0.0", port: 19555 }).url;
-      assert.ok(
-        notifications.some((n) => n.msg.includes(expectedUrl)),
-        "pidiff rebound notification includes reachable LAN URL matching QR code",
-      );
-
-      await emitLifecycle("session_shutdown", {});
-    } finally {
-      fs.rmSync(tmp, { recursive: true, force: true });
-    }
-  });
-
   it("restarts statuspage live on pi-config:settings-changed (statuspage_bind & statuspage_port)", async () => {
     delete process.env.PI_COMS_SUPERVISED_PEER;
     delete process.env.PI_SUBAGENT_CHILD;
@@ -1268,45 +1182,6 @@ describe("live auto-apply on settings-changed across pidash, pidiff, and statusp
       assert.deepEqual(qrTip.lines, renderQrUnicodeLines(expectedUrl, { quietZone: 1, ansi: true }));
       assert.equal(qrTip.image?.base64, renderQrPng(expectedUrl, { quietZone: 2, moduleSize: 6 })?.base64);
       assert.ok((statuses.get("9-pidash") ?? "").includes(expectedUrl));
-
-      await emitLifecycle("session_shutdown", {});
-    } finally {
-      fs.rmSync(tmp, { recursive: true, force: true });
-    }
-  });
-
-  it("renders pidiff OSC-8 status-bar hyperlink matching QR code URL when pi_ws_bind is 0.0.0.0", async () => {
-    delete process.env.PI_COMS_SUPERVISED_PEER;
-    delete process.env.PI_SUBAGENT_CHILD;
-    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "pi-osc8-pidiff-"));
-    try {
-      execFileSync("git", ["init", "-q"], { cwd: tmp, env: isolatedGitEnv() });
-      const { pi, emitLifecycle } = makeEventPi();
-      const { ctx, statuses } = makeTuiCtx(tmp);
-      process.env.PI_WS_BIND = "0.0.0.0";
-      clearSettingsCache();
-
-      registerPidiff(pi, {
-        resolveSpawnPortFn: async () => 19556,
-        spawnServerFn: () => {},
-        probeHealthFn: async () => true,
-        waitReadyFn: async () => true,
-        createWebSocketFn: () => {
-          const ws = makeFakeWs();
-          queueMicrotask(() => ws.triggerOpen());
-          return ws;
-        },
-        reconnectPollIntervalMs: 60_000,
-      });
-
-      await emitLifecycle("session_start", { reason: "startup" }, ctx);
-      await waitFor(() => statuses.get("8-diff")?.includes(":19556"));
-
-      const expectedUrl = resolveReachableUrl({ bind: "0.0.0.0", port: 19556 }).url;
-      const qrTip = buildDaemonQrTooltip({ service: "pi-diff", port: 19556, bind: "0.0.0.0" });
-      assert.deepEqual(qrTip.lines, renderQrUnicodeLines(expectedUrl, { quietZone: 1, ansi: true }));
-      assert.equal(qrTip.image?.base64, renderQrPng(expectedUrl, { quietZone: 2, moduleSize: 6 })?.base64);
-      assert.ok((statuses.get("8-diff") ?? "").includes(expectedUrl));
 
       await emitLifecycle("session_shutdown", {});
     } finally {

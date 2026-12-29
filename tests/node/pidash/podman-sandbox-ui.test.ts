@@ -13,7 +13,6 @@ import * as pidashReact from "../../../extensions/pidash/pidash-ui/node_modules/
 import { act, createElement } from "../../../extensions/pidash/pidash-ui/node_modules/react/index.js";
 import { createRoot, type Root } from "../../../extensions/pidash/pidash-ui/node_modules/react-dom/client.js";
 import { isLocalDaemonHost, registerPidash, resolvePidashHost } from "../../../extensions/pidash/pidash.ts";
-import { resolvePidiffHost, resolvePidiffPortOverride } from "../../../extensions/pidiff/pidiff.ts";
 import { clearSettingsCache, setGlobalSettingsPath } from "../../../extensions/orchestrator/project-settings.ts";
 import { registerPidashSession, type PiClient } from "../../../scripts/pidash-session-state.ts";
 import fs from "node:fs";
@@ -55,7 +54,7 @@ afterEach(async () => {
 });
 
 describe("Native daemon host resolution", () => {
-  it("resolves PiDash host, loopback auto-spawn eligibility, and PiDiff host/port overrides", () => {
+  it("resolves PiDash host, and loopback auto-spawn eligibility", () => {
     assert.equal(resolvePidashHost({}), "127.0.0.1");
     assert.equal(resolvePidashHost({ PI_PIDASH_HOST: "host.containers.internal" }), "host.containers.internal");
     assert.equal(isLocalDaemonHost("localhost"), true);
@@ -67,11 +66,6 @@ describe("Native daemon host resolution", () => {
     assert.equal(isLocalDaemonHost("192.168.1.10"), false);
     assert.equal(isLocalDaemonHost("host.containers.internal"), false);
 
-    assert.equal(resolvePidiffHost({}), "127.0.0.1");
-    assert.equal(resolvePidiffHost({ PI_PIDIFF_HOST: "host.containers.internal" }), "host.containers.internal");
-    assert.equal(resolvePidiffPortOverride({ PI_PIDIFF_PORT: "19290" }), 19290);
-    assert.equal(resolvePidiffPortOverride({ PI_PIDIFF_PORT: "0" }), null);
-    assert.equal(resolvePidiffPortOverride({}), null);
   });
 });
 

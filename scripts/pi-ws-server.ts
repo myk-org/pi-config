@@ -84,15 +84,11 @@ const LOG_SWEEP_CHECK_MS = 60 * 60 * 1000;
 const _require = createRequire(import.meta.url);
 const { WebSocketServer } = _require("ws");
 
-const DEFAULT_STATUSPAGE_PORT = 47145;
-
-/** Advertise the hub's configured Status Page port to remote-hub clients. */
-function resolveAdvertisedStatuspagePort(): number {
-  const configured = Number(getSetting(process.cwd(), "statuspage_port"));
-  return Number.isInteger(configured) && configured > 0 && configured <= 65535
-    ? configured
-    : DEFAULT_STATUSPAGE_PORT;
-}
+/** Where the other pages of this machine are, for sessions on other machines. */
+const advertisedPorts = () => ({
+  statuspagePort: Number(getSetting(process.cwd(), "statuspage_port")),
+  pidiffPort: Number(getSetting(process.cwd(), "pidiff_port")),
+});
 
 const MAX_JSON_BODY_BYTES = 16 * 1024;
 const MAX_TOKEN_TTL_MS = 365 * 24 * 60 * 60 * 1000;
@@ -659,7 +655,7 @@ export async function startPiWsServer(opts: StartPiWsServerOptions = {}): Promis
         clients: hub.getClientCount(),
         domains: hub.getDomains(),
         uptime: process.uptime(),
-        statuspagePort: resolveAdvertisedStatuspagePort(),
+        ...advertisedPorts(),
       });
       return;
     }
@@ -682,7 +678,7 @@ export async function startPiWsServer(opts: StartPiWsServerOptions = {}): Promis
         peers: hub.getPeerCount(),
         clients: hub.getClientCount(),
         domains: hub.getDomainSnapshots({ remoteCaller: auth.remoteCaller, isLoopback: auth.isLoopback }),
-        statuspagePort: resolveAdvertisedStatuspagePort(),
+        ...advertisedPorts(),
       });
       return;
     }

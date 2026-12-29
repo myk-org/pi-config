@@ -49,39 +49,37 @@ The project uses three distinct web interfaces depending on what you need to acc
 
 | Feature | `/pidash` (Web Dashboard) | `/pidiff` (Diff Viewer) | `/statuspage` (PR Status Page) |
 |---------|---------------------------|-------------------------|--------------------------------|
-| **Scope** | Global (sees all active sessions) | Local (tied to the current project) | Multi-repo Hub (or single-repo) |
-| **Port Mapping** | Fixed (`19190` by default) | Dynamic (allocates a random free port) | Fixed (`47145` by default) |
+| **Scope** | Global (sees all active sessions) | Global (diffs of all active sessions) | Multi-repo Hub (or single-repo) |
+| **Port Mapping** | Fixed (`19190` by default) | Fixed (`19290` by default) | Fixed (`47145` by default) |
 | **Primary Use** | Session switching, model/thinking config, background task monitoring | Visualizing git diffs, publishing inline code review comments | Live PR readiness (`Ready for you` / `Not ready`), CI, worktrees, peers, issues |
 | **Commands** | `/pidash start`, `/pidash stop`, `/pidash restart`, `/pidash status` | `/pidiff start`, `/pidiff stop`, `/pidiff restart`, `/pidiff status` | `/statuspage`, `/statuspage start`, `/statuspage stop`, `/statuspage restart`, `/statuspage status` |
 
-### Using the Project Diff Viewer
+### Using the Diff Viewer
 
-While the main dashboard monitors your global state, the `pidiff` extension provides a dedicated interface for reviewing code changes within a specific repository. It runs a separate server to isolate project context.
-
-Launch the diff viewer from your project session:
+`pidiff` is the page for reviewing code changes. One server shows the sessions of all projects; it starts with the first interactive Pi and stays until you stop it. If it was stopped, start it from any session:
 
 ```text
 /pidiff start
 ```
 
-1. The TUI status line will display a clickable `pi-diff` label and dynamically allocated port for this specific project's diff viewer (`http://localhost:<port>`). In PiDash, the InfoBar `diff` link appends `?session=<sessionId>&worktree=<cwd>&branch=<branch>` so opening it jumps directly to that session, linked worktree, or rootless Podman sandbox peer workspace (labeled with a `🐳` badge and peer/branch name) in branch diff mode instead of restoring the last `localStorage` session.
-2. Click the `pi-diff` label (or PiDash's `diff` link) to inspect local git diffs side-by-side and annotate specific lines of code.
+1. The status line shows a clickable `pi-diff` label in Git repositories. It opens the page directly on your session, as do the `diff` links in PiDash and Discord. Podman peers have a `🐳` badge.
+2. Inspect the diffs side by side and annotate lines of code. The list at the top switches to the sessions of other projects.
 3. Once you publish review comments from the web UI, they are automatically injected into your TUI session as formatted instructions. The active agent will read the comments and begin resolving them.
 
-To check the health and port of your active diff server at any time, run:
+To check whether it runs, and where:
 
 ```text
 /pidiff status
 ```
 
-> **Tip:** If you need to forcefully reset the project diff viewer, run `/pidiff restart`. This kills the local server and allocates a new random port.
+> **Note:** `/pidiff stop` stops the viewer for all sessions of the machine. It stays off until `/pidiff start`. With a remote hub, pidiff runs on the machine of the hub, and `/pidiff` shows only its status and link.
 
 ### Built-in Status Page (`/statuspage`)
 
 The `statuspage` extension runs a loopback-only SSE HTTP hub (`http://127.0.0.1:<statuspage_port>`, default `47145`) that renders a live `Ready for you` / `Not ready` board for open pull requests, worktrees, COMS peers, running async agents, open issues, and recently merged PRs.
 
 - **Navigation links:** When running, the TUI footer displays a clickable `status` link (`9b-statuspage` slot, ordered right after `pi-diff` and `pi-dash` on Line 2 of the 2-line extension status footer) and PiDash's info bar displays a `status` link next to `diff` deep-linking directly to `/?repo=<slug>`.
-- **Remote hub TUI links:** In `remote_hub_mode`, the `pi-dash` link uses the configured remote hub host with the PiDash port (never `localhost` or the hub's `/ws/peer` port), and the `status` slot discovers the hub's Status Page port from `pi-ws-server` `GET /api/health` (`statuspagePort`) before probing `GET http://<hub-host>:<statuspage_port>/api/health` on the normal bounded liveness poll. When healthy, it links to `http://<hub-host>:<statuspage_port>/?repo=<slug>` if the hub lists the repo of this session (or the hub root otherwise) and clears automatically when the hub's Status Page becomes unreachable; local daemon spawning stays disabled. When the hub exposes Status Page implicitly via `pi_ws_bind`, remote clients are read-only (`GET`/`HEAD`); mutations require loopback or an explicit non-loopback `statuspage_bind`.
+- **Remote hub TUI links:** In `remote_hub_mode`, the `pi-dash` link uses the configured remote hub host with the PiDash port (never `localhost` or the hub's `/ws/peer` port), the `pi-diff` link opens this session in the hub's pidiff, and the `status` slot discovers the hub's Status Page port from `pi-ws-server` `GET /api/health` (`statuspagePort`) before probing `GET http://<hub-host>:<statuspage_port>/api/health` on the normal bounded liveness poll. When healthy, it links to `http://<hub-host>:<statuspage_port>/?repo=<slug>` if the hub lists the repo of this session (or the hub root otherwise) and clears automatically when the hub's Status Page becomes unreachable; local daemon spawning stays disabled. When the hub exposes Status Page implicitly via `pi_ws_bind`, remote clients are read-only (`GET`/`HEAD`); mutations require loopback or an explicit non-loopback `statuspage_bind`.
 - **2-layer readiness model (strict AND):** `Ready for you` requires both Layer 1 GitHub merge readiness (mergeable, non-blocking `mergeStateStatus` — including `UNSTABLE`, which still blocks even if only an `ignored_checks` check failed — all checks including `can-be-merged`/`verified` green, GitHub review decision satisfied, 0 unresolved threads) and any active Layer 2 extended gates (`statuspage_ai_reviewer` at HEAD, `statuspage_e2e_gate` at HEAD), while hiding inactive optional gate pills. In `auto` mode, AI reviewers are detected strictly from live PR check runs and PR review/comment evidence (never from repo config files on disk). Repositories using stricter workflows can configure `statuspage_ai_reviewer` (`auto` | `qodo` | `coderabbit` | `both` | `off`), `statuspage_e2e_gate` (`auto` | `required` | `advisory` | `off`), `statuspage_stage_branch` (`auto` | `off` | `<branch>`), and `statuspage_required_checks` in `pi-config-settings.json`.
 - **Stage & deploy chips:** When a `stage` integration branch is active (`statuspage_stage_branch`), each PR card displays two extra pills showing whether that PR's latest HEAD is in the stage branch (`in <branch>`, `in <branch>: behind`, or `not in <branch>`) and deployed locally (`deployed`, `deployed: behind`, or `not deployed`, verified via git ancestry against `<out>/deployed.json` written atomically by `development/deploy-all.sh`), and the Stage summary card shows whether stage HEAD itself is deployed. When no stage branch is active, those chips are omitted.
 - **Remote interactive session badges:** In the Repositories sidebar (both multi-repo Hub and single-repo views), repos with active direct remote interactive Pi sessions display a compact `⇄ <machine>` badge (or `⇄ <machine> +N` when multiple machines are connected) with a hover tooltip listing the active remote sessions and host machines.
@@ -111,7 +109,7 @@ The pidash extension detects whether a session is running inside a container (it
 
 - **Dashboard fails to start:** Check if another application is using port `19190`. You can change the port by setting the `PI_PIDASH_PORT` environment variable (or `pidash_port` in `pi-config-settings.json`) before starting your session.
 - **Session not showing in UI:** Ensure your terminal is running in TUI mode. The web interface relies on the TUI's event hooks to synchronize state.
-- **Cannot connect to diff viewer:** The `pidiff` server uses local lockfiles in your project's `.pi/run/` directory (`pidiff.port`, `pidiff.pid`) to track the active port. If the server becomes unresponsive or port conflicts occur, run `/pidiff stop` to clear the lockfiles before starting it again. If a crashed run left a `pidiff.spawning` guard behind, it is cleared automatically after `pidiff_stale_lock_timeout_ms` (default 60s).
+- **Cannot connect to diff viewer:** Run `/pidiff status`. When it does not start, port `19290` may be in use; choose another one with `pidiff_port`. The log is `~/.pi/pidiff-server.log`. With a remote hub, pidiff has to run on that machine, and `pi_ws_bind` there has to allow other machines.
 - **Session controls greyed out:** a session that is not active is shown dimmed, and the info-bar controls are disabled. Start or activate the session in Pi first.
 
 See [Installation & Quickstart](quickstart.html) to learn more about basic chat commands, or read [Managing Custom Agents](managing-custom-agents.html) to understand how background async tasks operate.

@@ -129,12 +129,12 @@ function startSession(env: Record<string, string>) {
   });
   registerPidiff(pi, {
     spawnServerFn: () => { calls.pidiffSpawns++; },
-    stopDaemonFn: () => { calls.pidiffStops++; },
+    stopServerFn: () => { calls.pidiffStops++; },
+    stopOldServerFn: () => {},
+    fetchHubPortFn: async () => null,
     probeHealthFn: async () => false,
     waitReadyFn: async () => true,
     settingsDebounceMs: 0,
-    restartWaitMs: 0,
-    reconnectPollIntervalMs: 60_000,
   });
 
   const emit = async (name: string, ev: unknown = {}) => {

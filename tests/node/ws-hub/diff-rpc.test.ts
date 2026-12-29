@@ -334,7 +334,6 @@ describe("pi-ws-server diff domain handler & peer diff.* RPCs (#1892)", () => {
     const lanPidiff = await startPidiffServer({
       port: 0,
       bind: "0.0.0.0",
-      projectCwd: repoDir,
       wsHubUrl: `ws://127.0.0.1:${lanServer.port}/ws/client`,
       wsHubToken: lanClientToken.token,
       isLocalClient: () => false,
@@ -342,7 +341,8 @@ describe("pi-ws-server diff domain handler & peer diff.* RPCs (#1892)", () => {
     diffServers.push(lanPidiff);
 
     const browser = await connectBrowserWs(`ws://127.0.0.1:${lanPidiff.port}/ws/browser`);
-    await browser.waitFor((m) => m.type === "sessions-list");
+    await browser.waitFor((m) => (m.type === "sessions-list" && m.sessions.length > 0) || m.type === "session_added");
+    browser.ws.send(JSON.stringify({ type: "watch", sessionId: "peer-lan-diff" }));
     await browser.waitFor((m) => m.type === "diff_update");
     browser.ws.send(
       JSON.stringify({
@@ -362,7 +362,6 @@ describe("pi-ws-server diff domain handler & peer diff.* RPCs (#1892)", () => {
     const pidiff = await startPidiffServer({
       port: 0,
       bind: "127.0.0.1",
-      projectCwd: repoDir,
       wsHubUrl: `ws://127.0.0.1:${wsHub.port}/ws/client`,
     });
     diffServers.push(pidiff);
@@ -377,7 +376,6 @@ describe("pi-ws-server diff domain handler & peer diff.* RPCs (#1892)", () => {
     const pidiff = await startPidiffServer({
       port: 0,
       bind: "127.0.0.1",
-      projectCwd: repoDir,
       wsHubUrl: `ws://127.0.0.1:${wsHub.port}/ws/client`,
     });
     diffServers.push(pidiff);
@@ -404,7 +402,6 @@ describe("pi-ws-server diff domain handler & peer diff.* RPCs (#1892)", () => {
     const pidiff = await startPidiffServer({
       port: 0,
       bind: "127.0.0.1",
-      projectCwd: repoDir,
       wsHubUrl: `ws://127.0.0.1:${wsHub.port}/ws/client`,
     });
     diffServers.push(pidiff);
@@ -430,6 +427,7 @@ describe("pi-ws-server diff domain handler & peer diff.* RPCs (#1892)", () => {
 
     peer.connect();
     await browser.waitFor((m) => m.type === "session_added" && m.session?.sessionId === "peer-large-file-1");
+    browser.ws.send(JSON.stringify({ type: "watch", sessionId: "peer-large-file-1" }));
 
     const diff = await browser.waitFor((m) => m.type === "diff_update" && m.cwd === repoDir);
     const largeEntry = diff.unstaged.find((f: any) => f.name === "large.txt");
@@ -443,7 +441,6 @@ describe("pi-ws-server diff domain handler & peer diff.* RPCs (#1892)", () => {
     const pidiff = await startPidiffServer({
       port: 0,
       bind: "127.0.0.1",
-      projectCwd: repoDir,
       wsHubUrl: `ws://127.0.0.1:${wsHub.port}/ws/client`,
     });
     diffServers.push(pidiff);
@@ -469,6 +466,7 @@ describe("pi-ws-server diff domain handler & peer diff.* RPCs (#1892)", () => {
 
     peer.connect();
     await browser.waitFor((m) => m.type === "session_added" && m.session?.sessionId === "peer-stale-1");
+    browser.ws.send(JSON.stringify({ type: "watch", sessionId: "peer-stale-1" }));
     await browser.waitFor((m) => m.type === "diff_update" && m.cwd === repoDir);
 
     peer.updateSession({ branch: "feat/diff-rpc-v2" });
@@ -483,7 +481,6 @@ describe("pi-ws-server diff domain handler & peer diff.* RPCs (#1892)", () => {
     const pidiff = await startPidiffServer({
       port: 0,
       bind: "127.0.0.1",
-      projectCwd: repoDir,
       wsHubUrl: `ws://127.0.0.1:${wsHub.port}/ws/client`,
     });
     diffServers.push(pidiff);
@@ -515,6 +512,7 @@ describe("pi-ws-server diff domain handler & peer diff.* RPCs (#1892)", () => {
 
     peer.connect();
     await browser.waitFor((m) => m.type === "session_added" && m.session?.sessionId === "peer-review-1");
+    browser.ws.send(JSON.stringify({ type: "watch", sessionId: "peer-review-1" }));
     await browser.waitFor((m) => m.type === "diff_update" && m.cwd === repoDir);
 
     browser.ws.send(
@@ -535,7 +533,6 @@ describe("pi-ws-server diff domain handler & peer diff.* RPCs (#1892)", () => {
     const pidiff = await startPidiffServer({
       port: 0,
       bind: "127.0.0.1",
-      projectCwd: repoDir,
       wsHubUrl: `ws://127.0.0.1:${wsHub.port}/ws/client`,
     });
     diffServers.push(pidiff);
@@ -585,7 +582,6 @@ describe("pi-ws-server diff domain handler & peer diff.* RPCs (#1892)", () => {
     const pidiff = await startPidiffServer({
       port: 0,
       bind: "127.0.0.1",
-      projectCwd: repoDir,
       wsHubUrl: `ws://127.0.0.1:${wsHub.port}/ws/client`,
     });
     diffServers.push(pidiff);
@@ -646,6 +642,7 @@ describe("pi-ws-server diff domain handler & peer diff.* RPCs (#1892)", () => {
 
     peer.connect();
     await browser.waitFor((m) => m.type === "session_added" && m.session?.sessionId === "peer-large-diff");
+    browser.ws.send(JSON.stringify({ type: "watch", sessionId: "peer-large-diff" }));
     const diff = await browser.waitFor((m) => m.type === "diff_update" && m.branch === "stage");
 
     assert.equal(diff.committed.length, 16);
@@ -662,7 +659,6 @@ describe("pi-ws-server diff domain handler & peer diff.* RPCs (#1892)", () => {
     const pidiff = await startPidiffServer({
       port: 0,
       bind: "127.0.0.1",
-      projectCwd: repoDir,
       wsHubUrl: `ws://127.0.0.1:${wsHub.port}/ws/client`,
     });
     diffServers.push(pidiff);
@@ -719,6 +715,7 @@ describe("pi-ws-server diff domain handler & peer diff.* RPCs (#1892)", () => {
     await browser.waitFor((m) => m.type === "sessions-list");
     peer.connect();
     await browser.waitFor((m) => m.type === "session_added" && m.session?.sessionId === "peer-shared-pool");
+    browser.ws.send(JSON.stringify({ type: "watch", sessionId: "peer-shared-pool" }));
     const diff = await browser.waitFor((m) => m.type === "diff_update" && m.branch === "pool-branch");
 
     assert.equal(diff.committed.length, 10);
@@ -935,7 +932,6 @@ describe("pi-ws-server diff domain handler & peer diff.* RPCs (#1892)", () => {
     const pidiff = await startPidiffServer({
       port: 0,
       bind: "127.0.0.1",
-      projectCwd: repoDir,
       wsHubUrl: `ws://127.0.0.1:${wsHub.port}/ws/client`,
     });
     diffServers.push(pidiff);

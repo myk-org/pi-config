@@ -11,7 +11,6 @@
 import { execFileSync, spawn } from "node:child_process";
 import * as fs from "node:fs";
 import * as http from "node:http";
-import * as https from "node:https";
 import * as os from "node:os";
 import * as path from "node:path";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
@@ -36,6 +35,7 @@ import {
   resolveLocalProbeHost,
   resolveReachableUrl,
 } from "../shared/lan-host.js";
+import { fetchHubPort, resolveRemoteHubHttpTarget } from "../shared/hub-http.js";
 import { createLogger } from "../shared/logger.js";
 import { findNetworkMount } from "../shared/network-mounts.js";
 import { shouldSkipOneshotRegister } from "../shared/oneshot.js";
@@ -111,12 +111,6 @@ export interface StatuspageRemoteTarget {
   host: string;
   port: number;
   url: string;
-}
-
-export interface RemoteHubHttpTarget {
-  host: string;
-  port: number;
-  secure: boolean;
 }
 
 export interface StatuspageRegisterOptions {
@@ -333,83 +327,6 @@ export function resolveRemoteStatuspageTarget(
   } catch {
     return null;
   }
-}
-
-/** Resolve the hub's HTTP endpoint (host/port/protocol) from `pi_ws_remote_url`. */
-export function resolveRemoteHubHttpTarget(remoteHubUrl: string): RemoteHubHttpTarget | null {
-  const raw = String(remoteHubUrl || "").trim();
-  if (!raw) return null;
-  try {
-    const parsed = new URL(raw);
-    if (!["ws:", "wss:", "http:", "https:"].includes(parsed.protocol)) return null;
-    const host = parsed.hostname.replace(/^\[|\]$/g, "");
-    if (!host) return null;
-    const secure = parsed.protocol === "wss:" || parsed.protocol === "https:";
-    const port = parsed.port ? Number(parsed.port) : secure ? 443 : 80;
-    if (!Number.isInteger(port) || port <= 0 || port > 65535) return null;
-    return { host, port, secure };
-  } catch {
-    return null;
-  }
-}
-
-/**
- * Discover the hub's Status Page port from `pi-ws-server` `GET /api/health`.
- *
- * The hub's Status Page daemon has its own `statuspage_port`; the remote
- * client's local setting must not be assumed to match it.
- */
-export function fetchHubStatuspagePort(
-  host: string,
-  hubPort: number,
-  secure = false,
-  timeoutMs = HEALTH_PROBE_TIMEOUT_MS,
-): Promise<number | null> {
-  return new Promise((resolve) => {
-    let settled = false;
-    const finish = (port: number | null) => {
-      if (settled) return;
-      settled = true;
-      resolve(port);
-    };
-    const transport = secure ? https : http;
-    const req = transport.request(
-      {
-        hostname: host,
-        port: hubPort,
-        path: "/api/health",
-        method: "GET",
-        timeout: timeoutMs,
-        agent: false,
-      },
-      (res) => {
-        let body = "";
-        res.setEncoding("utf8");
-        res.on("data", (chunk) => {
-          if (body.length < 16_384) body += chunk;
-        });
-        res.on("end", () => {
-          if (!res.statusCode || res.statusCode < 200 || res.statusCode >= 300) {
-            finish(null);
-            return;
-          }
-          try {
-            const parsed = JSON.parse(body);
-            const port = Number(parsed?.statuspagePort);
-            finish(Number.isInteger(port) && port > 0 && port <= 65535 ? port : null);
-          } catch {
-            finish(null);
-          }
-        });
-      },
-    );
-    req.on("error", () => finish(null));
-    req.on("timeout", () => {
-      req.destroy();
-      finish(null);
-    });
-    req.end();
-  });
 }
 
 /**
@@ -723,7 +640,7 @@ export function registerStatuspage(pi: ExtensionAPI, opts: StatuspageRegisterOpt
   const fetchRemoteStatuspagePort = (host: string, hubPort: number, secure: boolean) =>
     opts.fetchRemoteStatuspagePortFn
       ? opts.fetchRemoteStatuspagePortFn(host, hubPort, secure)
-      : fetchHubStatuspagePort(host, hubPort, secure);
+      : fetchHubPort("statuspagePort", { host, port: hubPort, secure });
   const resolveRemoteTarget = async (cwd: string): Promise<StatuspageRemoteTarget | null> => {
     if (!isRemoteHubMode(cwd)) return null;
     const remote = getRemoteHubConfig(cwd);
