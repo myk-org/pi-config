@@ -219,6 +219,12 @@ describe("prompt rail (#2357)", () => {
     await act(async () => ticks[1].dispatchEvent(new Event("click", { bubbles: true })));
     await act(async () => { await new Promise((resolve) => setTimeout(resolve, 100)); });
     assert.ok(jumped.length > 3 && jumped.every((id) => id === "u2"), jumped.join());
+
+    // Nor against the user, who scrolls right after it.
+    await act(async () => rows[0].dispatchEvent(new Event("wheel", { bubbles: true })));
+    jumped.length = 0;
+    await act(async () => { await new Promise((resolve) => setTimeout(resolve, 100)); });
+    assert.deepEqual(jumped, []);
   });
 
   it("is not there for a single prompt", async () => {

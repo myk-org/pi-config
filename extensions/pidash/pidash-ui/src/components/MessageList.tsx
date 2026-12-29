@@ -219,6 +219,7 @@ export function MessageList({ messages, searchQuery, searchType, streaming, scro
     if (el) setAutoScroll(el.scrollTop + el.clientHeight >= el.scrollHeight - 50);
   }, []);
   const jumpFrameRef = useRef(0);
+  const stopJump = () => cancelAnimationFrame(jumpFrameRef.current);
   const jumpToPrompt = useCallback((id: string) => {
     const target = [...(viewportRef.current?.querySelectorAll<HTMLElement>("[data-prompt-id]") ?? [])].find((el) => el.dataset.promptId === id);
     if (!target) return;
@@ -230,7 +231,7 @@ export function MessageList({ messages, searchQuery, searchType, streaming, scro
       target.scrollIntoView({ block: "start" });
       if (performance.now() < until) jumpFrameRef.current = requestAnimationFrame(hold);
     };
-    cancelAnimationFrame(jumpFrameRef.current);
+    stopJump();
     jumpFrameRef.current = requestAnimationFrame(hold);
     // Now, not at the scroll event: new text before it would pull the chat back to the end.
     syncAutoScroll();
@@ -305,7 +306,8 @@ export function MessageList({ messages, searchQuery, searchType, streaming, scro
   }, [scrollKey]);
 
   return (
-    <div className="flex-1 relative min-h-0">
+    // The user scrolls or clicks: a jump must not pull the chat back.
+    <div className="flex-1 relative min-h-0" onWheelCapture={stopJump} onTouchMoveCapture={stopJump} onPointerDownCapture={stopJump} onKeyDownCapture={stopJump}>
       {replaying && (
         <div className="absolute inset-0 z-10 flex items-center justify-center bg-background">
           <div className="flex flex-col items-center gap-2 text-muted-foreground">
