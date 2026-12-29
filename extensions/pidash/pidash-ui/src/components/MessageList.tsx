@@ -560,7 +560,7 @@ export function AskPromptCard({
       >
         <div className="mb-3 font-medium">{msg.text}</div>
         {isDone ? (
-          <div className="text-xs text-muted-foreground whitespace-pre-wrap break-words">✓ {selectedOpt ? `Answered: ${selectedOpt}` : "Answered or closed"}</div>
+          <div className="text-xs text-muted-foreground whitespace-pre-wrap break-words">{selectedOpt ? `✓ Answered: ${selectedOpt}` : "Answered or closed"}</div>
         ) : method === "input" ? (
           answerForm
         ) : (
