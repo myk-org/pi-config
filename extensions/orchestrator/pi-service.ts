@@ -1,4 +1,4 @@
-/** `/pi-service on|off|env|status`: keep the hub, PiDash and the Status Page running without an open Pi. */
+/** `/pi-service on|off|env|status`: keep the hub, PiDash, PiDiff and the Status Page running without an open Pi. */
 
 import * as fs from "node:fs";
 import * as os from "node:os";
@@ -33,7 +33,7 @@ const installed = (): boolean => SERVICES.some(({ name }) => isServiceInstalled(
 
 async function statusText(): Promise<string> {
   const states = await serviceStates();
-  if (!states) return "The service is off: the hub, PiDash and the Status Page start with Pi. Turn it on with /pi-service on.";
+  if (!states) return "The service is off: the hub, PiDash, PiDiff and the Status Page start with Pi. Turn it on with /pi-service on.";
   const lines = SERVICES.map(({ name, title }) => {
     const reason = serviceTarget(name).enabled ? " (/pi-service on starts it)" : " (turned off in the settings)";
     return `${title}: ${states[name]}${states[name] === "running" ? "" : reason}`;
@@ -81,7 +81,7 @@ export function registerPiService(pi: ExtensionAPI, executorOf: (name: string) =
   }
 
   pi.registerCommand("pi-service", {
-    description: "Keep the hub, PiDash and the Status Page running without an open Pi — /pi-service on|off|env|status",
+    description: "Keep the hub, PiDash, PiDiff and the Status Page running without an open Pi — /pi-service on|off|env|status",
     getArgumentCompletions: (prefix) =>
       [
         { value: "on", label: "on", description: "Start the servers with this machine" },

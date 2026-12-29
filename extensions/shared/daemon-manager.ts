@@ -100,7 +100,7 @@ export interface SpawnOptions {
   exec?: (cmd: string) => void;
 }
 
-const SERVICE_BY_SCRIPT: Record<string, ServiceName | undefined> = { "pi-ws-server.ts": "hub", "pidash-server.ts": "pidash" };
+const SERVICE_BY_SCRIPT: Record<string, ServiceName | undefined> = { "pi-ws-server.ts": "hub", "pidash-server.ts": "pidash", "pidiff-server.ts": "pidiff" };
 
 function isTestProcessEnv(env: NodeJS.ProcessEnv): boolean {
   return Boolean(env.NODE_TEST_CONTEXT) || env.PI_TEST_ISOLATED === "1";
@@ -134,7 +134,8 @@ export function spawnDaemon(opts: SpawnOptions): void {
 
   const service = SERVICE_BY_SCRIPT[opts.serverScript];
   if (service && !opts.exec) {
-    const [port, bind] = service === "hub" ? [opts.env?.PI_WS_PORT, opts.env?.PI_WS_BIND] : [opts.env?.PI_PIDASH_PORT, opts.env?.PI_PIDASH_BIND];
+    const prefix = service === "hub" ? "PI_WS" : `PI_${service.toUpperCase()}`;
+    const [port, bind] = [opts.env?.[`${prefix}_PORT`], opts.env?.[`${prefix}_BIND`]];
     if (startThroughService(service, { port: Number(port), bind: bind ?? "" })) {
       opts.log(`started through the user service: ${service}`);
       return;

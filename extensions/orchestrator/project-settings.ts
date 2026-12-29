@@ -2501,23 +2501,31 @@ export function getPiWsHubToken(cwd: string = process.cwd()): string {
 }
 
 /**
- * Bind address of the Status Page server, in the order `statuspage_server.py` uses: `PI_WS_BIND`, global
- * `pi_ws_bind`, `PI_STATUSPAGE_BIND`, global `statuspage_bind`. `remoteReadOnly`: exposed only through the hub's bind.
+ * Bind address of a server next to the hub: `PI_WS_BIND`, global `pi_ws_bind`, then the server's own variable and
+ * global key. `statuspage_server.py` uses the same order.
  *
  * `resolveSetting` reports an explicitly stored default as source "D", and the server treats the presence of a key as
  * a decision, so this looks into the global file itself.
  */
-export function resolveStatuspageBind(cwd: string): { bind: string; remoteReadOnly: boolean } {
+function resolveBindNextToHub(cwd: string, ownKey: "pidiff_bind" | "statuspage_bind"): { bind: string; fromHub: boolean } {
   const globalSettings = readSettingsFile(getGlobalSettingsPath());
-  for (const [key, remoteReadOnly] of [["pi_ws_bind", true], ["statuspage_bind", false]] as const) {
+  for (const [key, fromHub] of [["pi_ws_bind", true], [ownKey, false]] as const) {
     const env = resolveSetting(cwd, key);
-    if (env?.source === "E") return { bind: parseBindAddress(env.value) ?? DEFAULT_BIND_ADDRESS, remoteReadOnly };
+    if (env?.source === "E") return { bind: parseBindAddress(env.value) ?? DEFAULT_BIND_ADDRESS, fromHub };
     if (globalSettings && Object.prototype.hasOwnProperty.call(globalSettings, key)) {
-      return { bind: parseBindAddress(globalSettings[key]) ?? DEFAULT_BIND_ADDRESS, remoteReadOnly };
+      return { bind: parseBindAddress(globalSettings[key]) ?? DEFAULT_BIND_ADDRESS, fromHub };
     }
   }
-  return { bind: DEFAULT_BIND_ADDRESS, remoteReadOnly: false };
+  return { bind: DEFAULT_BIND_ADDRESS, fromHub: false };
 }
+
+/** `remoteReadOnly`: exposed only through the hub's bind. */
+export function resolveStatuspageBind(cwd: string): { bind: string; remoteReadOnly: boolean } {
+  const { bind, fromHub } = resolveBindNextToHub(cwd, "statuspage_bind");
+  return { bind, remoteReadOnly: fromHub };
+}
+
+export const resolvePidiffBind = (cwd: string): string => resolveBindNextToHub(cwd, "pidiff_bind").bind;
 
 let inMemoryFallbackHubToken: string | null = null;
 

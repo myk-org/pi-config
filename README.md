@@ -52,7 +52,7 @@ Single extension that provides:
 | **File preview** | Serves generated HTML/frontend files via HTTP for browser preview |
 | **Trail-code integration** | On by default when the `trail` binary is installed. Main agents and subagents can query the local code map instead of searching blindly. It never blocks a read or a search; guidance is map-first (`trail_find_code` first, `trail_repo_map` once per session), and injected hits carry source. Worktrees resolve the map under `graft/` or `.trail/cache/`, inherit enablement from the main checkout, and seed from it instead of cold-building. Stale maps stay usable and failures fall open. |
 | **Pidash dashboard** | Live web dashboard — multi-session monitoring with live cumulative session cost (`$X.XXX` TUI footer parity in `InfoBar`, active-session `SessionSidebar` badges, and `/api/sessions` + `/api/status`), browser tab title sync, sidebar grouping by state or project with Pin / Archived, an overview page that answers waiting questions in place, read-only live subagents (including `Dream` and all `fireAndForget` workers) nested under their spawning session, supervised peer, or owning project group (auto-removed on exit without Archived clutter), browser messaging, opt-in voice-note microphone input in `InputBar` (`MediaRecorder` → `POST /api/voice/transcribe` following `pidash_bind` + `Origin` + IP-bound per-WS ephemeral token reusing shared `DISCORD_VOICE_STT_*` Gemini/OpenAI/CLI STT with zero ambient key fallback; browsers require `localhost` or `https://` for `getUserMedia`), `1`–`9` keyboard `ask_user` + multi-line answers, one-click bash output copy, model switching, live session name updates, reasoning token display, side panels (Tasks, Worktrees with guarded remove/prune/detail, Coms, Memory, MCP, Q&A, Usage, Settings), and a read-only `GET /api/*` JSON surface honoring `pidash_bind` for external tools |
-| **Pidiff viewer** | Per-project diff viewer with review comments — branch diffs, file tree, inline comments, git-based ignore rules |
+| **Pidiff viewer** | One diff viewer for all projects, also for remote sessions, with review comments — branch diffs, file tree, inline comments, git-based ignore rules |
 | **Status Page (`/statuspage`)** | Built-in PR & work Status Page daemon (default `127.0.0.1`, honoring `statuspage_bind` uniformly across all routes) with SSE live updates, configurable zero-LLM background auto-refresh (`statuspage_refresh_interval_minutes`, default `10`m, `0` disables, zero-restart live hot-reload + `Auto: 10m` / `Auto: off` UI chip + `/api/health` & PiDash `/api/daemons` parity), multi-repo Hub mode with hover/focus sidebar repo removal (`×` + inline `Remove?` confirmation), always-visible `Usage` tab (`?view=usage`, `GET /api/usage` with preset periods and interactive single-day/date-range calendar picker `from`/`to` + `active_days`, reading `~/.pi/statuspage/usage.db` written solely by `pi-ws-server`'s idempotent `usage` handler from every connected local native / local Podman / remote native / remote Podman session — preserving historical rows with zero local JSONL scanning, hub-stamped `machine`/`remote` attribution, `is_peer`/`parent_session_id` fields, indented collapsible peer sub-trees with orphan `Peers (N)` fallback, and total/per-model/per-source/per-project/per-session tokens & cost), clickable TUI status link, PiDash deep-link + Usage panel + `/api/daemons` & `/api/usage` parity, zero-config universal GitHub readiness core, and composable optional gates (`statuspage_ai_reviewer`, `statuspage_e2e_gate`, `statuspage_stage_branch` with per-PR & PR-less worktree (`no_pr`) `in stage` & local `deployed` ancestry chips, `statuspage_required_checks`) |
 | **pi-ws-server control-plane hub (`/pi-ws`)** | Dedicated zero-UI control-plane WebSocket & HTTP hub daemon (`pi_ws_bind` / `pi_ws_port`, default `127.0.0.1:19192`, lockfile `~/.pi/pi-ws-server.lock`) with `/ws/peer` + `/ws/client` sockets (reusable static `pi_ws_hub_token` for zero-registration `/ws/peer` auth + SHA-256 remote-machine tokens + loopback-only `/api/tokens` mint/list/revoke), `GET /api/health`, `GET /api/sessions`, `GET /api/peers`, `GET /api/machines`, `GET /api/usage` (sole `usage.db` writer with idempotent `usage.record` / `usage.sync_batch` ingestion and hub-stamped `machine`/`remote`), and `POST /api/reload` (`session.reload` RPC for explicit idle-safe reload of interactive sessions and supervised native/Podman peers via `coms_peer_reload`, `/reload-peers`, and PiDash Reload buttons) over a pluggable `scripts/ws-hub/` domain-handler registry, plus global-only remote-hub mode (`pi_ws_remote_url` / `pi_ws_remote_token`, skipping local daemons) and **Rex-only, Podman-only** remote machine pool management — keep your primary host cool, multiply `local + remote` parallel capacity, and survive hub-host sleep/suspend/reboot (`remote_peer_hub_lease_seconds: 0` default skips the hub-disconnect kill watchdog, buffers offline replies atomically, reconnects with bounded backoff, and re-adopts live remote containers cleanly on hub restart; remote hosts require only `rex server` + `podman` with zero host Node/Pi/Git/npm dependencies — unsandboxed native remote peers are disabled; both-ends Rex detection, persistent 64 MiB scrollback, real exit codes, native remote Podman image builds, `rex forward share` reverse hub tunnel, and pure Rex Attach) (`/coms-machines`, `remote_machines`, `coms_peer_spawn(..., machine)`) — auto-spawned by interactive sessions, managed via `/pi-ws [start\|stop\|restart\|status]` or `daemon_manage(name="pi-ws")`, with PiDash `/api/daemons` `piWs` and `/api/machines` parity (see [docs/daemon-and-websockets.md](docs/daemon-and-websockets.md)) |
 | **Dreaming** | Background memory consolidation — runs a deterministic zero-LLM lint/repair pass (`memory-lint.ts`: expiry, 60-day stale single-evidence archival, normalized same-category dedup) before extracting memories and maintaining topic files (configured via `dream_auto_enable` and `dream_interval_hours` in `/pi-config-settings`; LLM invokes `memory_dream`) |
@@ -135,7 +135,7 @@ to commit.
 | `/background` | Move the running command or agents to the background (also `Ctrl+B`, setting `background_key`); the result arrives as a message |
 | `/qa` | Zero-arg fullscreen human Q&A reader overlay backed by Pi's native `SessionManager.getTree()` (also bound to `alt+q` via `qa_overlay_shortcut`) — browse real human Q&A pairs newest-first with Pi `/tree` labels, `b` active/all-branches toggle, `/` live filter, `Enter` scrollable reader, `g` jump in tree via `ctx.navigateTree()`, 1-key quote into the editor (`r` whole answer, `1`–`9` Markdown heading or numbered item), plus a 1-line dim buried-answer hint when background turns push the latest answer off-screen; plain-text fallback when headless |
 | `/worktree` | Zero-arg interactive worktree TUI overlay (list + detail with HEAD, `git status --short`, active COMS peer, `c` copy path, `Space` multi-select guarded `d`/`x` remove with `Cancel` / `Force remove` confirmation for dirty worktrees, `p` prune, `r` refresh; plain-text fallback when headless). The status line says `in worktree` inside a linked worktree, and `N worktrees` when linked worktrees exist |
-| `/pi-service` | Keep the hub, PiDash, and the Status Page running without an open Pi (`on`, `off`, `env`, `status`; off by default) |
+| `/pi-service` | Keep the hub, PiDash, PiDiff, and the Status Page running without an open Pi (`on`, `off`, `env`, `status`; off by default) |
 | `/nvim-changed-files` | Send git changed files to nvim's quickfix list (only inside nvim) |
 | `/pidiff start\|stop\|restart\|status` | Manage the pidiff diff viewer server (per-project) |
 | `/statuspage [start\|stop\|restart\|status]` | Manage the built-in loopback Status Page daemon and open the repo status URL |
@@ -710,18 +710,16 @@ npm install && npm run build
 
 > **Note:** Session switching (`/resume`) and new sessions (`/new`) from the browser are not yet supported due to a pi API limitation. Use the TUI for these operations.
 
-### Pidiff — per-project diff viewer
+### Pidiff — diff viewer
 
-Pidiff is a per-project diff viewer that opens in your browser, providing rich branch diffs with inline review comments.
+Pidiff shows branch diffs of all your sessions in the browser, with inline review comments.
 
 **How it works:**
 
-- Each interactive pi session spawns its own server (`pidiff-server.ts`) on a random free port
-- Oneshot (`pi -p` / `--print` / `--mode json`) skips pidiff register, so no per-session server starts
-- Container and native sessions get separate servers automatically
-- Lockfiles in `.pi/run/` track port and PID for each server
-- The extension (`pidiff.ts`) connects to its session's server and registers its repo
-- The React UI uses `@pierre/diffs` and `@pierre/trees` for a full-featured diff experience
+- One server (`pidiff-server.ts`) for all projects, on the machine of the hub. The first interactive Pi starts it, or [`/pi-service`](docs/daemon-and-websockets.md#keep-the-servers-running-without-pi)
+- It gets the diffs from the sessions through the hub, so sessions on other machines and in Podman peers work too
+- The `pi-diff` link opens your session; a list in the page switches between projects
+- Everyone who can open the page can read the diffs of all projects and send review comments to their sessions. It listens only on this machine unless you change `pi_ws_bind` or `pidiff_bind`
 
 **Features:**
 
@@ -731,14 +729,13 @@ Pidiff is a per-project diff viewer that opens in your browser, providing rich b
 - Refresh is disabled while pidiff is disconnected
 - Inline review comments on specific lines
 - Publish review comments back to the pi session
-- Per-project isolation — no port conflicts between sessions
 - Accessible via clickable `pi-diff` label in the status line (and from pidash)
 
 **Access:**
 
 ```bash
-# Open in browser (click `pi-diff` in the status line, or use the port):
-http://localhost:<port>
+# Open in browser (or click `pi-diff` in the status line):
+http://localhost:19290
 
 # Disable pidiff (or set pidiff_enable: false in pi-config-settings.json):
 PI_PIDIFF_ENABLE=false pi
@@ -748,7 +745,7 @@ PI_PIDIFF_ENABLE=false pi
 
 ```bash
 /pidiff status    # Check server status
-/pidiff stop      # Stop the server
+/pidiff stop      # Stop the server for all sessions
 /pidiff start     # Start the server
 /pidiff restart   # Restart the server
 ```

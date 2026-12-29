@@ -584,7 +584,6 @@ export function createRuntimeHandler(opts: RuntimeHandlerOptions = {}): RuntimeD
       if (parsed.gitDirty !== undefined) piClient.session.gitDirty = parsed.gitDirty;
       if (parsed.gitChanges !== undefined) piClient.session.gitChanges = parsed.gitChanges;
       if (parsed.contextWindow !== undefined) piClient.session.contextWindow = parsed.contextWindow;
-      if (parsed.diffPort !== undefined) piClient.session.diffPort = parsed.diffPort;
       if (parsed.statuspagePort !== undefined) piClient.session.statuspagePort = parsed.statuspagePort;
       if (parsed.statuspageSlug !== undefined) {
         piClient.session.statuspageSlug =

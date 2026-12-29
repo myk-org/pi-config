@@ -136,7 +136,7 @@ More detail: [Using the Web Dashboard](using-the-web-dashboard.html).
 
 ### /pidiff
 
-Manage the diff-viewer server (the `8-diff` status widget).
+Manage the diff viewer. One server shows all projects, so `stop` stops it for all of them until `start`. With a remote hub it runs on that machine, and only `status` works.
 
 - **Arguments:** `start | stop | restart | status`
 
@@ -264,7 +264,7 @@ Zero-arg fullscreen git worktrees overlay.
 
 ### /pi-service
 
-Keep the hub, PiDash (with the Discord bot), and the Status Page running without an open Pi, also after a restart of the machine.
+Keep the hub, PiDash (with the Discord bot), pidiff, and the Status Page running without an open Pi, also after a restart of the machine.
 
 - **Arguments:** `on`, `off`, `env` (give the service the variables of your shell), or `status` (default)
 - **Off by default.** Uses `systemd --user` or `launchd`, without root. See [Keep the servers running without Pi](daemon-and-websockets.html#keep-the-servers-running-without-pi)

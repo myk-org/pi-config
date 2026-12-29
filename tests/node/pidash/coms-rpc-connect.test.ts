@@ -20,7 +20,6 @@ import {
   resolveComsRegistrationIdentity,
   shouldPublishPeriodicGitStatus,
 } from "../../../extensions/pidash/pidash.ts";
-import { registerPidiff } from "../../../extensions/pidiff/pidiff.ts";
 import { setGlobalSettingsPath } from "../../../extensions/orchestrator/project-settings.ts";
 import {
   authorizeSupervisedPeerBrowserAccess,
@@ -300,7 +299,7 @@ describe("pidash supervised rpc reconnect paths (#1470)", () => {
     }
   });
 
-  it("skips pidash and pidiff connections for unsupervised rpc and non-connectable modes", async () => {
+  it("skips pidash connections for unsupervised rpc and non-connectable modes", async () => {
     const dir = makeTempDir("pidash-skip-modes-");
     const server = createServer((_req, res) => { res.end(JSON.stringify({ status: "ok" })); });
     const sockets = new WebSocketServer({ server, path: "/ws/peer" });
@@ -313,25 +312,21 @@ describe("pidash supervised rpc reconnect paths (#1470)", () => {
     try {
       execFileSync("git", ["init", "-b", "main"], { cwd: dir, stdio: "ignore", env: isolatedGitEnv() });
       const port = await listenHttp(server);
-      mkdirSync(join(dir, ".pi", "run"), { recursive: true });
-      writeFileSync(join(dir, ".pi", "run", "pidiff.port"), String(port));
-      writeFileSync(join(dir, "settings.json"), JSON.stringify({ pidash_enable: true, pidash_port: port, pidiff_enable: true }));
+      writeFileSync(join(dir, "settings.json"), JSON.stringify({ pidash_enable: true, pidash_port: port }));
       setGlobalSettingsPath(join(dir, "settings.json"));
 
-      const cases: Array<{ mode: string; child?: string; sup?: string; pidiff?: boolean }> = [
+      const cases: Array<{ mode: string; child?: string; sup?: string }> = [
         { mode: "rpc", child: "1", sup: "1" },
         { mode: "print", sup: "1" },
         { mode: "json", sup: "1" },
         { mode: "rpc" },
-        { mode: "rpc", pidiff: true },
       ];
       for (const c of cases) {
         restoreEnv("PI_SUBAGENT_CHILD", c.child);
         restoreEnv("PI_COMS_SUPERVISED_PEER", c.sup);
         const h = createHarness();
         const ctx = makeCtx(c.mode, { cwd: dir });
-        if (c.pidiff) registerPidiff(h.pi);
-        else registerPidash(h.pi, { reconnectPollIntervalMs: 25 });
+        registerPidash(h.pi, { reconnectPollIntervalMs: 25 });
         h.emitPi("session_start", { reason: "startup" }, ctx);
         h.emitPi("tool_result", { toolName: "read" }, ctx);
         cleanups.push(() => h.emitPi("session_shutdown", {}, ctx));

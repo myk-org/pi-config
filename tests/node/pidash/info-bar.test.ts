@@ -239,19 +239,17 @@ describe("InfoBar thinking selector", () => {
     assert.equal(invisibleSpans.length, 0, "no invisible placeholder spans should consume horizontal width");
   });
 
-  it("shows Trail savings, diff, container, Coms, and non-crushing branch when reported", async () => {
+  it("shows Trail savings, container, Coms, and non-crushing branch when reported", async () => {
     const view = await renderInfoBar(session({
       branch: "stage",
       gitDirty: true,
       gitChanges: 1,
       trailTokenSavings: 1250,
-      diffPort: 4312,
       container: true,
       comsName: "feature-manager",
       comsProject: "pi-config",
     }));
     assert.match(view.container.textContent, /1\.3k saved/);
-    assert.match(view.container.textContent, /diff/);
     assert.match(view.container.textContent, /🧊/);
     assert.match(view.container.textContent, /Coms:\s*feature-manager/);
     const branchSpan = elements(view.container, "span").find((item) =>
@@ -350,13 +348,19 @@ describe("InfoBar cron status trigger", () => {
 });
 
 describe("InfoBar pidiff deep-link URL (#1501)", () => {
+  const repo = { worktrees: [{ path: "/repo", branch: "", isMain: true }] } as unknown as SessionInfo["repo"];
+  const realFetch = globalThis.fetch;
+  const reportPidiff = (pidiff: object) => {
+    globalThis.fetch = (async () => new Response(JSON.stringify({ pidiff }))) as typeof fetch;
+  };
+  afterEach(() => { globalThis.fetch = realFetch; });
+
   it("encodes session, worktree, branch query parameters", () => {
     const url = buildPidiffUrl({
-      diffPort: 19290,
       sessionId: "42:/repo/.worktrees/issue-1501",
       cwd: "/repo/.worktrees/issue-1501",
       branch: "feat/issue-1501-pidiff-link",
-    });
+    }, 19290);
     assert.equal(
       url,
       "http://localhost:19290/?session=42%3A%2Frepo%2F.worktrees%2Fissue-1501&worktree=%2Frepo%2F.worktrees%2Fissue-1501&branch=feat%2Fissue-1501-pidiff-link",
@@ -365,23 +369,23 @@ describe("InfoBar pidiff deep-link URL (#1501)", () => {
 
   it("omits branch parameter when branch is empty", () => {
     const url = buildPidiffUrl({
-      diffPort: 19290,
       sessionId: "42:/repo",
       cwd: "/repo",
       branch: "",
-    });
+      repo,
+    }, 19290);
     assert.equal(url, "http://localhost:19290/?session=42%3A%2Frepo&worktree=%2Frepo");
   });
 
   it("renders diff anchor href with session, worktree, branch query params", async () => {
+    reportPidiff({ running: true, port: 19333 });
     const view = await renderInfoBar(session({
       sessionId: "99:/repo/.worktrees/peer-1",
       cwd: "/repo/.worktrees/peer-1",
       branch: "feat/peer-1",
-      diffPort: 19333,
     }));
     const anchor = elements(view.container, "a").find((item) => item.textContent.trim().startsWith("diff"));
-    assert.ok(anchor, "diff anchor should render when diffPort is active");
+    assert.ok(anchor, "diff anchor should render while PiDiff runs");
     assert.equal(
       anchor!.getAttribute("href"),
       "http://localhost:19333/?session=99%3A%2Frepo%2F.worktrees%2Fpeer-1&worktree=%2Frepo%2F.worktrees%2Fpeer-1&branch=feat%2Fpeer-1",
@@ -390,46 +394,39 @@ describe("InfoBar pidiff deep-link URL (#1501)", () => {
 
   it("rewrites pidiff URL host to non-loopback LAN and IPv6 browser hostnames", () => {
     assert.equal(
-      buildPidiffUrl({ diffPort: 19290, sessionId: "42:/repo", cwd: "/repo", branch: "main" }, "10.20.30.198"),
+      buildPidiffUrl({ sessionId: "42:/repo", cwd: "/repo", branch: "main" }, 19290, "10.20.30.198"),
       "http://10.20.30.198:19290/?session=42%3A%2Frepo&worktree=%2Frepo&branch=main",
     );
     assert.equal(
-      buildPidiffUrl({ diffPort: 19290, sessionId: "42:/repo", cwd: "/repo", branch: "" }, "2001:db8::1"),
+      buildPidiffUrl({ sessionId: "42:/repo", cwd: "/repo", branch: "", repo }, 19290, "2001:db8::1"),
       "http://[2001:db8::1]:19290/?session=42%3A%2Frepo&worktree=%2Frepo",
     );
     assert.equal(
-      buildPidiffUrl({ diffPort: 19290, sessionId: "42:/repo", cwd: "/repo", branch: "" }, "::1"),
+      buildPidiffUrl({ sessionId: "42:/repo", cwd: "/repo", branch: "", repo }, 19290, "::1"),
       "http://[::1]:19290/?session=42%3A%2Frepo&worktree=%2Frepo",
     );
     assert.equal(
-      buildPidiffUrl({ diffPort: 19290, sessionId: "42:/repo", cwd: "/repo", branch: "" }, "10.20.30.198", "127.0.0.1"),
+      buildPidiffUrl({ sessionId: "42:/repo", cwd: "/repo", branch: "", repo }, 19290, "10.20.30.198", "127.0.0.1"),
       null,
     );
     assert.equal(
-      buildPidiffUrl({ diffPort: 19290, sessionId: "42:/repo", cwd: "/repo", branch: "" }, "10.20.30.198", "100.64.9.9"),
+      buildPidiffUrl({ sessionId: "42:/repo", cwd: "/repo", branch: "", repo }, 19290, "10.20.30.198", "100.64.9.9"),
       "http://100.64.9.9:19290/?session=42%3A%2Frepo&worktree=%2Frepo",
     );
   });
 
-  it("renders diff anchor without branch query param when branch is absent", async () => {
-    const view = await renderInfoBar(session({
-      sessionId: "99:/repo",
-      cwd: "/repo",
-      branch: "",
-      diffPort: 19333,
-    }));
-    const anchor = elements(view.container, "a").find((item) => item.textContent.trim().startsWith("diff"));
-    assert.ok(anchor, "diff anchor should render when diffPort is active");
-    assert.equal(
-      anchor!.getAttribute("href"),
-      "http://localhost:19333/?session=99%3A%2Frepo&worktree=%2Frepo",
-    );
+  it("shows no link without a Git repo or while PiDiff is stopped", async () => {
+    assert.equal(buildPidiffUrl({ sessionId: "42:/tmp", cwd: "/tmp", branch: "" }, 19290), null);
+    reportPidiff({ running: false, port: null });
+    const view = await renderInfoBar(session({ branch: "main" }));
+    assert.ok(!elements(view.container, "a").some((item) => item.textContent.trim().startsWith("diff")));
   });
 
   it("uses lanHost for pidiff link when pidiff_bind is 0.0.0.0 on local localhost browser", () => {
     assert.equal(
       buildPidiffUrl(
-        { diffPort: 19290, sessionId: "42:/repo", cwd: "/repo", branch: "" },
+        { sessionId: "42:/repo", cwd: "/repo", branch: "", repo },
+        19290,
         "localhost",
         "0.0.0.0",
         "10.20.30.50",
@@ -441,7 +438,8 @@ describe("InfoBar pidiff deep-link URL (#1501)", () => {
   it("preserves remote browserHostname for pidiff link when pidiff_bind is 0.0.0.0", () => {
     assert.equal(
       buildPidiffUrl(
-        { diffPort: 19290, sessionId: "42:/repo", cwd: "/repo", branch: "" },
+        { sessionId: "42:/repo", cwd: "/repo", branch: "", repo },
+        19290,
         "100.64.2.3",
         "0.0.0.0",
         "10.20.30.50",
@@ -453,7 +451,8 @@ describe("InfoBar pidiff deep-link URL (#1501)", () => {
   it("falls back to localhost for pidiff link when pidiff_bind is 0.0.0.0 without lanHost", () => {
     assert.equal(
       buildPidiffUrl(
-        { diffPort: 19290, sessionId: "42:/repo", cwd: "/repo", branch: "" },
+        { sessionId: "42:/repo", cwd: "/repo", branch: "", repo },
+        19290,
         "localhost",
         "0.0.0.0",
         null,

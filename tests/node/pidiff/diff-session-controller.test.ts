@@ -63,7 +63,7 @@ describe("pure helpers: buildRequestDiffsMessage & getRefreshButtonState", () =>
 describe("createDiffSessionController — WebSocket message dispatch & reconnect", () => {
   it("selects saved session, falls back to first live session, clears stale storage when empty, and handles add/update/remove", () => {
     const s1 = makeSession({ sessionId: "s1", branch: "main" });
-    const s2 = makeSession({ sessionId: "s2", branch: "dev" });
+    const s2 = makeSession({ sessionId: "s2", cwd: "/repo/other", branch: "dev" });
     const sent: object[] = [];
     const storage = createMemoryStorage({ "pidiff-session": JSON.stringify(s2) });
     const ctrl = createDiffSessionController({ send: (m) => { sent.push(m); return true; }, storage });
@@ -100,6 +100,25 @@ describe("createDiffSessionController — WebSocket message dispatch & reconnect
     ctrl.dispose();
     ctrl2.dispose();
     ctrl3.dispose();
+  });
+
+  it("goes on in the same folder when the session ends, and never moves to another project by itself", () => {
+    const watched = makeSession({ sessionId: "a1", cwd: "/repo/a" });
+    const other = makeSession({ sessionId: "b1", cwd: "/repo/b" });
+    const elsewhere = makeSession({ sessionId: "a2", cwd: "/repo/a", remote: true, machine: "build-host" });
+    const ctrl = createDiffSessionController({ send: () => true });
+    const active = () => ctrl.getState().activeSession?.sessionId;
+    ctrl.handleMessage({ type: "sessions-list", sessions: [watched, other] });
+    ctrl.handleMessage({ type: "session_removed", sessionId: "a1" });
+    ctrl.handleMessage({ type: "sessions-list", sessions: [other] });
+    ctrl.handleMessage({ type: "session_added", session: elsewhere });
+    assert.equal(active(), undefined);
+    ctrl.handleMessage({ type: "session_added", session: makeSession({ sessionId: "a3", cwd: "/repo/a" }) });
+    assert.equal(active(), "a3");
+    ctrl.handleMessage({ type: "session_removed", sessionId: "a3" });
+    ctrl.switchSession(other);
+    assert.equal(active(), "b1", "another project when asked");
+    ctrl.dispose();
   });
 
   it("deduplicates diff_update by unstaged > staged > committed, clears loading/refreshing, ignores inactive mode, and tracks staleness", () => {
