@@ -143,8 +143,10 @@ async function mountApp(opts: {
   search: string;
   initialSessions: SessionInfo[];
   storage?: Record<string, string>;
+  width?: number;
 }) {
   const { container, document: doc } = installReactDomShim();
+  if (opts.width) globalThis.innerWidth = opts.width;
   const origCreateElement = doc.createElement;
   doc.createElement = (tag: string) => {
     const el = origCreateElement(tag);
@@ -751,6 +753,24 @@ describe("A refresh returns to the last place (#2357)", () => {
     view = await mountApp({ search: "", initialSessions: [one], storage: storage() });
     assert.equal(overviewShown(view.container), true);
     assert.deepEqual(watchedSessionIds(view.ws), ["one"], "the chat behind it is still the last session");
+  });
+
+  it("keeps the sidebar of a wide window after a visit in a narrow one", async () => {
+    const sidebarShown = (container: any) => overviewButton(container) !== undefined;
+    let view = await mountApp({ search: "", initialSessions: [one], storage: saved({}), width: 390 });
+    assert.equal(sidebarShown(view.container), false);
+    globalThis.innerWidth = 1200;
+    await act(async () => { window.dispatchEvent(new Event("resize")); });
+    assert.equal(sidebarShown(view.container), true, "after making the window wide");
+
+    await mountApp({ search: "", initialSessions: [one], storage: saved({}), width: 390 });
+    view = await mountApp({ search: "", initialSessions: [one], storage: storage() });
+    assert.equal(sidebarShown(view.container), true, "after a refresh");
+
+    view = await mountApp({ search: "", initialSessions: [one], storage: saved({ sidebarCollapsed: true }), width: 390 });
+    globalThis.innerWidth = 1200;
+    await act(async () => { window.dispatchEvent(new Event("resize")); });
+    assert.equal(sidebarShown(view.container), false, "hidden by the user");
   });
 
   it("opens a linked session, not the saved overview, and forgets the link once the user goes elsewhere", async () => {

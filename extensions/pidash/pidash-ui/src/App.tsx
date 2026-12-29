@@ -122,6 +122,8 @@ export function App() {
   });
   const [isMobileViewport, setIsMobileViewport] = useState(() => typeof window !== "undefined" && window.innerWidth <= 768);
   const [sidebarCollapsed, setSidebarCollapsed] = useState(isMobileViewport ? true : saved.current.sidebarCollapsed);
+  // The drawer of a narrow window is always closed at first: that must not hide the sidebar of a wide one.
+  const wideCollapsedRef = useRef(saved.current.sidebarCollapsed);
   const [sidebarWidth, setSidebarWidth] = useState(saved.current.sidebarWidth);
   const {
     pinned: pinnedSessionIds,
@@ -136,7 +138,14 @@ export function App() {
 
   useEffect(() => {
     if (typeof window === "undefined" || typeof window.addEventListener !== "function") return;
-    const onResize = () => setIsMobileViewport(window.innerWidth <= 768);
+    let wasMobile = window.innerWidth <= 768;
+    const onResize = () => {
+      const mobile = window.innerWidth <= 768;
+      if (mobile === wasMobile) return;
+      wasMobile = mobile;
+      setIsMobileViewport(mobile);
+      setSidebarCollapsed(mobile || wideCollapsedRef.current);
+    };
     window.addEventListener("resize", onResize);
     return () => window.removeEventListener("resize", onResize);
   }, []);
@@ -320,7 +329,7 @@ export function App() {
 
   // Persist UI state to localStorage. Until a session is open, keep the saved one: the server may not answer yet.
   useEffect(() => {
-    const mobile = typeof window !== 'undefined' && window.innerWidth <= 768;
+    if (!isMobileViewport) wideCollapsedRef.current = sidebarCollapsed;
     const watched = !session
       ? { watchPid: saved.current.watchPid, watchSessionId: saved.current.watchSessionId, watchSubagentId: saved.current.watchSubagentId }
       : session.subagentChild
@@ -328,13 +337,13 @@ export function App() {
         : { watchPid: session.pid ?? null, watchSessionId: session.sessionId };
     saveState({
       sidebarWidth,
-      sidebarCollapsed: mobile ? true : sidebarCollapsed,
+      sidebarCollapsed: wideCollapsedRef.current,
       ...watched,
       overviewOpen,
       activePanel,
       sidebarGroupBy: groupBy,
     });
-  }, [sidebarWidth, sidebarCollapsed, session, overviewOpen, activePanel, groupBy]);
+  }, [sidebarWidth, sidebarCollapsed, isMobileViewport, session, overviewOpen, activePanel, groupBy]);
 
   // Receive voice capability & ephemeral session token over /ws/browser.
   useEffect(() => {
