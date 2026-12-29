@@ -209,22 +209,24 @@ export function App() {
     if (typeof window !== 'undefined' && window.innerWidth <= 768) setSidebarCollapsed(true);
   }, [send, session, messages, model, setMessages, setModel, setTokens, setStreaming, setQueuedCount, resetHandlerState]);
 
-  const selectSession = useCallback((s: SessionInfo) => {
+  /** The user went somewhere else: a link that still waits for its session must not take over later. */
+  const cancelDeepLink = useCallback(() => {
     if (pendingDeepLinkRef.current) {
-      log.debug("clearing pending deep-link on manual session selection", {
-        selectedSessionId: s.sessionId,
-        cancelledTarget: pendingDeepLinkRef.current,
-      });
+      log.debug("clearing pending deep-link on manual navigation", { cancelledTarget: pendingDeepLinkRef.current });
       pendingDeepLinkRef.current = null;
     }
     clearProvisionalDeepLinkTimer();
-    restoredRef.current = true;
     forgetDeepLink();
+  }, [clearProvisionalDeepLinkTimer]);
+
+  const selectSession = useCallback((s: SessionInfo) => {
+    cancelDeepLink();
+    restoredRef.current = true;
     setOverviewOpen(false);
     // Opening the session that is already watched returns from the overview: close the drawer here too.
     if (typeof window !== "undefined" && window.innerWidth <= 768) setSidebarCollapsed(true);
     watchSession(s);
-  }, [clearProvisionalDeepLinkTimer, watchSession]);
+  }, [cancelDeepLink, watchSession]);
 
   const renameSession = useCallback((sessionId: string, name: string) => {
     send({ type: "pidash-command", command: "rename-session", sessionId, name });
@@ -519,7 +521,7 @@ export function App() {
             groupBy={groupBy}
             onGroupBy={setGroupBy}
             overviewOpen={showOverview}
-            onOverview={() => { forgetDeepLink(); setOverviewOpen(true); if (isMobileViewport) setSidebarCollapsed(true); }}
+            onOverview={() => { cancelDeepLink(); setOverviewOpen(true); if (isMobileViewport) setSidebarCollapsed(true); }}
             onFindSession={() => setShowSwitcher(true)}
             collapsed={false}
             onToggle={() => setSidebarCollapsed(true)}

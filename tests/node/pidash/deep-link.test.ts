@@ -768,6 +768,20 @@ describe("A refresh returns to the last place (#2357)", () => {
     }
   });
 
+  it("does not follow a link any more when its session appears after the overview was opened", async () => {
+    const offline = makeSession("peer-old", { comsName: "worker", active: false });
+    const { container, ws, setSessions } = await mountApp({ search: "?peer=worker", initialSessions: [offline] });
+    assert.deepEqual(watchedSessionIds(ws), ["peer-old"]);
+    await click(overviewButton(container));
+
+    const online = makeSession("peer-new", { comsName: "worker" });
+    setSessions([offline, online]);
+    await act(async () => ws.emitMessage({ type: "session_added", session: online }));
+    await act(async () => { await Promise.resolve(); });
+    assert.deepEqual(watchedSessionIds(ws), ["peer-old"]);
+    assert.equal(overviewShown(container), true);
+  });
+
   it("keeps the saved session while the server shows none", async () => {
     await mountApp({ search: "", initialSessions: [], storage: saved({}) });
     assert.equal(JSON.parse(storage()["pidash-state"]).watchSessionId, "one");
