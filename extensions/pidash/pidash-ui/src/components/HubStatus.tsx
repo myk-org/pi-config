@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from "react";
+import { ChevronDown, ChevronRight, RefreshCw, Server } from "lucide-react";
 import { Popover, PopoverContent, PopoverTrigger } from "@ui/popover";
 import { CopyButton } from "@/components/CopyButton";
 import { cn } from "@/lib/utils";
@@ -27,7 +28,7 @@ interface DaemonPiWsInfo {
   service?: string;
 }
 
-const SERVICE_TITLES = { hub: "hub", pidash: "PiDash", statuspage: "Status Page" } as const;
+const SERVICE_TITLES = { hub: "hub", pidash: "PiDash", pidiff: "PiDiff", statuspage: "Status Page" } as const;
 
 /** One line about `/pi-service`: undefined when the server is too old to say. */
 function serviceLine(service: unknown): string | undefined {
@@ -37,7 +38,7 @@ function serviceLine(service: unknown): string | undefined {
   return Object.entries(SERVICE_TITLES).map(([name, title]) => `${title} ${states[name] === "running" ? "running" : "stopped"}`).join(" · ");
 }
 
-/** State of pi-ws-server: a badge that opens the details, or the details alone as a card. */
+/** State of pi-ws-server: a badge that opens the details, or a collapsible card. */
 export function HubStatus({ connected, card = false }: { connected: boolean; card?: boolean }) {
   const [daemonPiWs, setDaemonPiWs] = useState<DaemonPiWsInfo | null>(null);
   const [logsInfo, setLogsInfo] = useState<LogsInfo | null>(null);
@@ -122,57 +123,81 @@ export function HubStatus({ connected, card = false }: { connected: boolean; car
 
   if (!daemonPiWs) return null;
 
-  const details = (
-    <div data-testid="pidash-piws-popover" className="text-xs space-y-2">
-      <div className="flex items-center justify-between gap-2">
-        <span className="font-bold text-foreground">pi-ws-server</span>
-        <div className="flex items-center gap-1.5">
-          <span
-            className={cn(
-              "px-1.5 py-0.5 rounded text-[10px] font-medium",
-              daemonPiWs.running
-                ? "bg-emerald-500/15 text-emerald-600 dark:text-emerald-400"
-                : "bg-muted text-muted-foreground",
-            )}
-          >
-            {daemonPiWs.running ? "running" : "stopped"}
-          </span>
-          <CopyButton
-            text={JSON.stringify(daemonPiWs, null, 2)}
-            label="Copy"
-            title="Copy pi-ws-server status JSON"
-          />
-        </div>
+  const badge = (
+    <span
+      className={cn(
+        "px-1.5 py-0.5 rounded text-[10px] font-medium shrink-0",
+        daemonPiWs.running
+          ? "bg-emerald-500/15 text-emerald-600 dark:text-emerald-400"
+          : "bg-muted text-muted-foreground",
+      )}
+    >
+      {daemonPiWs.running ? "running" : "stopped"}
+    </span>
+  );
+  const copy = <CopyButton text={JSON.stringify(daemonPiWs, null, 2)} label="Copy" title="Copy pi-ws-server status JSON" />;
+  const rows = (
+    <div className="space-y-1 text-[11px] font-mono text-muted-foreground break-all">
+      <div>bind: <span className="text-foreground">{daemonPiWs.bind}</span></div>
+      <div>port: <span className="text-foreground">{daemonPiWs.port ?? "—"}</span></div>
+      {daemonPiWs.url && (
+        <div>url: <span className="text-foreground">{daemonPiWs.url}</span></div>
+      )}
+      <div>
+        sessions: <span className="text-foreground">{daemonPiWs.sessions}</span>
+        {" · "}peers: <span className="text-foreground">{daemonPiWs.peers}</span>
+        {" · "}clients: <span className="text-foreground">{daemonPiWs.clients}</span>
       </div>
-      <div className="space-y-1 text-[11px] font-mono text-muted-foreground break-all">
-        <div>bind: <span className="text-foreground">{daemonPiWs.bind}</span></div>
-        <div>port: <span className="text-foreground">{daemonPiWs.port ?? "—"}</span></div>
-        {daemonPiWs.url && (
-          <div>url: <span className="text-foreground">{daemonPiWs.url}</span></div>
-        )}
-        <div>
-          sessions: <span className="text-foreground">{daemonPiWs.sessions}</span>
-          {" · "}peers: <span className="text-foreground">{daemonPiWs.peers}</span>
-          {" · "}clients: <span className="text-foreground">{daemonPiWs.clients}</span>
+      {daemonPiWs.protocolVersion !== null && (
+        <div>protocol: <span className="text-foreground">v{daemonPiWs.protocolVersion}</span></div>
+      )}
+      {daemonPiWs.service && (
+        <div data-testid="pidash-service" title="/pi-service on|off keeps the servers running without an open Pi">
+          service: <span className="text-foreground">{daemonPiWs.service}</span>
         </div>
-        {daemonPiWs.protocolVersion !== null && (
-          <div>protocol: <span className="text-foreground">v{daemonPiWs.protocolVersion}</span></div>
-        )}
-        {daemonPiWs.service && (
-          <div data-testid="pidash-service" title="/pi-service on|off keeps the servers running without an open Pi">
-            service: <span className="text-foreground">{daemonPiWs.service}</span>
-          </div>
-        )}
-        {logsInfo && (
-          <div data-testid="pidash-logs-size" title="Size of ~/.pi/logs after its last daily cleanup">
-            logs: <span className="text-foreground">{logsInfo.sizeMb} MB{logsInfo.overLimit ? " (over limit)" : ""}</span>
-            {" · "}cleaned: <span className="text-foreground">{new Date(logsInfo.sweptAt).toLocaleString()}</span>
-          </div>
-        )}
-      </div>
+      )}
+      {logsInfo && (
+        <div data-testid="pidash-logs-size" title="Size of ~/.pi/logs after its last daily cleanup">
+          logs: <span className="text-foreground">{logsInfo.sizeMb} MB{logsInfo.overLimit ? " (over limit)" : ""}</span>
+          {" · "}cleaned: <span className="text-foreground">{new Date(logsInfo.sweptAt).toLocaleString()}</span>
+        </div>
+      )}
     </div>
   );
-  if (card) return details;
+
+  if (card) {
+    return (
+      <div data-section="hub-status">
+        <div className="flex items-center gap-1.5 px-3 py-2 text-xs font-semibold text-muted-foreground hover:bg-accent/30 min-w-0">
+          <button
+            type="button"
+            className="flex items-center gap-1.5 flex-1 min-w-0 text-left focus:outline-none focus:ring-1 focus:ring-primary rounded"
+            aria-expanded={piWsOpen}
+            onClick={() => {
+              setPiWsOpen(!piWsOpen);
+              if (!piWsOpen) fetchPiWs({ minIntervalMs: 1500 });
+            }}
+          >
+            {piWsOpen ? <ChevronDown className="h-3 w-3 shrink-0" /> : <ChevronRight className="h-3 w-3 shrink-0" />}
+            <Server className="h-3 w-3 shrink-0" />
+            <span className="truncate">pi-ws-server</span>
+            <span className="ml-auto inline-flex">{badge}</span>
+          </button>
+          <button
+            type="button"
+            className="inline-flex items-center justify-center p-1 text-[10px] rounded border border-border bg-muted/40 text-muted-foreground hover:text-foreground hover:bg-muted transition-colors shrink-0"
+            onClick={() => fetchPiWs()}
+            title="Refresh pi-ws-server status"
+            aria-label="Refresh pi-ws-server status"
+          >
+            <RefreshCw className="h-2.5 w-2.5" />
+          </button>
+          {copy}
+        </div>
+        {piWsOpen && <div className="px-3 pb-3 pt-1 bg-muted/10">{rows}</div>}
+      </div>
+    );
+  }
 
   return (
     <div
@@ -197,7 +222,13 @@ export function HubStatus({ connected, card = false }: { connected: boolean; car
           <span>ws{daemonPiWs.running ? ` · ${daemonPiWs.sessions}` : ""}</span>
         </PopoverTrigger>
         <PopoverContent side="bottom" className="w-72 whitespace-normal bg-popover text-popover-foreground border border-border shadow-xl">
-          {details}
+          <div data-testid="pidash-piws-popover" className="text-xs space-y-2">
+            <div className="flex items-center justify-between gap-2">
+              <span className="font-bold text-foreground">pi-ws-server</span>
+              <div className="flex items-center gap-1.5">{badge}{copy}</div>
+            </div>
+            {rows}
+          </div>
         </PopoverContent>
       </Popover>
     </div>

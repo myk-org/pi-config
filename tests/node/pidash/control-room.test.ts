@@ -16,6 +16,7 @@ let vite: ViteDevServer;
 let createRoot: (container: Element) => Root;
 let Overview: any;
 let SessionHeader: any;
+let HubStatus: any;
 let MessageList: any;
 const mounted: Root[] = [];
 
@@ -24,6 +25,7 @@ before(async () => {
   ({ createRoot } = await import("../../../extensions/pidash/pidash-ui/node_modules/react-dom/client.js"));
   vite = await createViteServer({ root: path.resolve("extensions/pidash/pidash-ui"), server: { middlewareMode: true, hmr: false }, appType: "custom" });
   ({ Overview } = await vite.ssrLoadModule("/src/components/Overview.tsx"));
+  ({ HubStatus } = await vite.ssrLoadModule("/src/components/HubStatus.tsx"));
   ({ SessionHeader } = await vite.ssrLoadModule("/src/components/SessionHeader.tsx"));
   ({ MessageList } = await vite.ssrLoadModule("/src/components/MessageList.tsx"));
 });
@@ -122,6 +124,20 @@ describe("Overview (#2357)", () => {
     assert.match(container.textContent, /Peers and subagents of these sessions.*asking/);
     assert.match(container.textContent, /orphan/);
     assert.deepEqual(sent, []);
+  });
+});
+
+describe("HubStatus card (#2357)", () => {
+  it("is collapsed until its header is clicked", async () => {
+    const service = { hub: "running", pidash: "running", pidiff: "stopped", statuspage: "running" };
+    globalThis.fetch = (async () => ({ ok: true, json: async () => ({ piWs: { running: true, port: 19192, bind: "192.0.2.10" }, service }) })) as any;
+    const container = await render(HubStatus, { connected: true, card: true });
+    assert.match(container.textContent, /pi-ws-server.*running/);
+    assert.doesNotMatch(container.textContent, /192\.0\.2\.10/);
+
+    await act(async () => elements(container, "button")[0].dispatchEvent(new Event("click", { bubbles: true })));
+    assert.match(container.textContent, /bind: 192\.0\.2\.10/);
+    assert.match(container.textContent, /hub running · PiDash running · PiDiff stopped · Status Page running/);
   });
 });
 

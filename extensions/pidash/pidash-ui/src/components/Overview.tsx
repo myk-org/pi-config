@@ -169,7 +169,7 @@ export function Overview({
             <div className="overflow-hidden"><DecisionModelSection activeCwd={activeCwd} statsRevision={statsRevision} /></div>
             <div className="overflow-hidden"><SkillsSection activeCwd={activeCwd} /></div>
             <div className="overflow-hidden"><DiscordStatusSection activeCwd={activeCwd} /></div>
-            <div className="p-3 empty:hidden"><HubStatus connected={connected} card /></div>
+            <div className="overflow-hidden empty:hidden"><HubStatus connected={connected} card /></div>
           </div>
         </section>
       </div>
