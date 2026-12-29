@@ -583,54 +583,6 @@ describe("development/deploy-extensions.sh statuspage restart", () => {
     }
   });
 
-  // A stub stands for the service manager; the real one is never called.
-  it("restarts the server through its user service when that runs it (#2361)", { skip: process.platform !== "linux" }, async () => {
-    for (const { owner, unitFile, enabled } of [
-      { owner: "service", unitFile: "/bin/sh", enabled: true },
-      { owner: "service", unitFile: "/bin/sh", enabled: false },
-      { owner: "service", unitFile: "/gone/node", enabled: true },
-      { owner: "other", unitFile: "/bin/sh", enabled: true },
-    ]) {
-      const startsService = owner === "service" && unitFile === "/bin/sh";
-      const fixture = createDeployFixture();
-      const serverScript = writeFakeServer(hostServerScriptPath(fixture));
-      const hostLock = join(fixture.homeDir, ".pi", "statuspage-server.lock");
-      const unitDir = join(fixture.homeDir, ".pi", "run", "service");
-      mkdirSync(unitDir, { recursive: true });
-      writeFileSync(join(unitDir, "pi-config-statuspage.service"), `[Service]\nExecStart="${unitFile}" "statuspage"\n`, "utf8");
-      const { child, ready } = spawnServer(serverScript, ["--hub", "--lockfile", hostLock], isolatedChildEnv(fixture.homeDir));
-      let restartedPid: number | null = null;
-      try {
-        assert.ok(await ready, "server never became ready");
-        const binDir = join(fixture.homeDir, "stub-bin");
-        const callsFile = join(fixture.homeDir, "systemctl-calls");
-        mkdirSync(binDir, { recursive: true });
-        writeFileSync(
-          join(binDir, "systemctl"),
-          `#!/usr/bin/env bash
-echo "$*" >> "${callsFile}"
-case "$2" in
-  show) if [[ "$*" == *MainPID* ]]; then echo ${owner === "service" ? child.pid : 0}; else printf 'ActiveState=${enabled ? "active" : "inactive"}\\nExecMainStatus=0\\n'; fi ;;
-  start) ${enabled ? "" : "exit 0;"} setsid "${UV_PYTHON}" "${serverScript}" --hub --lockfile "${hostLock}" >/dev/null 2>&1 </dev/null & ;;
-esac
-`,
-          { encoding: "utf8", mode: 0o755 },
-        );
-        const env = isolatedChildEnv(fixture.homeDir, { RELOAD_FLAG_DEFERRED: "1" });
-        const res = await runDeployAsync(fixture, { ...env, PATH: `${binDir}:${env.PATH}` });
-        restartedPid = parseRestartedPid(res.stdout, res.stderr);
-        assert.equal(res.status, 0, res.stderr || res.stdout);
-        if (enabled) assert.ok(restartedPid !== null && restartedPid !== child.pid, res.stdout);
-        else assert.match(res.stdout, /statuspage_enable is off/);
-        assert.equal(/through its service/.test(res.stdout), startsService && enabled);
-        assert.equal(readLines(callsFile).includes("--user start pi-config-statuspage.service"), startsService);
-      } finally {
-        await killAndWait([child]);
-        killPid(restartedPid);
-      }
-    }
-  });
-
   it("restarts host server using --lockfile= equals syntax", async () => {
     const fixture = createDeployFixture();
     const serverScript = writeFakeServer(hostServerScriptPath(fixture));

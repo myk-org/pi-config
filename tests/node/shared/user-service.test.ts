@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { parseEnv } from "node:util";
-import { commandOf, formatServiceEnv, jitiOfUnit, launchdPlist, serviceTarget, systemdUnit, variablesTheServiceLacks } from "../../../extensions/shared/user-service.ts";
+import { commandOf, formatServiceEnv, jitiOfUnit, launchdPlist, restartThroughService, serviceTarget, systemdUnit, variablesTheServiceLacks } from "../../../extensions/shared/user-service.ts";
 
 test("the service uses the addresses the sessions expect", () => {
   assert.deepEqual(serviceTarget("pidash", { pi_ws_bind: "127.0.0.1", pidash_bind: "0.0.0.0", pidash_port: 5000 }), { enabled: true, port: 5000, bind: "0.0.0.0", remoteReadOnly: false });
@@ -37,4 +37,29 @@ test("saved variables come back unchanged", () => {
   const { text, refused } = formatServiceEnv({ ...values, F: "'`\"" });
   assert.deepEqual({ ...parseEnv(text) }, values);
   assert.deepEqual(refused, ["F"], "not storable, so named");
+});
+
+test("a deploy restarts a server through the service only when that runs it and can start it", () => {
+  const unit = systemdUnit("statuspage", { command: ["/bin/node", "/jiti.mjs", "/pi-service.ts"], searchPath: "/bin", logFile: "/l" });
+  const restart = (deps: { unit?: string | null; pid?: number; gone?: string; enabled?: boolean }): [string, string[]] => {
+    const calls: string[] = [];
+    const run = (_command: string, args: string[]): string => {
+      if (args.includes("show") || args[0] === "print") return process.platform === "darwin" ? `pid = ${deps.pid ?? 42}` : `${deps.pid ?? 42}\n`;
+      calls.push(args.find((arg) => /^(restart|kickstart|stop|bootout)$/.test(arg)) ?? args.join(" "));
+      return "";
+    };
+    const result = restartThroughService("statuspage", {
+      run,
+      readUnit: () => (deps.unit === undefined ? unit : deps.unit),
+      exists: (file) => file !== deps.gone,
+      isEnabled: () => deps.enabled ?? true,
+    });
+    return [result, calls];
+  };
+  const mac = process.platform === "darwin";
+  assert.deepEqual(restart({}), ["restarted", [mac ? "kickstart" : "restart"]]);
+  assert.deepEqual(restart({ enabled: false }), ["disabled", [mac ? "bootout" : "stop"]]);
+  assert.deepEqual(restart({ gone: "/jiti.mjs" }), ["outdated", []], "the running server is left alone");
+  assert.deepEqual(restart({ pid: 0 }), ["not-running", []], "someone else started the server");
+  assert.deepEqual(restart({ unit: null }), ["not-running", []], "no service");
 });
