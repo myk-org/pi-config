@@ -19,6 +19,7 @@ export function PromptRail({ prompts, viewportRef, onJump }: Props) {
   const [inView, setInView] = useState<ReadonlySet<string>>(new Set());
   const [preview, setPreview] = useState<{ id: string; top: number } | null>(null);
   const lastId = prompts[prompts.length - 1]?.id;
+  const ids = prompts.map((p) => p.id).join();
 
   useEffect(() => {
     const viewport = viewportRef.current;
@@ -40,7 +41,7 @@ export function PromptRail({ prompts, viewportRef, onJump }: Props) {
       viewport.removeEventListener("scroll", schedule);
       if (frame !== null) cancelAnimationFrame(frame);
     };
-  }, [viewportRef, prompts.length, lastId]);
+  }, [viewportRef, ids]);
 
   if (prompts.length < 2) return null;
 

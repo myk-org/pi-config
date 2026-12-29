@@ -44,7 +44,8 @@ export function NewSessionDialog({ send, onMessage, sessionId, targets, onTarget
     setModelId("");
     send({ type: "pidash-command", command: "list-models", sessionId });
     return onMessage((ev: any) => {
-      if (ev.type === "models-list" && ev.models) setModels(ev.models);
+      // A late answer of the Pi that was chosen before is not for this one.
+      if (ev.type === "models-list" && ev.models && (ev.sourceSessionId ?? sessionId) === sessionId) setModels(ev.models);
     });
   }, [send, onMessage, sessionId]);
 

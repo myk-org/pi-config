@@ -837,4 +837,49 @@ describe("New session dialog (#2357)", () => {
     assert.deepEqual(watchedSessionIds(ws), ["a1", "a2", "a1"]);
     assert.deepEqual(sentTo(ws), []);
   });
+
+  it("opens the created session, which has another id in the same Pi", async () => {
+    const { container, ws, setSessions } = await mountApp({ search: "", initialSessions: sessions, storage: saved });
+    const row = elements(container, "div").find((el) => el.getAttribute("data-session-id") === "b1")!;
+    await click(button(row, "New session here"));
+    await click(button(container, "Create"));
+    const elsewhere = makeSession("elsewhere", { cwd: "/home/dev/beta", pid: 2000 });
+    setSessions([...sessions, elsewhere, makeSession("b2", { cwd: "/home/dev/beta" })]);
+    await act(async () => { ws.emitMessage({ type: "session_added", session: elsewhere }); });
+    assert.deepEqual(watchedSessionIds(ws), ["a1", "b1", "b2"]);
+  });
+
+  it("does not follow the new session after the user went to another one", async () => {
+    const { container, ws, setSessions } = await mountApp({ search: "", initialSessions: sessions, storage: saved });
+    const row = (id: string) => elements(container, "div").find((el) => el.getAttribute("data-session-id") === id)!;
+    await click(button(row("b1"), "New session here"));
+    await click(button(container, "Create"));
+    await click(row("a2"));
+    const created = makeSession("b2", { cwd: "/home/dev/beta" });
+    setSessions([...sessions, created]);
+    await act(async () => { ws.emitMessage({ type: "session_added", session: created }); });
+    assert.ok(row("b2"));
+    assert.deepEqual(watchedSessionIds(ws), ["a1", "b1", "a2"]);
+  });
+
+  it("offers only the models of the chosen Pi", async () => {
+    const { container, ws } = await mountApp({ search: "", initialSessions: sessions, storage: saved });
+    await click(button(container, "New session"));
+    const models = (id: string, name: string) => ({ type: "models-list", sourceSessionId: id, models: [{ id: name, name, provider: "p" }] });
+    await act(async () => { ws.emitMessage(models("a1", "Mine")); ws.emitMessage(models("b1", "Late answer")); });
+    const dialog = elements(container, "select").find((el) => el.getAttribute("id") === "new-session-target")!.parentNode!.parentNode as any;
+    assert.match(dialog.textContent, /Mine/);
+    assert.doesNotMatch(dialog.textContent, /Late answer/);
+  });
+
+  it("leaves no session open when it is cancelled on an overview without one", async () => {
+    const { container, ws } = await mountApp({ search: "", initialSessions: sessions });
+    await click(button(container, "New session"));
+    assert.equal(watchedSessionIds(ws).length, 1);
+    await click(button(container, "Cancel"));
+    assert.equal(elements(container, "div").some((el) => el.getAttribute("data-testid") === "pidash-session-header"), false);
+    await act(async () => { await new Promise((resolve) => setTimeout(resolve, 600)); });
+    const state = JSON.parse(globalThis.localStorage.getItem("pidash-state") ?? "{}");
+    assert.equal(state.watchSessionId ?? null, null);
+  });
 });

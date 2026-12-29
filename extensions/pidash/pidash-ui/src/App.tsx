@@ -210,6 +210,8 @@ export function App() {
     if (typeof window !== 'undefined' && window.innerWidth <= 768) setSidebarCollapsed(true);
   }, [send, session, messages, model, setMessages, setModel, setTokens, setStreaming, setQueuedCount, resetHandlerState]);
 
+  /** The Pi that is asked for a new session, until that session is there or the user goes elsewhere. */
+  const followPiRef = useRef<{ pi: SessionInfo; known: ReadonlySet<string> } | null>(null);
   /** The user went somewhere else: a link that still waits for its session must not take over later. */
   const cancelDeepLink = useCallback(() => {
     if (pendingDeepLinkRef.current) {
@@ -218,6 +220,7 @@ export function App() {
     }
     clearProvisionalDeepLinkTimer();
     forgetDeepLink();
+    followPiRef.current = null;
   }, [clearProvisionalDeepLinkTimer]);
 
   const selectSession = useCallback((s: SessionInfo) => {
@@ -247,9 +250,25 @@ export function App() {
   };
   const cancelNewSession = () => {
     setShowNewSession(false);
-    const before = sessions.find((s) => s.sessionId === beforeNewSessionRef.current?.sessionId);
-    if (before) watchSession(before);
+    const before = beforeNewSessionRef.current;
+    if (before) {
+      watchSession(sessions.find((s) => s.sessionId === before.sessionId) ?? before);
+      return;
+    }
+    // Nothing was open: go back to that, also for the next refresh.
+    setSession(null);
+    setMessages([]);
+    setStreaming(false);
+    resetHandlerState(null);
   };
+  // The new session has an id of its own, but the process, folder and machine stay the same.
+  useEffect(() => {
+    const follow = followPiRef.current;
+    if (!follow) return;
+    const created = newSessionPis.find((s) => !follow.known.has(s.sessionId)
+      && s.pid === follow.pi.pid && s.cwd === follow.pi.cwd && (s.machine ?? null) === (follow.pi.machine ?? null));
+    if (created) selectSession(created);
+  }, [newSessionPis, selectSession]);
 
   const renameSession = useCallback((sessionId: string, name: string) => {
     send({ type: "pidash-command", command: "rename-session", sessionId, name });
@@ -689,7 +708,11 @@ export function App() {
           sessionId={session.sessionId}
           targets={newSessionPis}
           onTarget={watchSession}
-          onCreated={() => { setShowNewSession(false); setOverviewOpen(false); }}
+          onCreated={() => {
+            followPiRef.current = { pi: session, known: new Set(sessions.map((s) => s.sessionId)) };
+            setShowNewSession(false);
+            setOverviewOpen(false);
+          }}
           onClose={cancelNewSession}
         />
       )}

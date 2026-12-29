@@ -1943,7 +1943,7 @@ export function registerPidash(
                 reasoning: m.reasoning === true,
               }));
               log.debug(`models found: ${list.length}`);
-              client.send({ type: "models-list", models: list });
+              client.send({ type: "models-list", sourceSessionId: getActiveSessionId(), models: list });
             } else {
               log.debug("list-models: no modelRegistry on ctx");
             }
