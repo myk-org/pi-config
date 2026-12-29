@@ -284,18 +284,23 @@ describe("registerMandatorySkills", () => {
     emit("message_start", { message: { role: "custom", ...sent[1].message } });
     assert.equal(edit("d"), undefined);
 
-    emit("session_compact", {});
-    await Promise.resolve();
-    assert.equal(sent.length, 3, "a compaction removed the text");
-    assert.equal(sent[2].options.triggerTurn, false);
-    emit("message_start", { message: { role: "custom", ...sent[2].message } });
-    assert.equal(edit("e"), undefined);
+    // A compaction removes the text. It comes back in the same run, or with the next prompt.
+    for (const [i, running, deliverAs] of [[2, true, "steer"], [3, false, "nextTurn"]] as const) {
+      emit(running ? "agent_start" : "agent_end", {});
+      emit("session_compact", {});
+      await Promise.resolve();
+      assert.equal(sent.length, i + 1);
+      assert.equal(sent[i].options.deliverAs, deliverAs);
+      assert.ok(!sent[i].options.triggerTurn);
+      emit("message_start", { message: { role: "custom", ...sent[i].message } });
+      assert.equal(edit(`e${i}`), undefined);
+    }
 
     fs.appendFileSync(skillPath, "x".repeat(60_000));
     emit("session_compact", {});
     assert.match(edit("f")?.reason, /: read .*SKILL\.md/, "a long skill is left to the read tool");
     emit("session_compact", {});
-    assert.equal(sent.length, 3, "a skill that was not loaded is not sent");
+    assert.equal(sent.length, 4, "a skill that was not loaded is not sent");
   });
 
   it("asks for a read when the skill text cannot be sent", async () => {
