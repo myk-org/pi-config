@@ -24,6 +24,7 @@ import {
   flattenSidebarSessions,
   formatDocumentTitle,
   isDefinitiveDeepLinkMatch,
+  newSessionTargets,
   isSessionWaitingForInput,
   matchDeepLinkSession,
   parsePidashDeepLink,
@@ -227,6 +228,28 @@ export function App() {
     if (typeof window !== "undefined" && window.innerWidth <= 768) setSidebarCollapsed(true);
     watchSession(s);
   }, [cancelDeepLink, watchSession]);
+
+  const newSessionPis = useMemo(() => newSessionTargets(sessions), [sessions]);
+  const beforeNewSessionRef = useRef<SessionInfo | null>(null);
+  // Models, results and errors of a Pi only reach the browsers that watch it, so the dialog watches the chosen one.
+  const openNewSession = (chosen?: SessionInfo) => {
+    const pi = chosen
+      ?? newSessionPis.find((s) => s.sessionId === session?.sessionId)
+      ?? newSessionPis.find((s) => s.sessionId === session?.parentSessionId)
+      ?? newSessionPis[0];
+    if (!pi) return;
+    cancelDeepLink();
+    restoredRef.current = true;
+    beforeNewSessionRef.current = session;
+    if (!session) setOverviewOpen(true);
+    watchSession(pi);
+    setShowNewSession(true);
+  };
+  const cancelNewSession = () => {
+    setShowNewSession(false);
+    const before = sessions.find((s) => s.sessionId === beforeNewSessionRef.current?.sessionId);
+    if (before) watchSession(before);
+  };
 
   const renameSession = useCallback((sessionId: string, name: string) => {
     send({ type: "pidash-command", command: "rename-session", sessionId, name });
@@ -517,7 +540,8 @@ export function App() {
             onRename={renameSession}
             onReload={reloadSession}
             reloadingSessionIds={reloadingSessionIds}
-            onNewSession={session ? () => setShowNewSession(true) : undefined}
+            onNewSession={newSessionPis.length > 0 ? () => openNewSession() : undefined}
+            onNewSessionIn={openNewSession}
             groupBy={groupBy}
             onGroupBy={setGroupBy}
             overviewOpen={showOverview}
@@ -559,7 +583,7 @@ export function App() {
                 hotkeysPaused={shouldPausePromptHotkeys({ showSwitcher, showSettings, showNewSession, hasActivePanel: false, sidebarOpen: !sidebarCollapsed, isMobileViewport })}
                 onOpen={selectSession}
                 onAnswer={answerPrompt}
-                onNewSession={session ? () => setShowNewSession(true) : undefined}
+                onNewSession={newSessionPis.length > 0 ? () => openNewSession() : undefined}
                 send={send}
                 onMessage={onMessage}
               />
@@ -659,7 +683,15 @@ export function App() {
       )}
 
       {session && showNewSession && (
-        <NewSessionDialog send={send} onMessage={onMessage} sessionId={session.sessionId} sessionLabel={sessionRowDisplayLabel(selectedSession!)} onClose={() => setShowNewSession(false)} />
+        <NewSessionDialog
+          send={send}
+          onMessage={onMessage}
+          sessionId={session.sessionId}
+          targets={newSessionPis}
+          onTarget={watchSession}
+          onCreated={() => { setShowNewSession(false); setOverviewOpen(false); }}
+          onClose={cancelNewSession}
+        />
       )}
 
       {showSettings && (

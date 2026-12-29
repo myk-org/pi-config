@@ -150,7 +150,7 @@ async function mountApp(opts: {
     const el = origCreateElement(tag);
     if (String(tag).toLowerCase() === "select") {
       Object.defineProperty(el, "options", {
-        get: () => Array.from(el.childNodes).filter((c: any) => c.tagName === "OPTION"),
+        get: () => elements(el, "option"),
       });
     }
     return el;
@@ -796,5 +796,45 @@ describe("A refresh returns to the last place (#2357)", () => {
 
     const ended = await mountApp({ search: "", initialSessions: [one], storage: state });
     assert.deepEqual(watchedSessionIds(ended.ws), ["one"]);
+  });
+});
+
+describe("New session dialog (#2357)", () => {
+  const click = (el: any) => act(async () => { el.dispatchEvent(new Event("click", { bubbles: true })); });
+  const button = (container: any, label: string) => elements(container, "button").find((b) => b.getAttribute("aria-label") === label || b.textContent === label)!;
+  const sessions = [
+    makeSession("a1", { name: "First", cwd: "/home/dev/alpha" }),
+    makeSession("a2", { name: "Second", cwd: "/home/dev/alpha", activity: "working" }),
+    makeSession("b1", { name: "Other", cwd: "/home/dev/beta" }),
+    makeSession("sub", { cwd: "/home/dev/beta", subagentChild: true, parentSessionId: "b1" }),
+    makeSession("peer", { cwd: "/home/dev/beta", supervisedPeer: true }),
+    makeSession("gone", { cwd: "/home/dev/gamma", active: false }),
+  ];
+  const saved = { "pidash-state": JSON.stringify({ sidebarWidth: 280, sidebarCollapsed: false, watchPid: null, watchSessionId: "a1" }) };
+  const sentTo = (ws: FakeWebSocket) => ws.sent.filter((m) => m.command === "new-session").map((m) => m.sessionId);
+
+  it("offers every open Pi, also two of one project, and creates in the chosen one", async () => {
+    const { container, ws } = await mountApp({ search: "", initialSessions: sessions, storage: saved });
+    await click(button(container, "New session"));
+    const select = elements(container, "select").find((el) => el.getAttribute("id") === "new-session-target")!;
+    assert.deepEqual(
+      elements(select, "optgroup").map((g) => [g.getAttribute("label"), elements(g, "option").map((o) => o.textContent)]),
+      [["alpha", ["First · main", "Second · main · working"]], ["beta", ["Other · main"]]],
+    );
+    (select as any).value = "b1";
+    await act(async () => { select.dispatchEvent(new Event("change", { bubbles: true })); });
+    await click(button(container, "Create"));
+    assert.deepEqual(sentTo(ws), ["b1"]);
+    assert.deepEqual(watchedSessionIds(ws), ["a1", "b1"]);
+  });
+
+  it("starts from a session row with that Pi chosen, and goes back on cancel", async () => {
+    const { container, ws } = await mountApp({ search: "", initialSessions: sessions, storage: saved });
+    const row = elements(container, "div").find((el) => el.getAttribute("data-session-id") === "a2")!;
+    await click(button(row, "New session here"));
+    assert.deepEqual(watchedSessionIds(ws), ["a1", "a2"]);
+    await click(button(container, "Cancel"));
+    assert.deepEqual(watchedSessionIds(ws), ["a1", "a2", "a1"]);
+    assert.deepEqual(sentTo(ws), []);
   });
 });

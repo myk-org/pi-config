@@ -182,3 +182,40 @@ describe("chat steps (#2357)", () => {
     assert.equal(found.textContent.includes("step-0"), true);
   });
 });
+
+describe("prompt rail (#2357)", () => {
+  it("lists the prompts with the start of the answer, and jumps to the one that was clicked", async () => {
+    const container = await render(MessageList, { messages: [
+      { id: "u1", role: "user", text: "First question\nwith details" },
+      { id: "t1", role: "thinking", text: "hm" },
+      { id: "a1", role: "assistant", text: "First answer" },
+      { id: "a2", role: "assistant", text: "More" },
+      { id: "u2", role: "user", text: "Second question" },
+    ] });
+    await act(async () => { await new Promise((resolve) => setTimeout(resolve, 1600)); }); // the chat is shown after its replay
+    const rail = elements(container, "nav").find((el) => el.getAttribute("data-testid") === "prompt-rail")!;
+    const ticks = elements(rail, "button");
+    assert.deepEqual(ticks.map((b) => b.getAttribute("aria-label")), ["Jump to prompt: First question", "Jump to prompt: Second question"]);
+
+    (ticks[0] as any).closest = () => rail;
+    await act(async () => ticks[0].dispatchEvent(new Event("focusin", { bubbles: true })));
+    assert.match(rail.textContent!, /First question.*First answer$/);
+
+    // The DOM shim has no selectors: hand the chat its prompt rows.
+    const rows = elements(container, "div").filter((el) => el.getAttribute("data-prompt-id"));
+    const jumped: string[] = [];
+    for (const row of rows as any[]) {
+      row.dataset = { promptId: row.getAttribute("data-prompt-id") };
+      row.scrollIntoView = () => jumped.push(row.dataset.promptId);
+    }
+    for (const el of elements(container, "div") as any[]) el.querySelectorAll = () => rows;
+    await act(async () => ticks[1].dispatchEvent(new Event("click", { bubbles: true })));
+    assert.deepEqual(jumped, ["u2"]);
+  });
+
+  it("is not there for a single prompt", async () => {
+    const container = await render(MessageList, { messages: [{ id: "u1", role: "user", text: "Only one" }] });
+    await act(async () => { await new Promise((resolve) => setTimeout(resolve, 1600)); });
+    assert.equal(elements(container, "nav").length, 0);
+  });
+});

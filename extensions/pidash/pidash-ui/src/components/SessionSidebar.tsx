@@ -15,7 +15,7 @@ import { SkillsSection } from "@/components/SkillsSection";
 import { HubStatus } from "@/components/HubStatus";
 import { ProjectTile, projectName } from "@/components/ProjectTile";
 import { formatSessionCostTooltip, formatSessionCostUsd } from "../../../../shared/session-usage.ts";
-import { capSessionIdSet, deriveComsProjectFromCwd, isSessionWaitingForInput, MAX_PERSISTED_SESSION_IDS, partitionSidebarSessions, sessionRowDisplayLabel } from "@/lib/pidash-ux-helpers";
+import { capSessionIdSet, deriveComsProjectFromCwd, isSessionWaitingForInput, MAX_PERSISTED_SESSION_IDS, newSessionTargets, partitionSidebarSessions, sessionRowDisplayLabel } from "@/lib/pidash-ux-helpers";
 
 const log = createLogger("SessionSidebar");
 const EMPTY_SESSION_IDS: ReadonlySet<string> = new Set();
@@ -43,6 +43,8 @@ interface Props {
   onToggle: () => void;
   onSettings?: () => void;
   onNewSession?: () => void;
+  /** New session in the Pi of this row. */
+  onNewSessionIn?: (s: SessionInfo) => void;
   onRename?: (sessionId: string, name: string) => void;
   onReload?: (s: SessionInfo) => void;
   reloadingSessionIds?: ReadonlySet<string>;
@@ -127,6 +129,7 @@ export function SessionSidebar({
   onToggle,
   onSettings,
   onNewSession,
+  onNewSessionIn,
   onRename,
   onReload,
   reloadingSessionIds,
@@ -412,7 +415,7 @@ export function SessionSidebar({
       );
     }
 
-    const actions = (onRename || onReload || onTogglePin || onToggleArchive) && editingSessionId !== s.sessionId && (
+    const actions = (onNewSessionIn || onRename || onReload || onTogglePin || onToggleArchive) && editingSessionId !== s.sessionId && (
       <span
         className={cn(
           "absolute right-1 top-1 flex items-center gap-0.5 rounded-md bg-secondary px-0.5 shadow-sm transition-opacity",
@@ -422,6 +425,20 @@ export function SessionSidebar({
           !reloadingSessionIds?.has(s.sessionId) && "opacity-0 group-hover/session:opacity-100 focus-within:opacity-100",
         )}
       >
+          {onNewSessionIn && newSessionTargets([s]).length > 0 && (
+            <button
+              type="button"
+              className="p-1 rounded [@media(hover:none)]:p-2 text-muted-foreground hover:text-primary hover:bg-accent/50 cursor-pointer transition-opacity"
+              title={`New session in ${projectName(s.cwd)}`}
+              aria-label="New session here"
+              onClick={(e) => {
+                e.stopPropagation();
+                onNewSessionIn(s);
+              }}
+            >
+              <Plus className="h-3.5 w-3.5" />
+            </button>
+          )}
           {onReload && s.active && (
             <button
               type="button"

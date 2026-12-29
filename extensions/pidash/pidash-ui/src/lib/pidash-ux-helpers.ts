@@ -178,6 +178,11 @@ export function capSessionIdSet(ids: ReadonlySet<string>, max = MAX_PERSISTED_SE
   return new Set(list.length > max ? list.slice(-max) : list);
 }
 
+/** The open Pis that can start a new session. Subagents and supervised peers belong to another session. */
+export function newSessionTargets(sessions: readonly SessionInfo[]): SessionInfo[] {
+  return sessions.filter((s) => s.active && s.subagentChild !== true && s.supervisedPeer !== true);
+}
+
 /** True when an active session is blocked on user input (ask_user / bridged prompt). */
 export function isSessionWaitingForInput(
   session: Pick<SessionInfo, "sessionId" | "active" | "activity">,

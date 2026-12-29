@@ -2,6 +2,7 @@ import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useStat
 import { Collapsible, CollapsibleContent, CollapsibleTrigger } from "@ui/collapsible";
 import { Bot, Brain, ChevronRight, ChevronDown, CircleHelp, Copy, Check, FilePen, FileText, Info, Terminal, Wrench, type LucideIcon } from "lucide-react";
 import { MessageText } from "@/components/MessageText";
+import { PromptRail, type RailPrompt } from "@/components/PromptRail";
 import { cn } from "@/lib/utils";
 import type { ChatMessage, CompactCustomSummary } from "@/types";
 import {
@@ -161,6 +162,17 @@ export function MessageList({ messages, searchQuery, searchType, streaming, scro
     return out;
   }, [grouped]);
 
+  const prompts = useMemo(() => {
+    const out: RailPrompt[] = [];
+    for (const item of blocks) {
+      if (Array.isArray(item) || "call" in item) continue;
+      const last = out[out.length - 1];
+      if (item.role === "user") out.push({ id: item.id, title: trimMessageDisplayText(item.text).split("\n")[0].slice(0, 200), reply: "" });
+      else if (item.role === "assistant" && last && !last.reply) last.reply = trimMessageDisplayText(item.text).slice(0, 300);
+    }
+    return out;
+  }, [blocks]);
+
   const [locallyAnsweredIds, setLocallyAnsweredIds] = useState<Set<string>>(() => new Set());
 
   useEffect(() => {
@@ -201,6 +213,19 @@ export function MessageList({ messages, searchQuery, searchType, streaming, scro
     }
     return findActiveSelectHotkeyId(messages, visibleIds, locallyAnsweredIds, promptHotkeysPaused);
   }, [messages, grouped, locallyAnsweredIds, promptHotkeysPaused]);
+
+  const syncAutoScroll = useCallback(() => {
+    const el = viewportRef.current;
+    if (el) setAutoScroll(el.scrollTop + el.clientHeight >= el.scrollHeight - 50);
+  }, []);
+  const jumpToPrompt = useCallback((id: string) => {
+    const target = [...(viewportRef.current?.querySelectorAll<HTMLElement>("[data-prompt-id]") ?? [])].find((el) => el.dataset.promptId === id);
+    if (!target) return;
+    log.debug("jump to prompt", { id });
+    target.scrollIntoView({ block: "start" });
+    // Now, not at the scroll event: new text before it would pull the chat back to the end.
+    syncAutoScroll();
+  }, [syncAutoScroll]);
 
   const [replaying, setReplaying] = useState(false);
   const autoScrollRef = useRef(true);
@@ -284,15 +309,13 @@ export function MessageList({ messages, searchQuery, searchType, streaming, scro
           </div>
         </div>
       )}
+      {!replaying && <PromptRail prompts={prompts} viewportRef={viewportRef} onJump={jumpToPrompt} />}
       <div
         className="h-full overflow-y-auto overflow-x-hidden"
         ref={viewportRef}
-      onScroll={() => {
-        const el = viewportRef.current;
-        if (el) setAutoScroll(el.scrollTop + el.clientHeight >= el.scrollHeight - 50);
-      }}
+      onScroll={syncAutoScroll}
     >
-      <div className="w-full space-y-4 px-4 py-5">
+      <div className="w-full space-y-4 px-4 py-5 md:pl-9">
         {blocks.map((item) => {
           if (Array.isArray(item)) {
             const first = item[0];
@@ -589,7 +612,7 @@ export const MessageItem = memo(function MessageItem({
   const isUser = msg.role === "user";
 
   return (
-    <div className="min-w-0" style={{ contentVisibility: "auto", containIntrinsicSize: "auto 90px" }}>
+    <div data-prompt-id={isUser ? msg.id : undefined} className="min-w-0 scroll-mt-4" style={{ contentVisibility: "auto", containIntrinsicSize: "auto 90px" }}>
       <div className={cn(
         "text-sm leading-relaxed whitespace-pre-wrap break-words [overflow-wrap:anywhere] min-w-0",
         isUser && "ml-auto w-fit max-w-[85%] rounded-2xl bg-secondary px-4 py-2.5",

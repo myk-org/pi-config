@@ -236,6 +236,7 @@ export function installReactDomShim() {
     animationDelay: "0s",
   });
   globalThis.requestAnimationFrame = (callback) => setTimeout(callback, 0);
+  globalThis.cancelAnimationFrame = (id) => clearTimeout(id);
 
   const container = document.createElement("div");
   container.parentNode = document.body;
