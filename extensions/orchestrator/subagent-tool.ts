@@ -780,6 +780,7 @@ export async function runSingleAgent(
       };
       args = withFallbackModelArgs(args, next);
       effectiveModel = next.model;
+      usageAcc.startAttempt();
       // The failed attempt produced nothing; keep only its usage.
       cur.model = next.model;
       cur.provider = next.provider;

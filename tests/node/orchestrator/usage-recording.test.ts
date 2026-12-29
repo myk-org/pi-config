@@ -178,6 +178,10 @@ describe("appendSessionUsage", () => {
       acc.toRecords().map((r) => [r.provider, r.model, r.usage.cost.total]),
       [["anthropic", "big", 7], ["google", "small", 8]],
     );
+
+    acc.startAttempt();
+    acc.addEvent({ type: "compaction_end", result: { usage: usage(16) } }, { provider: "openai", model: "backup" });
+    assert.deepEqual(acc.toRecords().map((r) => r.model), ["big", "small", "backup"]);
   });
 
   it("returns false when pi.appendUsage is unavailable", () => {

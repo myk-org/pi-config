@@ -408,6 +408,7 @@ async function run(config: RunConfig): Promise<void> {
     outputStream.write(`\n[model fallback] ${from} -> ${to}: ${reason}\n`);
     activeArgs = withFallbackModelArgs(activeArgs, next);
     activeModel = next.model;
+    usageAcc.startAttempt();
     finalOutput = "";
     lastStopReason = undefined;
     lastErrorMessage = undefined;

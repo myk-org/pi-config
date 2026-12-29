@@ -135,6 +135,8 @@ export interface ModelUsageAccumulator {
   ): void;
   /** Adds what one event of a child's JSON stream cost: a turn, a tool, a compaction, or a usage entry. */
   addEvent(event: any, fallback?: { provider?: unknown; model?: unknown }): void;
+  /** The next events come from another process, maybe with another model. */
+  startAttempt(): void;
   toRecords(): ModelUsageSummary[];
 }
 
@@ -205,6 +207,10 @@ export function createModelUsageAccumulator(): ModelUsageAccumulator {
       } else {
         delete acc.cost.totalFromProvider;
       }
+    },
+
+    startAttempt() {
+      lastTurn = undefined;
     },
 
     toRecords() {

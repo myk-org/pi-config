@@ -4469,15 +4469,10 @@ export function createPidashApiRouter(deps: PidashApiDeps) {
               afkLocal: activeSessions.filter((s) => s.afkActive === true && s.afkScope === "local").length,
               subagents: activeSessions.filter((s) => s.subagentChild === true).length,
               remoteMain: activeSessions.filter((s) => s.remote === true && s.supervisedPeer !== true && s.subagentChild !== true).length,
-              // Exclude only ephemeral (`--no-session`, empty `sessionFile`) subagent children whose
-              // spend is rolled up into the parent via `appendSessionUsage`. Persisted subagent
-              // children (`persistSession: true`, non-empty `sessionFile`) keep their own transcript
-              // and are skipped by parent usage recording, so they remain included here.
+              // The session that started an agent records what the agent spent, so agents do not count here.
               activeCostUsd: activeSessions.reduce(
                 (sum, s) => {
-                  const isEphemeralSubagent =
-                    s.subagentChild === true && !(typeof s.sessionFile === "string" && s.sessionFile.trim().length > 0);
-                  if (isEphemeralSubagent) return sum;
+                  if (s.subagentChild === true) return sum;
                   return (
                     sum +
                     (typeof s.sessionCostUsd === "number" && Number.isFinite(s.sessionCostUsd) && s.sessionCostUsd > 0
