@@ -11,7 +11,10 @@ export function stubFileSystem(t: any, links: Record<string, string> = {}): void
     String(target) in links ? { isSymbolicLink: () => true, isDirectory: () => false } : missing(target);
   t.mock.method(fs, "lstatSync", lstat);
   t.mock.method(fs, "readlinkSync", (target: unknown) => links[String(target)] ?? missing(target));
-  for (const name of ["statSync", "readFileSync", "readdirSync", "opendirSync", "openSync"] as const) {
+  t.mock.method(fs, "statSync", (target: unknown, options?: { throwIfNoEntry?: boolean }) =>
+    options?.throwIfNoEntry === false ? undefined : missing(target),
+  );
+  for (const name of ["readFileSync", "readdirSync", "opendirSync", "openSync"] as const) {
     t.mock.method(fs, name, missing);
   }
   for (const name of ["execFileSync", "spawnSync"] as const) t.mock.method(childProcess, name, missing);

@@ -86,7 +86,8 @@ prune_ts() {
 # --lockfile (sandboxes/containers) and --no-lockfile servers are left alone.
 # Matched servers are SIGTERM'd, waited on, and SIGKILL'd if stubborn — the
 # deploy FAILS (exit 1) rather than falsely reporting success while a dead
-# daemon still owns the port — then the primary one is respawned directly.
+# daemon still owns the port — then the primary one is respawned: through its
+# user service when that ran it (`/pi-service on`), otherwise directly.
 # With no match the helper exits 0 silently: no daemon is started from nothing.
 restart_host_statuspage() {
   local STATUSPAGE_SCRIPT STATUSPAGE_SCRIPT_RAW HOST_LOCKFILE RESOLVED_HOST_LOCKFILE
@@ -484,6 +485,33 @@ host_lock = read_host_lock()
 host_lock_pid = host_lock.get("pid") if host_lock else None
 primary = next((m for m in matches if m["pid"] == host_lock_pid), matches[0])
 
+
+def service_output(*args):
+    try:
+        res = subprocess.run(args, capture_output=True, text=True, timeout=20)
+    except (OSError, subprocess.TimeoutExpired) as err:
+        return False, str(err)
+    return res.returncode == 0, (res.stdout if res.returncode == 0 else res.stderr).strip()
+
+
+# The unit of extensions/shared/user-service.ts. The service manager must start
+# the server again itself, or it shows the service as stopped.
+service_start = None
+if sys.platform == "darwin":
+    service_label = "org.myk-org.pi-config.statuspage"
+    if Path(host_home, "Library", "LaunchAgents", f"{service_label}.plist").exists():
+        service_target = f"gui/{my_uid}/{service_label}"
+        pid_match = re.search(r"\bpid = (\d+)", service_output("launchctl", "print", service_target)[1])
+        if pid_match and int(pid_match.group(1)) == primary["pid"]:
+            service_start = ("launchctl", "kickstart", service_target)
+else:
+    service_unit = "pi-config-statuspage.service"
+    if Path(host_home, ".pi", "run", "service", service_unit).exists():
+        main_pid = service_output("systemctl", "--user", "show", "--property=MainPID", "--value", service_unit)[1]
+        if main_pid == str(primary["pid"]):
+            service_start = ("systemctl", "--user", "start", service_unit)
+
+
 def ps_args_are_canonical_hub(script_args):
     # On non-/proc (macOS) flattened ps output cannot reliably separate spaced
     # paths from flags. Only auto-restart when every option token belongs
@@ -515,7 +543,9 @@ def ps_args_are_canonical_hub(script_args):
 # verbatim. On non-/proc hosts (macOS) flattened ps output is lossy, so only
 # auto-restart canonical default-registry hubs reconstructed from the verified
 # host lockfile; leave custom-flag/non-hub daemons running with a warning.
-if use_proc:
+if service_start:
+    cmd = None
+elif use_proc:
     cmd = [primary["exe"], *primary["pre_flags"], target_script,
            *primary["script_args"]]
     cwd = primary["cwd"] if primary["cwd"] and os.path.isdir(primary["cwd"]) else host_home
@@ -586,6 +616,25 @@ if remaining:
         "error: could not stop statuspage_server.py pid(s) "
         + ", ".join(str(p) for p, _ in remaining)
         + " even after SIGKILL; NOT respawning to avoid a port clash",
+        file=sys.stderr,
+    )
+    sys.exit(1)
+
+if service_start:
+    started, detail = service_output(*service_start)
+    if not started:
+        print(f"error: {' '.join(service_start)} failed: {detail}", file=sys.stderr)
+        sys.exit(1)
+    deadline = time.monotonic() + 15.0
+    while time.monotonic() < deadline:
+        lock = read_host_lock()
+        if lock is not None and isinstance(lock.get("pid"), int) and health_probe_confirms(lock["pid"], lock):
+            print(f"   Restarted host statuspage_server.py (pid={lock['pid']}) through its service")
+            sys.exit(0)
+        time.sleep(0.1)
+    print(
+        "error: the statuspage service did not become healthy within 15s; "
+        "check ~/.pi/statuspage-server.log",
         file=sys.stderr,
     )
     sys.exit(1)

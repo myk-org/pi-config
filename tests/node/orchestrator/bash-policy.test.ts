@@ -292,6 +292,73 @@ describe("evaluateBashPolicy quoting, dangerous commands & workflow guards", () 
     }
   });
 
+  it("allows a known file under .pi/ next to unrelated shell words, folders and scripts (#2361)", async (t) => {
+    stubFileSystem(t);
+    for (const command of [
+      "P=.pi; ls | xargs wc -l > .pi/tmp/log",
+      "P=.pi; gh pr view -t 'the source text' > .pi/tmp/log",
+      'S="agent-browser --session x"; D=$PWD/.pi/tmp/x; $S eval "1+1" > $D/log',
+      "cat > .pi/tmp/pr.md <<'EOF'\n`P=.pi/pi-config; : > \"$P-settings.json\"` and `echo x > \"pi-config-settings.json\"` are blocked\nEOF",
+      "D=.pi/tmp/x; B=/usr/bin\n$B/env PATH=/bin sh -c 'command -v qodo' > $D/log",
+      "T=$PWD/.pi/tmp/x; mkdir -p $T/proj; cd $T/proj; make > $T/log",
+      "P=.pi; cd .worktrees/a; make > ../../.pi/tmp/log",
+      'T=".pi/tmp/x-$$"; mkdir -p "$T"; make > "$T/server.log"',
+      "g(){ echo x; }\nD=.pi/tmp/x\ng > $D/a.json",
+      "for i in 1 2; do echo $i; done\nD=.pi/tmp/x\nmake > $D/a.json",
+      'L="$HOME/.pi/server.log"; make > "$L"',
+      "N=.pi/tmp/notes.md\ncat > \"$N\" <<'EOF'\nWrites `echo x > .pi/$A` are blocked\nEOF\nbash scripts/release.sh publish",
+    ]) {
+      const decision = await evaluateBashPolicy({ command, cwd: "/virtual/project", ui: null });
+      // Another rule asks about an unknown script, so check only that the settings guard lets it through.
+      assert.doesNotMatch(decision.action === "block" ? decision.reason : "", /pi-config-settings blocked/, command);
+    }
+  });
+
+  it("still blocks a write whose variable, folder or script is not certain (#2361)", async (t) => {
+    const settings = "/virtual/project/sub/.pi/pi-config-settings.json";
+    stubFileSystem(t, { "/virtual/project/sub/.pi/tmp/alias": settings });
+    (fs.readdirSync as any).mock.mockImplementation((dir: unknown) => (String(dir) === "/virtual/project/.pi/tmp" ? ["x-41"] : []));
+    for (const command of [
+      // `$S` can be empty or a shell builtin, so `eval` runs here.
+      'D=.pi/tmp/x; $S eval "D=.pi/$A"; echo x > $D',
+      'D=.pi/tmp/x; false && S=tool; $S eval "D=.pi/$A"; echo x > $D',
+      'D=.pi/tmp/x; if false; then S=tool; fi; $S eval "D=.pi/$A"; echo x > $D',
+      'D=.pi/tmp/x; $S eval "D=.pi/$A"; S=tool; echo x > $D',
+      'D=.pi/tmp/x; S=tool; S=; $S eval "D=.pi/$A"; echo x > $D',
+      'D=.pi/tmp/x; S=command; $S eval "D=.pi/$A"; echo x > $D',
+      'D=.pi/tmp/x; S=ev; ${S}al "D=.pi/$A"; echo x > $D',
+      "D=.pi/tmp/x\ncat <<E\nS=tool\nE\n$S eval \"D=.pi/$A\"; echo x > $D",
+      'D=.pi/tmp/x; trap "eval D=.pi/$A" DEBUG; echo x > $D',
+      "for i in $E; do echo 'a;done'; D=.pi/tmp/x; done; echo x > $D",
+      "for i in $E; do echo done\nD=.pi/tmp/x; done; echo x > $D",
+      "T=sub; P=.pi; cd $T; echo x > .pi/tmp/alias",
+      "P=.pi; cd $T; echo x > .pi/tmp/log; T=other",
+      "P=.pi; cd sub/a; echo x > ../.pi/tmp/alias",
+      'T=".pi/tmp/x-$$"; echo x > "$T/a.log"',
+      'T=".pi/tmp/y-$$"; echo x > "$T/$A"',
+      'HOME=$X; L="$HOME/.pi/tmp/alias"; echo x > "$L"',
+      "P=.pi; echo x > .pi/$A",
+      "cat > a <<'EOF'\necho x > .pi/$A\nEOF\ncp a b.sh; bash b.sh",
+      "cat > $N <<'EOF'\necho x > .pi/$A\nEOF\nbash b.sh",
+      "cd d; cat > b.sh <<'EOF'\necho x > .pi/$A\nEOF\nbash ./b.sh",
+      "cat > a <<'EOF'\necho x > .pi/$A\nEOF\nbash < a",
+      "cat > a <<'EOF'\necho x > \"pi-config-settings.json\"\nEOF\nbash a",
+      "bash <<'EOF'\necho x > \"pi-config-settings.json\"\nEOF",
+      "cat <<'EOF' | sh\necho x > \"pi-config-settings.json\"\nEOF",
+      "cat > a.sh <<'EOF'\necho x > \"pi-config-settings.json\"\nEOF\nchmod +x a.sh; ./a.sh",
+      "cat > a.sh <<'EOF'\necho x > \"pi-config-settings.json\"\nEOF\nsource a.sh",
+      "ssh host bash <<'EOF'\necho x > \"pi-config-settings.json\"\nEOF",
+      "ssh host <<'EOF'\necho x > \"pi-config-settings.json\"\nEOF",
+      "(cat <<'EOF'\necho x > \"pi-config-settings.json\"\nEOF\n) | bash",
+      "parallel <<'EOF'\necho x > \"pi-config-settings.json\"\nEOF",
+      "cat > a.sh <<'EOF'\necho x > \"pi-config-settings.json\"\nEOF\ntimeout 5 ./a.sh",
+      "cat > d/a <<'EOF'\necho x > \"pi-config-settings.json\"\nEOF\nd/a",
+    ]) {
+      const decision = await evaluateBashPolicy({ command, cwd: "/virtual/project", ui: null });
+      assert.match(decision.action === "block" ? decision.reason : "allowed", /pi-config-settings blocked/, command);
+    }
+  });
+
   it("still blocks a file in .pi/tmp that may be a link", async (t) => {
     const settings = "/virtual/project/sub/.pi/pi-config-settings.json";
     stubFileSystem(t, { "/virtual/project/sub/.pi/tmp/alias": settings });
