@@ -200,7 +200,7 @@ describe("MessageItem ask-answered state sync (#1331)", () => {
     await act(async () => root.render(createElement(MessageItem, { msg: dismissedMsg })));
 
     assert.equal(optionButtons().length, 0);
-    assert.match(container.textContent ?? "", /✓ Answered or closed outside this page/);
+    assert.match(container.textContent ?? "", /✓ Answered or closed$/);
   });
 
   it("switches an active input prompt to dismissed when className becomes ask-answered", async () => {
@@ -222,7 +222,7 @@ describe("MessageItem ask-answered state sync (#1331)", () => {
     await act(async () => root.render(createElement(MessageItem, { msg: dismissedMsg })));
 
     assert.equal(elements(container, "textarea").length, 0);
-    assert.match(container.textContent ?? "", /✓ Answered or closed outside this page/);
+    assert.match(container.textContent ?? "", /✓ Answered or closed$/);
   });
 
   it("keeps the chosen option label when dismissed after a local answer", async () => {
