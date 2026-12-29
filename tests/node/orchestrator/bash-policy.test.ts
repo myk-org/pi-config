@@ -333,7 +333,7 @@ describe("evaluateBashPolicy quoting, dangerous commands & workflow guards", () 
       "for i in $E; do echo done\nD=.pi/tmp/x; done; echo x > $D",
       "if false; then echo ${x:-;}; D=.pi/tmp/x; fi; echo x > $D",
       "cat > notes.md <<'EOF'\necho x > .pi/$A\nEOF\nbash linked.sh",
-      ...["$SHELL", "${SHELL}", '"$BASH"', "$0", "env -i $SHELL", "timeout 5 $SHELL", "fish"].map(
+      ...["$SHELL", "${SHELL}", '"$BASH"', "$0", "env -i $SHELL", "timeout 5 $SHELL", "fish", "make -f -", "cat | make -f -", "echo $(make -f -)", 'echo "$(make -f -)"', "crontab"].map(
         (shell) => `${shell} <<'EOF'\necho x > "pi-config-settings.json"\nEOF`,
       ),
       "T=sub; P=.pi; cd $T; echo x > .pi/tmp/alias",
@@ -350,6 +350,7 @@ describe("evaluateBashPolicy quoting, dangerous commands & workflow guards", () 
       "cat > a <<'EOF'\necho x > \"pi-config-settings.json\"\nEOF\nbash a",
       "bash <<'EOF'\necho x > \"pi-config-settings.json\"\nEOF",
       "cat <<'EOF' | sh\necho x > \"pi-config-settings.json\"\nEOF",
+      "cat > Makefile <<'EOF'\nall:\n\techo x > \"pi-config-settings.json\"\nEOF\nmake",
       "cat > a.sh <<'EOF'\necho x > \"pi-config-settings.json\"\nEOF\nchmod +x a.sh; ./a.sh",
       "cat > a.sh <<'EOF'\necho x > \"pi-config-settings.json\"\nEOF\nsource a.sh",
       "ssh host bash <<'EOF'\necho x > \"pi-config-settings.json\"\nEOF",

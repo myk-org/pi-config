@@ -2024,6 +2024,40 @@ function runsShellCode(command: string): boolean {
   );
 }
 
+/** Programs that never run a text they read as shell commands. `bash` is here for script files: see `runsShellCode`. */
+const HEREDOC_DATA_WORDS = new Set(
+  (
+    "cat tee cd echo printf gh git jq sed grep rg head tail cut sort uniq tr wc ls rm mkdir sleep date test [ true false exit set " +
+    "python python3 node tsx diff stat basename dirname bash sh done fi"
+  ).split(" "),
+);
+
+/** True when each program in `script`, a command without its heredoc texts, is known to take them as data. */
+function takesHeredocsAsData(script: string): boolean {
+  const pending = [withCommandVarValues(script)];
+  while (pending.length > 0) {
+    let text = stripUnquotedShellComments(pending.pop()!).replace(/\\\r?\n/g, " ");
+    if (stripSingleQuotedRegions(text).includes("`")) return false;
+    pending.push(...extractSubshells(text));
+    for (let at = text.indexOf("$("); at !== -1; at = text.indexOf("$(")) {
+      const end = findBalancedCommandSubstEnd(text, at);
+      if (end === -1) return false;
+      text = `${text.slice(0, at)}x${text.slice(end + 1)}`;
+    }
+    const parts = maskQuotedRegions(text)
+      .replace(/\d*[<>]&[\d-]+|&>/g, " ")
+      .split(/[;&|(){}\n]/);
+    for (const part of parts) {
+      const command = part
+        .replace(/^\s*(?:(?:do|then|else|elif|if|while|until|!)\s+)*(?:\w+=(?:"[^"]*"|'[^']*'|[^\s"'])*(?:\s+|$))*/, "")
+        .replace(/^(?:uv\s+run\s+(?:-q\s+|--no-project\s+)*|npx\s+(?=tsx\s))/, "");
+      if (command.trim() === "" || /^for\s+\w+\s+in\s/.test(command)) continue;
+      if (!HEREDOC_DATA_WORDS.has(command.split(/\s/, 1)[0]!)) return false;
+    }
+  }
+  return true;
+}
+
 /**
  * True when `path` is no link on disk, seen from each folder in which the command may run. `script` is the part of
  * the command that is searched for `cd`, and `proven` has the variables with a known value and where each one is set.
@@ -15623,18 +15657,9 @@ export async function evaluateBashStageA(input: BashPolicyInput): Promise<BashSt
     unquotedSegments(command).some((seg) => runsNestedShell(tokenize(seg.text)));
   if (maybeSettingsWrite || maybeIdentityWrite) {
     const maskedCmd = maskQuotedRegions(command);
-    // A heredoc is text, apart from its substitutions, when nothing in the command can run it.
+    // A heredoc is text, apart from its substitutions, when no program in the command can run it.
     const { stripped, expandedSubs, unclosed } = stripHeredocBodiesPreservingOpeners(command);
-    const mayRunHeredoc =
-      unclosed ||
-      runsShellCode(command) ||
-      /(?<![\w.-])(?:chmod|parallel|ssh|at|batch|fish|t?csh|mksh|rbash|ash|busybox|su|doas)(?![\w-])|(?:^|\s)\.\/|(?:^|[;&|({\n])\s*(?:\w+=\S*\s+)*[\w.~$@{}-]*\//.test(
-        withoutQuoteMarks(stripped),
-      ) ||
-      // `$SHELL <<EOF`: a program that is not known can be a shell.
-      /(?:^|[;&|({\n]|(?<![\w-])(?:do|then|else|elif|if|while|until|!)\s|(?<![\w-])(?:exec|command|builtin|env|sudo|nohup|timeout|nice|setsid|time|stdbuf|flock)\s[^;&|\n]*?)\s*(?:\w+=\S*\s+)*[$`]/.test(
-        withoutQuoteMarks(withCommandVarValues(stripped)),
-      );
+    const mayRunHeredoc = unclosed || runsShellCode(command) || !takesHeredocsAsData(stripped);
     if (
       maybeSettingsWrite &&
       (mayRunHeredoc ? [command] : [stripped, ...expandedSubs]).some((text) =>
