@@ -274,6 +274,8 @@ export function registerStatusLine(
       if (handle) activeFooter = handle;
     }
     void updateBranch(event, ctx);
+    // After a reload the hub can answer before this handler runs, and it does not send the same value again.
+    if (planLimits) showPlanLimits(planLimits);
   });
   pi.on("agent_end", (event, ctx) => {
     clearDebounce();

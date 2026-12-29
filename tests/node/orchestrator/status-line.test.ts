@@ -162,6 +162,19 @@ describe("status-line (#1203)", () => {
 			}
 		});
 
+		it("are shown when they arrived before the session started", () => {
+			const h = makeHarness();
+			let send = (_event: unknown) => {};
+			h.pi.events.emit("ws-hub:client-ready", { client: { onEvent: (fn: typeof send) => { send = fn; }, onDisconnect: () => {} } });
+			send({ domain: "runtime", event: "plan.limits", payload: { limits: { plan: "claude", five_hour: window, warning: false } } });
+			h.emit("session_start", h.makeCtx(true));
+			try {
+				assert.deepEqual(h.statuses.filter((status) => status.key === "6-plan-limits").map((status) => status.text), ["Claude 5h 4%"]);
+			} finally {
+				h.emit("session_shutdown", {});
+			}
+		});
+
 		for (const [reason, end] of [
 			["the hub has no value", (line: ReturnType<typeof start>) => line.show(null)],
 			["the connection is lost", (line: ReturnType<typeof start>) => line.disconnect()],
