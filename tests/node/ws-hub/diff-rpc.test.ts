@@ -971,6 +971,40 @@ describe("pi-ws-server diff domain handler & peer diff.* RPCs (#1892)", () => {
     assert.deepEqual(pidiff.getSessions(), []);
   });
 
+  it("lists a session once it works in a Git repo", async () => {
+    const repoDir = makeRepo("ws-diff-no-git-");
+    const wsHub = await startPiWsServer({ port: 0, bind: "127.0.0.1", lockfilePath: null });
+    wsServers.push(wsHub);
+    const pidiff = await startPidiffServer({
+      port: 0,
+      bind: "127.0.0.1",
+      wsHubUrl: `ws://127.0.0.1:${wsHub.port}/ws/client`,
+    });
+    diffServers.push(pidiff);
+    let inRepo = false;
+    const peer = createWsHubClient({
+      url: `ws://127.0.0.1:${wsHub.port}/ws/peer`,
+      hello: { sessionId: "peer-no-git", project: "project", cwd: repoDir, capabilities: ["session", "diff"] },
+      reconnect: false,
+    });
+    hubClients.push(peer);
+    let asked = 0;
+    const handlers = createPeerDiffRpcHandlers(() => {
+      asked++;
+      return inRepo ? { cwd: repoDir } : null;
+    });
+    for (const [m, fn] of Object.entries(handlers)) peer.handleRpc("diff", m, fn);
+    const browser = await connectBrowserWs(`ws://127.0.0.1:${pidiff.port}/ws/browser`);
+    peer.connect();
+    await nextWelcome(peer);
+    for (let i = 0; i < 80 && !asked; i++) await new Promise((r) => setTimeout(r, 25));
+    assert.deepEqual(pidiff.getSessions(), []);
+
+    inRepo = true;
+    peer.updateSession({ branch: "feat/diff-rpc" });
+    await browser.waitFor((m) => m.type === "session_added" && m.session?.sessionId === "peer-no-git");
+  });
+
   it("runs executeDiffStatus and executeDiffChanges asynchronously without blocking the event loop", async () => {
     const repoDir = makeRepo("ws-diff-async-git-");
     let timerTickedDuringGit = false;

@@ -62,6 +62,7 @@ const { WebSocketServer } = _require("ws");
 const DEFAULT_PORT = 19290;
 const WS_OPEN = 1;
 const BROWSER_PING_MS = 30_000;
+const CLOSE_GRACE_MS = 500;
 const DIFF_RPC_TIMEOUT_MS = 45_000;
 const HYDRATE_FILE_CONCURRENCY = 8;
 
@@ -693,6 +694,11 @@ export async function startPidiffServer(opts: StartPidiffServerOptions = {}): Pr
         });
         return;
       }
+      if (err?.code === "unavailable" && !record.branch) {
+        // Not in a Git repo, or not ready yet: the branch then comes with an update of the session.
+        removeTrackedSession(record.sessionId);
+        return;
+      }
       slog.debug("pidiff_worktrees_rpc_fallback", {
         sessionId: record.sessionId,
         error: err?.message ?? String(err),
@@ -1229,17 +1235,24 @@ export async function startPidiffServer(opts: StartPidiffServerOptions = {}): Pr
     if (stopped) return;
     stopped = true;
     clearInterval(pingInterval);
+    removeLock?.();
     wsClient.close();
-    for (const ws of browserClients) {
+    const browsers = [...browserClients];
+    for (const ws of browsers) {
       try { ws.close(1001, "Server shutting down"); } catch {}
     }
     browserClients.clear();
+    // Open pages must not hold up a stop or restart.
+    const cut = setTimeout(() => {
+      for (const ws of browsers) ws.terminate();
+      server.closeAllConnections();
+    }, CLOSE_GRACE_MS);
     await new Promise<void>((resolve) => {
       browserWss.close(() => {
         server.close(() => resolve());
       });
     });
-    removeLock?.();
+    clearTimeout(cut);
   };
 
   if (opts.registerSignalHandlers) {

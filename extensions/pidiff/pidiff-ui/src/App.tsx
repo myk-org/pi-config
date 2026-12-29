@@ -297,8 +297,8 @@ export function App() {
           session,
           label: [
             `${formatSessionRepoLabel(session)}${session.branch ? ` (${session.branch})` : ""}`,
-            session.peerName,
-            session.remote ? session.machine || "remote" : "",
+            // A session is often named after its repo.
+            session.peerName === session.repo ? "" : session.peerName,
           ].filter(Boolean).join(" · "),
         }))
         .sort((a, b) => a.label.localeCompare(b.label)),
@@ -338,7 +338,10 @@ export function App() {
                 value={activeSession?.sessionId ?? ""}
                 onChange={(e) => {
                   const next = sessions.find((s) => s.sessionId === e.target.value);
-                  if (next) controller.switchSession(next);
+                  if (!next) return;
+                  controller.switchSession(next);
+                  // A reload stays on the chosen session.
+                  window.history?.replaceState(null, "", `?session=${encodeURIComponent(next.sessionId)}`);
                 }}
                 className="h-7 max-w-[16rem] rounded-md border border-border bg-background px-2 text-xs font-medium text-foreground outline-none"
               >
