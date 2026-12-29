@@ -882,11 +882,12 @@ export function appendAsyncAgentEventText(
 }
 
 /** Text and `ask|<id>|<method>|<options>` class of the chat card for one open question. */
-export function promptMessage(req: PendingUiRequestPayload): { text: string; className: string } {
+export function promptMessage(req: PendingUiRequestPayload): Pick<ChatMessage, "text" | "className" | "meta"> {
   const options = req.method === "confirm" ? ["Yes", "No"] : req.options || [];
   return {
     text: `${req.title || "Input needed"}${req.message ? "\n" + req.message : ""}`,
     className: `ask|${req.id}|${req.method}|${options.join("|||")}`,
+    ...(req.freeText === true ? { meta: { freeText: true } } : {}),
   };
 }
 
@@ -1226,7 +1227,7 @@ export function applyTranscriptEvent(
         const askId = ev.id as string;
         if (sink.findLast((m) => Boolean(m.className?.startsWith(`ask|${askId}|`)))) return true;
         const prompt = promptMessage(ev as PendingUiRequestPayload);
-        sink.add("ask_user" as MessageRole, prompt.text, prompt.className, undefined, { timestamp: ts });
+        sink.add("ask_user" as MessageRole, prompt.text, prompt.className, prompt.meta, { timestamp: ts });
       }
       return true;
     }

@@ -292,7 +292,7 @@ export function MessageList({ messages, searchQuery, searchType, streaming, scro
         if (el) setAutoScroll(el.scrollTop + el.clientHeight >= el.scrollHeight - 50);
       }}
     >
-      <div className="mx-auto w-full max-w-[46rem] space-y-4 px-4 py-5">
+      <div className="w-full space-y-4 px-4 py-5">
         {blocks.map((item) => {
           if (Array.isArray(item)) {
             const first = item[0];
@@ -472,6 +472,45 @@ export function AskPromptCard({
     submitOption(options[idx]);
   };
 
+  const answerForm = (
+    <form
+      className="flex flex-col sm:flex-row items-stretch sm:items-end gap-2 mt-2"
+      onSubmit={(e) => {
+        e.preventDefault();
+        submitCustomAnswer();
+      }}
+    >
+      <textarea
+        ref={textareaRef}
+        name="answer"
+        rows={method === "input" ? 2 : 1}
+        onKeyDown={(e) => {
+          if (
+            shouldSubmitMultilineAnswer({
+              key: e.key,
+              shiftKey: e.shiftKey,
+              isComposing: Boolean(e.nativeEvent?.isComposing || e.keyCode === 229),
+              keyCode: e.keyCode,
+            })
+          ) {
+            e.preventDefault();
+            submitCustomAnswer();
+          }
+        }}
+        placeholder={`${method === "input" ? "Type your answer..." : "Or type your own answer..."} (Enter to send, Shift+Enter for new line)`}
+        className="flex-1 min-w-0 px-2.5 py-1.5 text-sm rounded-md bg-background border border-border outline-none focus:border-ring resize-y max-h-40 max-md:text-base"
+        aria-label="Your answer"
+        autoFocus={framed && method === "input"}
+      />
+      <button
+        type="submit"
+        className="px-3 py-1.5 text-sm rounded-md bg-accent/50 hover:bg-accent transition-colors shrink-0 cursor-pointer"
+      >
+        Submit
+      </button>
+    </form>
+  );
+
   return (
     <div className={cn("min-w-0", framed && "rounded-xl border bg-card p-3.5", framed && (isDone ? "border-border" : "border-amber-500/50"))}>
       <div className="mb-2 flex items-center gap-2 text-xs text-muted-foreground">
@@ -489,42 +528,7 @@ export function AskPromptCard({
         {isDone ? (
           <div className="text-xs text-muted-foreground whitespace-pre-wrap break-words">✓ Answered: {selectedOpt || "dismissed"}</div>
         ) : method === "input" ? (
-          <form
-            className="flex flex-col sm:flex-row items-stretch sm:items-end gap-2 mt-2"
-            onSubmit={(e) => {
-              e.preventDefault();
-              submitCustomAnswer();
-            }}
-          >
-            <textarea
-              ref={textareaRef}
-              name="answer"
-              rows={2}
-              onKeyDown={(e) => {
-                if (
-                  shouldSubmitMultilineAnswer({
-                    key: e.key,
-                    shiftKey: e.shiftKey,
-                    isComposing: Boolean(e.nativeEvent?.isComposing || e.keyCode === 229),
-                    keyCode: e.keyCode,
-                  })
-                ) {
-                  e.preventDefault();
-                  submitCustomAnswer();
-                }
-              }}
-              placeholder="Type your answer... (Enter to send, Shift+Enter for new line)"
-              className="flex-1 min-w-0 px-2.5 py-1.5 text-sm rounded-md bg-background border border-border outline-none focus:border-ring resize-y max-h-40 max-md:text-base"
-              aria-label="Your answer"
-              autoFocus={framed}
-            />
-            <button
-              type="submit"
-              className="px-3 py-1.5 text-sm rounded-md bg-accent/50 hover:bg-accent transition-colors shrink-0 cursor-pointer"
-            >
-              Submit
-            </button>
-          </form>
+          answerForm
         ) : (
           <div className={cn("flex gap-1.5", framed ? "flex-col" : "flex-wrap")}>
             {options.map((opt, idx) => (
@@ -547,6 +551,7 @@ export function AskPromptCard({
             ))}
           </div>
         )}
+        {!isDone && method === "select" && msg.meta?.freeText && answerForm}
       </div>
     </div>
   );

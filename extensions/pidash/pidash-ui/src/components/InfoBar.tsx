@@ -458,7 +458,7 @@ export function InfoBar({ session, model, tokens, send, onMessage, activePanel, 
   );
 
   return (
-    <div data-testid="pidash-infobar" className="mx-auto w-full max-w-[46rem] shrink-0">
+    <div data-testid="pidash-infobar" className="w-full shrink-0">
       {composer ? composer(controls) : controls}
       {/* One line about where the session runs. It wraps, and scrolls sideways on a phone. */}
       <div
