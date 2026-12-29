@@ -15,7 +15,7 @@ import { getSetting } from "../orchestrator/project-settings.js";
 import { isPiMetaInvocation } from "../orchestrator/utils.js";
 import { createLogger } from "../shared/logger.js";
 import { resolvePiAgentDir } from "../shared/pi-agent-dir.js";
-import { createPlanLimitsReporter } from "../shared/plan-limits-reporter.js";
+import { createPlanLimitsReporter, dropKeptPlanLimits } from "../shared/plan-limits-reporter.js";
 import { createModelCache, type Discovery, type ModelCache, PlanProvider } from "../shared/plan-provider.js";
 import {
 	childEnvironment,
@@ -69,10 +69,14 @@ function defaults(): Dependencies {
 export function createExtension(overrides: Partial<Dependencies> = {}) {
 	return async function claudeSdkProvider(pi: ExtensionAPI): Promise<void> {
 		const deps = { ...defaults(), ...overrides };
-		if (isPiMetaInvocation([...deps.argv]) || !deps.enabled()) return;
+		if (isPiMetaInvocation([...deps.argv]) || !deps.enabled()) {
+			dropKeptPlanLimits("claude");
+			return;
+		}
 		const binary = deps.findClaude(deps.env);
 		if (!binary) {
 			log.debug("claude is not installed, provider stays off");
+			dropKeptPlanLimits("claude");
 			return;
 		}
 		const env = childEnvironment(deps.env);
@@ -81,7 +85,11 @@ export function createExtension(overrides: Partial<Dependencies> = {}) {
 		const sessions = new ClaudeSessions(() => deps.runtime.load(), options, limits);
 		const discover = async (isStopped: () => boolean): Promise<Discovery> => {
 			const login = await deps.readLoginStatus(binary, env);
-			if (!login.ok) return { status: login.failed ? "failed" : "signed-out", reason: login.reason };
+			if (!login.ok) {
+				// The limits kept over a reload can be from before the sign-out.
+				if (!login.failed && !isStopped()) limits.setAccount(undefined);
+				return { status: login.failed ? "failed" : "signed-out", reason: login.reason };
+			}
 			if (isStopped()) return { status: "failed", reason: "the session ended" };
 			const { query } = await deps.runtime.load();
 			const found = await discoverModels(query, options);

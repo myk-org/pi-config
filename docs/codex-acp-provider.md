@@ -72,7 +72,7 @@ While a session uses a `codex-acp` model, the TUI status line and the PiDash Inf
 
 To go on by itself when the plan is used up, turn on [`auto_resume_after_limit`](configuration.html#auto_resume_after_limit).
 
-The values come with every answer. While a `codex-acp` session is connected, `pi-ws-server` also asks the `codex` on its machine every 5 minutes, so the value includes what you use elsewhere. This sends no prompt and uses no tokens. Sessions share a value only when they are signed in with the same account.
+The values come with every answer. While a `codex-acp` session is connected, `pi-ws-server` also asks the `codex` on its machine every 5 minutes, so the value includes what you use elsewhere. This sends no prompt and uses no tokens. Sessions share a value only when they are signed in with the same account. The values stay when you `/reload`.
 
 ## Podman peers
 

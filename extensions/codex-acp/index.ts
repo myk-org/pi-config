@@ -15,7 +15,7 @@ import { getSetting } from "../orchestrator/project-settings.js";
 import { isPiMetaInvocation } from "../orchestrator/utils.js";
 import { createLogger } from "../shared/logger.js";
 import { resolvePiAgentDir } from "../shared/pi-agent-dir.js";
-import { createPlanLimitsReporter } from "../shared/plan-limits-reporter.js";
+import { createPlanLimitsReporter, dropKeptPlanLimits } from "../shared/plan-limits-reporter.js";
 import { createModelCache, type Env, type ModelCache, PlanProvider } from "../shared/plan-provider.js";
 import { AppServer, type Connect, connectProcess } from "./app-server.js";
 import { childEnvironment, findCodex, loginMarker, signInHint } from "./environment.js";
@@ -60,10 +60,14 @@ function defaults(): Dependencies {
 export function createExtension(overrides: Partial<Dependencies> = {}) {
 	return async function codexProvider(pi: ExtensionAPI): Promise<void> {
 		const deps = { ...defaults(), ...overrides };
-		if (isPiMetaInvocation([...deps.argv]) || !deps.enabled()) return;
+		if (isPiMetaInvocation([...deps.argv]) || !deps.enabled()) {
+			dropKeptPlanLimits("codex");
+			return;
+		}
 		const binary = deps.findCodex(deps.env);
 		if (!binary) {
 			log.debug("codex is not installed, provider stays off");
+			dropKeptPlanLimits("codex");
 			return;
 		}
 		const connect = deps.connect(binary, childEnvironment(deps.env));
