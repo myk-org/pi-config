@@ -279,6 +279,38 @@ describe("evaluateBashPolicy quoting, dangerous commands & workflow guards", () 
     }
   });
 
+  it("allows a known file in .pi/tmp whatever else the command says", async (t) => {
+    stubFileSystem(t);
+    for (const command of [
+      "P=.pi; cp a .pi/tmp/run.py; python .pi/tmp/run.py > .pi/tmp/log 2>&1",
+      "O=$(cat .pi/tmp/a); git commit -F - > .pi/tmp/commit.log <<'EOF'\nfix: refuse a hard link\n\nA symbolic link is refused.\nEOF",
+      "cd sub; P=.pi; make > .pi/tmp/log; cd ..",
+      "T=$PWD/.pi/tmp/x; cd /srv; (sleep 1) | make > $T/out.log",
+      "T=.pi/tmp/x; jq '.[]|select(.a)' b > $T/c; (S=$(date +%s); make > $T/o.log; echo $(( $(date +%s)-S )) >> $T/o.log)",
+    ]) {
+      assert.equal((await evaluateBashPolicy({ command, cwd: "/virtual/project", ui: null })).action, "allow", command);
+    }
+  });
+
+  it("still blocks a file in .pi/tmp that may be a link", async (t) => {
+    const settings = "/virtual/project/sub/.pi/pi-config-settings.json";
+    stubFileSystem(t, { "/virtual/project/sub/.pi/tmp/alias": settings });
+    for (const command of [
+      "P=.pi; cd sub; echo x > .pi/tmp/alias",
+      "P=.pi; cd other; cd ..; cd sub; echo x > .pi/tmp/alias",
+      'P=.pi; cd "$A"; echo x > .pi/tmp/log',
+      "P=.pi; pushd sub; echo x > .pi/tmp/log",
+      "T=$PWD/.pi/tmp; P=.pi; cd sub; echo x > $T/alias",
+      'P=.pi; link "$A" .pi/tmp/x; echo x > .pi/tmp/x',
+      'P=.pi; cp -al "$A" .pi/tmp/x; echo x > .pi/tmp/x',
+      "T=.pi/tmp/x; bash -c 'T=.pi/$A; echo x > $T'",
+      "T=.pi/tmp/x; bash <<'EOF'\nT=.pi/$A\necho x > $T\nEOF",
+      "T=.pi/tmp/x; select T in $A; do echo x > $T; done",
+    ]) {
+      assert.equal((await evaluateBashPolicy({ command, cwd: "/virtual/project", ui: null })).action, "block", command);
+    }
+  });
+
   it("still blocks a write to a hard link after such a variable (#2346)", async (t) => {
     stubFileSystem(t);
     let nlink = 1;
