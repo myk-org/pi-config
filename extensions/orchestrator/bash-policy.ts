@@ -2042,6 +2042,9 @@ const HEREDOC_DATA_SUBCOMMANDS =
 /** Options and variables that name a program to run. */
 const NAMES_A_PROGRAM = /(?<!\S)--(?:comp|pre\b)|(?<!\w)(?:GIT_\w*|GH_\w*|\w*EDITOR|\w*PAGER)=/;
 
+/** Python or Node code that can start a program, by a name it says openly. */
+const STARTS_A_PROGRAM = /system|subprocess|popen|spawn|exec|child_process|\bpty\b|\beval\b|__import__|importlib/i;
+
 /** True when each program in `script`, a command without its heredoc texts, is known to take them as data. */
 function takesHeredocsAsData(script: string): boolean {
   const pending = [withCommandVarValues(script)];
@@ -15670,7 +15673,12 @@ export async function evaluateBashStageA(input: BashPolicyInput): Promise<BashSt
     const maskedCmd = maskQuotedRegions(command);
     // A heredoc is text, apart from its substitutions, when no program in the command can run it.
     const { stripped, expandedSubs, unclosed } = stripHeredocBodiesPreservingOpeners(command);
-    const mayRunHeredoc = unclosed || runsShellCode(command) || !takesHeredocsAsData(stripped);
+    const mayRunHeredoc =
+      unclosed ||
+      runsShellCode(command) ||
+      !takesHeredocsAsData(stripped) ||
+      (/(?<![\w-])(?:python3?|node|tsx)(?![\w-])/.test(withoutQuoteMarks(withCommandVarValues(stripped))) &&
+        STARTS_A_PROGRAM.test(command));
     if (
       maybeSettingsWrite &&
       (mayRunHeredoc ? [command] : [stripped, ...expandedSubs]).some((text) =>

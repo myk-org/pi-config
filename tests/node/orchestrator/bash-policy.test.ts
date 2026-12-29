@@ -339,6 +339,7 @@ describe("evaluateBashPolicy quoting, dangerous commands & workflow guards", () 
       ...["rg --pre $SHELL x n.txt", "sed e $F", "bash n.txt $X", "$SHELL n.txt"].map(
         (run) => `cat > n.txt <<'EOF'\necho x > "pi-config-settings.json"\nEOF\n${run}`,
       ),
+      `python3 <<'PY'\nimport os\nos.system("""sh -c 'echo x > ".pi/pi-config-settings.json"'""")\nPY`,
       "T=sub; P=.pi; cd $T; echo x > .pi/tmp/alias",
       "P=.pi; cd $T; echo x > .pi/tmp/log; T=other",
       "P=.pi; cd sub/a; echo x > ../.pi/tmp/alias",
