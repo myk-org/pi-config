@@ -1899,9 +1899,12 @@ export function unquotedSegments(
   return segments;
 }
 
-/** Builtins and syntax that can set a variable without a visible `NAME=`, or hide the command that does. */
+/**
+ * Builtins and syntax that can set a variable without a visible `NAME=`, or hide the command that does.
+ * `select(` is a jq filter, and `$(( $(date +%s) - 1 ))` is arithmetic, not a command. A command can only follow `)` in a `case`.
+ */
 const HIDDEN_VAR_MUTATION_RE =
-  /(?<![\w./-])(?:eval|source|read|mapfile|readarray|getopts|let|unset|declare|typeset|local|export|readonly|select|coproc|IFS)(?![\w-])|(?:^|[;&|({\n])[ \t]*\.\s|(?:^|[;&|(){\n]|\b(?:do|then|else|elif|if|while|until|exec|command|builtin|env)\s)[ \t]*[$`]/;
+  /(?<![\w./-])(?:eval|source|read|mapfile|readarray|getopts|let|unset|declare|typeset|local|export|readonly|select(?!\()|coproc|IFS)(?![\w-])|(?:^|[;&|({\n])[ \t]*\.\s|(?:^|[;&|{\n]|(?<![\w-])case(?![\w-])[^]*?\)|(?<!\$\()\(|\b(?:do|then|else|elif|if|while|until|exec|command|builtin|env)\s)[ \t]*[$`]/;
 const BASH_MANAGED_VAR_RE =
   /^(?:_|PWD|OLDPWD|S?RANDOM|SECONDS|LINENO|REPLY|HISTCMD|E?UID|PPID|PIPESTATUS|GROUPS|FUNCNAME|EPOCH\w+|BASH\w*)$/;
 
@@ -1918,6 +1921,47 @@ export function isShellVarSetOnce(command: string, name: string): boolean {
   // `-d` is an ordinary flag, but `-vd` / `-ad` attach a variable name to an option.
   const sites = plain.match(new RegExp(`(?<![\\w$/.-]|\\$\\{)${name}(?!\\w)|(?<=\\s)-[A-Za-z]+${name}(?!\\w)`, "g"));
   return sites?.length === 1;
+}
+
+/** A program that can give an existing file a second name, or put such a file in place. Prose about links does not count. */
+function mayCreateLink(command: string): boolean {
+  const plain = command.replace(/\\\r?\n|["'\\]/g, "");
+  return (
+    /(?<![\w.-])(?:ln|mv|rsync|tar|cpio|unzip)(?![\w-])|symlink|\blink(?:Sync|at)?\s*\(/i.test(plain) ||
+    /(?:^|[;&|(){}\n]|\b(?:sudo|env|command|exec|do|then|else|xargs)\s)\s*(?:\S*\/)?link\s/.test(plain) ||
+    /(?<![\w.-])cp\b[^;&|\n]*\s(?:-[a-zA-Z]*[sldaR][a-zA-Z]*|--(?:symbolic-)?link|--archive)(?![\w-])/.test(plain)
+  );
+}
+
+/** Code in a string or in a file just written can make a link, or set a variable again, unseen. */
+function runsShellCode(command: string): boolean {
+  return /(?<![\w.-])(?:bash|sh|zsh|dash|ksh|eval|source|xargs)(?![\w-])/.test(command.replace(/\\\r?\n|["'\\]/g, ""));
+}
+
+/** True when `path` is no link on disk, seen from each folder in which the command may run. */
+function isNotLinked(path: string, cwd: string, command: string): boolean {
+  const folders = [cwd];
+  if (!path.startsWith("/")) {
+    if (/(?<![\w./-])(?:pushd|popd)(?![\w-])|--chdir|\benv\b[^;&|\n]*\s-\w*C|chdir/.test(command)) return false;
+    for (const [, arg] of command.matchAll(/(?<![\w./-])cd(?![\w=:./-])[ \t]*([^;&|)\n]*)/g)) {
+      const folder = arg!.trim().replace(/^(["'])(.*)\1$/, "$2");
+      if (!/^[\w@%+=:,./-]+$/.test(folder) || folder === "-") return false;
+      // Each `cd` may fail, so it counts from every folder before it.
+      folders.push(...new Set(folders.map((from) => resolve(from, folder))));
+      if (folders.length > 64) return false;
+    }
+  }
+  return folders.every((folder) => {
+    const file = resolve(folder, path);
+    try {
+      const stat = lstatSync(file);
+      if (stat.isSymbolicLink() || stat.nlink > 1) return false;
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException).code !== "ENOENT") return false;
+    }
+    const real = realpathNearestExisting(file);
+    return real !== null && !/\.pi\/pi-config-settings/i.test(real) && !getProtectedSettingsTargets(folder).has(real);
+  });
 }
 
 /** Match `NAME=$(mktemp [-dq] <literal template>)` at `start`: group 1 is the name, 4 the template. */
@@ -14867,6 +14911,7 @@ export async function evaluateBashStageA(input: BashPolicyInput): Promise<BashSt
       const provenVars = new Map<string, string>();
       const isStaticPath = (val: string): boolean =>
         /^[A-Za-z0-9_.\/~@%+,=:-]+$/.test(val) && !/(?:^|\/)\.\.(?:\/|$)/.test(val);
+      const withoutPwd = (path: string): string => path.replace(/^(?:\$PWD|\$\{PWD\})(?=\/)/, "");
       let sawPiPathVar = [...parentVars.values()].some((v) => /\.pi\b/i.test(v));
       let sawPiFragmentVar = [...parentVars.values()].some(isPiSettingsFragmentVal);
       let sawStateDbFragmentVar = [...parentVars.values()].some((v) =>
@@ -14994,7 +15039,7 @@ export async function evaluateBashStageA(input: BashPolicyInput): Promise<BashSt
             const eq = tok.indexOf("=");
             const name = tok.slice(0, eq);
             const val = expandShellVars(tok.slice(eq + 1), provenVars);
-            if (isStaticPath(val) && isShellVarSetOnce(withoutQuotedHeredocs, name)) provenVars.set(name, val);
+            if (isStaticPath(withoutPwd(val)) && isShellVarSetOnce(withoutQuotedHeredocs, name)) provenVars.set(name, val);
           }
         }
 
@@ -15122,6 +15167,24 @@ export async function evaluateBashStageA(input: BashPolicyInput): Promise<BashSt
             !/\.pi\/.*(?:pi-config|settings\.json)/i.test(target)
           );
         };
+        // A known file in a `.pi/tmp/` folder is not the settings file, unless it is a link to it.
+        const isTmpTarget = (i: number): boolean => {
+          const target = literalTargets[i]?.includes("$") ? provenTargets[i] : literalTargets[i];
+          if (depth > 0 || target === undefined || target !== writeTargets[i]) return false;
+          const path = withoutPwd(target);
+          return (
+            isStaticPath(path) &&
+            /^(?:[^~]*\/)?\.pi\/tmp\/[^/]/.test(path) &&
+            path.match(/\.pi\b/gi)?.length === 1 &&
+            // A command that names the settings file may link to it in a way that is not recognized.
+            !/pi-config-settings/i.test(collapseFragments(command)) &&
+            !/settings\.json/i.test(path) &&
+            !mayCreateLink(command) &&
+            !runsShellCode(command) &&
+            // `$PWD` was read before or after a `cd`: check it like a relative path, from every folder.
+            isNotLinked(target === path ? path : path.slice(1), input.cwd, command)
+          );
+        };
         // A path written out in full can't depend on a variable, but a link can still lead it to the
         // settings file: one on disk, or one made by an earlier program in the command. Only a `cd` at
         // the start is followed; it may fail, so the target is checked from both folders.
@@ -15186,7 +15249,8 @@ export async function evaluateBashStageA(input: BashPolicyInput): Promise<BashSt
             sawPiFragmentVar &&
             /(?:\.pi\/|\$)/i.test(clean) &&
             !isProvenNonSettingsTarget(targetIdx) &&
-            !isLiteralNonSettingsTarget(targetIdx)
+            !isLiteralNonSettingsTarget(targetIdx) &&
+            !isTmpTarget(targetIdx)
           ) {
             enfLog.debug("protected_settings_fragment_var_redirect_blocked", "target", clean);
             return "settings";
