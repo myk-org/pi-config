@@ -309,6 +309,7 @@ describe("evaluateBashPolicy quoting, dangerous commands & workflow guards", () 
       "T=.pi/tmp/x; case x in x) $A;; esac; echo x > $T",
       "T=$PWD/.pi/tmp/alias; P=.pi; cd sub; echo x > $T",
       "P=.pi; cd; echo x > .pi/tmp/log",
+      `P=.pi; python3 -c 'import os; getattr(os,"link")(".pi/pi-config-settings.json",".pi/tmp/x")'; echo x > .pi/tmp/x`,
       'P=.pi; /bin/ln -s "$A" .pi/tmp/x; echo x > .pi/tmp/x',
       "P=.pi; echo 'if true; then T=.pi/$A; fi; echo x > $T' > .pi/tmp/s; bash .pi/tmp/s",
     ]) {

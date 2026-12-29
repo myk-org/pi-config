@@ -15176,7 +15176,9 @@ export async function evaluateBashStageA(input: BashPolicyInput): Promise<BashSt
             isStaticPath(path) &&
             /^(?:[^~]*\/)?\.pi\/tmp\/[^/]/.test(path) &&
             path.match(/\.pi\b/gi)?.length === 1 &&
-            !/pi-config-settings|settings\.json/i.test(path) &&
+            // A command that names the settings file may link to it in a way that is not recognized.
+            !/pi-config-settings/i.test(collapseFragments(command)) &&
+            !/settings\.json/i.test(path) &&
             !mayCreateLink(command) &&
             !runsShellCode(command) &&
             // `$PWD` was read before or after a `cd`: check it like a relative path, from every folder.
