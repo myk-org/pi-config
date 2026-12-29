@@ -94,7 +94,10 @@ describe("registration", () => {
 
   it("starts nothing when the setting is off or codex is not installed", async () => {
     for (const overrides of [{ enabled: () => false }, { findCodex: () => undefined }]) {
+      const kept = { claude: {}, codex: {} };
+      (globalThis as Record<symbol, unknown>)[Symbol.for("pi-config.keptPlanLimits")] = kept;
       assert.equal((await registered(overrides)).codex.state.processes, 0);
+      assert.deepEqual(kept, { claude: {} }, "limits kept over a reload are dropped");
     }
   });
 });

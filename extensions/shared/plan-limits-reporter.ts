@@ -27,6 +27,11 @@ type KnownWindows = Partial<Record<PlanLimitName, { window: PlanLimitWindow; at:
 const KEPT = Symbol.for("pi-config.keptPlanLimits");
 type KeptLimits = Partial<Record<PlanName, { account: string | undefined; accountSince: number; known: KnownWindows }>>;
 
+/** For a provider that stays off after a reload: nobody would read its values. */
+export function dropKeptPlanLimits(plan: PlanName): void {
+	delete (globalThis as { [KEPT]?: KeptLimits })[KEPT]?.[plan];
+}
+
 /** Reports when the limits, the account or the model change, and whenever the hub has to hear it again. */
 export function createPlanLimitsReporter(pi: ExtensionAPI, plan: PlanName, provider: string): PlanLimitsReporter {
 	const kept = ((globalThis as { [KEPT]?: KeptLimits })[KEPT] ??= {});

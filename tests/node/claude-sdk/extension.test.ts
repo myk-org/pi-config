@@ -259,6 +259,15 @@ it("drops the limits kept over a reload when claude is signed out by then, and k
   }
 });
 
+it("drops the kept limits when the provider stays off", async () => {
+  for (const off of [{ enabled: () => false }, { findClaude: () => undefined }]) {
+    const kept = { claude: {}, codex: {} };
+    (globalThis as Record<symbol, unknown>)[Symbol.for("pi-config.keptPlanLimits")] = kept;
+    await load(off);
+    assert.deepEqual(kept, { codex: {} });
+  }
+});
+
 describe("in a Pi session", () => {
   async function startPi(replies: Reply[]) {
     const claude = createFakeClaude(replies);

@@ -15,7 +15,7 @@ import { getSetting } from "../orchestrator/project-settings.js";
 import { isPiMetaInvocation } from "../orchestrator/utils.js";
 import { createLogger } from "../shared/logger.js";
 import { resolvePiAgentDir } from "../shared/pi-agent-dir.js";
-import { createPlanLimitsReporter } from "../shared/plan-limits-reporter.js";
+import { createPlanLimitsReporter, dropKeptPlanLimits } from "../shared/plan-limits-reporter.js";
 import { createModelCache, type Discovery, type ModelCache, PlanProvider } from "../shared/plan-provider.js";
 import {
 	childEnvironment,
@@ -69,10 +69,14 @@ function defaults(): Dependencies {
 export function createExtension(overrides: Partial<Dependencies> = {}) {
 	return async function claudeSdkProvider(pi: ExtensionAPI): Promise<void> {
 		const deps = { ...defaults(), ...overrides };
-		if (isPiMetaInvocation([...deps.argv]) || !deps.enabled()) return;
+		if (isPiMetaInvocation([...deps.argv]) || !deps.enabled()) {
+			dropKeptPlanLimits("claude");
+			return;
+		}
 		const binary = deps.findClaude(deps.env);
 		if (!binary) {
 			log.debug("claude is not installed, provider stays off");
+			dropKeptPlanLimits("claude");
 			return;
 		}
 		const env = childEnvironment(deps.env);
