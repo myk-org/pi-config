@@ -228,13 +228,13 @@ async function run(config: RunConfig): Promise<void> {
   let modelFallback: ModelFallbackNote | undefined;
 
   const processStreamEvent = (ev: any): void => {
+    usageAcc.addEvent(ev, { model: activeModel });
     if (ev.type === "message_end" && ev.message?.role === "assistant") {
       for (const p of ev.message.content || []) {
         if (p.type === "text" && typeof p.text === "string") finalOutput = p.text;
       }
       if (ev.message.usage) {
         lastUsage = ev.message.usage;
-        usageAcc.add(ev.message, { model: activeModel });
       }
       const stopReason = typeof ev.message.stopReason === "string" ? ev.message.stopReason : undefined;
       if (stopReason === "error" || stopReason === "aborted") {
@@ -408,6 +408,7 @@ async function run(config: RunConfig): Promise<void> {
     outputStream.write(`\n[model fallback] ${from} -> ${to}: ${reason}\n`);
     activeArgs = withFallbackModelArgs(activeArgs, next);
     activeModel = next.model;
+    usageAcc.startAttempt();
     finalOutput = "";
     lastStopReason = undefined;
     lastErrorMessage = undefined;
@@ -488,13 +489,13 @@ async function run(config: RunConfig): Promise<void> {
               if (!trimmed) continue;
               try {
                 const ev = JSON.parse(trimmed);
+                usageAcc.addEvent(ev, { model: activeModel });
                 if (ev.type === "message_end" && ev.message?.role === "assistant") {
                   for (const p of ev.message.content || []) {
                     if (p.type === "text" && typeof p.text === "string") retryOutput = p.text;
                   }
                   if (ev.message.usage) {
                     lastUsage = ev.message.usage;
-                    usageAcc.add(ev.message, { model: activeModel });
                   }
                   const stopReason = typeof ev.message.stopReason === "string" ? ev.message.stopReason : undefined;
                   if (stopReason === "error" || stopReason === "aborted") {

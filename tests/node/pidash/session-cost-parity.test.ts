@@ -599,8 +599,7 @@ describe("PiDash daemon state & loopback /api/* sessionCostUsd exposure (#1769)"
       assert.equal(matchA.sessionCostUsd, 1.5);
       assert.deepEqual(matchA.sessionUsageTotals, totalsA);
 
-      // 2. /api/status excludes ephemeral subagentChild (no sessionFile — rolled up into parent)
-      // while including persisted subagentChild (non-empty sessionFile — skipped by parent recording)
+      // 2. /api/status leaves out agents, with and without a session file: their cost is in the parent
       registerPidashSession(
         srv.piClients,
         { send() {} },
@@ -639,10 +638,10 @@ describe("PiDash daemon state & loopback /api/* sessionCostUsd exposure (#1769)"
         execVersionCmd: async () => null,
       });
 
-      // Loopback caller sees supervised peer + persisted subagent cost, excludes ephemeral subagent: 1.5 + 2.25 + 0.75 + 5.0 = 9.5
+      // Loopback caller sees the supervised peer, but no agent twice: 1.5 + 2.25 + 5.0 = 8.75
       const localRes = await invokeApi(router, `/api/status?cwd=${encodeURIComponent(cwd)}`);
       assert.equal(localRes.statusCode, 200);
-      assert.equal(localRes.body.sessions.activeCostUsd, 9.5);
+      assert.equal(localRes.body.sessions.activeCostUsd, 8.75);
       const localPeer = localRes.body.sessions.sessions.find((s: SessionInfo) => s.sessionId === "s-peer");
       assert.equal(localPeer.sessionCostUsd, 5.0);
 
@@ -652,7 +651,7 @@ describe("PiDash daemon state & loopback /api/* sessionCostUsd exposure (#1769)"
         host: "192.168.1.10:19190",
       });
       assert.equal(remoteRes.statusCode, 200);
-      assert.equal(remoteRes.body.sessions.activeCostUsd, 9.5);
+      assert.equal(remoteRes.body.sessions.activeCostUsd, 8.75);
       const remotePeer = remoteRes.body.sessions.sessions.find((s: SessionInfo) => s.sessionId === "s-peer");
       assert.ok(remotePeer);
       assert.equal(remotePeer.sessionCostUsd, 5.0);
