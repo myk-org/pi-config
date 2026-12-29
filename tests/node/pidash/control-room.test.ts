@@ -230,4 +230,14 @@ describe("chat text (#2357)", () => {
     assert.ok(elements(container, "code").some((c) => c.textContent === "+"));
     assert.ok(container.textContent!.includes("[no](javascript:alert)"));
   });
+
+  it("shows a table with its cells, and leaves bars that are no table as text", async () => {
+    const container = await render(MessageList, { messages: [{
+      id: "a1", role: "assistant", text: "| Group | When |\n|---|:--|\n| **Idle** | `a|b` or c\\|d |\n| | last |\n\n| not a table |",
+    }] });
+    assert.equal(elements(container, "table").length, 1);
+    assert.deepEqual(elements(container, "th").map((c) => c.textContent), ["Group", "When"]);
+    assert.deepEqual(elements(container, "td").map((c) => c.textContent), ["Idle", "a|b or c|d", "", "last"]);
+    assert.ok(elements(container, "pre").some((p) => p.textContent === "| not a table |"));
+  });
 });

@@ -1,6 +1,6 @@
-import type { ReactNode } from "react";
+import { Fragment, type ReactNode } from "react";
 
-/** A fenced block, or a table: both need fixed-width letters to line up. */
+/** A fenced block, or a table. */
 const BLOCK = /(^```[^\n]*\n[\s\S]*?(?:^```[ \t]*$|(?![\s\S]))|(?:^[ \t]*\|.*(?:\n|$))+)/m;
 const INLINE = /(`[^`\n]+`|\*\*[^*\n]+\*\*|\[[^\]\n]+\]\(https?:\/\/[^\s()]+\)|^#{1,6} .+$)/m;
 
@@ -24,6 +24,32 @@ function inline(text: string, render: Render): ReactNode {
   });
 }
 
+const TABLE_RULE = /^[ \t]*\|[ \t:|-]*-[ \t:|-]*$/;
+
+/** Cells of one table row: a bar after a backslash or inside code belongs to the cell. */
+function cells(line: string): string[] {
+  const out = [""];
+  for (const piece of line.trim().replace(/^\|/, "").replace(/(?<!\\)\|$/, "").match(/\\.|`[^`]*`|[^]/g) ?? []) {
+    if (piece === "|") out.push("");
+    else out[out.length - 1] += piece === "\\|" ? "|" : piece;
+  }
+  return out.map((c) => c.trim());
+}
+
+function table(text: string, render: Render): ReactNode {
+  const [head, rule, ...rows] = text.trimEnd().split("\n");
+  if (!rule || !TABLE_RULE.test(rule)) return null;
+  const cell = "border border-border px-2.5 py-1.5 text-left align-top";
+  return (
+    <div className="my-1.5 overflow-x-auto whitespace-normal">
+      <table className="border-collapse">
+        <thead><tr>{cells(head).map((c, i) => <th key={i} scope="col" className={`${cell} bg-secondary font-semibold`}>{inline(c, render)}</th>)}</tr></thead>
+        <tbody>{rows.map((row, r) => <tr key={r}>{cells(row).map((c, i) => <td key={i} className={cell}>{inline(c, render)}</td>)}</tr>)}</tbody>
+      </table>
+    </div>
+  );
+}
+
 /**
  * Message text with code, tables, links, bold text and headings set apart. Everything stays text (no HTML), and a
  * pattern that does not match is shown as it was written.
@@ -31,6 +57,8 @@ function inline(text: string, render: Render): ReactNode {
 export function MessageText({ text, render }: { text: string; render: Render }) {
   return text.split(BLOCK).map((part, i) => {
     if (i % 2 === 1) {
+      const asTable = part.startsWith("```") ? null : table(part, render);
+      if (asTable) return <Fragment key={i}>{asTable}</Fragment>;
       const code = part.startsWith("```") ? part.replace(/^```[^\n]*\n/, "").replace(/\n?```[ \t]*$/, "") : part.trimEnd();
       return (
         <pre key={i} className="my-1.5 overflow-x-auto whitespace-pre rounded-lg border border-border bg-card p-3 font-mono text-xs [overflow-wrap:normal]">
