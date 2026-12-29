@@ -43,11 +43,13 @@ const PROGRAM_CALL =
   /(?<![\w$])(?:system|popen|Popen|run|call|check_call|check_output|getoutput|getstatusoutput|exec|execSync|execFile|execFileSync|spawn|spawnSync|execa|execv\w*|execl\w*)\s*\(/g;
 /** What such a call gives is the content of a file or another path, not the path itself. */
 const NOT_THE_PATH =
-  /\.read\w*\s*\(|\bread(?:File|Text|JSON)\w*\s*\(|\bjson\.loads?\s*\(|\bJSON\.parse\s*\(|\.parents?\b|\bdirname\s*\(/;
+  /\.parents?(?!\w)|(?:\.read\w*|\bread(?:File|Text|JSON)\w*|\bjson\.loads?|\bJSON\.parse|\bdirname)\s*\(/g;
 const READ_MODE = /^(?:r[bts]*|rU)$/;
 /** `join(`, `Path(` … before the first part of a path. */
 const PATH_BUILDER = /^(?:(?:await\s+)?[\w$.]*(?:join|resolve|realpath\w*|Path|str)\s*\(\s*)*/;
-const MAKES_TEMP_FOLDER = /^(?:await\s+)?[\w$.]*(?:mkdtemp(?:Sync)?|tmpdir|gettempdir|TemporaryDirectory|makeTempDir)\s*\(/;
+/** Only folders with a new random name: a fixed one such as `/tmp/x` can already be a link. */
+const MAKES_TEMP_FOLDER = /^(?:await\s+)?[\w$.]*(?:mkdtemp(?:Sync)?|TemporaryDirectory|makeTempDir)\s*\(/;
+const MAKES_LINK = /(?<!un)link|(?<![\w-])ln(?![\w-])/i;
 
 function maskStrings(source: string, language: CodeLanguage): { code: string; values: string[] } {
   const text = source.replace(/[\u0001\u0002]/g, "");
@@ -161,6 +163,24 @@ function receiverBefore(code: string, end: number): string {
   return code.slice(i, end);
 }
 
+/** `expression` without the parts that are the content of a file or a parent folder: `Path("a/b").parent / "c"` has only `c`. */
+function withoutOtherValues(expression: string): string {
+  let out = "";
+  let from = 0;
+  for (const match of expression.matchAll(NOT_THE_PATH)) {
+    if (match.index < from) continue;
+    out += expression.slice(from, match.index);
+    out = `${out.slice(0, out.length - receiverBefore(out, out.length).length)} 0`;
+    from = match.index + match[0].length;
+    if (!match[0].endsWith("(")) continue;
+    for (let depth = 1; from < expression.length && depth > 0; from++) {
+      if ("([{".includes(expression[from]!)) depth++;
+      else if (")]}".includes(expression[from]!)) depth--;
+    }
+  }
+  return out + expression.slice(from);
+}
+
 const quoteForShell = (text: string): string => `'${text.replace(/'/g, `'\\''`)}'`;
 
 export function codeWritesTarget(source: string, language: CodeLanguage, check: CodeWriteCheck): boolean {
@@ -171,21 +191,23 @@ export function codeWritesTarget(source: string, language: CodeLanguage, check: 
 
   /** Names of new temporary folders and paths in them: a file there is not the protected one. */
   const scratch = new Set<string>();
+  const makesLink = MAKES_LINK.test(source);
   const isScratch = (expression: string): boolean => {
+    if (makesLink || /\.parents?(?!\w)|\bdirname\s*\(/.test(expression)) return false;
     const literals = [...expression.matchAll(LITERAL)].map((match) => values[Number(match[1])]!);
     if (literals.some((value) => value.includes("..")) || /\?|\|\||\b(?:or|else)\b/.test(expression)) return false;
     if (argumentsAt(expression, 0).length > 1) return false;
     const first = expression.trim().replace(PATH_BUILDER, "");
     if (MAKES_TEMP_FOLDER.test(first)) return true;
-    if (first.startsWith("\u0001") && /^\/tmp\/[\w-]/.test(literals[0] ?? "")) return true;
     const name = first.startsWith("\u0001")
       ? /^\$?\{\s*([A-Za-z_$][\w$]*)\s*\}/.exec(literals[0] ?? "")?.[1]
       : /^[A-Za-z_$][\w$]*/.exec(first)?.[0];
     return name !== undefined && scratch.has(name);
   };
 
-  const isPath = (expression: string): boolean => {
-    if (isScratch(expression)) return false;
+  const isPath = (whole: string): boolean => {
+    if (isScratch(whole)) return false;
+    const expression = withoutOtherValues(whole);
     for (const [, index] of expression.matchAll(LITERAL)) {
       const value = values[Number(index)]!;
       if (!value.includes("\n") && check.target.test(value)) return true;
@@ -207,10 +229,32 @@ export function codeWritesTarget(source: string, language: CodeLanguage, check: 
     String.raw`(?<![\w$.])(?:(?:const|let|var)\s+)?[[{(]?\s*${nameList}\s*[\]})]?\s*(?::\s*[\w$.[\]| ]+)?(?::=|(?<![=!<>+*/%&|^-])=(?![=>]))\s*`,
     "g",
   );
+  let depth = 0;
+  let counted = 0;
   for (const match of code.matchAll(assignment)) {
+    for (; counted < match.index; counted++) {
+      if ("([".includes(code[counted]!)) depth++;
+      else if (")]".includes(code[counted]!)) depth--;
+    }
     const names = match[1]!.split(/\s*,\s*/);
     // A single name in brackets is a keyword argument: its value ends at the comma.
-    const value = expressionAt(code, match.index + match[0].length, names.length === 1);
+    const start = match.index + match[0].length;
+    const value = expressionAt(code, start, names.length === 1);
+    // `a, b = "x", "y"` gives each name its own value; `f(a, b="y", c)` looks similar but is a call.
+    const isStatement =
+      /^(?:const|let|var)\s/.test(match[0]) ||
+      (depth === 0 && !(match[0].startsWith("(") && /[\w$)\]]\s*$/.test(code.slice(Math.max(0, match.index - 20), match.index))));
+    if (names.length > 1 && isStatement && !/[)\]}]/.test(code[start + value.length] ?? "")) {
+      const list = value.trim();
+      const inner = /^[[(]/.test(list) ? argumentsAt(list, 1) : argumentsAt(list, 0);
+      if (inner.length === names.length && !inner.some((item) => /^(?:\.\.\.|\*)/.test(item))) {
+        for (const [i, name] of names.entries()) {
+          assignments.push({ names: [name], value: inner[i]! });
+          expressions.set(name, inner[i]!);
+        }
+        continue;
+      }
+    }
     assignments.push({ names, value });
     if (names.length === 1) expressions.set(names[0]!, value);
   }
@@ -246,7 +290,7 @@ export function codeWritesTarget(source: string, language: CodeLanguage, check: 
   for (let before = -1; before !== holders.size; ) {
     before = holders.size;
     for (const { names, value } of assignments) {
-      if (!NOT_THE_PATH.test(value) && isPath(value)) for (const name of names) holders.add(name);
+      if (isPath(value)) for (const name of names) holders.add(name);
     }
   }
 
@@ -271,7 +315,7 @@ export function codeWritesTarget(source: string, language: CodeLanguage, check: 
   for (const match of code.matchAll(PATH_METHOD)) {
     const method = match[1]!;
     const args = argumentsAt(code, match.index + match[0].length);
-    if (method === "replace" && args.length !== 1) continue;
+    if (method === "replace" && (language === "js" || args.length !== 1)) continue;
     if (method === "open" && !isWritingMode(args, 0)) continue;
     if (isPath(receiverBefore(code, match.index))) return true;
     if ((method === "rename" || method === "replace") && args[0] && isPath(args[0])) return true;
@@ -302,7 +346,20 @@ export function codeWritesTarget(source: string, language: CodeLanguage, check: 
     return words;
   };
   for (const match of code.matchAll(PROGRAM_CALL)) {
-    const words = argumentsAt(code, match.index + match[0].length).flatMap((arg) => wordsOf(arg, 0));
+    const args = argumentsAt(code, match.index + match[0].length);
+    if (language === "python" && args.some((arg) => /^shell\s*=\s*(?:True|1)$/.test(arg))) {
+      const given = args.find((arg) => /^args\s*=/.test(arg))?.replace(/^args\s*=\s*/, "") ?? args[0]!;
+      if (/^[[(]/.test(expressions.get(given)?.trim() ?? given)) {
+        // The shell runs only the first item; the others are its `$0`, `$1` …
+        const [command = "", ...rest] = wordsOf(given, 0);
+        const filled = command.replace(/\$\{?([\d@*])\}?/g, (_use, which) =>
+          /\d/.test(which) ? (rest[Number(which)] ?? "") : rest.slice(1).join(" "),
+        );
+        if (check.shellWrites(filled)) return true;
+        continue;
+      }
+    }
+    const words = args.flatMap((arg) => wordsOf(arg, 0));
     // One string can be a whole command line; several are its words.
     if (words.some((word) => check.shellWrites(word)) || check.shellWrites(words.map(quoteForShell).join(" "))) return true;
   }

@@ -409,6 +409,15 @@ describe("evaluateBashPolicy quoting, dangerous commands & workflow guards", () 
         `cat > a.py <<'EOF'\nopen("${F}", "w").write("{}")\nEOF\npython3 a.py`,
         `bash -c "python3 -c 'open(\\"${F}\\", \\"w\\").write(1)'"`,
         py(`import tempfile\nt = tempfile.mkdtemp()\nopen(t + "/../../${F}", "w").write("{}")`),
+        py(`import os\nos.symlink(".pi", "/tmp/x")\nopen("/tmp/x/pi-config-settings.json", "w").write("{}")`),
+        py(`open("/tmp/x/pi-config-settings.json", "w").write("{}")`),
+        py(`import os, tempfile\nt = tempfile.mkdtemp()\nos.symlink("/virtual/project/.pi", t + "/x")\nopen(t + "/x/pi-config-settings.json", "w").write("{}")`),
+        py(`from pathlib import Path\np = Path("${F}").parent / "pi-config-settings.json"\np.write_text("x")`),
+        js(`const file = path.join(path.dirname("${F}"), "pi-config-settings.json");\nfs.writeFileSync(file, "x");`),
+        js(`const [other, file] = ["unrelated", "${F}"];\nfs.writeFileSync(file, "x");`),
+        py(`def save(a, target, c):\n    open(target, "w").write(c)\nsave(1, target="${F}", c="x")`),
+        py(`import subprocess\nsubprocess.run(["cat a > $0", "${F}"], shell=True)`),
+        py(`import subprocess\nsubprocess.run(["cp a ${F}"], shell=True)`),
       ]) {
         assert.equal(await isRefused(command), true, command);
       }
@@ -426,6 +435,11 @@ describe("evaluateBashPolicy quoting, dangerous commands & workflow guards", () 
         js(`const d = JSON.parse(fs.readFileSync("${F}", "utf8"));\nfs.writeFileSync("out.json", JSON.stringify(d));`),
         js(`const dir = mkdtempSync(join(tmpdir(), "x-"));\nwriteFileSync(join(dir, ".pi", "pi-config-settings.json"), "{}");`),
         `python3 -c 'import json; print(json.load(open("${F}"))["dco"])'`,
+        js(`const [other, safe] = ["unrelated", "${F}"];\nfs.writeFileSync(other, "x");`),
+        py(`other, safe = "unrelated", "${F}"\nopen(other, "w").write("x")`),
+        py(`from pathlib import Path\nlog = Path("${F}").parent / "notes.txt"\nlog.write_text("x")`),
+        py(`import subprocess\nsubprocess.run(["cp", "a", "${F}"], shell=True)`),
+        `node -e 'console.log("pi-config-settings.json".replace("x"))'`,
         `node -e 'require("fs").writeFileSync("tests/pi-config-settings.test.ts", "x")'`,
       ]) {
         assert.equal(await isRefused(command), false, command);

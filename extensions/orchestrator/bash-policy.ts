@@ -15513,8 +15513,8 @@ export async function evaluateBashStageA(input: BashPolicyInput): Promise<BashSt
           continue;
         }
 
-        // Direct file-mutating commands targeting state.db (note: settings `cp`/interpreter
-        // co-occurrence is intentionally kept out of the narrow text guard per PR #950;
+        // Direct file-mutating commands targeting state.db (note: a shell `cp` to the settings
+        // is intentionally kept out of the narrow text guard per PR #950, code is checked in `codeWritesSettings`;
         // restricted_folders enforces a monotonic in-process floor against external tampering).
         if (fileMutateOps.has(cmdWord)) {
           if (mentionsStateDb || (sawStateDbFragmentVar && unresolvedVarOrPositionalRe.test(expandedSeg))) {
