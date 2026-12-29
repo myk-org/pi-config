@@ -171,6 +171,9 @@ drop mandatory skill instructions. Deploy reloads (`session_shutdown`/`session_s
 `reason: "reload"`) preserve `loadedRealPaths` and partial-read intervals while still refreshing skill
 discovery caches, so a deploy reload never forces a re-read.
 
+After a compaction, the text of the skills that were loaded (up to 48,000 bytes) is sent again: in the
+same run when the work goes on, or with your next prompt. So the next edit is not refused for it.
+
 ### PiDash Visibility
 
 PiDash exposes `requireBeforeWork` on `GET /api/skills` (per-skill boolean plus top-level
