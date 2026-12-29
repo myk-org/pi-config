@@ -223,6 +223,8 @@ export function MessageList({ messages, searchQuery, searchType, streaming, scro
     if (!target) return;
     log.debug("jump to prompt", { id });
     target.scrollIntoView({ block: "start" });
+    // Rows outside the view have an estimated height until they are drawn: correct the place after that.
+    requestAnimationFrame(() => requestAnimationFrame(() => target.scrollIntoView({ block: "start" })));
     // Now, not at the scroll event: new text before it would pull the chat back to the end.
     syncAutoScroll();
   }, [syncAutoScroll]);

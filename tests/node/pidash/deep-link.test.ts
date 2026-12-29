@@ -818,8 +818,8 @@ describe("New session dialog (#2357)", () => {
     await click(button(container, "New session"));
     const select = elements(container, "select").find((el) => el.getAttribute("id") === "new-session-target")!;
     assert.deepEqual(
-      elements(select, "optgroup").map((g) => [g.getAttribute("label"), elements(g, "option").map((o) => o.textContent)]),
-      [["alpha", ["First · main", "Second · main · working"]], ["beta", ["Other · main"]]],
+      elements(select, "option").map((o) => o.textContent),
+      ["alpha · First · main", "alpha · Second · main · working", "beta · Other · main"],
     );
     (select as any).value = "b1";
     await act(async () => { select.dispatchEvent(new Event("change", { bubbles: true })); });

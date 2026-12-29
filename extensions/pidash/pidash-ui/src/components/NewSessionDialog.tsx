@@ -22,10 +22,10 @@ interface Props {
   onClose: () => void;
 }
 
-/** Tells two sessions of one project apart. */
+/** Project first; the rest tells two sessions of one project apart. */
 function targetLabel(s: SessionInfo): string {
   const state = s.activity === "waiting_for_input" ? "waiting for you" : s.activity === "working" ? "working" : "";
-  return [sessionRowDisplayLabel(s), s.branch, s.remote && s.machine, state].filter(Boolean).join(" · ");
+  return [projectName(s.cwd), sessionRowDisplayLabel(s), s.branch, s.remote && s.machine, state].filter(Boolean).join(" · ");
 }
 
 /** #968 D — new session creation: the Pi it runs in, name and initial model. */
@@ -36,11 +36,7 @@ export function NewSessionDialog({ send, onMessage, sessionId, targets, onTarget
   const [filter, setFilter] = useState("");
 
   const target = targets.find((s) => s.sessionId === sessionId);
-  const projects = useMemo(() => {
-    const byCwd = new Map<string, SessionInfo[]>();
-    for (const s of targets) byCwd.set(s.cwd, [...(byCwd.get(s.cwd) ?? []), s]);
-    return [...byCwd].sort(([a], [b]) => projectName(a).localeCompare(projectName(b)));
-  }, [targets]);
+  const choices = useMemo(() => [...targets].sort((a, b) => targetLabel(a).localeCompare(targetLabel(b))), [targets]);
 
   useEffect(() => {
     // Each Pi has its own models.
@@ -87,11 +83,7 @@ export function NewSessionDialog({ send, onMessage, sessionId, targets, onTarget
             onChange={(e) => { const next = targets.find((s) => s.sessionId === e.target.value); if (next) onTarget(next); }}
           >
             {!target && <option value="" disabled>Choose an open Pi</option>}
-            {projects.map(([cwd, sessions]) => (
-              <optgroup key={cwd} label={projectName(cwd)}>
-                {sessions.map((s) => <option key={s.sessionId} value={s.sessionId}>{targetLabel(s)}</option>)}
-              </optgroup>
-            ))}
+            {choices.map((s) => <option key={s.sessionId} value={s.sessionId}>{targetLabel(s)}</option>)}
           </select>
           {target && (
             <p className="mt-1.5 text-xs text-muted-foreground">
