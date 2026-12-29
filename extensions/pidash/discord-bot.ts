@@ -19,12 +19,9 @@ import { isPidAlive } from "../shared/file-lock.ts";
 import { createLogger } from "../shared/logger.ts";
 import {
   DEFAULT_BIND_ADDRESS,
-  formatHostForUrl,
-  isLoopbackBindAddress,
-  parseBindAddress,
   resolveReachableUrl,
 } from "../shared/lan-host.ts";
-import { SETTINGS_KEYS, getSetting, resolveSetting } from "../orchestrator/project-settings.ts";
+import { SETTINGS_KEYS, getSetting, resolvePidiffBind, resolveSetting } from "../orchestrator/project-settings.ts";
 import {
   buildDiffEmbed,
   buildErrorEmbed,
@@ -210,48 +207,15 @@ const NEW_SESSION_RPC_TIMEOUT_MS = 30_000;
 const MCP_AUTOCOMPLETE_CACHE_TTL_MS = 30_000;
 const COMS_AUTOCOMPLETE_CACHE_TTL_MS = 10_000;
 
-/**
- * Resolve the user-reachable PiDiff URL for Discord links (`/diff`, status card) using
- * explicit `PI_PIDIFF_HOST` when set (matching `extensions/pidiff/pidiff.ts`), otherwise
- * the configured `pidiff_bind` (matching the TUI QR code via `resolveReachableUrl`).
- */
+/** The PiDiff page of a session, or null when its folder is not a Git repo. The bot runs on the machine of the hub, as PiDiff does. */
 export function resolveDiscordDiffUrl(
-  port: number | undefined | null,
-  opts?: {
-    bind?: string | null;
-    cwd?: string;
-    env?: Record<string, string | undefined>;
-    interfaces?: Parameters<typeof resolveReachableUrl>[0]["interfaces"];
-  },
+  session: { sessionId?: string; cwd?: string; branch?: string; repo?: { worktrees?: unknown[] } } | null | undefined,
+  interfaces?: Parameters<typeof resolveReachableUrl>[0]["interfaces"],
 ): ReturnType<typeof resolveReachableUrl> | null {
-  if (!port) return null;
-  const env = opts?.env ?? process.env;
-  const explicitHost = (env.PI_PIDIFF_HOST || "").trim();
-  if (explicitHost) {
-    if (parseBindAddress(explicitHost) !== null) {
-      return resolveReachableUrl({ bind: explicitHost, port, interfaces: opts?.interfaces });
-    }
-    const host = formatHostForUrl(explicitHost);
-    return {
-      url: `http://${host}:${port}`,
-      host,
-      bind: explicitHost,
-      isLoopback: isLoopbackBindAddress(explicitHost),
-    };
-  }
-  let bind = (opts?.bind ?? "").trim();
-  if (!bind) {
-    try {
-      const setting = getSetting(opts?.cwd || process.cwd(), "pidiff_bind");
-      if (typeof setting === "string" && setting.trim()) bind = setting.trim();
-    } catch {
-      /* ignore settings lookup errors */
-    }
-  }
-  if (!bind) {
-    bind = (env.PI_PIDIFF_BIND || env.PI_WS_BIND || "").trim() || DEFAULT_BIND_ADDRESS;
-  }
-  return resolveReachableUrl({ bind, port, interfaces: opts?.interfaces });
+  if (!session?.sessionId || !(session.branch || session.repo?.worktrees?.length)) return null;
+  const query = new URLSearchParams({ session: session.sessionId, ...(session.cwd ? { worktree: session.cwd } : {}) });
+  const cwd = process.cwd();
+  return resolveReachableUrl({ bind: resolvePidiffBind(cwd), port: Number(getSetting(cwd, "pidiff_port")), path: `/?${query}`, interfaces });
 }
 
 export interface DiscordBotHandle {
@@ -957,7 +921,7 @@ export function setupDiscordBot(opts: SetupDiscordBotOptions): DiscordBotHandle 
   }
 
   async function resolveUsableDiffUrl(session: any): Promise<{ url: string | null; reason?: DiffUnavailableReason }> {
-    const diff = resolveDiscordDiffUrl(session?.diffPort, { cwd: session?.cwd });
+    const diff = resolveDiscordDiffUrl(session);
     if (!diff) return { url: null, reason: "none" };
     if (diff.isLoopback) {
       log.debug("omitting loopback-only diff url for discord", { url: diff.url });

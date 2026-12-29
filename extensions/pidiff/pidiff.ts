@@ -1,16 +1,15 @@
 /**
- * pidiff — diff viewer extension (thin UI daemon manager + `pi-ws-server` peer `diff.*` RPCs).
+ * pidiff — diff viewer extension.
  *
- * Registers `diff.{status,changes,file,worktrees,commits,review}` RPC handlers on the
- * session's shared `pi-ws-server` `/ws/peer` connection (via `ws-hub`) so diffs execute
- * in the peer's own workspace without host disk access or a duplicate `/ws/pi` socket.
+ * Every session answers the hub's `diff.{status,changes,file,worktrees,commits,review}` requests in its own workspace,
+ * so one `pidiff-server` on the hub's machine shows the diffs of all sessions, remote ones and Podman peers included.
  *
- * Also manages the per-project `pidiff-server` browser UI daemon (`.pi/run/pidiff.{port,pid,spawning}`),
- * TUI `8-diff` status bar link + QR tooltip, and `/pidiff [start|stop|restart|status]` command.
+ * Interactive sessions also start that server when the hub runs on this machine, show the `pi-diff` link in the
+ * footer, and offer `/pidiff [start|stop|restart|status]`.
  */
 
 import { execFileSync } from "node:child_process";
-import * as fs from "node:fs";
+import * as os from "node:os";
 import * as path from "node:path";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { hyperlink } from "@earendil-works/pi-tui";
@@ -20,60 +19,35 @@ import {
   getGitBranch,
   registerDaemonCommand,
   spawnDaemon,
+  stoppedMarkerFile,
   subscribeDaemonSettingsChanged,
   waitForDaemon,
   type DaemonAction,
   type DaemonActionResult,
+  type StoppedMarker,
 } from "../shared/daemon-manager.js";
-import {
-  DEFAULT_BIND_ADDRESS,
-  formatHostForUrl,
-  parseBindAddress,
-  resolveLocalProbeHost,
-  resolveReachableUrl,
-} from "../shared/lan-host.js";
+import { fetchHubPort, resolveHubAddress, resolveRemoteHubHttpTarget, type RemoteHubHttpTarget } from "../shared/hub-http.js";
+import { formatHostForUrl, resolveLocalProbeHost, resolveReachableUrl } from "../shared/lan-host.js";
 import { createLogger } from "../shared/logger.js";
 import { markHumanRelayedPrompt, resolveBridgeSessionKey } from "../shared/session-bridge.js";
 import { hasInteractiveTui, isHeadlessChildSession, isLiveExtensionCtx } from "../shared/live-ctx.js";
 import { shouldSkipOneshotRegister } from "../shared/oneshot.js";
-import { clearSettingsCache, getSetting, isRemoteHubMode } from "../orchestrator/project-settings.js";
+import { clearSettingsCache, getRemoteHubConfig, getSetting, isRemoteHubMode, resolvePidiffBind } from "../orchestrator/project-settings.js";
 import { buildDaemonQrTooltip, clearSlotTooltip, setSlotTooltip } from "../orchestrator/status-bar.js";
-import { getProjectRunDir, resolveRepoRoot } from "../orchestrator/utils.js";
 import { createPeerDiffRpcHandlers } from "./diff-ops.js";
-import {
-  acquireSpawnLocks,
-  evaluateSpawnLock,
-  findLiveLockfile,
-  readLockfile,
-  releaseSpawnLocks,
-  resolveSpawnPort,
-  stopPidiffDaemon,
-  writeLockfile,
-} from "./lockfile.js";
-
-/** Re-exports for callers/tests that import directly from pidiff. */
-export { evaluateSpawnLock, findRunningPidiffPort } from "./lockfile.js";
+import { pidiffStoppedPath, readPidiffLock, type PidiffLock, stopOldProjectServer, stopPidiffServer } from "./lockfile.js";
 
 const DIFF_NOTIFY_DEBOUNCE_MS = 500;
 const MUTATING_DIFF_TOOLS = new Set(["write", "edit", "bash"]);
+/** How often to look for a server that is not there yet, and whether a known one still answers. */
+const SEARCH_INTERVAL_MS = 15_000;
+const WATCH_INTERVAL_MS = 60_000;
 
 const log = createLogger("pidiff");
 const debugLog = (msg: string) => log.debug(msg);
 
 function isGitRepo(cwd: string): boolean {
   try { execFileSync("git", ["rev-parse", "--git-dir"], { cwd, stdio: "ignore" }); return true; } catch { return false; }
-}
-
-/** Resolve host for PiDiff daemon HTTP health checks (#1512). */
-export function resolvePidiffHost(env: Record<string, string | undefined> = process.env): string {
-  const configured = (env.PI_PIDIFF_HOST || "").trim();
-  return configured || "127.0.0.1";
-}
-
-/** Resolve optional explicit PiDiff port override. */
-export function resolvePidiffPortOverride(env: Record<string, string | undefined> = process.env): number | null {
-  const raw = Number.parseInt((env.PI_PIDIFF_PORT || "").trim(), 10);
-  return Number.isInteger(raw) && raw > 0 && raw <= 65535 ? raw : null;
 }
 
 /**
@@ -109,43 +83,26 @@ export function formatReviewMessage(parsed: { comments: any[]; summary?: string 
   return `## pidiff: Code Review Comments\n\n\`\`\`json\n${JSON.stringify(review)}\n\`\`\`\n\nPlease address these review comments.`;
 }
 
-/**
- * True when `ctx` is eligible to participate in PiDiff:
- * - Interactive TUI sessions (`ctx.mode === "tui"`)
- * - Supervised headless COMS RPC peers (`ctx.mode === "rpc"` with `PI_COMS_SUPERVISED_PEER === "1"`)
- */
-export function isSupervisedRpcPeerCtx(
-  ctx: unknown,
-  env: NodeJS.ProcessEnv = process.env,
-): boolean {
-  if (env.PI_SUBAGENT_CHILD === "1") return false;
-  if (!isLiveExtensionCtx(ctx)) return false;
-  return (ctx as { mode?: unknown }).mode === "rpc" && env.PI_COMS_SUPERVISED_PEER === "1";
-}
-
-export function isPidiffConnectableCtx(
-  ctx: unknown,
-  env: NodeJS.ProcessEnv = process.env,
-): boolean {
-  if (env.PI_SUBAGENT_CHILD === "1") return false;
-  if (!isLiveExtensionCtx(ctx)) return false;
-  const mode = (ctx as { mode?: unknown }).mode;
-  if (mode === "tui") return true;
-  return mode === "rpc" && env.PI_COMS_SUPERVISED_PEER === "1";
-}
-
 export interface PidiffRegisterOptions {
-  reconnectPollIntervalMs?: number;
-  /** Test injection seams for spawn/readiness isolation & live settings restart tests. */
-  resolveSpawnPortFn?: (preferred: number | null | undefined, bind?: string) => Promise<number>;
-  spawnServerFn?: (port: number, cwd: string, bind?: string) => void;
-  stopDaemonFn?: () => void;
-  probeHealthFn?: (port: number) => Promise<boolean>;
-  waitReadyFn?: (port: number, maxWaitSeconds: number, onLog: (msg: string) => void) => Promise<boolean>;
-  /** Kept optional for backwards-compatible test call sites; pidiff no longer opens `/ws/pi`. */
-  createWebSocketFn?: (url: string) => any;
+  /** Test seams: no test starts, stops or reaches a real server. */
+  spawnServerFn?: (port: number, bind: string) => void;
+  stopServerFn?: () => Promise<void> | void;
+  readLockFn?: () => PidiffLock | null;
+  stopOldServerFn?: (projectDir: string) => Promise<void> | void;
+  probeHealthFn?: (port: number, host: string) => Promise<boolean>;
+  fetchHubPortFn?: (hub: RemoteHubHttpTarget) => Promise<number | null>;
+  waitReadyFn?: (port: number, maxWaitSeconds: number) => Promise<boolean>;
+  stoppedMarker?: StoppedMarker;
+  isGitRepoFn?: (cwd: string) => boolean;
   settingsDebounceMs?: number;
-  restartWaitMs?: number;
+  searchIntervalMs?: number;
+}
+
+interface FoundServer {
+  port: number;
+  /** The bind address of the server, or the host name of the hub's machine. */
+  host: string;
+  remote: boolean;
 }
 
 export function registerPidiff(pi: ExtensionAPI, opts: PidiffRegisterOptions = {}): void {
@@ -155,441 +112,221 @@ export function registerPidiff(pi: ExtensionAPI, opts: PidiffRegisterOptions = {
   const registrationEnv: NodeJS.ProcessEnv = {
     PI_SUBAGENT_CHILD: process.env.PI_SUBAGENT_CHILD,
     PI_COMS_SUPERVISED_PEER: process.env.PI_COMS_SUPERVISED_PEER,
-    PI_PIDIFF_HOST: process.env.PI_PIDIFF_HOST,
-    PI_PIDIFF_PORT: process.env.PI_PIDIFF_PORT,
     PI_COMS_CONTAINER_NAME: process.env.PI_COMS_CONTAINER_NAME,
     PI_PEER_CNAME: process.env.PI_PEER_CNAME,
     PI_PEER_PROJECT: process.env.PI_PEER_PROJECT,
   };
-  const canConnectCtx = (ctx: unknown): boolean => isPidiffConnectableCtx(ctx, registrationEnv);
-
   const projectCwd = process.cwd();
-  const hasExplicitHostEnv = Boolean((registrationEnv.PI_PIDIFF_HOST || "").trim());
   const getPidiffCwd = (ctx?: any): string => (typeof ctx?.cwd === "string" && ctx.cwd ? ctx.cwd : projectCwd);
   const isPidiffEnabled = (ctx?: any): boolean => Boolean(getSetting(getPidiffCwd(ctx), "pidiff_enable"));
-  const getPidiffBind = (ctx?: any): string => {
-    const envBind = parseBindAddress(process.env.PI_WS_BIND);
-    if (envBind) return envBind;
+  const wantedAddress = (ctx: any): { port: number; bind: string } => {
     const cwd = getPidiffCwd(ctx);
-    return parseBindAddress(getSetting(cwd, "pi_ws_bind")) ?? DEFAULT_BIND_ADDRESS;
+    return { port: Number(getSetting(cwd, "pidiff_port")), bind: resolvePidiffBind(cwd) };
   };
-  const getPidiffHost = (ctx?: any): string => {
-    if (hasExplicitHostEnv) return resolvePidiffHost(registrationEnv);
-    return resolveLocalProbeHost(getPidiffBind(ctx));
-  };
-  const getPidiffDisplayUrl = (port: number, ctx?: any): string => {
-    if (hasExplicitHostEnv) {
-      const explicit = resolvePidiffHost(registrationEnv);
-      return parseBindAddress(explicit)
-        ? resolveReachableUrl({ bind: explicit, port }).url
-        : `http://${formatHostForUrl(explicit)}:${port}`;
-    }
-    return resolveReachableUrl({ bind: getPidiffBind(ctx), port }).url;
-  };
+
+  const hasGitRepo = opts.isGitRepoFn ?? isGitRepo;
+  const probe = opts.probeHealthFn ?? ((port: number, host: string) => checkHealth(port, host, true));
+  const readLock = opts.readLockFn ?? readPidiffLock;
+  const stopServer = opts.stopServerFn ?? stopPidiffServer;
+  const stopOldServer = opts.stopOldServerFn ?? stopOldProjectServer;
+  const askHubForPort = opts.fetchHubPortFn ?? ((hub: RemoteHubHttpTarget) => fetchHubPort("pidiffPort", hub));
+  const stopped = opts.stoppedMarker ?? stoppedMarkerFile(pidiffStoppedPath());
+  const searchIntervalMs = opts.searchIntervalMs ?? SEARCH_INTERVAL_MS;
 
   let lastCtx: any = null;
   let shuttingDown = false;
-  let userStopped = false;
-  let lockDir = "";
-  let attachLockDirs: string[] = [];
-  let isSupervisedPeerSession = false;
-  let currentRepoKey = "";
-  let activePort = 0;
-  let activePortRepoKey = "";
-  let connectGen = 0;
-  let inFlightConnect: Promise<number | null> | null = null;
-  let pollTimer: ReturnType<typeof setInterval> | null = null;
+  let found: FoundServer | null = null;
+  let inGitRepo = false;
+  /** Grows with every session, command and changed setting, so that a slower earlier search never wins. */
+  let generation = 0;
+  let searchTimer: ReturnType<typeof setTimeout> | null = null;
   let diffNotifyTimer: ReturnType<typeof setTimeout> | null = null;
 
-  const pidiffPortOverride = resolvePidiffPortOverride(registrationEnv);
-  const probePidiffHealth = opts.probeHealthFn ?? ((port: number) => checkHealth(port, getPidiffHost(lastCtx)));
-  const resolvePortForSpawn = opts.resolveSpawnPortFn ?? resolveSpawnPort;
-  const waitReadyFn =
-    opts.waitReadyFn ??
-    ((port: number, maxWaitSeconds: number, onLog: (msg: string) => void) =>
-      waitForDaemon(port, maxWaitSeconds, onLog, probePidiffHealth));
-  const pollIntervalMs = opts.reconnectPollIntervalMs ?? 15_000;
-  const restartWaitMs = opts.restartWaitMs ?? 500;
-  let unsubSettingsWatch: (() => void) | null = null;
+  // ── The server and its link ───────────────────────────────────────
 
-  function getScopedActivePort(): number {
-    return activePort && activePortRepoKey === currentRepoKey ? activePort : 0;
+  function serverUrl(server: FoundServer): string {
+    return server.remote
+      ? `http://${formatHostForUrl(server.host)}:${server.port}`
+      : resolveReachableUrl({ bind: server.host, port: server.port }).url;
   }
 
-  function readFirstAttachLockPort(): number | null {
-    for (const dir of attachLockDirs) {
-      if (!dir) continue;
-      const lock = readLockfile(dir);
-      if (lock?.port) return lock.port;
-    }
-    return null;
-  }
-
-  function resolveRepoKeyForCtx(ctx: any): string {
-    const cwd = typeof ctx?.cwd === "string" ? ctx.cwd : "";
-    if (!cwd) return currentRepoKey;
-    if (isSupervisedRpcPeerCtx(ctx, registrationEnv)) {
-      return path.resolve(resolveRepoRoot(cwd));
-    }
-    return path.resolve(cwd);
-  }
-
-  function clearStatus(ctx?: any): void {
-    clearSlotTooltip("pidiff");
-    try {
-      const target = ctx ?? lastCtx;
-      if (target?.hasUI) target.ui.setStatus("8-diff", undefined);
-    } catch {}
-  }
-
-  function setStatus(ctx: any): void {
-    try {
-      if (ctx?.hasUI && activePort) {
-        const portSnapshot = activePort;
-        const link = hyperlink("pi-diff", getPidiffDisplayUrl(portSnapshot, ctx));
-        ctx.ui.setStatus("8-diff", ctx.ui.theme.fg("accent", link));
-        setSlotTooltip("pidiff", (theme, termRows, termCols) => {
-          const bind = getPidiffBind(ctx);
-          return buildDaemonQrTooltip({
-            service: "pi-diff",
-            port: portSnapshot,
-            bind,
-            termRows,
-            termCols,
-            theme,
-          });
-        });
-      }
-    } catch {
-      // ctx may be stale if session was replaced
-    }
-    if (activePort) pi.events?.emit("diff-viewer:port", activePort);
-  }
-
-  function doSpawn(port: number, cwd: string, bind?: string): void {
-    if (isRemoteHubMode(cwd)) {
-      log.info("pidiff_spawn_skipped_remote_hub_mode", { port, cwd });
+  function show(ctx: any, server: FoundServer | null): void {
+    found = server;
+    if (!ctx?.hasUI || !isLiveExtensionCtx(ctx)) return;
+    if (!server || !inGitRepo) {
+      clearSlotTooltip("pidiff");
+      ctx.ui.setStatus("8-diff", undefined);
       return;
     }
+    const base = serverUrl(server);
+    const sessionId = ctx.sessionManager?.getSessionId?.();
+    const session = sessionId ? `/?session=${encodeURIComponent(sessionId)}` : "/";
+    const url = `${base}${session}${sessionId ? "&" : "?"}worktree=${encodeURIComponent(getPidiffCwd(ctx))}`;
+    ctx.ui.setStatus("8-diff", ctx.ui.theme.fg("accent", hyperlink("pi-diff", url)));
+    setSlotTooltip("pidiff", (theme, termRows, termCols) => {
+      if (!server.remote) {
+        // The short address: a QR code holds little.
+        return buildDaemonQrTooltip({ service: "pi-diff", port: server.port, bind: server.host, path: session, termRows, termCols, theme });
+      }
+      const where = `On the machine of the hub (${server.host}:${server.port})`;
+      return {
+        title: "pi-diff",
+        lines: theme ? [theme.fg("accent", base), theme.fg("dim", where)] : [base, where],
+        maxWidth: Math.max(24, Math.min(78, Math.max(base.length, where.length) + 4)),
+        maxLines: 2,
+      };
+    });
+  }
+
+  const remoteHub = (ctx: any): RemoteHubHttpTarget | null => {
+    const url = getRemoteHubConfig(getPidiffCwd(ctx))?.url;
+    return url ? resolveRemoteHubHttpTarget(url) : null;
+  };
+
+  async function findServer(ctx: any): Promise<FoundServer | null> {
+    const wanted = wantedAddress(ctx);
+    if (isRemoteHubMode(getPidiffCwd(ctx))) {
+      const hub = remoteHub(ctx);
+      if (!hub) return null;
+      const host = await resolveHubAddress(hub.host);
+      const port = (await askHubForPort(hub.secure ? hub : { ...hub, host })) ?? wanted.port;
+      return (await probe(port, host)) ? { port, host, remote: true } : null;
+    }
+    // One server per machine, also when another session started it with other settings from its shell.
+    const lock = readLock();
+    if (lock && (await probe(lock.port, resolveLocalProbeHost(lock.bind)))) return { port: lock.port, host: lock.bind, remote: false };
+    return (await probe(wanted.port, resolveLocalProbeHost(wanted.bind))) ? { port: wanted.port, host: wanted.bind, remote: false } : null;
+  }
+
+  function spawnServer(port: number, bind: string): void {
     ensureUiBuilt(import.meta.url, "pidiff-ui", debugLog);
-    const effectiveBind = bind ?? getPidiffBind({ cwd });
     spawnDaemon({
       serverScript: "pidiff-server.ts",
-      logFile: path.join(process.env.HOME || "/tmp", ".pi", "pidiff-server.log"),
-      env: { PI_PIDIFF_PORT: String(port), PI_PIDIFF_CWD: cwd, PI_WS_BIND: effectiveBind },
+      logFile: path.join(os.homedir(), ".pi", "pidiff-server.log"),
+      env: { PI_PIDIFF_PORT: String(port), PI_PIDIFF_BIND: bind },
       log: debugLog,
     });
   }
 
-  const spawnPidiffServer = opts.spawnServerFn ?? doSpawn;
-
-  function shouldAutoSpawn(ctx: any): boolean {
-    if (isRemoteHubMode(getPidiffCwd(ctx))) return false;
-    if (!isPidiffEnabled(ctx)) return false;
-    if (ctx?.mode !== "tui") return false;
-    if (!hasExplicitHostEnv) return true;
-    const normalized = getPidiffHost(ctx).trim().toLowerCase();
-    return normalized === "127.0.0.1" || normalized === "localhost" || normalized === "::1" || normalized === "[::1]";
+  /** A second server of a session that starts at the same time finds the port taken and ends. */
+  async function startServer(ctx: any): Promise<FoundServer | null> {
+    const { port, bind } = wantedAddress(ctx);
+    const old = readLock();
+    if (old && (old.port !== port || old.bind !== bind)) await stopServer();
+    (opts.spawnServerFn ?? spawnServer)(port, bind);
+    const timeout = Number(getSetting(getPidiffCwd(ctx), "pidiff_daemon_startup_timeout_s"));
+    const ready = opts.waitReadyFn
+      ? await opts.waitReadyFn(port, timeout)
+      : await waitForDaemon(port, timeout, debugLog, (p) => probe(p, resolveLocalProbeHost(bind)));
+    return ready ? { port, host: bind, remote: false } : null;
   }
 
-  async function findRunningPort(): Promise<number | null> {
-    const preferred = getScopedActivePort() || pidiffPortOverride || readFirstAttachLockPort() || 0;
-    if (preferred && await probePidiffHealth(preferred)) return preferred;
-    const skipPorts = preferred ? new Set([preferred]) : undefined;
-    return findLiveLockfile(attachLockDirs, skipPorts, probePidiffHealth);
+  function stopSearch(): void {
+    if (searchTimer) clearTimeout(searchTimer);
+    searchTimer = null;
   }
 
-  function stopPoll(): void {
-    if (pollTimer) {
-      clearInterval(pollTimer);
-      pollTimer = null;
-    }
-  }
-
-  function startPoll(): void {
-    if (pollTimer || shuttingDown || pollIntervalMs <= 0) return;
-    pollTimer = setInterval(() => {
-      if (
-        shuttingDown ||
-        !lastCtx ||
-        isRemoteHubMode(getPidiffCwd(lastCtx)) ||
-        !isPidiffEnabled(lastCtx) ||
-        !canConnectCtx(lastCtx)
-      ) {
-        return;
-      }
-      if (getScopedActivePort()) return;
-      void ensureDaemonPort(lastCtx, !userStopped);
-    }, pollIntervalMs);
-    if (typeof pollTimer.unref === "function") pollTimer.unref();
-  }
-
-  async function spawnWithLock(
-    ctx: any,
-    mode: "start" | "restart",
-    preferredPort?: number | null,
-    expectedGen?: number,
-  ): Promise<number | null> {
-    const myRepoKey = currentRepoKey;
-    const myLockDir = lockDir;
-    const isStale = () => shuttingDown || currentRepoKey !== myRepoKey || (expectedGen !== undefined && connectGen !== expectedGen);
-    if (!myLockDir) return null;
-
-    const { held, contended } = acquireSpawnLocks([myLockDir]);
-    if (contended !== null) {
-      const lockDecision = evaluateSpawnLock(contended, getSetting(ctx.cwd, "pidiff_stale_lock_timeout_ms"));
-      if (lockDecision.action === "recover" || lockDecision.action === "recover_pid_reuse") {
-        log.info("stale_spawn_lock", lockDecision.reason);
-        try { fs.unlinkSync(contended); } catch {}
-        await new Promise((r) => setTimeout(r, 100));
-        if (isStale()) return null;
-        return spawnWithLock(ctx, mode, preferredPort, expectedGen);
-      }
-
-      log.debug("another session is spawning pidiff, waiting for lockfile...");
-      for (let i = 0; i < 30; i++) {
-        await new Promise((r) => setTimeout(r, 1000));
-        if (isStale() || !isLiveExtensionCtx(ctx)) return null;
-        const lock = readLockfile(myLockDir);
-        if (lock && await probePidiffHealth(lock.port)) {
-          return lock.port;
-        }
-      }
-      return null;
-    }
-
+  /** Finds the server, starts it when that is this session's job, and looks again later. */
+  async function search(ctx: any, isNewSession = false): Promise<void> {
+    stopSearch();
+    const mine = ++generation;
+    const isCurrent = (): boolean => !shuttingDown && mine === generation && isLiveExtensionCtx(ctx);
+    if (!isCurrent() || !hasInteractiveTui(ctx, registrationEnv) || !isPidiffEnabled(ctx)) return;
+    let server: FoundServer | null = null;
     try {
-      // Re-check inside the spawn lock so concurrent sessions/reloads never double-spawn.
-      if (mode === "start") {
-        const alreadyRunning = await findRunningPort();
-        if (alreadyRunning) {
-          log.debug("pidiff_already_running_under_spawn_lock", { port: alreadyRunning });
-          return alreadyRunning;
-        }
-        if (isStale()) return null;
-      }
-      const preferred = mode === "restart"
-        ? (preferredPort || null)
-        : (getScopedActivePort() || readLockfile(myLockDir)?.port || null);
-      const effectiveBind = getPidiffBind(ctx);
-      const port = await resolvePortForSpawn(preferred, effectiveBind);
-      if (isStale()) {
-        log.info("pidiff_spawn_superseded_on_repo_change", { from: myRepoKey, to: currentRepoKey });
-        return null;
-      }
-      spawnPidiffServer(port, ctx.cwd, effectiveBind);
-      writeLockfile(myLockDir, port, null, debugLog);
-      const timeoutS = getSetting(ctx.cwd || projectCwd, "pidiff_daemon_startup_timeout_s");
-      const ready = await waitReadyFn(port, timeoutS, debugLog);
-      if (!ready || isStale()) return null;
-      return port;
-    } finally {
-      releaseSpawnLocks(held);
+      server = await findServer(ctx);
+      // The address was changed while no session was there to see it.
+      const { port, bind } = wantedAddress(ctx);
+      if (isNewSession && server && !server.remote && (server.port !== port || server.host !== bind)) server = null;
+      if (!server && isCurrent() && !isRemoteHubMode(getPidiffCwd(ctx)) && !stopped.isSet()) server = await startServer(ctx);
+    } catch (error) {
+      log.warn("pidiff_search_failed", { error: String(error) });
     }
-  }
-
-  async function ensureDaemonPort(ctx: any, allowSpawn: boolean): Promise<number | null> {
-    if (shuttingDown || !ctx) return null;
-    if (isRemoteHubMode(getPidiffCwd(ctx))) return null;
-    if (attachLockDirs.length === 0 && !pidiffPortOverride) return null;
-    if (inFlightConnect) return inFlightConnect;
-
-    const myRepoKey = resolveRepoKeyForCtx(ctx);
-    const myGen = connectGen;
-    const run = (async (): Promise<number | null> => {
-      try {
-        const running = await findRunningPort();
-        if (connectGen !== myGen || currentRepoKey !== myRepoKey) return null;
-        if (running) {
-          activePort = running;
-          activePortRepoKey = currentRepoKey;
-          stopPoll();
-          setStatus(ctx);
-          return running;
-        }
-        if (!allowSpawn || !shouldAutoSpawn(ctx)) {
-          startPoll();
-          return null;
-        }
-        const spawned = await spawnWithLock(ctx, "start", null, myGen);
-        if (spawned && connectGen === myGen && currentRepoKey === myRepoKey) {
-          activePort = spawned;
-          activePortRepoKey = currentRepoKey;
-          stopPoll();
-          setStatus(ctx);
-          return spawned;
-        }
-        if (!shuttingDown && connectGen === myGen) startPoll();
-        return null;
-      } catch (err: any) {
-        log.warn("pidiff_ensure_daemon_port_failed", { error: err?.message ?? String(err) });
-        if (!shuttingDown && connectGen === myGen) startPoll();
-        return null;
-      }
-    })();
-
-    const tracked = run.finally(() => {
-      if (inFlightConnect === tracked) inFlightConnect = null;
-    });
-    inFlightConnect = tracked;
-    return tracked;
-  }
-
-  function stopDaemonProcess(): void {
-    clearStatus();
-    if (opts.stopDaemonFn) {
-      opts.stopDaemonFn();
-    } else if (lockDir) {
-      stopPidiffDaemon(lockDir, debugLog);
-    }
-    activePort = 0;
-    activePortRepoKey = "";
+    if (!isCurrent()) return;
+    if (server?.port !== found?.port || server?.host !== found?.host) log.info("pidiff_server_changed", { server });
+    show(ctx, server);
+    searchTimer = setTimeout(() => void search(ctx), server ? Math.max(searchIntervalMs, WATCH_INTERVAL_MS) : searchIntervalMs);
+    searchTimer.unref?.();
   }
 
   const executeAction = async (
     action: DaemonAction,
     ctx: any,
-    optsAction?: { notifyProgress?: boolean },
+    actionOpts?: { notifyProgress?: boolean; fromSettings?: boolean },
   ): Promise<DaemonActionResult> => {
-    const effectiveCtx = ctx ?? lastCtx;
-    if (isLiveExtensionCtx(effectiveCtx)) lastCtx = effectiveCtx;
-    const notify = (text: string, level: "info" | "warning" | "error" = "info") => {
-      if (optsAction?.notifyProgress !== false && effectiveCtx?.hasUI) {
-        effectiveCtx.ui.notify(text, level);
-      }
-    };
-
-    const supervised =
-      isSupervisedRpcPeerCtx(effectiveCtx, registrationEnv) ||
-      (!isLiveExtensionCtx(effectiveCtx) && isSupervisedPeerSession);
-    if (supervised && (action === "start" || action === "stop" || action === "restart")) {
-      log.warn("supervised_rpc_daemon_mutation_blocked", { action, cwd: effectiveCtx?.cwd });
-      return {
-        ok: false,
-        abortedByGuard: true,
-        running: Boolean(getScopedActivePort()),
-        connected: Boolean(getScopedActivePort()),
-        port: getScopedActivePort() || null,
-        text: "Supervised COMS peers cannot start, stop, or restart pidiff.",
-      };
+    const target = ctx ?? lastCtx;
+    const result = (ok: boolean, server: FoundServer | null, text: string, extra: Partial<DaemonActionResult> = {}): DaemonActionResult => ({
+      ok, running: Boolean(server), connected: Boolean(server), port: server?.port ?? null, text, ...extra,
+    });
+    if (action !== "status" && isHeadlessChildSession(registrationEnv)) {
+      log.warn("pidiff_action_blocked_in_child", { action });
+      return result(false, null, "Peers and subagents cannot start, stop, or restart pidiff.", { abortedByGuard: true });
     }
 
-    if (isRemoteHubMode(getPidiffCwd(effectiveCtx))) {
-      if (action === "stop") {
-        userStopped = true;
-        connectGen++;
-        inFlightConnect = null;
-        stopPoll();
-        stopDaemonProcess();
-        const text = "pidiff stopped (remote_hub_mode).";
-        notify(text, "info");
-        return { ok: true, running: false, connected: false, port: null, disabled: true, text };
-      }
-      if (action === "restart") {
-        connectGen++;
-        inFlightConnect = null;
-        stopPoll();
-        stopDaemonProcess();
-        log.info("pidiff_action_skipped_remote_hub_mode", { action });
-        const text =
-          'pidiff: stopped any lingering local daemon; "restart" is disabled in remote_hub_mode (connected to remote pi-ws-server hub).';
-        notify(text, "info");
-        return { ok: false, running: false, connected: false, port: null, disabled: true, text };
-      }
-      log.info("pidiff_action_skipped_remote_hub_mode", { action });
-      if (action === "status") {
-        const text =
-          "pidiff: disabled (remote_hub_mode — connected to remote pi-ws-server hub; local daemons are not spawned).";
-        return { ok: true, running: false, connected: false, port: null, disabled: true, text };
-      }
-      const text = `pidiff: "${action}" skipped in remote_hub_mode (connected to remote pi-ws-server hub; local daemons are disabled).`;
-      notify(text, "info");
-      return { ok: false, running: false, connected: false, port: null, disabled: true, text };
+    if (isRemoteHubMode(getPidiffCwd(target))) {
+      const server = await findServer(target);
+      const host = remoteHub(target)?.host ?? "the hub";
+      const where = server
+        ? `pidiff runs on the machine of the hub: ${serverUrl(server)}`
+        : `pidiff on the machine of the hub (${host}) does not answer from here. It has to run there, and pi_ws_bind there has to allow other machines.`;
+      if (action === "status") return result(true, server, where, { remote: true });
+      // One from before this machine used a remote hub.
+      if (action === "stop" && readLock()) await stopServer();
+      return result(false, server, `${where}\n/pidiff ${action} works only on that machine.`, { remote: true });
     }
 
     if (action === "status") {
-      const running = await findRunningPort();
-      if (!running) {
-        return { ok: true, running: false, connected: false, port: null, text: "pidiff is stopped." };
-      }
-      activePort = running;
-      activePortRepoKey = currentRepoKey;
-      const url = getPidiffDisplayUrl(running, effectiveCtx);
-      return {
-        ok: true,
-        running: true,
-        connected: true,
-        port: running,
-        text: `pidiff is running at ${url}.`,
-      };
+      const server = await findServer(target);
+      const off = stopped.isSet() ? " It stays off until /pidiff start." : "";
+      return result(true, server, server ? `pidiff is running at ${serverUrl(server)}.` : `pidiff is stopped.${off}`);
     }
 
+    if (actionOpts?.fromSettings && action !== "stop" && stopped.isSet()) {
+      return result(true, null, "pidiff stays stopped. /pidiff start uses the new settings.");
+    }
+    stopSearch();
+    const mine = ++generation;
     if (action === "stop") {
-      userStopped = true;
-      connectGen++;
-      inFlightConnect = null;
-      stopPoll();
-      stopDaemonProcess();
-      const text = "pidiff stopped.";
-      notify(text, "info");
-      return { ok: true, running: false, connected: false, port: null, text };
+      const staysOff = !actionOpts?.fromSettings && stopped.set(true);
+      await stopServer();
+      show(target, null);
+      return result(true, null, `pidiff stopped${staysOff ? " for all sessions of this machine. It stays off until /pidiff start" : ""}.`);
     }
-
-    if (action === "restart") {
-      userStopped = false;
-      const preferredPort = lockDir ? (getScopedActivePort() || readLockfile(lockDir)?.port || null) : null;
-      connectGen++;
-      const restartGen = connectGen;
-      inFlightConnect = null;
-      stopPoll();
-      stopDaemonProcess();
-      if (restartWaitMs > 0) await new Promise((r) => setTimeout(r, restartWaitMs));
-      const port = await spawnWithLock(effectiveCtx, "restart", preferredPort, restartGen);
-      if (!port) {
-        const text = "Failed to restart pidiff.";
-        notify(text, "error");
-        return { ok: false, running: false, connected: false, port: null, text };
+    stopped.set(false);
+    // The settings file may have been edited a moment ago.
+    clearSettingsCache();
+    let server = action === "start" ? await findServer(target) : null;
+    if (!server) {
+      if (action === "restart") await stopServer();
+      server = await startServer(target);
+    }
+    if (mine === generation && !shuttingDown) {
+      show(target, server);
+      if (hasInteractiveTui(target, registrationEnv)) {
+        searchTimer = setTimeout(() => void search(target), WATCH_INTERVAL_MS);
+        searchTimer.unref?.();
       }
-      activePort = port;
-      activePortRepoKey = currentRepoKey;
-      setStatus(effectiveCtx);
-      const url = getPidiffDisplayUrl(port, effectiveCtx);
-      const text = `pidiff restarted at ${url}.`;
-      notify(text, "info");
-      return { ok: true, running: true, connected: true, port, text };
     }
-
-    // action === "start"
-    userStopped = false;
-    const port = await ensureDaemonPort(effectiveCtx, true);
-    if (!port) {
-      const text = "Failed to start pidiff.";
-      notify(text, "error");
-      return { ok: false, running: false, connected: false, port: null, text };
-    }
-    const url = getPidiffDisplayUrl(port, effectiveCtx);
-    const text = `pidiff running at ${url}.`;
-    notify(text, "info");
-    return { ok: true, running: true, connected: true, port, text };
+    if (server) return result(true, server, `pidiff ${action === "restart" ? "restarted" : "is running"} at ${serverUrl(server)}.`);
+    const { port } = wantedAddress(target);
+    return result(false, null, `pidiff did not start. Port ${port} may be in use (setting pidiff_port); the log is ~/.pi/pidiff-server.log.`);
   };
 
   const handleCommand = async (args: string, ctx: any): Promise<void> => {
     const raw = (args || "").trim().toLowerCase();
     const action: DaemonAction =
       raw === "start" || raw === "stop" || raw === "restart" || raw === "status" ? raw : "status";
-    const res = await executeAction(action, ctx, { notifyProgress: false });
-    if (ctx?.hasUI) {
-      ctx.ui.notify(res.text, res.ok ? "info" : "error");
-    }
+    const res = await executeAction(action, ctx);
+    if (ctx?.hasUI) ctx.ui.notify(res.text, res.ok ? "info" : "error");
   };
 
-  registerDaemonCommand(pi, "pidiff", true, "pidiff_enable", handleCommand, executeAction);
+  registerDaemonCommand(pi, "pidiff", isPidiffEnabled, "pidiff_enable", handleCommand, executeAction);
 
   // ── Register peer `diff.*` RPC handlers with `ws-hub` ─────────────
 
   const peerDiffHandlers = createPeerDiffRpcHandlers(() => {
     const cwd = getPidiffCwd(lastCtx);
-    if (!cwd || !isGitRepo(cwd)) return null;
+    if (!cwd || !hasGitRepo(cwd)) return null;
     const containerName = (registrationEnv.PI_COMS_CONTAINER_NAME || "").trim() || undefined;
     const peerName = (registrationEnv.PI_PEER_CNAME || "").trim() || undefined;
     const peerProject = (registrationEnv.PI_PEER_PROJECT || "").trim() || undefined;
@@ -639,7 +376,7 @@ export function registerPidiff(pi: ExtensionAPI, opts: PidiffRegisterOptions = {
     } catch {
       return;
     }
-    if (!cwd || !isGitRepo(cwd)) return;
+    if (!cwd || !hasGitRepo(cwd)) return;
     const branch = getGitBranch(cwd) || undefined;
     pi.events?.emit("ws-hub:emit-event", {
       domain: "diff",
@@ -664,51 +401,27 @@ export function registerPidiff(pi: ExtensionAPI, opts: PidiffRegisterOptions = {
 
   // ── Live settings watcher ─────────────────────────────────────────
 
-  unsubSettingsWatch = subscribeDaemonSettingsChanged(
+  const unsubSettingsWatch = subscribeDaemonSettingsChanged(
     pi,
-    new Set(["pi_ws_bind", "pi_ws_port", "pidiff_enable"]),
-    async ({ keys, cwd }) => {
+    new Set(["pi_ws_bind", "pi_ws_port", "pidiff_bind", "pidiff_port", "pidiff_enable"]),
+    async ({ keys }) => {
       const ctx = lastCtx;
-      if (isHeadlessChildSession(registrationEnv) || (ctx != null && !hasInteractiveTui(ctx, registrationEnv))) return;
+      if (!ctx || !hasInteractiveTui(ctx, registrationEnv)) return;
       clearSettingsCache();
-      const effectiveCtx = ctx ?? { cwd, hasUI: false, mode: "tui" };
-      if (isRemoteHubMode(getPidiffCwd(effectiveCtx))) return;
-
-      if (!isPidiffEnabled(effectiveCtx)) {
-        await executeAction("stop", effectiveCtx, { notifyProgress: false });
-        if (ctx?.hasUI && isLiveExtensionCtx(ctx)) {
-          ctx.ui.notify("pidiff disabled and stopped.", "info");
-        }
+      const remote = isRemoteHubMode(getPidiffCwd(ctx));
+      if (!isPidiffEnabled(ctx)) {
+        stopSearch();
+        generation++;
+        show(ctx, null);
+        // Turned off in one project only: the other projects still use the server.
+        if (remote || getSetting(os.homedir(), "pidiff_enable")) return;
+        await stopServer();
+        ctx.ui?.notify?.("pidiff disabled and stopped.", "info");
         return;
       }
-
-      if (!lockDir && effectiveCtx.cwd && isGitRepo(effectiveCtx.cwd)) {
-        lockDir = path.join(effectiveCtx.cwd, ".pi", "run");
-        attachLockDirs = [lockDir];
-        currentRepoKey = path.resolve(effectiveCtx.cwd);
-      }
-      if (!lockDir) return;
-
-      const nextBind = getPidiffBind(effectiveCtx);
-      const needsRestart = keys.has("pi_ws_bind") || keys.has("pi_ws_port");
-      const res = await executeAction(needsRestart ? "restart" : "start", effectiveCtx, { notifyProgress: false });
-      if (res.ok && res.port) {
-        activePort = res.port;
-        activePortRepoKey = currentRepoKey;
-        setStatus(ctx);
-      }
-      if (ctx?.hasUI && isLiveExtensionCtx(ctx)) {
-        const displayHost = nextBind.includes(":") ? `[${nextBind}]` : nextBind;
-        const displayUrl = res.port ? getPidiffDisplayUrl(res.port, effectiveCtx) : "";
-        ctx.ui.notify(
-          res.ok
-            ? (needsRestart
-              ? `pidiff rebound to ${displayHost}${res.port ? `:${res.port}` : ""}${displayUrl ? ` (${displayUrl})` : ""}`
-              : res.text)
-            : res.text,
-          res.ok ? "info" : "warning",
-        );
-      }
+      if (remote || (keys.size === 1 && keys.has("pidiff_enable"))) return search(ctx);
+      const res = await executeAction("restart", ctx, { fromSettings: true });
+      if (ctx.hasUI && isLiveExtensionCtx(ctx)) ctx.ui.notify(res.text, res.ok ? "info" : "warning");
     },
     {
       debounceMs: opts.settingsDebounceMs,
@@ -736,47 +449,19 @@ export function registerPidiff(pi: ExtensionAPI, opts: PidiffRegisterOptions = {
 
   // ── Session lifecycle ─────────────────────────────────────────────
 
-  pi.on("session_start", async (_event, ctx) => {
+  pi.on("session_start", (_event, ctx) => {
     clearDiffNotifyTimer();
     lastCtx = ctx;
-    isSupervisedPeerSession = isSupervisedRpcPeerCtx(ctx, registrationEnv);
-    const inGitRepo = isGitRepo(ctx.cwd);
-    const repoRoot = inGitRepo && isSupervisedPeerSession ? resolveRepoRoot(ctx.cwd) : ctx.cwd;
-    const nextRepoKey = inGitRepo ? path.resolve(repoRoot) : "";
-
-    if (currentRepoKey && nextRepoKey !== currentRepoKey) {
-      log.info("pidiff_repo_changed", { from: currentRepoKey, to: nextRepoKey });
-      connectGen++;
-      stopPoll();
-      inFlightConnect = null;
-      clearStatus(ctx);
-      activePort = 0;
-      activePortRepoKey = "";
-    }
-    currentRepoKey = nextRepoKey;
-
-    if (!inGitRepo) {
-      lockDir = "";
-      attachLockDirs = [];
-      return;
-    }
-    if (isSupervisedPeerSession) {
-      lockDir = "";
-      attachLockDirs = [
-        path.join(repoRoot, ".pi", "run"),
-        ...(path.resolve(ctx.cwd) !== path.resolve(repoRoot)
-          ? [path.join(ctx.cwd, ".pi", "run")]
-          : []),
-      ];
-      log.debug("supervised_rpc_attach_dirs_resolved", { cwd: ctx.cwd, repoRoot, attachLockDirs });
-    } else {
-      lockDir = getProjectRunDir(ctx.cwd);
-      attachLockDirs = [lockDir];
-    }
-
-    if (!isRemoteHubMode(ctx.cwd) && isPidiffEnabled(ctx) && canConnectCtx(ctx)) {
-      void ensureDaemonPort(ctx, shouldAutoSpawn(ctx));
-    }
+    inGitRepo = hasGitRepo(ctx.cwd);
+    if (!hasInteractiveTui(ctx, registrationEnv)) return;
+    void (async () => {
+      try {
+        await stopOldServer(ctx.cwd);
+      } catch (error) {
+        log.warn("pidiff_old_server_stop_failed", { error: String(error) });
+      }
+      await search(ctx, true);
+    })();
   });
 
   pi.on("tool_result", (event: any, ctx) => {
@@ -789,18 +474,14 @@ export function registerPidiff(pi: ExtensionAPI, opts: PidiffRegisterOptions = {
 
   pi.on("agent_end", (_event, ctx) => {
     lastCtx = ctx;
-    if (getScopedActivePort()) setStatus(ctx);
     emitDiffChanged(ctx);
   });
 
-  pi.on("session_shutdown", () => {
+  pi.on("session_shutdown", (_event, ctx) => {
     shuttingDown = true;
-    stopPoll();
+    stopSearch();
     clearDiffNotifyTimer();
-    if (unsubSettingsWatch) {
-      unsubSettingsWatch();
-      unsubSettingsWatch = null;
-    }
-    clearStatus();
+    unsubSettingsWatch();
+    show(ctx, null);
   });
 }

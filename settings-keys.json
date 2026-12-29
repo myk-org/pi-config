@@ -176,13 +176,13 @@
     "default": true,
     "group": "Trail"
   },
-  "pidiff_stale_lock_timeout_ms": {
-    "description": "Timeout for stale pidiff spawning lockfile (ms)",
-    "type": "int",
-    "env": "PI_PIDIFF_STALE_LOCK_TIMEOUT_MS",
-    "default": 60000,
-    "min": 10000,
-    "max": 300000,
+  "pidiff_port": {
+    "description": "Port for the pidiff server",
+    "type": "port",
+    "env": "PI_PIDIFF_PORT",
+    "default": 19290,
+    "min": 1,
+    "global_only": true,
     "group": "Pidiff"
   },
   "pidiff_daemon_startup_timeout_s": {

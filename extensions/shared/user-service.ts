@@ -1,5 +1,5 @@
 /**
- * Optional user service (`systemd --user`, `launchd`) that keeps the hub, PiDash and the Status Page running
+ * Optional user service (`systemd --user`, `launchd`) that keeps the hub, PiDash, PiDiff and the Status Page running
  * without an open Pi. The unit files are the only state: when a unit exists, starting and stopping that server
  * goes through it, so `/pi-ws restart`, `/pidash stop` and the restart after an update work as before.
  */
@@ -17,12 +17,13 @@ import { resolvePackageRoot } from "./package-root.js";
 
 const log = createLogger("user-service");
 
-export type ServiceName = "hub" | "pidash" | "statuspage";
+export type ServiceName = "hub" | "pidash" | "pidiff" | "statuspage";
 
 /** In start order. `daemon` is the name of its command. */
 export const SERVICES: ReadonlyArray<{ name: ServiceName; daemon: string; title: string; logFile: string }> = [
   { name: "hub", daemon: "pi-ws", title: "Hub", logFile: path.join("logs", "pi-ws-server", "daemon.log") },
   { name: "pidash", daemon: "pidash", title: "PiDash", logFile: "pidash-server.log" },
+  { name: "pidiff", daemon: "pidiff", title: "PiDiff", logFile: "pidiff-server.log" },
   { name: "statuspage", daemon: "statuspage", title: "Status Page", logFile: "statuspage-server.log" },
 ];
 
@@ -63,7 +64,7 @@ export function serviceTarget(name: ServiceName, settings: Record<string, unknow
   const local = !String(settings.pi_ws_remote_url ?? "").trim();
   const wsBind = parseBindAddress(value("pi_ws_bind")) ?? DEFAULT_BIND_ADDRESS;
   if (name === "hub") return { enabled: local, port: Number(value("pi_ws_port")), bind: wsBind, remoteReadOnly: false };
-  // The hub's address wins over the server's own, as in the extensions: for the Status Page when it is set at all.
+  // The hub's address wins over the server's own, as in the extensions: for PiDiff and the Status Page when it is set at all.
   const useHubBind = name === "pidash" ? wsBind !== DEFAULT_BIND_ADDRESS : settings.pi_ws_bind !== undefined;
   return {
     enabled: local && value(`${name}_enable`) !== false,
@@ -273,7 +274,7 @@ function runForOutput(command: string, args: string[]): Promise<string> {
   });
 }
 
-const SERVER_ENV_RE = /^(GH_TOKEN|GITHUB_TOKEN|GH_HOST|GH_CONFIG_DIR|DISCORD_\w+|PIDASH_\w+|PI_(WS|PIDASH|STATUSPAGE)_\w+|PI_REMOTE_MACHINES_ENABLED|HTTPS?_PROXY|NO_PROXY)$/i;
+const SERVER_ENV_RE = /^(GH_TOKEN|GITHUB_TOKEN|GH_HOST|GH_CONFIG_DIR|DISCORD_\w+|PIDASH_\w+|PI_(WS|PIDASH|PIDIFF|STATUSPAGE)_\w+|PI_REMOTE_MACHINES_ENABLED|HTTPS?_PROXY|NO_PROXY)$/i;
 /** The service takes these from the global settings and nowhere else. */
 const ADDRESS_ENV_RE = /_(PORT|BIND|LOCKFILE)$/;
 

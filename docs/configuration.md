@@ -675,11 +675,11 @@ export PI_PIDASH_ENABLE=false
 
 | Parameter | Type | Default | Environment variable | Description | Effect |
 |---|---|---|---|---|---|
-| `pidiff_enable` | boolean | `true` | `PI_PIDIFF_ENABLE` | Enables the diff viewer extension. | Controls `/pidiff` availability and per-project diff server startup. |
+| `pidiff_enable` | boolean | `true` | `PI_PIDIFF_ENABLE` | Enables the diff viewer. | Controls `/pidiff`, the `pi-diff` link, and the start of the server. |
 
 > **Note:** Environment values `false`, `0`, `no`, and `off` disable pidiff.
 
-> **Note:** With a remote hub (`pi_ws_remote_url`), no local PiDiff server ever starts, and the hub's PiDiff can always show this session's diffs, whatever this setting says.
+> **Note:** With a remote hub (`pi_ws_remote_url`), pidiff runs on the machine of the hub and can always show the diffs of this session, whatever this setting says here. The `pi-diff` link opens it there.
 
 ```json
 {
@@ -716,10 +716,10 @@ See [Using the Web Dashboard](using-the-web-dashboard.html) for details.
 | Parameter | Type | Default | Environment variable | Scope | Description |
 |---|---|---|---|---|---|
 | `pidash_bind` | string | `"127.0.0.1"` | `PI_PIDASH_BIND` | Global-only | Listen address for `pidash-server.ts` (IPv4, IPv6, or wildcard such as `127.0.0.1`, `0.0.0.0`, `::1`, `::`, or a specific interface IP). |
-| `pidiff_bind` | string | `"127.0.0.1"` | `PI_PIDIFF_BIND` | Global-only | Listen address for `pidiff-server.ts` (`--bind` / `PI_PIDIFF_BIND`). `/ws/pi` and Podman bridge registration stay strictly loopback-only. |
+| `pidiff_bind` | string | `"127.0.0.1"` | `PI_PIDIFF_BIND` | Global-only | Listen address for `pidiff-server.ts`. Used only when neither `PI_WS_BIND` nor the global `pi_ws_bind` is set; those come first. Everyone who reaches it can read the diffs of all projects and send review comments to their sessions. |
 | `statuspage_bind` | string | `"127.0.0.1"` | `PI_STATUSPAGE_BIND` | Global-only | Listen address for `statuspage_server.py` (`--bind` / `PI_STATUSPAGE_BIND`). Used only when neither `PI_WS_BIND` nor the global `pi_ws_bind` is set; those come first. Applies uniformly across all `GET`/`POST`/`DELETE` routes with anti-DNS-rebinding `Host` and same-origin `Origin` checks. |
 
-> **Warning:** Only valid IPv4/IPv6/wildcard addresses (no whitespace or control characters) are accepted. All three keys are `global_only` (stored in `~/.pi/pi-config-settings.json`, ignored in project scope) and default to `"127.0.0.1"`. Changes to `pidash_bind`, `pidiff_bind`, `statuspage_bind`, `pidash_port`, `statuspage_port`, or enable flags via `/pi-config-settings` or `settings_set` auto-apply live immediately (restarting the affected daemon on the new bind/port and refreshing the footer QR tooltip without requiring `/reload`; skipped inside headless/subagent/supervised child sessions). When bound non-loopback, browser UI and read-only clients are accepted without hardcoded IP-range scoping, and hovering `pi-dash`, `pi-diff`, or `status` in the TUI footer renders a scannable QR code pointing to the reachable URL.
+> **Warning:** Only valid IPv4/IPv6/wildcard addresses (no whitespace or control characters) are accepted. All three keys are `global_only` (stored in `~/.pi/pi-config-settings.json`, ignored in project scope) and default to `"127.0.0.1"`. Changes to `pidash_bind`, `pidiff_bind`, `statuspage_bind`, `pidash_port`, `pidiff_port`, `statuspage_port`, or enable flags via `/pi-config-settings` or `settings_set` auto-apply live immediately (restarting the affected daemon on the new bind/port and refreshing the footer QR tooltip without requiring `/reload`; skipped inside headless/subagent/supervised child sessions). When bound non-loopback, browser UI and read-only clients are accepted without hardcoded IP-range scoping, and hovering `pi-dash`, `pi-diff`, or `status` in the TUI footer renders a scannable QR code pointing to the reachable URL.
 
 ```json
 {
@@ -771,6 +771,18 @@ See [Using the Web Dashboard](using-the-web-dashboard.html) for details.
 export PI_STATUSPAGE_REFRESH_INTERVAL_MINUTES=0
 ```
 
+### `pidiff_port`
+
+| Parameter | Type | Default | Environment variable | Scope | Description |
+|---|---|---|---|---|---|
+| `pidiff_port` | integer `1024`-`65535` | `19290` | `PI_PIDIFF_PORT` | Global-only | Port of the diff viewer. One server shows the sessions of all projects, and the hub tells it to sessions on other machines. |
+
+```json
+{
+  "pidiff_port": 19290
+}
+```
+
 ### `pidiff_daemon_startup_timeout_s`
 
 | Parameter | Type | Default | Environment variable | Description | Effect |
@@ -787,22 +799,6 @@ export PI_STATUSPAGE_REFRESH_INTERVAL_MINUTES=0
 
 ```bash
 export PI_PIDIFF_DAEMON_STARTUP_TIMEOUT_S=120
-```
-
-### `pidiff_stale_lock_timeout_ms`
-
-| Parameter | Type | Default | Environment variable | Description | Effect |
-|---|---|---|---|---|---|
-| `pidiff_stale_lock_timeout_ms` | integer | `60000` | `PI_PIDIFF_STALE_LOCK_TIMEOUT_MS` | Timeout for a stale pidiff spawning lockfile (ms). | If a previous pidiff process died while holding the spawn lock, the lock is treated as abandoned after this long and the next spawn may proceed. 60 seconds. |
-
-```json
-{
-  "pidiff_stale_lock_timeout_ms": 60000
-}
-```
-
-```bash
-export PI_PIDIFF_STALE_LOCK_TIMEOUT_MS=60000
 ```
 
 ## Code Map Keys
@@ -1470,7 +1466,7 @@ session. Symlinks are never followed.
 
 `.pi/tmp` is swept at session start when it grows past the size cap. Size is the only trigger and age is the
 safety floor, so a project under the cap is never touched however old its entries are. Nothing in `.pi/tmp` is
-exempt: daemon control files (`pidiff.pid`, `pidiff.port`, `reload.flag`, `reload.done`, `reload.pending`) and
+exempt: control files (`reload.flag`, `reload.done`, `reload.pending`) and
 the sweep lock live in `.pi/run`, outside the swept directory. A symlink is unlinked without following it, a
 sweep whose `.pi/tmp` resolves outside the checkout is refused, and the sweep is skipped in one-shot sessions
 (`pi -p`, `--mode json`, piped print sessions).

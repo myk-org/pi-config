@@ -338,6 +338,8 @@ export function createDiffSessionController(
 
   const listeners = new Set<() => void>();
   let sessionBound = false;
+  /** The watched session that is gone. The page shows other projects only when asked. */
+  let endedSession: PiSession | null = null;
   let commitsRequested = false;
   let deepLinkProbeSentFor: string | null = null;
   let loadingTimer: ReturnType<typeof setTimeout> | null = null;
@@ -428,6 +430,16 @@ export function createDiffSessionController(
     return sent;
   }
 
+  /** The session that goes on where the ended one was: after `/new`, `/reload` or a restart of the hub. */
+  function successorOfEnded(sessions: readonly PiSession[]): PiSession | undefined {
+    const ended = endedSession;
+    if (!ended) return undefined;
+    return (
+      sessions.find((s) => s.sessionId === ended.sessionId) ??
+      sessions.find((s) => s.cwd === ended.cwd && (s.machine ?? "") === (ended.machine ?? "") && s.containerName === ended.containerName)
+    );
+  }
+
   function getActivePath(): string | undefined {
     return state.activeWorktree?.path || (sessionBound ? state.activeSession?.cwd : undefined);
   }
@@ -443,6 +455,7 @@ export function createDiffSessionController(
     const resetWorktree = opts?.resetWorktree ?? false;
     const clearStaleWorktrees = opts?.clearStaleWorktrees ?? false;
     sessionBound = true;
+    endedSession = null;
     commitsRequested = false;
     clearRefreshTimer();
     writeStoredSession(storage, session);
@@ -660,7 +673,12 @@ export function createDiffSessionController(
           const saved = state.activeSession ?? readStoredSession(storage);
           const target =
             deepLinkSession ||
-            (saved ? sessions.find((s) => s.sessionId === saved.sessionId) || sessions[0] : sessions[0]);
+            (endedSession ? successorOfEnded(sessions) : saved ? sessions.find((s) => s.sessionId === saved.sessionId) || sessions[0] : sessions[0]);
+          if (!target) {
+            // The list has only other projects: never show one of them unasked.
+            commitState({ sessions });
+            return;
+          }
           log.info("auto-selected session from sessions-list", { sessionId: target.sessionId });
           bindSession(target, { resetWorktree: true, sessions });
           maybeProbePendingDeepLinkWorktree(target);
@@ -694,7 +712,7 @@ export function createDiffSessionController(
             return;
           }
         }
-        if (!sessionBound) {
+        if (!sessionBound && (!endedSession || successorOfEnded([ev.session]))) {
           log.info("auto-selected added session", { sessionId: ev.session.sessionId });
           bindSession(ev.session, { resetWorktree: true, sessions: nextSessions });
           maybeProbePendingDeepLinkWorktree(ev.session);
@@ -709,6 +727,12 @@ export function createDiffSessionController(
         const nextSessions = state.sessions.filter((s) => s.sessionId !== ev.sessionId);
         if (state.activeSession?.sessionId === ev.sessionId) {
           log.info("active session removed", { sessionId: ev.sessionId });
+          endedSession = state.activeSession;
+          const successor = successorOfEnded(nextSessions);
+          if (successor) {
+            bindSession(successor, { resetWorktree: true, clearStaleWorktrees: true, sessions: nextSessions });
+            return;
+          }
           sessionBound = false;
           commitsRequested = false;
           clearLoadingTimer();

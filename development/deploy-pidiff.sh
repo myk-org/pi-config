@@ -63,20 +63,10 @@ cp -- "$REPO_DIR/scripts/pidiff-git-diff.ts" "$PI_PKG_DIR/scripts/pidiff-git-dif
 cp -- "$REPO_DIR/scripts/serve-ui.ts" "$PI_PKG_DIR/scripts/serve-ui.ts"
 cp -- "$REPO_DIR/scripts/daemon-shared.ts" "$PI_PKG_DIR/scripts/daemon-shared.ts"
 
-mkdir -p "$PI_PKG_DIR/node_modules"
-
-# Copy chokidar + deps for real-time file watching
-for pkg in chokidar readdirp; do
-  if [ -d "$REPO_DIR/node_modules/$pkg" ]; then
-    rm -rf -- "$PI_PKG_DIR/node_modules/$pkg"
-    cp -r -- "$REPO_DIR/node_modules/$pkg" "$PI_PKG_DIR/node_modules/$pkg"
-  fi
-done
-
 echo "Restarting pidiff-server for $PI_PKG_DIR..."
 SERVER_SCRIPT="$RESOLVED_PKG_DIR/scripts/pidiff-server.ts"
 while IFS= read -r pid; do
   [ -n "$pid" ] && [ "$pid" != "$$" ] && kill "$pid" 2>/dev/null || true
 done < <(ps -eo pid=,args= | awk -v target="$SERVER_SCRIPT" '$2 ~ /(^|\/)node$/ && index($0, target) > 0 { print $1 }')
 sleep 1
-echo "✅ Pidiff deployed. Server will auto-start on next connection, or /pidiff start"
+echo "✅ Pidiff deployed. An open Pi starts the server within a minute, or use /pidiff start"

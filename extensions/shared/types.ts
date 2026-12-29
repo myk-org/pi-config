@@ -30,7 +30,6 @@ export interface SessionInfo {
   containerName?: string;
   contextWindow?: number;
   thinkingLevel?: string;
-  diffPort?: number | null;
   statuspagePort?: number | null;
   statuspageSlug?: string | null;
   /** Activity is distinct from transport streaming and queued browser prompts. */

@@ -290,6 +290,21 @@ export function App() {
     if (el) el.scrollIntoView({ behavior: "smooth", block: "start" });
   }, [selectedPaths]);
 
+  const sessionOptions = useMemo(
+    () =>
+      sessions
+        .map((session) => ({
+          session,
+          label: [
+            `${formatSessionRepoLabel(session)}${session.branch ? ` (${session.branch})` : ""}`,
+            // A session is often named after its repo.
+            session.peerName === session.repo ? "" : session.peerName,
+          ].filter(Boolean).join(" · "),
+        }))
+        .sort((a, b) => a.label.localeCompare(b.label)),
+    [sessions],
+  );
+
   const empty = diffData.files.length === 0;
   const hasOpenForm = openForms.length > 0;
   const preparedFiles = useMemo(() => prepareDiffFiles(diffData.files), [diffData.files]);
@@ -316,20 +331,24 @@ export function App() {
       <header className="w-full min-w-0 flex-shrink-0 border-b border-border">
         <div className="flex w-full min-w-0 items-center justify-between gap-2 px-4 h-11 bg-card">
           <div className="flex min-w-0 items-center gap-3 h-full">
-            {sessions.length > 1 && activeSession ? (
+            {sessions.length > (activeSession ? 1 : 0) ? (
               <select
                 aria-label="Select Pi session"
                 data-pidiff-session-picker="true"
-                value={activeSession.sessionId}
+                value={activeSession?.sessionId ?? ""}
                 onChange={(e) => {
                   const next = sessions.find((s) => s.sessionId === e.target.value);
-                  if (next) controller.switchSession(next);
+                  if (!next) return;
+                  controller.switchSession(next);
+                  // A reload stays on the chosen session.
+                  window.history?.replaceState(null, "", `?session=${encodeURIComponent(next.sessionId)}`);
                 }}
                 className="h-7 max-w-[16rem] rounded-md border border-border bg-background px-2 text-xs font-medium text-foreground outline-none"
               >
-                {sessions.map((s) => (
+                {!activeSession && <option value="" disabled>Session ended. Choose another one</option>}
+                {sessionOptions.map(({ session: s, label }) => (
                   <option key={s.sessionId} value={s.sessionId}>
-                    {formatSessionRepoLabel(s)}{s.branch ? ` (${s.branch})` : ""}
+                    {label}
                   </option>
                 ))}
               </select>

@@ -12,7 +12,7 @@ the internals that are not visible from usage alone.
 | Command | Source | Summary |
 | --- | --- | --- |
 | `/pidash` | `pidash/pidash.ts` | Manage pidash daemon (start/stop/restart/status) |
-| `/pidiff` | `pidiff/pidiff.ts` | Manage pidiff per-project server (start/stop/restart/status) |
+| `/pidiff` | `pidiff/pidiff.ts` | Manage the diff viewer of all projects (start/stop/restart/status) |
 | `/status` | `status.ts` | Unified session status snapshot (includes 1-line `Worktrees:` summary when linked worktrees exist) |
 | `/worktree` | `worktree.ts` + `worktree-helpers.ts` | Zero-arg fullscreen list→detail overlay for git worktrees (`Space` multi-select guarded `d`/`x` remove, `p` prune, `r` refresh, `Enter` detail with `c` copy path); plain-text table when headless |
 | `/review-status [worktree-path]` | `enforcement.ts` | Show review loop state, optionally for a specific worktree |

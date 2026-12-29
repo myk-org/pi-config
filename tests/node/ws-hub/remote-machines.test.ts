@@ -2239,7 +2239,6 @@ describe("per-machine provisioning, auth revocation, remote-hub guard, and remot
       bind: "127.0.0.1",
       wsHubUrl: `ws://127.0.0.1:${server.port}/ws/client`,
       wsHubToken: clientToken.token,
-      registerPidFile: false,
       registerSignalHandlers: false,
       isLocalClient: () => simulateLocalBrowser,
     });

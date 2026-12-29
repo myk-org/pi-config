@@ -279,7 +279,7 @@ instead of assuming sole ownership.
 | `session_shutdown` | `extensions/orchestrator/status-line.ts` | Sets `shutDown = true`, bumps `branchUpdateSeq`, nulls `lastCtx`, clears debounce timer and `gitPoller`/`timePoller`. | — |
 | `session_shutdown` | `extensions/orchestrator/trail.ts` | Increments `state.generation` (invalidating in-flight refresh continuations) and clears `trail` status slot. | — |
 | `session_shutdown` | `extensions/pidash/pidash.ts` | Clears pending bridged UI requests, sends `session_shutdown` (`reason`, `targetSessionFile`) to daemon, sets `shuttingDown = true`, stops timers/heartbeat/reconnect, closes WS. | — |
-| `session_shutdown` | `extensions/pidiff/pidiff.ts` | Sets `shuttingDown = true`, stops reconnect/heartbeat, closes WS. | Server auto-exits when last session disconnects. |
+| `session_shutdown` | `extensions/pidiff/pidiff.ts` | Sets `shuttingDown = true` and stops looking for the server. | The server keeps running for the other sessions. |
 | `session_shutdown` | `extensions/pitasks/index.ts` | Sets `shuttingDown = true`, clears `turnTaskRefs`, GC/reminder intervals, toggle-all subscription; deactivates widget and closes store. | — |
 | `session_shutdown` | `extensions/reload-flag/index.ts` | Stops flag watcher; atomically releases owned `reload.pending` lock; cancels a pending continuation, including one still waiting for MCP servers. | Preserves `reload.pending` when `event.reason === "reload"`. |
 

@@ -1,5 +1,5 @@
 /**
- * Started by the optional user service: `pi-service.ts hub|pidash|statuspage`.
+ * Started by the optional user service: `pi-service.ts hub|pidash|pidiff|statuspage`.
  * Reads the settings and turns into that server, so the service manager watches the server itself.
  */
 
@@ -52,10 +52,11 @@ if (name === "statuspage") {
     process.stderr.write(`pi-service ${name}: jiti-cli.mjs was not found. Run /pi-service on inside Pi.\n`);
     process.exit(1);
   }
-  if (name === "pidash") {
-    Object.assign(env, { PI_PIDASH_PORT: String(target.port), PI_PIDASH_BIND: target.bind });
-    ensureUiBuilt(pathToFileURL(path.join(root, "extensions", "pidash", "pidash.ts")).href, "pidash-ui", (message) => log.info(message));
+  if (name !== "hub") {
+    const prefix = `PI_${name.toUpperCase()}`;
+    Object.assign(env, { [`${prefix}_PORT`]: String(target.port), [`${prefix}_BIND`]: target.bind });
+    ensureUiBuilt(pathToFileURL(path.join(root, "extensions", name, `${name}.ts`)).href, `${name}-ui`, (message) => log.info(message));
   }
-  args = [process.execPath, jiti, path.join(root, "scripts", name === "hub" ? "pi-ws-server.ts" : "pidash-server.ts")];
+  args = [process.execPath, jiti, path.join(root, "scripts", name === "hub" ? "pi-ws-server.ts" : `${name}-server.ts`)];
 }
 process.execve!(args[0], args, env);

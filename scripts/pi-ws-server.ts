@@ -27,6 +27,7 @@ import { RUNNING_VERSION } from "../extensions/shared/daemon-version.ts";
 import { runDailyLogSweep } from "../extensions/shared/log-retention.ts";
 import { createLogger } from "../extensions/shared/logger.ts";
 import { getSetting } from "../extensions/orchestrator/project-settings.ts";
+import { readPidiffLock } from "../extensions/pidiff/lockfile.ts";
 import { normalizePeerPlacementPreference, type RemoteMachineRecord } from "../extensions/shared/remote-machines.ts";
 import {
   rexCopyToRemote,
@@ -84,15 +85,11 @@ const LOG_SWEEP_CHECK_MS = 60 * 60 * 1000;
 const _require = createRequire(import.meta.url);
 const { WebSocketServer } = _require("ws");
 
-const DEFAULT_STATUSPAGE_PORT = 47145;
-
-/** Advertise the hub's configured Status Page port to remote-hub clients. */
-function resolveAdvertisedStatuspagePort(): number {
-  const configured = Number(getSetting(process.cwd(), "statuspage_port"));
-  return Number.isInteger(configured) && configured > 0 && configured <= 65535
-    ? configured
-    : DEFAULT_STATUSPAGE_PORT;
-}
+/** Where the other pages of this machine are, for sessions on other machines. */
+const advertisedPorts = (hubLock: string | null) => ({
+  statuspagePort: Number(getSetting(process.cwd(), "statuspage_port")),
+  pidiffPort: (hubLock ? readPidiffLock(path.join(path.dirname(hubLock), "pidiff-server.lock")) : null)?.port ?? Number(getSetting(process.cwd(), "pidiff_port")),
+});
 
 const MAX_JSON_BODY_BYTES = 16 * 1024;
 const MAX_TOKEN_TTL_MS = 365 * 24 * 60 * 60 * 1000;
@@ -659,7 +656,7 @@ export async function startPiWsServer(opts: StartPiWsServerOptions = {}): Promis
         clients: hub.getClientCount(),
         domains: hub.getDomains(),
         uptime: process.uptime(),
-        statuspagePort: resolveAdvertisedStatuspagePort(),
+        ...advertisedPorts(lockfilePath),
       });
       return;
     }
@@ -682,7 +679,7 @@ export async function startPiWsServer(opts: StartPiWsServerOptions = {}): Promis
         peers: hub.getPeerCount(),
         clients: hub.getClientCount(),
         domains: hub.getDomainSnapshots({ remoteCaller: auth.remoteCaller, isLoopback: auth.isLoopback }),
-        statuspagePort: resolveAdvertisedStatuspagePort(),
+        ...advertisedPorts(lockfilePath),
       });
       return;
     }

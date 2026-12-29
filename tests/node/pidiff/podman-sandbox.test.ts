@@ -1,14 +1,13 @@
 /**
- * Tests for Podman sandbox checkout verification, safe workspace reads,
+ * Tests for safe workspace reads,
  * git config execution hardening, and live pi-ws-server + pidiff-server integration (#1542, #1892).
  */
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { chmodSync, existsSync, mkdirSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import WebSocket from "ws";
-import { createRepoCheckoutMatcher, inspectVerifiedPodmanSandbox } from "../../../scripts/pidiff-git-diff.ts";
 import { startPiWsServer } from "../../../scripts/pi-ws-server.ts";
 import { startPidiffServer } from "../../../scripts/pidiff-server.ts";
 import { createWsHubClient } from "../../../extensions/shared/ws-hub-client.ts";
@@ -86,7 +85,7 @@ function connectWs(url: string): Promise<WsHandle> {
   });
 }
 
-describe("Podman sandbox verification, safe reads & git hardening helpers (#1542)", () => {
+describe("safe reads & git hardening helpers (#1542)", () => {
   it("readWorkspaceFileSafelyDetailed reads regular files and rejects symlinks, symlinked dirs, traversal, and FIFOs", () => {
     const read = (root: string, file: string) => {
       const res = readWorkspaceFileSafelyDetailed(root, file);
@@ -112,45 +111,6 @@ describe("Podman sandbox verification, safe reads & git hardening helpers (#1542
       const t0 = Date.now();
       assert.equal(read(ws, "stall.fifo"), null);
       assert.ok(Date.now() - t0 < 1000);
-    } finally {
-      rmSync(dir, { recursive: true, force: true });
-    }
-  });
-
-  it("inspectVerifiedPodmanSandbox and createRepoCheckoutMatcher accept verified sandboxes and reject forged/symlinked/unrelated clones", async () => {
-    const dir = makeTempDir("pidiff-sb-check-");
-    const repoA = join(dir, "repo-a");
-    const repoB = join(dir, "repo-b");
-    const wtDir = join(dir, "wt-a");
-    const externalClone = join(dir, "external");
-    const sandboxBase = join(dir, "sandboxes");
-    try {
-      initGitRepo(repoA);
-      initGitRepo(repoB);
-      gitExec(["worktree", "add", "-b", "feat/1542", wtDir], { cwd: repoA });
-      gitExec(["clone", "--no-hardlinks", repoA, externalClone]);
-
-      const valid = createSandboxClone(sandboxBase, "pi-peer-demo-valid", wtDir);
-      const info = inspectVerifiedPodmanSandbox(valid.workspaceDir, { sandboxBaseDir: sandboxBase });
-      assert.equal(info?.containerName, "pi-peer-demo-valid");
-      assert.equal(info?.workspaceDir, realpathSync(valid.workspaceDir));
-
-      const matcher = createRepoCheckoutMatcher(repoA, () => "git", undefined, { sandboxBaseDir: sandboxBase });
-      assert.equal(await matcher.matchesAsync(valid.workspaceDir), true);
-      assert.equal(await matcher.matchesAsync(externalClone), false);
-
-      const unrelated = createSandboxClone(sandboxBase, "pi-peer-demo-other", repoB);
-      assert.equal(await matcher.matchesAsync(unrelated.workspaceDir), false);
-
-      const noMeta = createSandboxClone(sandboxBase, "pi-peer-demo-nometa", repoA);
-      rmSync(noMeta.metaPath);
-      writeFileSync(join(noMeta.workspaceDir, "source.json"), JSON.stringify({ sourceCwd: repoA }));
-      assert.equal(inspectVerifiedPodmanSandbox(noMeta.workspaceDir, { sandboxBaseDir: sandboxBase }), null);
-
-      const forgedMeta = join(dir, "forged.json");
-      writeFileSync(forgedMeta, JSON.stringify({ sourceCwd: repoA }));
-      symlinkSync(forgedMeta, noMeta.metaPath);
-      assert.equal(inspectVerifiedPodmanSandbox(noMeta.workspaceDir, { sandboxBaseDir: sandboxBase }), null);
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }
@@ -215,7 +175,6 @@ describe("pidiff-server over pi-ws-server with Podman peer hardening (#1542, #18
     const pidiff = await startPidiffServer({
       port: 0,
       bind: "127.0.0.1",
-      projectCwd: repoDir,
       wsHubUrl: `ws://127.0.0.1:${wsHub.port}/ws/client`,
     });
 
