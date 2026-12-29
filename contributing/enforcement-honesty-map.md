@@ -142,6 +142,12 @@ Declares what is actually code-enforced versus prompt-only. A tier is about
   filesystem mutations targeting `pi-config-settings.json(c)` outside the single authority. Honest limit: as noted
   below, opaque local host processes running as the same OS user without Podman containment are not kernel-isolated
   from raw filesystem access to files owned by that UID.
+- Settings file and Python/Node code in `bash` (`interpreter-writes.ts`, called from `evaluateBashStageA`): code given to
+  Python, Node, `tsx`, Deno or Bun, inline or as a heredoc, is blocked when it writes `pi-config-settings.json` or starts
+  a program that does. It follows variables, parameters, joined strings, `sys.argv` and environment variables. Reading
+  the file, text that only mentions it, and a settings file in a new temporary folder stay allowed. Honest limits: it
+  reads the code as text, so it misses a file name put together from parts of the name, a renamed function
+  (`w = fs.writeFileSync`), `eval`, scripts that are already on disk, and other languages such as Perl and Ruby.
 - Working-directory boundary exemptions & limits:
   Pi's own folders (`pi-own-paths.ts`) stay usable: global skills, agents, prompts and the project's memory for
   reading and changing; logs, installed packages, extensions and the project's own sessions for reading and running

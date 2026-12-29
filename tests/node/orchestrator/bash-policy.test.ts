@@ -302,6 +302,7 @@ describe("evaluateBashPolicy quoting, dangerous commands & workflow guards", () 
       "D=.pi/tmp/x; B=/usr/bin\n$B/env PATH=/bin sh -c 'command -v qodo' > $D/log",
       "T=$PWD/.pi/tmp/x; mkdir -p $T/proj; cd $T/proj; make > $T/log",
       "P=.pi; cd .worktrees/a; make > ../../.pi/tmp/log",
+      "cd .worktrees/a; D=../../.pi/tmp/x; make > $D/log",
       'T=".pi/tmp/x-$$"; mkdir -p "$T"; make > "$T/server.log"',
       "g(){ echo x; }\nD=.pi/tmp/x\ng > $D/a.json",
       "for i in 1 2; do echo $i; done\nD=.pi/tmp/x\nmake > $D/a.json",
@@ -343,6 +344,9 @@ describe("evaluateBashPolicy quoting, dangerous commands & workflow guards", () 
       "T=sub; P=.pi; cd $T; echo x > .pi/tmp/alias",
       "P=.pi; cd $T; echo x > .pi/tmp/log; T=other",
       "P=.pi; cd sub/a; echo x > ../.pi/tmp/alias",
+      "cd sub/a; D=../.pi/tmp; echo x > $D/alias",
+      "D=../.pi; echo x > $D/$A",
+      "D=../.pi/tmp; echo x > $D/../$A",
       'T=".pi/tmp/x-$$"; echo x > "$T/a.log"',
       'T=".pi/tmp/y-$$"; echo x > "$T/$A"',
       'HOME=$X; L="$HOME/.pi/tmp/alias"; echo x > "$L"',
@@ -367,6 +371,66 @@ describe("evaluateBashPolicy quoting, dangerous commands & workflow guards", () 
       const decision = await evaluateBashPolicy({ command, cwd: "/virtual/project", ui: null });
       assert.match(decision.action === "block" ? decision.reason : "allowed", /pi-config-settings blocked/, command);
     }
+  });
+
+  describe("Python and Node code that names the settings file (#2365)", () => {
+    const F = ".pi/pi-config-settings.json";
+    const py = (code: string) => `python3 - <<'EOF'\n${code}\nEOF`;
+    const js = (code: string) => `node - <<'EOF'\n${code}\nEOF`;
+    const isRefused = async (command: string) => {
+      const decision = await evaluateBashPolicy({ command, cwd: "/virtual/project", ui: null });
+      return decision.action === "block" && /pi-config-settings blocked/.test(decision.reason);
+    };
+
+    it("blocks code that writes it", async (t) => {
+      stubFileSystem(t);
+      const python = [
+        `import os\nos.system("echo x > ${F}")`,
+        `import subprocess\nsubprocess.run("echo x > ${F}", shell=True)`,
+        `import subprocess\nsubprocess.run(["cp", "a", "${F}"])`,
+        `open("${F}", "w").write("{}")`,
+        `from pathlib import Path\nPath("${F}").write_text("{}")`,
+      ];
+      const node = [`require("child_process").execSync("echo x > ${F}")`, `require("fs").writeFileSync("${F}", "{}")`];
+      for (const command of [
+        ...python.flatMap((code) => [py(code), `python3 -c '${code}'`]),
+        ...node.flatMap((code) => [js(code), `node -e '${code}'`]),
+        py(`import os\nos.replace("a.json", "${F}")`),
+        py(`from pathlib import Path\np = Path(".pi") / "pi-config-settings.json"\nd = p.read_text()\np.write_text(d + " ")`),
+        py(`name = "pi-config-settings.json"\nwith open(f".pi/{name}", mode="w") as f:\n    f.write("{}")`),
+        py(`def save(target, text):\n    open(target, "w").write(text)\nsave("${F}", "{}")`),
+        py(`import os\nos.open("${F}", os.O_WRONLY)`),
+        py(`import subprocess\nsubprocess.run(["sed", "-i", "s/a/b/", "${F}"], check=True)`),
+        js(`const file = path.join(folder, ".pi", "pi-config-settings.json");\nfs.appendFileSync(file, "x");`),
+        `python3 -c 'import sys; open(sys.argv[1], "w").write("{}")' ${F}`,
+        `F=${F}; python3 -c "open('$F', 'w').write('{}')"`,
+        `S=${F} python3 -c 'import os; open(os.environ["S"], "w").write("{}")'`,
+        `echo 'open("${F}", "w").write("{}")' | python3`,
+        `cat > a.py <<'EOF'\nopen("${F}", "w").write("{}")\nEOF\npython3 a.py`,
+        `bash -c "python3 -c 'open(\\"${F}\\", \\"w\\").write(1)'"`,
+        py(`import tempfile\nt = tempfile.mkdtemp()\nopen(t + "/../../${F}", "w").write("{}")`),
+      ]) {
+        assert.equal(await isRefused(command), true, command);
+      }
+    });
+
+    it("allows code that reads it, only mentions it, or writes one in a new temporary folder", async (t) => {
+      stubFileSystem(t);
+      for (const command of [
+        py(`import json\nd = json.load(open("${F}"))\nopen("report.txt", "w").write(str(d))`),
+        py(`from pathlib import Path\nprint(Path("${F}").read_text())`),
+        py(`s = open("docs/a.md").read()\ns = s.replace("old", "see ${F}")\nopen("docs/a.md", "w").write(s)`),
+        py(`text = """\nopen("${F}", "w")\n"""\nopen("notes.md", "w").write(text)`),
+        py(`# open("${F}", "w")\nprint(1)`),
+        py(`import shutil, subprocess\nshutil.copy("${F}", "backup.json")\nsubprocess.run(["cp", "${F}", "backup.json"])`),
+        js(`const d = JSON.parse(fs.readFileSync("${F}", "utf8"));\nfs.writeFileSync("out.json", JSON.stringify(d));`),
+        js(`const dir = mkdtempSync(join(tmpdir(), "x-"));\nwriteFileSync(join(dir, ".pi", "pi-config-settings.json"), "{}");`),
+        `python3 -c 'import json; print(json.load(open("${F}"))["dco"])'`,
+        `node -e 'require("fs").writeFileSync("tests/pi-config-settings.test.ts", "x")'`,
+      ]) {
+        assert.equal(await isRefused(command), false, command);
+      }
+    });
   });
 
   it("still blocks a file in .pi/tmp that may be a link", async (t) => {
