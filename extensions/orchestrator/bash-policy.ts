@@ -1974,7 +1974,8 @@ function isAfterClosedBlocks(prefix: string): boolean {
 /** Writes out `$B/tool` and `$S open` after a plain `B=/usr/bin` or `S="browser --quiet"`, so that the command is visible. */
 function withCommandVarValues(script: string): string {
   if (!/\$/.test(script)) return script;
-  let text = stripHeredocBodiesPreservingOpeners(script).stripped;
+  // Heredocs stay: `script` can be without their texts already, and a second removal would take the commands after them.
+  let text = script;
   const plain = withoutQuoteMarks(text);
   // From the last one to the first, so that the earlier positions stay right.
   for (const seg of unquotedSegments(text).reverse()) {
@@ -2024,17 +2025,27 @@ function runsShellCode(command: string): boolean {
   );
 }
 
-/** Programs that never run a text they read as shell commands. `bash` is here for script files: see `runsShellCode`. */
+/**
+ * Programs that never run a text they read as shell commands. `bash` is here for script files: see `runsShellCode`.
+ * `sed` is not: its `e` command runs its input.
+ */
 const HEREDOC_DATA_WORDS = new Set(
   (
-    "cat tee cd echo printf gh git jq sed grep rg head tail cut sort uniq tr wc ls rm mkdir sleep date test [ true false exit set " +
+    "cat tee cd echo printf jq grep rg head tail cut sort uniq tr wc ls rm mkdir sleep date test [ true false exit set " +
     "python python3 node tsx diff stat basename dirname bash sh done fi"
   ).split(" "),
 );
 
+/** The subcommands of `git` and `gh` that cannot start a program of the caller's choice, which an alias or `-c` can. */
+const HEREDOC_DATA_SUBCOMMANDS =
+  /^(?:git(?:\s+-C\s+\S+)?\s+(?:add|branch|checkout|commit|diff|fetch|log|ls-files|merge|merge-base|mv|push|remote|restore|rev-parse|rm|show|stash|status|switch|tag|worktree)|gh\s+(?:api|issue|label|pr|release|repo|run|search|workflow))(?=\s|$)/;
+/** Options and variables that name a program to run. */
+const NAMES_A_PROGRAM = /(?<!\S)--(?:comp|pre\b)|(?<!\w)(?:GIT_\w*|GH_\w*|\w*EDITOR|\w*PAGER)=/;
+
 /** True when each program in `script`, a command without its heredoc texts, is known to take them as data. */
 function takesHeredocsAsData(script: string): boolean {
   const pending = [withCommandVarValues(script)];
+  if (NAMES_A_PROGRAM.test(withoutQuoteMarks(pending[0]!))) return false;
   while (pending.length > 0) {
     let text = stripUnquotedShellComments(pending.pop()!).replace(/\\\r?\n/g, " ");
     if (stripSingleQuotedRegions(text).includes("`")) return false;
@@ -2052,7 +2063,7 @@ function takesHeredocsAsData(script: string): boolean {
         .replace(/^\s*(?:(?:do|then|else|elif|if|while|until|!)\s+)*(?:\w+=(?:"[^"]*"|'[^']*'|[^\s"'])*(?:\s+|$))*/, "")
         .replace(/^(?:uv\s+run\s+(?:-q\s+|--no-project\s+)*|npx\s+(?=tsx\s))/, "");
       if (command.trim() === "" || /^for\s+\w+\s+in\s/.test(command)) continue;
-      if (!HEREDOC_DATA_WORDS.has(command.split(/\s/, 1)[0]!)) return false;
+      if (!HEREDOC_DATA_WORDS.has(command.split(/\s/, 1)[0]!) && !HEREDOC_DATA_SUBCOMMANDS.test(command)) return false;
     }
   }
   return true;

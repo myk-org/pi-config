@@ -333,8 +333,11 @@ describe("evaluateBashPolicy quoting, dangerous commands & workflow guards", () 
       "for i in $E; do echo done\nD=.pi/tmp/x; done; echo x > $D",
       "if false; then echo ${x:-;}; D=.pi/tmp/x; fi; echo x > $D",
       "cat > notes.md <<'EOF'\necho x > .pi/$A\nEOF\nbash linked.sh",
-      ...["$SHELL", "${SHELL}", '"$BASH"', "$0", "env -i $SHELL", "timeout 5 $SHELL", "fish", "make -f -", "cat | make -f -", "echo $(make -f -)", 'echo "$(make -f -)"', "crontab"].map(
+      ...["$SHELL", "${SHELL}", '"$BASH"', "$0", "env -i $SHELL", "timeout 5 $SHELL", "fish", "make -f -", "sed -e e", "git -c alias.x='!$SHELL' x", "git x", "GIT_EDITOR='$SHELL' git commit -e -F -", "sort --compress-program=$SHELL", "cat | make -f -", "echo $(make -f -)", 'echo "$(make -f -)"', "crontab"].map(
         (shell) => `${shell} <<'EOF'\necho x > "pi-config-settings.json"\nEOF`,
+      ),
+      ...["rg --pre $SHELL x n.txt", "sed e $F", "bash n.txt $X", "$SHELL n.txt"].map(
+        (run) => `cat > n.txt <<'EOF'\necho x > "pi-config-settings.json"\nEOF\n${run}`,
       ),
       "T=sub; P=.pi; cd $T; echo x > .pi/tmp/alias",
       "P=.pi; cd $T; echo x > .pi/tmp/log; T=other",
