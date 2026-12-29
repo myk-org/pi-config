@@ -32,6 +32,7 @@ afterEach(async () => {
 interface World {
   /** `host:port` of the servers that answer. */
   up: Set<string>;
+  lock: { pid: number; port: number; bind: string } | null;
   stopped: boolean;
   calls: string[];
 }
@@ -55,8 +56,9 @@ function session(world: World, { mode = "tui", git = true, hubPort = null as num
     sendUserMessage() {},
   } as unknown as ExtensionAPI;
   registerPidiff(pi, {
-    spawnServerFn: (port, bind) => { world.calls.push(`start ${bind}:${port}`); world.up.add(`127.0.0.1:${port}`); },
-    stopServerFn: () => { world.calls.push("stop"); world.up.clear(); },
+    spawnServerFn: (port, bind) => { world.calls.push(`start ${bind}:${port}`); world.up.add(`127.0.0.1:${port}`); world.lock = { pid: 1, port, bind }; },
+    stopServerFn: () => { world.calls.push("stop"); world.up.clear(); world.lock = null; },
+    readLockFn: () => world.lock,
     stopOldServerFn: () => {},
     probeHealthFn: async (port, host) => world.up.has(`${host}:${port}`),
     waitReadyFn: async (port) => world.up.has(`127.0.0.1:${port}`),
@@ -83,7 +85,7 @@ function session(world: World, { mode = "tui", git = true, hubPort = null as num
   };
 }
 
-const world = (...up: string[]): World => ({ up: new Set(up), stopped: false, calls: [] });
+const world = (...up: string[]): World => ({ up: new Set(up), lock: null, stopped: false, calls: [] });
 
 describe("the pidiff server of this machine", () => {
   it("is started once for all sessions, and each one links to itself", async () => {
@@ -128,6 +130,19 @@ describe("the pidiff server of this machine", () => {
     await one.emit("session_start");
     await one.change("pi_ws_bind", "0.0.0.0");
     assert.deepEqual(shared.calls, ["start 127.0.0.1:19290", "stop", "start 0.0.0.0:19290"]);
+  });
+
+  it("moves with a port that was changed without a session, and the other sessions follow", async () => {
+    const shared = world();
+    const old = session(shared);
+    await old.emit("session_start");
+    process.env.PI_PIDIFF_PORT = "19291";
+    clearSettingsCache();
+    await session(shared).emit("session_start");
+    assert.deepEqual(shared.calls, ["start 127.0.0.1:19290", "stop", "start 127.0.0.1:19291"]);
+    assert.equal((await old.run("start")).port, 19291);
+    assert.ok(old.link()?.includes(":19291/"));
+    assert.equal(shared.calls.length, 3, "no second server");
   });
 
   it("belongs to the user, not to peers", async () => {

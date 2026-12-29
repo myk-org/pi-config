@@ -86,9 +86,9 @@ const _require = createRequire(import.meta.url);
 const { WebSocketServer } = _require("ws");
 
 /** Where the other pages of this machine are, for sessions on other machines. */
-const advertisedPorts = () => ({
+const advertisedPorts = (hubLock: string | null) => ({
   statuspagePort: Number(getSetting(process.cwd(), "statuspage_port")),
-  pidiffPort: readPidiffLock()?.port ?? Number(getSetting(process.cwd(), "pidiff_port")),
+  pidiffPort: (hubLock ? readPidiffLock(path.join(path.dirname(hubLock), "pidiff-server.lock")) : null)?.port ?? Number(getSetting(process.cwd(), "pidiff_port")),
 });
 
 const MAX_JSON_BODY_BYTES = 16 * 1024;
@@ -656,7 +656,7 @@ export async function startPiWsServer(opts: StartPiWsServerOptions = {}): Promis
         clients: hub.getClientCount(),
         domains: hub.getDomains(),
         uptime: process.uptime(),
-        ...advertisedPorts(),
+        ...advertisedPorts(lockfilePath),
       });
       return;
     }
@@ -679,7 +679,7 @@ export async function startPiWsServer(opts: StartPiWsServerOptions = {}): Promis
         peers: hub.getPeerCount(),
         clients: hub.getClientCount(),
         domains: hub.getDomainSnapshots({ remoteCaller: auth.remoteCaller, isLoopback: auth.isLoopback }),
-        ...advertisedPorts(),
+        ...advertisedPorts(lockfilePath),
       });
       return;
     }

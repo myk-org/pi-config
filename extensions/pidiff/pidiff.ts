@@ -35,7 +35,7 @@ import { shouldSkipOneshotRegister } from "../shared/oneshot.js";
 import { clearSettingsCache, getRemoteHubConfig, getSetting, isRemoteHubMode, resolvePidiffBind } from "../orchestrator/project-settings.js";
 import { buildDaemonQrTooltip, clearSlotTooltip, setSlotTooltip } from "../orchestrator/status-bar.js";
 import { createPeerDiffRpcHandlers } from "./diff-ops.js";
-import { pidiffStoppedPath, readPidiffLock, stopOldProjectServer, stopPidiffServer } from "./lockfile.js";
+import { pidiffStoppedPath, readPidiffLock, type PidiffLock, stopOldProjectServer, stopPidiffServer } from "./lockfile.js";
 
 const DIFF_NOTIFY_DEBOUNCE_MS = 500;
 const MUTATING_DIFF_TOOLS = new Set(["write", "edit", "bash"]);
@@ -87,6 +87,7 @@ export interface PidiffRegisterOptions {
   /** Test seams: no test starts, stops or reaches a real server. */
   spawnServerFn?: (port: number, bind: string) => void;
   stopServerFn?: () => Promise<void> | void;
+  readLockFn?: () => PidiffLock | null;
   stopOldServerFn?: (projectDir: string) => Promise<void> | void;
   probeHealthFn?: (port: number, host: string) => Promise<boolean>;
   fetchHubPortFn?: (hub: RemoteHubHttpTarget) => Promise<number | null>;
@@ -125,6 +126,7 @@ export function registerPidiff(pi: ExtensionAPI, opts: PidiffRegisterOptions = {
 
   const hasGitRepo = opts.isGitRepoFn ?? isGitRepo;
   const probe = opts.probeHealthFn ?? ((port: number, host: string) => checkHealth(port, host, true));
+  const readLock = opts.readLockFn ?? readPidiffLock;
   const stopServer = opts.stopServerFn ?? stopPidiffServer;
   const stopOldServer = opts.stopOldServerFn ?? stopOldProjectServer;
   const askHubForPort = opts.fetchHubPortFn ?? ((hub: RemoteHubHttpTarget) => fetchHubPort("pidiffPort", hub));
@@ -191,7 +193,7 @@ export function registerPidiff(pi: ExtensionAPI, opts: PidiffRegisterOptions = {
       return (await probe(port, host)) ? { port, host, remote: true } : null;
     }
     // One server per machine, also when another session started it with other settings from its shell.
-    const lock = readPidiffLock();
+    const lock = readLock();
     if (lock && (await probe(lock.port, resolveLocalProbeHost(lock.bind)))) return { port: lock.port, host: lock.bind, remote: false };
     return (await probe(wanted.port, resolveLocalProbeHost(wanted.bind))) ? { port: wanted.port, host: wanted.bind, remote: false } : null;
   }
@@ -209,7 +211,7 @@ export function registerPidiff(pi: ExtensionAPI, opts: PidiffRegisterOptions = {
   /** A second server of a session that starts at the same time finds the port taken and ends. */
   async function startServer(ctx: any): Promise<FoundServer | null> {
     const { port, bind } = wantedAddress(ctx);
-    const old = readPidiffLock();
+    const old = readLock();
     if (old && (old.port !== port || old.bind !== bind)) await stopServer();
     (opts.spawnServerFn ?? spawnServer)(port, bind);
     const timeout = Number(getSetting(getPidiffCwd(ctx), "pidiff_daemon_startup_timeout_s"));
@@ -269,7 +271,7 @@ export function registerPidiff(pi: ExtensionAPI, opts: PidiffRegisterOptions = {
         : `pidiff on the machine of the hub (${host}) does not answer from here. It has to run there, and pi_ws_bind there has to allow other machines.`;
       if (action === "status") return result(true, server, where, { remote: true });
       // One from before this machine used a remote hub.
-      if (action === "stop" && readPidiffLock()) await stopServer();
+      if (action === "stop" && readLock()) await stopServer();
       return result(false, server, `${where}\n/pidiff ${action} works only on that machine.`, { remote: true });
     }
 
