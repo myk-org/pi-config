@@ -285,9 +285,17 @@ describe("registerMandatorySkills", () => {
     assert.equal(edit("d"), undefined);
 
     emit("session_compact", {});
+    await Promise.resolve();
+    assert.equal(sent.length, 3, "a compaction removed the text");
+    assert.equal(sent[2].options.triggerTurn, false);
+    emit("message_start", { message: { role: "custom", ...sent[2].message } });
+    assert.equal(edit("e"), undefined);
+
     fs.appendFileSync(skillPath, "x".repeat(60_000));
-    assert.match(edit("e")?.reason, /: read .*SKILL\.md/, "a long skill is left to the read tool");
-    assert.equal(sent.length, 2);
+    emit("session_compact", {});
+    assert.match(edit("f")?.reason, /: read .*SKILL\.md/, "a long skill is left to the read tool");
+    emit("session_compact", {});
+    assert.equal(sent.length, 3, "a skill that was not loaded is not sent");
   });
 
   it("asks for a read when the skill text cannot be sent", async () => {

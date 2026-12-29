@@ -1414,23 +1414,17 @@ export function registerMandatorySkills(pi: ExtensionAPI): { registerSkillReadTr
   const queuedRealPaths = new Set<string>();
   let deliveryFailed = false;
 
-  /**
-   * Refuse a call and send the skill text along, so the model does not need a turn only to read it.
-   * The gate opens when that message reaches the context, not before: other calls of the same turn
-   * were made without the skill.
-   */
-  const blockAndDeliver = (toolName: string, skills: MandatorySkillEntry[], mode: "work" | "pr" = "work") => {
-    log.info("mandatory_skill_gate_blocked", { toolName, unread: skills.map((s) => s.name) });
-    const reason = formatMandatorySkillBlockReason(skills, mode);
-    if (deliveryFailed) return { block: true, reason };
+  /** Send the text of `skills` to the model. False when it has to read them itself. */
+  const deliverSkills = (skills: MandatorySkillEntry[], options: { deliverAs: "steer" } | { triggerTurn: false }): boolean => {
+    if (deliveryFailed) return false;
     let texts: string[];
     try {
       const size = skills.reduce((sum, s) => sum + fs.statSync(s.realPath).size, 0);
-      if (size > MAX_DELIVERED_SKILL_BYTES) return { block: true, reason };
+      if (size > MAX_DELIVERED_SKILL_BYTES) return false;
       texts = skills.map((s) => fs.readFileSync(s.realPath, "utf-8"));
     } catch (err) {
       log.warn("mandatory_skill_delivery_failed", { reason: errMsg(err) });
-      return { block: true, reason };
+      return false;
     }
     const fresh = skills.map((skill, i) => ({ skill, text: texts[i] })).filter(({ skill }) => !queuedRealPaths.has(skill.realPath));
     if (fresh.length > 0) {
@@ -1438,13 +1432,24 @@ export function registerMandatorySkills(pi: ExtensionAPI): { registerSkillReadTr
       void sendSystemNote(
         pi,
         fresh.map(({ skill, text }) => `Full text of the mandatory skill "${skill.name}" (${skill.filePath}). Relative paths in it start at that folder.\n\n${text}`).join("\n\n"),
-        { customType: SKILL_MESSAGE_TYPE, deliverAs: "steer", display: false, details: { realPaths: fresh.map(({ skill }) => skill.realPath) } },
+        { customType: SKILL_MESSAGE_TYPE, ...options, display: false, details: { realPaths: fresh.map(({ skill }) => skill.realPath) } },
       ).catch((err) => {
         deliveryFailed = true; // Ask for a read from now on.
         for (const { skill } of fresh) queuedRealPaths.delete(skill.realPath);
         log.warn("mandatory_skill_delivery_failed", { reason: errMsg(err) });
       });
     }
+    return true;
+  };
+
+  /**
+   * Refuse a call and send the skill text along, so the model does not need a turn only to read it.
+   * The gate opens when that message reaches the context, not before: other calls of the same turn
+   * were made without the skill.
+   */
+  const blockAndDeliver = (toolName: string, skills: MandatorySkillEntry[], mode: "work" | "pr" = "work") => {
+    log.info("mandatory_skill_gate_blocked", { toolName, unread: skills.map((s) => s.name) });
+    if (!deliverSkills(skills, { deliverAs: "steer" })) return { block: true, reason: formatMandatorySkillBlockReason(skills, mode) };
     return { block: true, reason: `⛔ Mandatory skill not loaded yet: ${skills.map((s) => s.name).join(", ")}. The full text follows in the next message. Follow it, then repeat the call if it still fits. Only if no text arrives, read ${skills.map((s) => s.filePath).join(", ")}.` };
   };
 
@@ -1610,7 +1615,13 @@ export function registerMandatorySkills(pi: ExtensionAPI): { registerSkillReadTr
     if (preserveLoaded) restoreReloadSnapshot();
     resetSessionState(reason, true, { preserveLoaded });
   });
-  pi.on("session_compact", () => resetSessionState("session_compact", false));
+  pi.on("session_compact", () => {
+    // The summary replaced the skill text. Send it again now, instead of refusing the next call for it.
+    const lost = isNonMainSession() ? [] : getMandatorySkills().filter((s) => loadedRealPaths.has(s.realPath));
+    resetSessionState("session_compact", false);
+    // Without a turn of its own: a compaction at the end of the work must not start new work.
+    if (lost.length > 0) deliverSkills(lost, { triggerTurn: false });
+  });
   pi.on("session_tree", () => resetSessionState("session_tree", false));
   pi.on("session_shutdown", (event) => {
     const rawReason = typeof (event as any)?.reason === "string" ? (event as any).reason : "";
