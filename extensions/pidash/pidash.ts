@@ -1943,7 +1943,7 @@ export function registerPidash(
                 reasoning: m.reasoning === true,
               }));
               log.debug(`models found: ${list.length}`);
-              client.send({ type: "models-list", models: list });
+              client.send({ type: "models-list", sourceSessionId: getActiveSessionId(), models: list });
             } else {
               log.debug("list-models: no modelRegistry on ctx");
             }
@@ -2721,7 +2721,7 @@ export function registerPidash(
           client.send({
             type: "worktrees-list",
             requestId: parsed.requestId,
-            sourceSessionId: sessionId,
+            sourceSessionId: getActiveSessionId(),
             ...payload,
           });
           if (!payload.error) {
@@ -2771,7 +2771,7 @@ export function registerPidash(
           client.send({
             type: "worktrees-broadcast",
             repoRoot: payload.repoRoot,
-            sourceSessionId: sessionId,
+            sourceSessionId: getActiveSessionId(),
           });
         }
         if (parsed.command === "worktrees-remove") {
@@ -2819,7 +2819,7 @@ export function registerPidash(
           client.send({
             type: "worktrees-broadcast",
             repoRoot: payload.repoRoot,
-            sourceSessionId: sessionId,
+            sourceSessionId: getActiveSessionId(),
           });
         }
 
@@ -3778,7 +3778,7 @@ export function registerPidash(
           client.send({
             type: "worktrees-broadcast",
             repoRoot: payload.repoRoot,
-            sourceSessionId: sessionId,
+            sourceSessionId: getActiveSessionId(),
           });
         } catch (e: any) {
           log.debug("worktrees_changed_broadcast_failed", { error: e?.message || String(e) });

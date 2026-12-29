@@ -9,6 +9,7 @@ import { EventEmitter } from "node:events";
 import { describe, it } from "node:test";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { registerPidash } from "../../../extensions/pidash/pidash.ts";
+import { publishWsHubClient } from "../../../extensions/shared/session-bridge.ts";
 import { setGlobalSettingsPath, SETTINGS_LAYER_CACHE_SYMBOL } from "../../../extensions/orchestrator/project-settings.ts";
 
 const PROJECT_DIR = "/nonexistent/project";
@@ -73,6 +74,8 @@ async function withPidashControlHarness(
     /** What Pi gives only to the handler of a command, such as `newSession`. */
     commandCtx?: Record<string, unknown>;
     sendSessionStart?: boolean;
+    /** Connect through the hub client of the session with this id, as a real session does. */
+    sharedHubSessionId?: string;
   } = {},
 ): Promise<void> {
   const previousChild = process.env.PI_SUBAGENT_CHILD;
@@ -115,19 +118,33 @@ async function withPidashControlHarness(
     for (const h of handlers.get(name) ?? []) h(event, overrideCtx);
   };
 
+  const onFrame = (outer: Record<string, unknown>) => {
+    const isFrame = outer.type === "event" && outer.domain === "runtime" && outer.event === "pi.frame";
+    frames.push(isFrame && outer.payload && typeof outer.payload === "object" ? (outer.payload as Record<string, unknown>) : outer);
+  };
+  let onHubRpc: ((params: Record<string, unknown>) => unknown) | null = null;
+  const unpublish = opts.sharedHubSessionId && publishWsHubClient(() => ({
+    isConnected: () => true,
+    getSessionId: () => opts.sharedHubSessionId,
+    handleRpc: (_domain: string, _method: string, handler: typeof onHubRpc) => { onHubRpc = handler; return () => {}; },
+    onWelcome: () => () => {},
+    onDisconnect: () => () => {},
+    addCapabilities: () => {},
+    updateSession: () => {},
+    send: onFrame,
+  }) as any, "pi-sess-1");
+
   const register = () => registerPidash(pi, {
-    port: 1,
     probeHealthFn: async () => true,
     fetchGitStatus: async () => ({ branch: "main", dirty: false, changes: 0 }),
     fetchWorktreeSummary: async () => null,
-    createWebSocketFn: () => {
-      activeSocket = new FakeSocket((raw) => {
-        const outer = JSON.parse(raw) as Record<string, unknown>;
-        const isFrame = outer.type === "event" && outer.domain === "runtime" && outer.event === "pi.frame";
-        frames.push(isFrame && outer.payload && typeof outer.payload === "object" ? (outer.payload as Record<string, unknown>) : outer);
-      });
-      return activeSocket;
-    },
+    ...(opts.sharedHubSessionId ? {} : {
+      port: 1,
+      createWebSocketFn: () => {
+        activeSocket = new FakeSocket((raw) => onFrame(JSON.parse(raw)));
+        return activeSocket;
+      },
+    }),
   });
 
   try {
@@ -145,6 +162,7 @@ async function withPidashControlHarness(
     }
 
     const sendToPi = (payload: Record<string, unknown>) => {
+      if (onHubRpc) { void onHubRpc({ message: payload }); return; }
       assert.ok(activeSocket, "expected connected pi socket");
       activeSocket.emit("message", Buffer.from(JSON.stringify({
         type: "rpc.request",
@@ -164,6 +182,7 @@ async function withPidashControlHarness(
     await run({ events, emitPi, sendToPi, frames, sentUserMessages, ctx, registerNewInstance });
   } finally {
     emitPi("session_shutdown", {}, ctx);
+    if (unpublish) unpublish();
     setGlobalSettingsPath(null);
     if (previousChild === undefined) delete process.env.PI_SUBAGENT_CHILD;
     else process.env.PI_SUBAGENT_CHILD = previousChild;
@@ -193,6 +212,14 @@ describe("pidash WebSocket turn/session control handlers (#1845)", () => {
       assert.equal(sentUserMessages[0]?.content, "Run checks next");
       assert.deepEqual(sentUserMessages[0]?.opts, { deliverAs: "followUp" });
     });
+  });
+
+  it("signs a worktree list with the session id that the browser knows", async () => {
+    await withPidashControlHarness(async ({ sendToPi, frames }) => {
+      sendToPi({ type: "pidash-command", command: "worktrees-list", requestId: "wt-1", includePrs: false });
+      await waitFor(() => frames.some((f) => f.type === "worktrees-list"), "worktrees-list");
+      assert.equal(frames.find((f) => f.type === "worktrees-list")!.sourceSessionId, "hub-sess-1");
+    }, { sharedHubSessionId: "hub-sess-1" });
   });
 
   it("matches canonical provider/model-id on new-session command", async () => {

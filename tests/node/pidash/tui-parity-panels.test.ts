@@ -1458,7 +1458,7 @@ describe("QaPanel & SidePanel layout regressions (#1597)", () => {
     );
   });
 
-  it("renders all 8 SidePanel tabs inside a wrapping tab bar without horizontal clipping", async () => {
+  it("renders all 8 SidePanel tabs in a row that scrolls on a phone and marks the open one", async () => {
     installLocalStorageStub();
     const { container } = installReactDomShim();
     const session: SessionInfo = {
@@ -1497,20 +1497,11 @@ describe("QaPanel & SidePanel layout regressions (#1597)", () => {
       );
     }
 
-    const divs = elements(container, "div");
-    const wrappingTabRow = divs.find((el) => {
-      const cls = el.getAttribute("class") ?? "";
-      return cls.includes("flex-wrap") && el.textContent.includes("Tasks") && el.textContent.includes("Settings");
-    });
-    assert.ok(wrappingTabRow, "expected flex-wrap tab container holding all 7 tabs");
-    assert.equal(
-      (wrappingTabRow.getAttribute("class") ?? "").includes("overflow-x-auto"),
-      false,
-      "tab bar should wrap instead of clipping horizontally",
-    );
+    const pressed = buttons.filter((btn) => btn.getAttribute("aria-pressed") === "true");
+    assert.deepEqual(pressed.map((btn) => btn.textContent.trim()), ["Q&A"]);
   });
 
-  it("wraps InfoBar Row 1 controls without squeezing left stats under right actions", async () => {
+  it("wraps the message box controls", async () => {
     installLocalStorageStub();
     const { container } = installReactDomShim();
     const session: SessionInfo = {
@@ -1553,15 +1544,6 @@ describe("QaPanel & SidePanel layout regressions (#1597)", () => {
     assert.equal(row1Tokens.has("gap-y-1"), true);
     assert.equal(row1Tokens.has("min-h-7"), true);
     assert.equal(row1Tokens.has("h-7"), false);
-
-    const qaBtn = elements(container, "button").find((btn) => btn.getAttribute("title") === "Human Q&A reader");
-    assert.ok(qaBtn, "expected Human Q&A reader icon button in InfoBar");
-
-    const actionsZone = divs.find((el) => (el.getAttribute("class") ?? "").includes("ml-auto"));
-    assert.ok(actionsZone, "expected right-aligned actions zone in InfoBar Row 1");
-    const actionsTokens = new Set((actionsZone.getAttribute("class") ?? "").trim().split(/\s+/));
-    assert.equal(actionsTokens.has("flex-wrap"), true);
-    assert.equal(actionsTokens.has("shrink-0"), false);
   });
 });
 

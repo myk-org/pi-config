@@ -27,6 +27,7 @@ import {
 } from "../../../extensions/pidash/pidash-ui/src/lib/pidash-ux-helpers.ts";
 import { useSidebarSessionFlags } from "../../../extensions/pidash/pidash-ui/src/hooks/useSidebarSessionFlags.ts";
 import type { ChatMessage, SessionInfo } from "../../../extensions/shared/types.ts";
+import { promptMessage } from "../../../extensions/shared/pidash-transcript-reducer.ts";
 import { elements, installReactDomShim } from "./react-dom-shim.mjs";
 
 let vite: ViteDevServer;
@@ -411,6 +412,32 @@ describe("AskPromptCard 1-9 hotkeys and multi-line custom answer (#1448)", () =>
 
     await act(async () => { textarea.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true })); });
     assert.deepEqual(submitted, ["ask-in", "  const x = 1;\n  return x;\n"]);
+  });
+
+  it("takes a typed answer next to the options, only when the question allows it", async () => {
+    const { container, document } = installReactDomShim();
+    const root = createRoot(container);
+    mounted.push(root);
+    const answers: string[][] = [];
+    const show = (req: object) => act(async () => root.render(createElement(MessageItem, {
+      key: (req as any).id,
+      msg: { id: "m", role: "ask_user" as any, ...promptMessage({ type: "extension_ui_request", method: "select", title: "Pick", options: ["Dev", "Prod"], ...req } as any) },
+      onAskResponse: (...args: string[]) => { answers.push(args); },
+    })));
+
+    await show({ id: "approval" });
+    assert.equal(elements(container, "textarea").length, 0);
+
+    await show({ id: "ask", freeText: true });
+    const textarea = elements(container, "textarea")[0] as HTMLTextAreaElement;
+    assert.ok(elements(container, "button").some((b) => b.textContent.includes("Prod")));
+    textarea.focus();
+    await act(async () => { document.dispatchEvent(new KeyboardEvent("keydown", { key: "1", bubbles: true })); });
+    assert.deepEqual(answers, [], "a digit typed into the answer picks no option");
+
+    textarea.value = "Staging first";
+    await act(async () => { textarea.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true })); });
+    assert.deepEqual(answers, [["ask", "Staging first"]]);
   });
 });
 

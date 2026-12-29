@@ -10,13 +10,13 @@ This page documents the parity contract and the seamless-switch walkthrough
 
 | Surface | TUI | Browser | Convergence |
 |---|---|---|---|
-| ask_user questions | overlay dialog | inline action card | first answer wins; other surface sees the prompt closed |
+| ask_user questions | overlay dialog | inline action card, also on the overview page | first answer wins; other surface sees the prompt closed |
 | Dangerous-command approvals | `ui.select` prompt | same prompt rendered inline | first answer wins; enforcement semantics identical either way |
 | Commit-trailer selection | `ui.select` prompt | same prompt rendered inline | first answer wins |
 | Project-agent confirmation | `ui.confirm` prompt | same prompt rendered inline | first answer wins |
 | `/tasks` | fullscreen task list/detail overlay; text listing instead when the command comes from the browser | Tasks panel (dedicated); a browser-sent `/tasks` answers as text | both operate the same live TaskStore |
 | Coms peers | pool widget (header displays `[N local, M remote]` alongside `[N peers]`) + terminal-only peer overlay with the workload drilldown | Coms panel (`ComsPanel`): same peers, same workload counts, matching `N local · M remote` breakdown; no drilldown overlay | same registry, same `deliverPrompt` path |
-| New session / compact | `/new`, `/compact` | sidebar `+`, InfoBar `compact` | session lifecycle events broadcast to all browsers |
+| New session / compact | `/new`, `/compact` | sidebar `+`, compact button in the header | session lifecycle events broadcast to all browsers |
 | Memory status | situation report (implicit) | Memory panel | read from the same scoring/topic modules |
 | MCP servers | `/mcp` | MCP panel | both drive `pi mcp` |
 | Settings | `/pi-config-settings` | Settings page (every `settings-keys.json` key editable across Global/Project scopes with `global_only` enforcement and Copy button) | both validate and write through the live settings module |
@@ -56,7 +56,7 @@ ends. Run it yourself to verify parity after changes.
    Answer "No" from the TUI: both browser cards close. Re-run and answer
    "Yes — run once" from the browser: the command executes with identical
    enforcement semantics.
-5. **Tasks from browser** — open the Tasks panel (InfoBar `☐` icon). Create
+5. **Tasks from browser** — open the Tasks panel (tab under the session title). Create
    "Demo task". The TUI task widget updates live. Start it from the browser;
    the TUI spinner picks it up. Complete it in `/tasks` (`d`) from the TUI — the
    panel's counter updates without refresh. Both tabs converge.
@@ -66,7 +66,7 @@ ends. Run it yourself to verify parity after changes.
    and the reply surfaces in chat.
 7. **Session lifecycle from browser** — click `+` in the sidebar: name the
    session, pick a model, create. The session switches everywhere (TUI shows
-   the new session; browsers replay it). Trigger `compact` from the InfoBar —
+   the new session; browsers replay it). Trigger compact from the header —
    compaction runs and context usage drops in every surface.
 8. **Memory + MCP + Settings** — Memory panel shows the situation report,
    topics, and budget usage. MCP panel lists servers (`pi mcp list`) with

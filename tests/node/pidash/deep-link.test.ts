@@ -143,14 +143,16 @@ async function mountApp(opts: {
   search: string;
   initialSessions: SessionInfo[];
   storage?: Record<string, string>;
+  width?: number;
 }) {
   const { container, document: doc } = installReactDomShim();
+  if (opts.width) globalThis.innerWidth = opts.width;
   const origCreateElement = doc.createElement;
   doc.createElement = (tag: string) => {
     const el = origCreateElement(tag);
     if (String(tag).toLowerCase() === "select") {
       Object.defineProperty(el, "options", {
-        get: () => Array.from(el.childNodes).filter((c: any) => c.tagName === "OPTION"),
+        get: () => elements(el, "option"),
       });
     }
     return el;
@@ -732,5 +734,175 @@ describe("App URL deep-link integration (#1537)", () => {
     assert.deepEqual(watchedSessionIds(ws), ["peer-200"]);
     const peerRow = elements(container, "div").find((el) => el.getAttribute("data-session-id") === "peer-200");
     assert.ok(peerRow, "expected collapsed project and parent peer group to auto-expand for deep-linked peer");
+  });
+});
+
+describe("A refresh returns to the last place (#2357)", () => {
+  const click = (el: any) => act(async () => { el.dispatchEvent(new Event("click", { bubbles: true })); });
+  const overviewButton = (container: any) => elements(container, "button").find((b) => b.getAttribute("aria-pressed") !== null && b.textContent.startsWith("Overview"))!;
+  const overviewShown = (container: any) => elements(container, "main").some((el) => el.getAttribute("data-testid") === "pidash-overview");
+  const storage = () => ({ "pidash-state": localStorage.getItem("pidash-state")! });
+  const one = makeSession("one", { name: "One" });
+  const saved = (state: object) => ({ "pidash-state": JSON.stringify({ sidebarWidth: 280, sidebarCollapsed: false, watchPid: null, watchSessionId: "one", ...state }) });
+
+  it("opens the overview again, and the session after it was left", async () => {
+    let view = await mountApp({ search: "", initialSessions: [one], storage: saved({}) });
+    assert.equal(overviewShown(view.container), false);
+    await click(overviewButton(view.container));
+
+    view = await mountApp({ search: "", initialSessions: [one], storage: storage() });
+    assert.equal(overviewShown(view.container), true);
+    assert.deepEqual(watchedSessionIds(view.ws), ["one"], "the chat behind it is still the last session");
+  });
+
+  it("keeps the sidebar of a wide window after a visit in a narrow one", async () => {
+    const sidebarShown = (container: any) => overviewButton(container) !== undefined;
+    let view = await mountApp({ search: "", initialSessions: [one], storage: saved({}), width: 390 });
+    assert.equal(sidebarShown(view.container), false);
+    globalThis.innerWidth = 1200;
+    await act(async () => { window.dispatchEvent(new Event("resize")); });
+    assert.equal(sidebarShown(view.container), true, "after making the window wide");
+
+    await mountApp({ search: "", initialSessions: [one], storage: saved({}), width: 390 });
+    view = await mountApp({ search: "", initialSessions: [one], storage: storage() });
+    assert.equal(sidebarShown(view.container), true, "after a refresh");
+
+    view = await mountApp({ search: "", initialSessions: [one], storage: saved({ sidebarCollapsed: true }), width: 390 });
+    globalThis.innerWidth = 1200;
+    await act(async () => { window.dispatchEvent(new Event("resize")); });
+    assert.equal(sidebarShown(view.container), false, "hidden by the user");
+  });
+
+  it("opens a linked session, not the saved overview, and forgets the link once the user goes elsewhere", async () => {
+    const urls: string[] = [];
+    const originalHistory = (window as any).history;
+    (window as any).history = { replaceState: (_s: unknown, _t: string, url: string) => urls.push(url) };
+    try {
+      const { container } = await mountApp({ search: "?session=one", initialSessions: [one], storage: saved({ overviewOpen: true }) });
+      assert.equal(overviewShown(container), false);
+      assert.equal(urls.length, 0);
+      await click(overviewButton(container));
+      assert.equal(urls.length, 1);
+    } finally {
+      (window as any).history = originalHistory;
+    }
+  });
+
+  it("does not follow a link any more when its session appears after the overview was opened", async () => {
+    const offline = makeSession("peer-old", { comsName: "worker", active: false });
+    const { container, ws, setSessions } = await mountApp({ search: "?peer=worker", initialSessions: [offline] });
+    assert.deepEqual(watchedSessionIds(ws), ["peer-old"]);
+    await click(overviewButton(container));
+
+    const online = makeSession("peer-new", { comsName: "worker" });
+    setSessions([offline, online]);
+    await act(async () => ws.emitMessage({ type: "session_added", session: online }));
+    await act(async () => { await Promise.resolve(); });
+    assert.deepEqual(watchedSessionIds(ws), ["peer-old"]);
+    assert.equal(overviewShown(container), true);
+  });
+
+  it("keeps the saved session while the server shows none", async () => {
+    await mountApp({ search: "", initialSessions: [], storage: saved({}) });
+    assert.equal(JSON.parse(storage()["pidash-state"]).watchSessionId, "one");
+  });
+
+  it("opens a running subagent again, or its parent when it has ended", async () => {
+    const sub = makeSession("sub", { subagentChild: true, parentSessionId: "one" });
+    const state = saved({ watchSubagentId: "sub" });
+    const running = await mountApp({ search: "", initialSessions: [one, sub], storage: state });
+    assert.deepEqual(watchedSessionIds(running.ws), ["sub"]);
+    assert.equal(JSON.parse(storage()["pidash-state"]).watchSubagentId, "sub");
+
+    const ended = await mountApp({ search: "", initialSessions: [one], storage: state });
+    assert.deepEqual(watchedSessionIds(ended.ws), ["one"]);
+  });
+});
+
+describe("New session dialog (#2357)", () => {
+  const click = (el: any) => act(async () => { el.dispatchEvent(new Event("click", { bubbles: true })); });
+  const button = (container: any, label: string) => elements(container, "button").find((b) => b.getAttribute("aria-label") === label || b.textContent === label)!;
+  const sessions = [
+    makeSession("a1", { name: "First", cwd: "/home/dev/alpha" }),
+    makeSession("a2", { name: "Second", cwd: "/home/dev/alpha", activity: "working" }),
+    makeSession("b1", { name: "Other", cwd: "/home/dev/beta" }),
+    makeSession("sub", { cwd: "/home/dev/beta", subagentChild: true, parentSessionId: "b1" }),
+    makeSession("peer", { cwd: "/home/dev/beta", supervisedPeer: true }),
+    makeSession("gone", { cwd: "/home/dev/gamma", active: false }),
+  ];
+  const saved = { "pidash-state": JSON.stringify({ sidebarWidth: 280, sidebarCollapsed: false, watchPid: null, watchSessionId: "a1" }) };
+  const sentTo = (ws: FakeWebSocket) => ws.sent.filter((m) => m.command === "new-session").map((m) => m.sessionId);
+
+  it("offers every open Pi, also two of one project, and creates in the chosen one", async () => {
+    const { container, ws } = await mountApp({ search: "", initialSessions: sessions, storage: saved });
+    await click(button(container, "New session"));
+    const select = elements(container, "select").find((el) => el.getAttribute("id") === "new-session-target")!;
+    assert.deepEqual(
+      elements(select, "option").map((o) => o.textContent),
+      ["alpha · First · main", "alpha · Second · main · working", "beta · Other · main"],
+    );
+    (select as any).value = "b1";
+    await act(async () => { select.dispatchEvent(new Event("change", { bubbles: true })); });
+    await click(button(container, "Create"));
+    assert.deepEqual(sentTo(ws), ["b1"]);
+    assert.deepEqual(watchedSessionIds(ws), ["a1", "b1"]);
+  });
+
+  it("starts from a session row with that Pi chosen, and goes back on cancel", async () => {
+    const { container, ws } = await mountApp({ search: "", initialSessions: sessions, storage: saved });
+    const row = elements(container, "div").find((el) => el.getAttribute("data-session-id") === "a2")!;
+    await click(button(row, "New session here"));
+    assert.deepEqual(watchedSessionIds(ws), ["a1", "a2"]);
+    await click(button(container, "Cancel"));
+    assert.deepEqual(watchedSessionIds(ws), ["a1", "a2", "a1"]);
+    assert.deepEqual(sentTo(ws), []);
+  });
+
+  it("opens the created session, which has another id in the same Pi", async () => {
+    const { container, ws, setSessions } = await mountApp({ search: "", initialSessions: sessions, storage: saved });
+    const row = elements(container, "div").find((el) => el.getAttribute("data-session-id") === "b1")!;
+    await click(button(row, "New session here"));
+    await click(button(container, "Create"));
+    const elsewhere = makeSession("elsewhere", { cwd: "/home/dev/beta", pid: 2000 });
+    setSessions([...sessions, elsewhere, makeSession("b2", { cwd: "/home/dev/beta" })]);
+    await act(async () => { ws.emitMessage({ type: "session_added", session: elsewhere }); });
+    assert.deepEqual(watchedSessionIds(ws), ["a1", "b1", "b2"]);
+  });
+
+  it("does not follow the new session after the user went to another one", async () => {
+    const { container, ws, setSessions } = await mountApp({ search: "", initialSessions: sessions, storage: saved });
+    const row = (id: string) => elements(container, "div").find((el) => el.getAttribute("data-session-id") === id)!;
+    await click(button(row("b1"), "New session here"));
+    await click(button(container, "Create"));
+    await click(row("a2"));
+    const created = makeSession("b2", { cwd: "/home/dev/beta" });
+    setSessions([...sessions, created]);
+    await act(async () => { ws.emitMessage({ type: "session_added", session: created }); });
+    assert.ok(row("b2"));
+    assert.deepEqual(watchedSessionIds(ws), ["a1", "b1", "a2"]);
+  });
+
+  it("offers only the models of the chosen Pi", async () => {
+    const { container, ws } = await mountApp({ search: "", initialSessions: sessions, storage: saved });
+    await click(button(container, "New session"));
+    const models = (id: string, name: string) => ({ type: "models-list", sourceSessionId: id, models: [{ id: name, name, provider: "p" }] });
+    const dialog = elements(container, "select").find((el) => el.getAttribute("id") === "new-session-target")!.parentNode!.parentNode as any;
+    assert.match(dialog.textContent, /Loading models/);
+    await act(async () => { ws.emitMessage(models("a1", "Mine")); ws.emitMessage(models("b1", "Late answer")); });
+    assert.match(dialog.textContent, /Mine/);
+    assert.doesNotMatch(dialog.textContent, /Late answer/);
+    await act(async () => { ws.emitMessage({ type: "models-list", sourceSessionId: "a1", models: [] }); });
+    assert.match(dialog.textContent, /No models found/);
+  });
+
+  it("leaves no session open when it is cancelled on an overview without one", async () => {
+    const { container, ws } = await mountApp({ search: "", initialSessions: sessions });
+    await click(button(container, "New session"));
+    assert.equal(watchedSessionIds(ws).length, 1);
+    await click(button(container, "Cancel"));
+    assert.equal(elements(container, "div").some((el) => el.getAttribute("data-testid") === "pidash-session-header"), false);
+    await act(async () => { await new Promise((resolve) => setTimeout(resolve, 600)); });
+    const state = JSON.parse(globalThis.localStorage.getItem("pidash-state") ?? "{}");
+    assert.equal(state.watchSessionId ?? null, null);
   });
 });

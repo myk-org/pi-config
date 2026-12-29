@@ -244,6 +244,8 @@ export interface ChatMessage {
     callId?: string;
     partialOutput?: string;
     compactCustom?: CompactCustomSummary;
+    /** An open question that also takes a typed answer. */
+    freeText?: boolean;
   };
 }
 
@@ -259,6 +261,8 @@ export interface PendingUiRequestPayload {
   title?: string;
   message?: string;
   options?: string[];
+  /** Any text is a valid answer, not only one of `options`. */
+  freeText?: boolean;
   timestamp?: number;
   [key: string]: unknown;
 }

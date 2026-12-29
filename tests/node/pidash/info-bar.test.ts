@@ -103,6 +103,7 @@ describe("InfoBar thinking selector", () => {
   it("dispatches keyboard selection", async () => {
     const sent: object[] = [];
     const view = await renderInfoBar(session({ reasoning: true, thinkingLevel: "medium" }), (data) => sent.push(data));
+    sent.length = 0; // what the footer asks for when it opens
     const trigger = menuTrigger(view.container, "thinking-level-menu");
     await act(async () => key(trigger, "ArrowDown"));
     await act(async () => new Promise((resolve) => setTimeout(resolve, 1)));
@@ -150,6 +151,29 @@ describe("InfoBar thinking selector", () => {
     assert.equal(menu!.getAttribute("role"), "dialog");
     assert.equal(menu!.getAttribute("aria-label"), "Select model");
     assert.equal(trigger.getAttribute("aria-haspopup"), "dialog");
+  });
+
+  it("asks for running agents and crons when a session opens, instead of showing 0 until the next push", async () => {
+    let emit: (ev: any) => void = () => {};
+    const sent: any[] = [];
+    const { container } = installReactDomShim();
+    const root = createRoot(container);
+    mounted.push(root);
+    const send = (data: object) => { sent.push(data); };
+    const onMessage = (handler: any) => { emit = handler; return () => {}; };
+    const show = (value: any) => act(async () => root.render(createElement(InfoBar, { session: value, model: value.model, tokens: null, send, onMessage })));
+    await show(session());
+    assert.deepEqual(sent.map((m) => [m.sessionId, m.command]), [["selected", "async-list"], ["selected", "cron-list"]]);
+    await act(async () => {
+      emit({ type: "async-list", count: 1, agents: "Dream", jobs: [{ id: "d1", name: "Dream", agent: "background-job", task: "Tidy the memory", status: "running", startedAt: 1 }] });
+      emit({ type: "cron-list", count: 2, tasks: [{ id: "1" }, { id: "2" }] });
+    });
+    assert.match(container.textContent!, /2 crons/);
+    assert.match(container.textContent!, /1 agent(?!s)/);
+    await show(session());
+    assert.equal(sent.length, 2, "not again for the same session");
+    await show(session({ sessionId: "child", subagentChild: true }));
+    assert.equal(sent.length, 2, "a subagent is read-only");
   });
 
   it("a broadcast models-list does not open the picker", async () => {
@@ -291,13 +315,13 @@ describe("InfoBar cron status trigger", () => {
       session: value, model: value.model, tokens: null, send: () => {},
       onMessage: (handler: any) => { emit = handler; return () => {}; },
     })));
-    const cronTrigger = () => elements(container, "button").find((item) => /cron|⏸/.test(item.textContent || ""));
+    const cronTrigger = () => elements(container, "button").find((item) => /cron/.test(item.textContent || ""));
     return { emit, cronTrigger };
   }
 
   it("renders muted cron trigger when no crons exist", async () => {
     const { cronTrigger } = await renderCronBar();
-    assert.equal(cronTrigger()!.textContent.trim(), "⏰ 0 crons");
+    assert.equal(cronTrigger()!.textContent.trim(), "0 crons");
     assert.match(String(cronTrigger()!.getAttribute("class") || ""), /text-muted-foreground\/75/);
   });
 
@@ -311,7 +335,7 @@ describe("InfoBar cron status trigger", () => {
         { id: "session:2", description: "b", schedule: "every 5m" },
       ],
     }));
-    assert.equal(cronTrigger()!.textContent.trim(), "⏰ 2 crons");
+    assert.equal(cronTrigger()!.textContent.trim(), "2 crons");
     assert.match(String(cronTrigger()!.getAttribute("class") || ""), /text-blue-400/);
   });
 
@@ -322,7 +346,7 @@ describe("InfoBar cron status trigger", () => {
       count: 1,
       tasks: [{ id: "session:1", description: "a", schedule: "every 1m", paused: true }],
     }));
-    assert.equal(cronTrigger()!.textContent.trim(), "⏸ 1 cron");
+    assert.equal(cronTrigger()!.textContent.trim(), "1 cron paused");
     assert.match(String(cronTrigger()!.getAttribute("class") || ""), /text-amber-400/);
   });
 
@@ -338,7 +362,7 @@ describe("InfoBar cron status trigger", () => {
       ],
     }));
     const mixed = cronTrigger()!;
-    assert.equal(mixed.textContent.trim(), "⏰ 1 · ⏸ 2");
+    assert.equal(mixed.textContent.trim(), "1 cron · 2 paused");
     const spans = elements(mixed, "span");
     assert.equal(spans.length, 3);
     assert.match(String(spans[0].getAttribute("class") || ""), /text-blue-400/);

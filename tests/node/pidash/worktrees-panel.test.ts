@@ -607,14 +607,6 @@ describe("InfoBar worktrees badge (#1427)", () => {
       false,
     );
 
-    // Panel icon button still opens worktrees panel
-    const panelIcon = elements(c0, "button").find((b) => b.getAttribute("title") === "Worktrees panel");
-    assert.ok(panelIcon);
-    await act(async () => {
-      panelIcon!.dispatchEvent(new MouseEvent("click", { bubbles: true }));
-    });
-    assert.deepEqual(opened, ["worktrees"]);
-
     // Linked + dirty session shows ONLY the worktree count (no "dirty" or "wt" text) and opens worktrees panel
     const c1 = await renderBar(makeSession({ worktreeCount: 2, worktreeDirtyCount: 1, inLinkedWorktree: true }), opened);
     const badge = elements(c1, "button").find((b) =>
@@ -627,7 +619,7 @@ describe("InfoBar worktrees badge (#1427)", () => {
     await act(async () => {
       badge!.dispatchEvent(new MouseEvent("click", { bubbles: true }));
     });
-    assert.deepEqual(opened, ["worktrees", "worktrees"]);
+    assert.deepEqual(opened, ["worktrees"]);
 
     // Detached HEAD (empty branch) still renders compact worktree count when in linked worktree
     const c2 = await renderBar(makeSession({ branch: "", worktreeCount: 1, worktreeDirtyCount: 0, inLinkedWorktree: true }), opened);

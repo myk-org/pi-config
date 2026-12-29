@@ -7,6 +7,7 @@ import {
   trimMessageDisplayText,
   type TranscriptRefs,
   type TranscriptSink,
+  promptMessage,
 } from "../../../../shared/pidash-transcript-reducer.ts";
 import { createLogger } from "../lib/create-logger";
 import { mergeSessionUpdate } from "./useSessions";
@@ -385,13 +386,10 @@ export function useMessageHandler(
             }
             const prefix = `ask|${req.id}|`;
             if (hydrated.some((m) => Boolean(m.className?.startsWith(prefix)))) continue;
-            const title = req.title || "Input needed";
-            const opts = req.method === "confirm" ? ["Yes", "No"] : req.options || [];
             hydrated.push({
               id: nextId(),
               role: "ask_user" as any,
-              text: `${title}${req.message ? "\n" + req.message : ""}`,
-              className: `${prefix}${req.method}|${opts.join("|||")}`,
+              ...promptMessage(req),
               timestamp: req.timestamp ?? Date.now(),
             });
           }

@@ -1,6 +1,9 @@
-import { useEffect, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import { X } from "lucide-react";
+import { projectName } from "@/components/ProjectTile";
+import { sessionRowDisplayLabel } from "@/lib/pidash-ux-helpers";
 import { cn } from "@/lib/utils";
+import type { SessionInfo } from "@/types";
 
 interface ModelInfo {
   id: string;
@@ -12,24 +15,42 @@ interface Props {
   send: (data: object) => void;
   onMessage: (handler: (data: any) => void) => () => void;
   sessionId: string;
+  /** The open Pis to choose from; `sessionId` is the chosen one. */
+  targets: SessionInfo[];
+  onTarget: (session: SessionInfo) => void;
+  onCreated: () => void;
   onClose: () => void;
 }
 
-/** #968 D — new session creation: name + initial model. */
-export function NewSessionDialog({ send, onMessage, sessionId, onClose }: Props) {
+/** Project first; the rest tells two sessions of one project apart. */
+function targetLabel(s: SessionInfo): string {
+  const state = s.activity === "waiting_for_input" ? "waiting for you" : s.activity === "working" ? "working" : "";
+  return [projectName(s.cwd), sessionRowDisplayLabel(s), s.branch, s.remote && s.machine, state].filter(Boolean).join(" · ");
+}
+
+/** #968 D — new session creation: the Pi it runs in, name and initial model. */
+export function NewSessionDialog({ send, onMessage, sessionId, targets, onTarget, onCreated, onClose }: Props) {
   const [name, setName] = useState("");
-  const [models, setModels] = useState<ModelInfo[]>([]);
+  const [models, setModels] = useState<ModelInfo[] | null>(null);
   const [modelId, setModelId] = useState("");
   const [filter, setFilter] = useState("");
 
+  const target = targets.find((s) => s.sessionId === sessionId);
+  const choices = useMemo(() => [...targets].sort((a, b) => targetLabel(a).localeCompare(targetLabel(b))), [targets]);
+
   useEffect(() => {
+    // Each Pi has its own models.
+    setModels(null);
+    setModelId("");
     send({ type: "pidash-command", command: "list-models", sessionId });
     return onMessage((ev: any) => {
-      if (ev.type === "models-list" && ev.models) setModels(ev.models);
+      // A late answer of the Pi that was chosen before is not for this one.
+      if (ev.type === "models-list" && ev.models && (ev.sourceSessionId ?? sessionId) === sessionId) setModels(ev.models);
     });
   }, [send, onMessage, sessionId]);
 
   const create = () => {
+    if (!target) return;
     send({
       type: "pidash-command",
       sessionId,
@@ -37,10 +58,10 @@ export function NewSessionDialog({ send, onMessage, sessionId, onClose }: Props)
       ...(name.trim() ? { name: name.trim() } : {}),
       ...(modelId ? { modelId } : {}),
     });
-    onClose();
+    onCreated();
   };
 
-  const filtered = models.filter((m) => {
+  const filtered = (models ?? []).filter((m) => {
     if (!filter) return true;
     const f = filter.toLowerCase();
     return m.name?.toLowerCase().includes(f) || m.id?.toLowerCase().includes(f) || m.provider?.toLowerCase().includes(f);
@@ -51,7 +72,25 @@ export function NewSessionDialog({ send, onMessage, sessionId, onClose }: Props)
       <div className="w-[380px] max-w-[90vw] rounded-lg bg-card border border-border shadow-xl p-4 space-y-3" onClick={(e) => e.stopPropagation()}>
         <div className="flex items-center justify-between">
           <span className="text-sm font-bold text-foreground">New session</span>
-          <button className="text-muted-foreground hover:text-foreground" onClick={onClose}><X className="h-4 w-4" /></button>
+          <button className="text-muted-foreground hover:text-foreground" onClick={onClose} aria-label="Close"><X className="h-4 w-4" /></button>
+        </div>
+
+        <div>
+          <label htmlFor="new-session-target" className="text-xs text-muted-foreground">Open it in</label>
+          <select
+            id="new-session-target"
+            className="w-full mt-1 px-2 py-1.5 text-sm rounded bg-background border border-border outline-none focus:border-primary"
+            value={target ? sessionId : ""}
+            onChange={(e) => { const next = targets.find((s) => s.sessionId === e.target.value); if (next) onTarget(next); }}
+          >
+            {!target && <option value="" disabled>Choose an open Pi</option>}
+            {choices.map((s) => <option key={s.sessionId} value={s.sessionId}>{targetLabel(s)}</option>)}
+          </select>
+          {target && (
+            <p className="mt-1.5 text-xs text-muted-foreground">
+              The new session takes the place of “{sessionRowDisplayLabel(target)}” in that Pi{target.activity === "working" && ", which is still working"}. The old one stays saved.
+            </p>
+          )}
         </div>
 
         <div>
@@ -75,7 +114,7 @@ export function NewSessionDialog({ send, onMessage, sessionId, onClose }: Props)
             onChange={(e) => setFilter(e.target.value)}
           />
           <div className="mt-1 max-h-48 overflow-y-auto rounded border border-border">
-            {models.length === 0 && <div className="px-2 py-2 text-xs text-muted-foreground">Loading models…</div>}
+            {filtered.length === 0 && <div className="px-2 py-2 text-xs text-muted-foreground">{models ? "No models found" : "Loading models…"}</div>}
             {filtered.map((m) => (
               <button
                 key={m.id}
@@ -94,7 +133,7 @@ export function NewSessionDialog({ send, onMessage, sessionId, onClose }: Props)
 
         <div className="flex justify-end gap-2">
           <button className="px-3 py-1.5 text-xs rounded bg-muted/50 hover:bg-muted" onClick={onClose}>Cancel</button>
-          <button className="px-3 py-1.5 text-xs rounded bg-primary text-primary-foreground" onClick={create}>Create</button>
+          <button className="px-3 py-1.5 text-xs rounded bg-primary text-primary-foreground disabled:opacity-50" disabled={!target} onClick={create}>Create</button>
         </div>
       </div>
     </div>

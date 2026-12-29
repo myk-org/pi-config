@@ -9,7 +9,8 @@
 
 @theme inline {
     --font-heading: var(--font-sans);
-    --font-sans: 'Geist Variable', sans-serif;
+    --font-sans: 'Geist Variable', system-ui, sans-serif;
+    --font-mono: 'JetBrains Mono', 'SF Mono', 'Fira Code', 'Cascadia Code', ui-monospace, monospace;
     --color-sidebar-ring: var(--sidebar-ring);
     --color-sidebar-border: var(--sidebar-border);
     --color-sidebar-accent-foreground: var(--sidebar-accent-foreground);
@@ -51,38 +52,38 @@
 }
 
 :root {
-    --background: oklch(1 0 0);
-    --foreground: oklch(0.145 0 0);
-    --card: oklch(1 0 0);
-    --card-foreground: oklch(0.145 0 0);
-    --popover: oklch(1 0 0);
-    --popover-foreground: oklch(0.145 0 0);
-    --primary: oklch(0.205 0 0);
-    --primary-foreground: oklch(0.985 0 0);
-    --secondary: oklch(0.97 0 0);
-    --secondary-foreground: oklch(0.205 0 0);
-    --muted: oklch(0.97 0 0);
-    --muted-foreground: oklch(0.556 0 0);
-    --accent: oklch(0.97 0 0);
-    --accent-foreground: oklch(0.205 0 0);
-    --destructive: oklch(0.577 0.245 27.325);
-    --border: oklch(0.922 0 0);
-    --input: oklch(0.922 0 0);
-    --ring: oklch(0.708 0 0);
+    --background: #fdfdfd;
+    --foreground: #1a1d21;
+    --card: #ffffff;
+    --card-foreground: #1a1d21;
+    --popover: #ffffff;
+    --popover-foreground: #1a1d21;
+    --primary: #1a1d21;
+    --primary-foreground: #ffffff;
+    --secondary: #eceef1;
+    --secondary-foreground: #1a1d21;
+    --muted: #eceef1;
+    --muted-foreground: #59616b;
+    --accent: #e6e9ed;
+    --accent-foreground: #1a1d21;
+    --destructive: #cf222e;
+    --border: #d9dde2;
+    --input: #d9dde2;
+    --ring: #2563eb;
     --chart-1: oklch(0.87 0 0);
     --chart-2: oklch(0.556 0 0);
     --chart-3: oklch(0.439 0 0);
     --chart-4: oklch(0.371 0 0);
     --chart-5: oklch(0.269 0 0);
     --radius: 0.625rem;
-    --sidebar: oklch(0.985 0 0);
-    --sidebar-foreground: oklch(0.145 0 0);
-    --sidebar-primary: oklch(0.205 0 0);
-    --sidebar-primary-foreground: oklch(0.985 0 0);
-    --sidebar-accent: oklch(0.97 0 0);
-    --sidebar-accent-foreground: oklch(0.205 0 0);
-    --sidebar-border: oklch(0.922 0 0);
-    --sidebar-ring: oklch(0.708 0 0);
+    --sidebar: #f5f6f7;
+    --sidebar-foreground: #1a1d21;
+    --sidebar-primary: #1a1d21;
+    --sidebar-primary-foreground: #ffffff;
+    --sidebar-accent: #e6e9ed;
+    --sidebar-accent-foreground: #1a1d21;
+    --sidebar-border: #e0e3e7;
+    --sidebar-ring: #2563eb;
 }
 
 @layer base {
@@ -97,17 +98,13 @@
     }
 }
 
-body {
-  font-family: 'SF Mono', 'Fira Code', 'JetBrains Mono', 'Cascadia Code', monospace !important;
-}
-
-/* Mobile */
+/* iOS zooms into fields with a smaller font. */
 @media (max-width: 768px) {
   body { font-size: 16px; }
-  .body { font-size: 15px; padding: 10px 12px; }
-  .role { font-size: 12px; }
-  .think-toggle { font-size: 12px; }
+}
 
+@media (prefers-reduced-motion: reduce) {
+  *, ::before, ::after { animation-duration: 0s !important; animation-iteration-count: 1 !important; }
 }
 
 /* Custom scrollbar */

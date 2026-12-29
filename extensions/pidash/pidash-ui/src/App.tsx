@@ -1,7 +1,10 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { PanelLeftOpen, Search } from "lucide-react";
+import { PanelLeftOpen, Timer } from "lucide-react";
 import { SessionSidebar } from "@/components/SessionSidebar";
 import { InfoBar } from "@/components/InfoBar";
+import { Overview } from "@/components/Overview";
+import { SessionHeader } from "@/components/SessionHeader";
+import { decisionStatsRevision, groupSidebarByState, type SidebarGrouping } from "@/lib/session-state";
 import { MessageList } from "@/components/MessageList";
 import { InputBar } from "@/components/InputBar";
 import { useWebSocket } from "@/hooks/useWebSocket";
@@ -21,19 +24,35 @@ import {
   flattenSidebarSessions,
   formatDocumentTitle,
   isDefinitiveDeepLinkMatch,
+  newSessionTargets,
+  isSessionWaitingForInput,
   matchDeepLinkSession,
   parsePidashDeepLink,
   partitionSidebarSessions,
+  sessionRowDisplayLabel,
   shouldPausePromptHotkeys,
   type PidashDeepLinkTarget,
 } from "@/lib/pidash-ux-helpers";
+import { cn } from "@/lib/utils";
 import type { SessionInfo } from "@/types";
 
 const log = createLogger("App");
 
 const STORAGE_KEY = "pidash-state";
 
-function loadState(): { sidebarWidth: number; sidebarCollapsed: boolean; watchPid: number | null; watchSessionId: string | null; activePanel?: string | null } {
+interface SavedState {
+  sidebarWidth: number;
+  sidebarCollapsed: boolean;
+  watchPid: number | null;
+  watchSessionId: string | null;
+  /** Subagent that was open; when it is gone, `watchSessionId` (its parent) opens. */
+  watchSubagentId?: string | null;
+  overviewOpen?: boolean;
+  activePanel?: string | null;
+  sidebarGroupBy?: SidebarGrouping;
+}
+
+function loadState(): SavedState {
   try {
     const raw = localStorage.getItem(STORAGE_KEY);
     if (raw) return JSON.parse(raw);
@@ -41,7 +60,7 @@ function loadState(): { sidebarWidth: number; sidebarCollapsed: boolean; watchPi
   return { sidebarWidth: 280, sidebarCollapsed: false, watchPid: null, watchSessionId: null, activePanel: null };
 }
 
-function saveState(state: { sidebarWidth: number; sidebarCollapsed: boolean; watchPid: number | null; watchSessionId: string | null; activePanel?: string | null }) {
+function saveState(state: SavedState) {
   try { localStorage.setItem(STORAGE_KEY, JSON.stringify(state)); } catch {}
 }
 
@@ -53,6 +72,11 @@ function getBrowserLocationSearch(): string {
   } catch {
     return "";
   }
+}
+
+/** After the user went somewhere else, a refresh must not follow the link that opened this tab. */
+function forgetDeepLink(): void {
+  if (parsePidashDeepLink(getBrowserLocationSearch())) window.history?.replaceState(null, "", window.location.pathname);
 }
 
 export function App() {
@@ -98,6 +122,8 @@ export function App() {
   });
   const [isMobileViewport, setIsMobileViewport] = useState(() => typeof window !== "undefined" && window.innerWidth <= 768);
   const [sidebarCollapsed, setSidebarCollapsed] = useState(isMobileViewport ? true : saved.current.sidebarCollapsed);
+  // The drawer of a narrow window is always closed at first: that must not hide the sidebar of a wide one.
+  const wideCollapsedRef = useRef(saved.current.sidebarCollapsed);
   const [sidebarWidth, setSidebarWidth] = useState(saved.current.sidebarWidth);
   const {
     pinned: pinnedSessionIds,
@@ -106,11 +132,20 @@ export function App() {
     toggleArchive: handleToggleArchive,
     unarchive: unarchiveSession,
   } = useSidebarSessionFlags();
+  const [groupBy, setGroupBy] = useState<SidebarGrouping>(saved.current.sidebarGroupBy === "project" ? "project" : "state");
+  const [overviewOpen, setOverviewOpen] = useState(saved.current.overviewOpen === true && !pendingDeepLinkRef.current);
   const sidebarRef = useRef<HTMLDivElement>(null);
 
   useEffect(() => {
     if (typeof window === "undefined" || typeof window.addEventListener !== "function") return;
-    const onResize = () => setIsMobileViewport(window.innerWidth <= 768);
+    let wasMobile = window.innerWidth <= 768;
+    const onResize = () => {
+      const mobile = window.innerWidth <= 768;
+      if (mobile === wasMobile) return;
+      wasMobile = mobile;
+      setIsMobileViewport(mobile);
+      setSidebarCollapsed(mobile || wideCollapsedRef.current);
+    };
     window.addEventListener("resize", onResize);
     return () => window.removeEventListener("resize", onResize);
   }, []);
@@ -184,18 +219,65 @@ export function App() {
     if (typeof window !== 'undefined' && window.innerWidth <= 768) setSidebarCollapsed(true);
   }, [send, session, messages, model, setMessages, setModel, setTokens, setStreaming, setQueuedCount, resetHandlerState]);
 
-  const selectSession = useCallback((s: SessionInfo) => {
+  /** The Pi that is asked for a new session, until that session is there or the user goes elsewhere. */
+  const followPiRef = useRef<{ pi: SessionInfo; known: ReadonlySet<string> } | null>(null);
+  /** The user went somewhere else: a link that still waits for its session must not take over later. */
+  const cancelDeepLink = useCallback(() => {
     if (pendingDeepLinkRef.current) {
-      log.debug("clearing pending deep-link on manual session selection", {
-        selectedSessionId: s.sessionId,
-        cancelledTarget: pendingDeepLinkRef.current,
-      });
+      log.debug("clearing pending deep-link on manual navigation", { cancelledTarget: pendingDeepLinkRef.current });
       pendingDeepLinkRef.current = null;
     }
     clearProvisionalDeepLinkTimer();
+    forgetDeepLink();
+    followPiRef.current = null;
+  }, [clearProvisionalDeepLinkTimer]);
+
+  const selectSession = useCallback((s: SessionInfo) => {
+    cancelDeepLink();
     restoredRef.current = true;
+    setOverviewOpen(false);
+    // Opening the session that is already watched returns from the overview: close the drawer here too.
+    if (typeof window !== "undefined" && window.innerWidth <= 768) setSidebarCollapsed(true);
     watchSession(s);
-  }, [clearProvisionalDeepLinkTimer, watchSession]);
+  }, [cancelDeepLink, watchSession]);
+
+  const newSessionPis = useMemo(() => newSessionTargets(sessions), [sessions]);
+  const beforeNewSessionRef = useRef<SessionInfo | null>(null);
+  // Models, results and errors of a Pi only reach the browsers that watch it, so the dialog watches the chosen one.
+  const openNewSession = (chosen?: SessionInfo) => {
+    const pi = chosen
+      ?? newSessionPis.find((s) => s.sessionId === session?.sessionId)
+      ?? newSessionPis.find((s) => s.sessionId === session?.parentSessionId)
+      ?? newSessionPis[0];
+    if (!pi) return;
+    cancelDeepLink();
+    restoredRef.current = true;
+    beforeNewSessionRef.current = session;
+    if (!session) setOverviewOpen(true);
+    watchSession(pi);
+    setShowNewSession(true);
+  };
+  const cancelNewSession = () => {
+    setShowNewSession(false);
+    const before = beforeNewSessionRef.current;
+    if (before) {
+      watchSession(sessions.find((s) => s.sessionId === before.sessionId) ?? before);
+      return;
+    }
+    // Nothing was open: go back to that, also for the next refresh.
+    setSession(null);
+    setMessages([]);
+    setStreaming(false);
+    resetHandlerState(null);
+  };
+  // The new session has an id of its own, but the process, folder and machine stay the same.
+  useEffect(() => {
+    const follow = followPiRef.current;
+    if (!follow) return;
+    const created = newSessionPis.find((s) => !follow.known.has(s.sessionId)
+      && s.pid === follow.pi.pid && s.cwd === follow.pi.cwd && (s.machine ?? null) === (follow.pi.machine ?? null));
+    if (created) selectSession(created);
+  }, [newSessionPis, selectSession]);
 
   const renameSession = useCallback((sessionId: string, name: string) => {
     send({ type: "pidash-command", command: "rename-session", sessionId, name });
@@ -245,18 +327,23 @@ export function App() {
     document.title = "pidash";
   }, []);
 
-  // Persist UI state to localStorage (never persist ephemeral subagent children)
+  // Persist UI state to localStorage. Until a session is open, keep the saved one: the server may not answer yet.
   useEffect(() => {
-    const mobile = typeof window !== 'undefined' && window.innerWidth <= 768;
-    const persistSessionId = session?.subagentChild ? (session.parentSessionId ?? null) : (session?.sessionId ?? null);
+    if (!isMobileViewport) wideCollapsedRef.current = sidebarCollapsed;
+    const watched = !session
+      ? { watchPid: saved.current.watchPid, watchSessionId: saved.current.watchSessionId, watchSubagentId: saved.current.watchSubagentId }
+      : session.subagentChild
+        ? { watchPid: null, watchSessionId: session.parentSessionId ?? null, watchSubagentId: session.sessionId }
+        : { watchPid: session.pid ?? null, watchSessionId: session.sessionId };
     saveState({
       sidebarWidth,
-      sidebarCollapsed: mobile ? true : sidebarCollapsed,
-      watchPid: session?.subagentChild ? null : (session?.pid ?? null),
-      watchSessionId: persistSessionId,
+      sidebarCollapsed: wideCollapsedRef.current,
+      ...watched,
+      overviewOpen,
       activePanel,
+      sidebarGroupBy: groupBy,
     });
-  }, [sidebarWidth, sidebarCollapsed, session, activePanel]);
+  }, [sidebarWidth, sidebarCollapsed, isMobileViewport, session, overviewOpen, activePanel, groupBy]);
 
   // Receive voice capability & ephemeral session token over /ws/browser.
   useEffect(() => {
@@ -372,7 +459,9 @@ export function App() {
     // Restore from localStorage
     const sid = saved.current.watchSessionId;
     const pid = saved.current.watchPid;
-    const s = sid ? sessions.find((x) => x.sessionId === sid) : pid ? sessions.find((x) => x.pid === pid) : null;
+    const subagentId = saved.current.watchSubagentId;
+    const subagent = subagentId ? sessions.find((x) => x.sessionId === subagentId && x.active) : undefined;
+    const s = subagent ?? (sid ? sessions.find((x) => x.sessionId === sid) : pid ? sessions.find((x) => x.pid === pid) : null);
     if (s) { restoredRef.current = true; watchSession(s); }
   }, [connected, sessions, watchSession, clearProvisionalDeepLinkTimer]);
 
@@ -387,17 +476,15 @@ export function App() {
   // Stable identity — MessageItem is memoized and this is a prop on every
   // item; an inline arrow would defeat the memo and re-render the whole
   // list on every App render.
+  const answerPrompt = useCallback((sessionId: string | undefined, id: string, value: string) => {
+    const answer = value === "__confirmed__" ? { confirmed: true } : value === "__denied__" ? { confirmed: false } : { value };
+    log.debug("ask response sent", { id, sessionId, confirmed: "confirmed" in answer ? answer.confirmed : "value" });
+    send({ type: "extension_ui_response", sessionId, id, ...answer });
+  }, [send]);
   const handleAskResponse = useCallback((id: string, value: string) => {
     if (sessionRefForAsk.current?.subagentChild === true) return;
-    log.debug("ask response sent", { id, confirmed: value === "__confirmed__" || value === "__denied__" ? value : "value" });
-    if (value === "__confirmed__") {
-      send({ type: "extension_ui_response", sessionId: sessionRefForAsk.current?.sessionId, id, confirmed: true });
-    } else if (value === "__denied__") {
-      send({ type: "extension_ui_response", sessionId: sessionRefForAsk.current?.sessionId, id, confirmed: false });
-    } else {
-      send({ type: "extension_ui_response", sessionId: sessionRefForAsk.current?.sessionId, id, value });
-    }
-  }, [send]);
+    answerPrompt(sessionRefForAsk.current?.sessionId, id, value);
+  }, [answerPrompt]);
   const sessionRefForAsk = useRef(session);
   useEffect(() => { sessionRefForAsk.current = session; }, [session]);
 
@@ -423,14 +510,18 @@ export function App() {
     return undefined;
   }, [selectedSession, hasPendingPrompt]);
 
-  // Flatten sessions matching sidebar visual order: Pinned → project groups → Archived
-  const flatSessions = useMemo(
-    () => flattenSidebarSessions(partitionSidebarSessions(sessions, {
-      pinnedIds: pinnedSessionIds,
-      archivedIds: archivedSessionIds,
-    })),
-    [sessions, pinnedSessionIds, archivedSessionIds],
-  );
+  // Same order as the sidebar, for the switcher and Ctrl+1..9.
+  const flatSessions = useMemo(() => {
+    const byProject = partitionSidebarSessions(sessions, { pinnedIds: pinnedSessionIds, archivedIds: archivedSessionIds });
+    return flattenSidebarSessions(groupBy === "state" ? groupSidebarByState(byProject, extraAttentionIds) : byProject);
+  }, [sessions, pinnedSessionIds, archivedSessionIds, groupBy, extraAttentionIds]);
+
+  // The overview has no pinned group, and shows an archived session while it waits for an answer.
+  const overviewSessions = useMemo(() => {
+    const quiet = new Set([...archivedSessionIds].filter((id) => !sessions.some((s) => s.sessionId === id && isSessionWaitingForInput(s, extraAttentionIds))));
+    const partitions = partitionSidebarSessions(sessions, { pinnedIds: new Set(), archivedIds: quiet });
+    return groupSidebarByState(partitions, extraAttentionIds);
+  }, [sessions, archivedSessionIds, extraAttentionIds]);
 
   useKeyboardNavigation({
     streaming, session, flatSessions, handleAbort, watchSession: selectSession,
@@ -453,17 +544,19 @@ export function App() {
     return sessions.find((s) => s.sessionId === selectedSession.parentSessionId) ?? null;
   }, [isReadOnlySubagent, selectedSession?.parentSessionId, sessions]);
 
+  const showOverview = overviewOpen || !session;
+
   return (
     <div className="flex w-screen overflow-hidden" style={{ height: '100dvh' }}>
       {!sidebarCollapsed && (
         <>
           {/* Mobile overlay backdrop */}
           <div
-            className="fixed inset-0 bg-black/50 z-10 hidden max-md:block"
+            className="fixed inset-0 bg-black/50 z-40 hidden max-md:block"
             onClick={() => setSidebarCollapsed(true)}
           />
           <div
-            className="h-full min-h-0 flex-shrink-0 border-r border-border relative max-md:fixed max-md:inset-y-0 max-md:left-0 max-md:z-20 max-md:w-[85vw] max-md:max-w-[320px] bg-background"
+            className="h-full min-h-0 flex-shrink-0 border-r border-border relative max-md:fixed max-md:inset-y-0 max-md:left-0 max-md:z-40 max-md:w-[88vw] max-md:max-w-[340px] bg-sidebar"
             style={{ width: typeof window !== 'undefined' && window.innerWidth <= 768 ? undefined : sidebarWidth }}
             ref={sidebarRef}
           >
@@ -475,7 +568,13 @@ export function App() {
             onRename={renameSession}
             onReload={reloadSession}
             reloadingSessionIds={reloadingSessionIds}
-            onNewSession={() => setShowNewSession(true)}
+            onNewSession={newSessionPis.length > 0 ? () => openNewSession() : undefined}
+            onNewSessionIn={openNewSession}
+            groupBy={groupBy}
+            onGroupBy={setGroupBy}
+            overviewOpen={showOverview}
+            onOverview={() => { cancelDeepLink(); setOverviewOpen(true); if (isMobileViewport) setSidebarCollapsed(true); }}
+            onFindSession={() => setShowSwitcher(true)}
             collapsed={false}
             onToggle={() => setSidebarCollapsed(true)}
             notifications={notifications}
@@ -493,44 +592,50 @@ export function App() {
         </div>
         </>
       )}
-      {sidebarCollapsed && (
-        <div
-          className="w-12 md:w-10 flex-shrink-0 border-r border-border flex flex-col items-center pt-[env(safe-area-inset-top,12px)] cursor-pointer hover:bg-accent/30"
-          onClick={() => setSidebarCollapsed(false)}
-          title="Expand sidebar"
-        >
-          <PanelLeftOpen className="h-4 w-4 text-muted-foreground" />
-        </div>
-      )}
-      <div className="flex-1 flex flex-col overflow-hidden min-w-0">
-        {!session ? (
-          <div className="flex-1 flex items-center justify-center text-muted-foreground">
-            ← Select a session
-          </div>
-        ) : (
-          <>
-            <div className="flex items-center gap-2 px-4 py-1.5 border-b border-border">
-              <Search className="h-3.5 w-3.5 text-muted-foreground flex-shrink-0" />
-              <input
-                className="flex-1 bg-transparent text-sm outline-none placeholder:text-muted-foreground min-w-0"
-                placeholder="Search messages..."
-                value={searchQuery}
-                onChange={(e) => setSearchQuery(e.target.value)}
+      <div className="relative flex-1 flex flex-col overflow-hidden min-w-0">
+        {showOverview && (
+          <div className="absolute inset-0 z-20 flex flex-col bg-background">
+            {sidebarCollapsed && (
+              <button type="button" onClick={() => setSidebarCollapsed(false)} title="Show sessions" aria-label="Show sessions" className="m-1.5 inline-flex size-10 shrink-0 cursor-pointer items-center justify-center rounded-md text-muted-foreground hover:bg-accent hover:text-foreground">
+                <PanelLeftOpen className="size-4" />
+              </button>
+            )}
+            <div className="min-h-0 flex-1">
+              <Overview
+                byState={overviewSessions}
+                activeCwd={selectedSession?.cwd ?? null}
+                statsRevision={decisionStatsRevision(sessions)}
+                extraAttentionIds={extraAttentionIds}
+                connected={connected}
+                hasSession={Boolean(session)}
+                hotkeysPaused={shouldPausePromptHotkeys({ showSwitcher, showSettings, showNewSession, hasActivePanel: false, sidebarOpen: !sidebarCollapsed, isMobileViewport })}
+                onOpen={selectSession}
+                onAnswer={answerPrompt}
+                onNewSession={newSessionPis.length > 0 ? () => openNewSession() : undefined}
+                send={send}
+                onMessage={onMessage}
               />
-              <select
-                className="bg-card text-xs text-muted-foreground border border-border rounded px-1.5 py-0.5 outline-none cursor-pointer"
-                value={searchType}
-                onChange={(e) => setSearchType(e.target.value)}
-              >
-                <option value="all">All</option>
-                {availableRoles.map(role => (
-                  <option key={role} value={role}>{role}</option>
-                ))}
-              </select>
-              {(searchQuery || searchType !== "all") && (
-                <button className="text-muted-foreground hover:text-foreground text-xs" onClick={() => { setSearchQuery(""); setSearchType("all"); }}>✕</button>
-              )}
             </div>
+          </div>
+        )}
+        {/* The chat stays mounted behind the overview, so a half-written message and the scroll position survive. */}
+        {session && (
+          <div inert={showOverview} className={cn("flex min-h-0 flex-1 flex-col", showOverview && "invisible")}>
+            <SessionHeader
+              session={selectedSession!}
+              tokens={tokens}
+              send={send}
+              onMessage={onMessage}
+              activePanel={activePanel}
+              onPanelChange={setActivePanel}
+              onCompact={handleCompact}
+              onOpenSidebar={sidebarCollapsed ? () => setSidebarCollapsed(false) : undefined}
+              searchQuery={searchQuery}
+              onSearchQuery={setSearchQuery}
+              searchType={searchType}
+              onSearchType={setSearchType}
+              searchTypes={availableRoles}
+            />
             <MessageList
               messages={messages}
               searchQuery={searchQuery}
@@ -538,7 +643,7 @@ export function App() {
               streaming={streaming}
               scrollKey={scrollKey}
               onAskResponse={handleAskResponse}
-              promptHotkeysPaused={shouldPausePromptHotkeys({
+              promptHotkeysPaused={showOverview || shouldPausePromptHotkeys({
                 showSwitcher,
                 showSettings,
                 showNewSession,
@@ -547,37 +652,52 @@ export function App() {
                 isMobileViewport,
               })}
             />
-            {queuedCount > 0 && (
-              <div className="px-3 py-1.5 bg-yellow-500/10 border-t border-yellow-500/20 text-xs text-yellow-500 flex items-center gap-1.5">
-                <span>⏳</span>
-                <span>{queuedCount} prompt{queuedCount > 1 ? "s" : ""} queued — will run after current turn</span>
-              </div>
-            )}
-            <InputBar
-              sessionId={selectedSession?.sessionId}
-              disabled={!selectedSession?.active}
-              streaming={streaming}
-              readOnly={isReadOnlySubagent}
-              voiceInputEnabled={voiceInputEnabled}
-              voiceAuthToken={voiceAuthToken}
-              readOnlyLabel={
-                isReadOnlySubagent
-                  ? selectedSession?.active
-                    ? `Subagent session (read-only)${selectedSession.subagentName || selectedSession.subagentAgent ? ` · ${selectedSession.subagentName || selectedSession.subagentAgent}` : ""}`
-                    : `Subagent session (read-only) · finished (${selectedSession?.subagentName || selectedSession?.subagentAgent || "subagent"})`
-                  : undefined
-              }
-              onJumpToParent={subagentParentSession ? () => selectSession(subagentParentSession) : undefined}
-              onSend={handleSend}
-              onAbort={handleAbort}
-              commands={availableCommands}
-            />
-            <InfoBar session={selectedSession!} model={model} tokens={tokens} send={send} onMessage={onMessage} activePanel={activePanel} onOpenPanel={handleOpenPanel} onCompact={handleCompact} />
-          </>
+            <div className="shrink-0 px-3 pt-1 pb-2">
+              <InfoBar
+                session={selectedSession!}
+                model={model}
+                tokens={tokens}
+                send={send}
+                onMessage={onMessage}
+                activePanel={activePanel}
+                onOpenPanel={handleOpenPanel}
+                composer={(controls) => (
+                  <>
+                    {queuedCount > 0 && (
+                      <div className="mx-3 -mb-px flex items-center gap-2 rounded-t-xl border border-b-0 border-amber-500/30 bg-amber-500/10 px-3.5 py-1.5 text-xs text-amber-700 dark:text-amber-400">
+                        <Timer className="size-3.5" aria-hidden="true" />
+                        <span>{queuedCount} prompt{queuedCount > 1 ? "s" : ""} queued — will run after current turn</span>
+                      </div>
+                    )}
+                  <InputBar
+                    sessionId={selectedSession?.sessionId}
+                    disabled={!selectedSession?.active}
+                    streaming={streaming}
+                    readOnly={isReadOnlySubagent}
+                    voiceInputEnabled={voiceInputEnabled}
+                    voiceAuthToken={voiceAuthToken}
+                    readOnlyLabel={
+                      isReadOnlySubagent
+                        ? selectedSession?.active
+                          ? `Subagent session (read-only)${selectedSession.subagentName || selectedSession.subagentAgent ? ` · ${selectedSession.subagentName || selectedSession.subagentAgent}` : ""}`
+                          : `Subagent session (read-only) · finished (${selectedSession?.subagentName || selectedSession?.subagentAgent || "subagent"})`
+                        : undefined
+                    }
+                    onJumpToParent={subagentParentSession ? () => selectSession(subagentParentSession) : undefined}
+                    onSend={handleSend}
+                    onAbort={handleAbort}
+                    commands={availableCommands}
+                    controls={controls}
+                  />
+                  </>
+                )}
+              />
+            </div>
+          </div>
         )}
       </div>
 
-      {session && activePanel && (
+      {session && activePanel && !showOverview && (
         <SidePanel
           session={selectedSession!}
           activeTab={activePanel}
@@ -591,7 +711,19 @@ export function App() {
       )}
 
       {session && showNewSession && (
-        <NewSessionDialog send={send} onMessage={onMessage} sessionId={session.sessionId} onClose={() => setShowNewSession(false)} />
+        <NewSessionDialog
+          send={send}
+          onMessage={onMessage}
+          sessionId={session.sessionId}
+          targets={newSessionPis}
+          onTarget={watchSession}
+          onCreated={() => {
+            followPiRef.current = { pi: session, known: new Set(sessions.map((s) => s.sessionId)) };
+            setShowNewSession(false);
+            setOverviewOpen(false);
+          }}
+          onClose={cancelNewSession}
+        />
       )}
 
       {showSettings && (

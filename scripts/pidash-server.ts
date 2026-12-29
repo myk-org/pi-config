@@ -1076,7 +1076,38 @@ export async function startPidashServer(opts: StartPidashServerOptions = {}): Pr
       });
   }
 
+  /** Open questions of one session, for the overview page: the browser gets them without watching it. */
+  function handleBrowserPendingPrompts(ws: any, parsed: any): void {
+    const sessionId = typeof parsed.sessionId === "string" ? parsed.sessionId : "";
+    const target = piClients.get(sessionId)?.session;
+    if (!target) return;
+    const auth = authorizeSupervisedPeerBrowserAccess({
+      targetSession: target,
+      remoteAddress: browserRemoteAddrMap.get(ws),
+      listenAddress,
+    });
+    if (!auth.allowed) {
+      serverLog.warn("supervised_peer_prompts_rejected", { sessionId, reason: auth.reason });
+      return;
+    }
+    void hubClient
+      .rpc<SessionSnapshotRpcResult>("runtime", "session.snapshot", { sessionId })
+      .then((res) => {
+        const requests = (res.pendingUiRequests ?? []).map((raw) => JSON.parse(raw));
+        serverLog.debug("pending_prompts_sent", { sessionId, count: requests.length });
+        ws.send(JSON.stringify({ type: "pending-prompts", sessionId, requests }));
+      })
+      .catch((err: any) => {
+        serverLog.error("pending_prompts_failed", { sessionId, error: err?.stack ?? String(err) });
+        ws.send(JSON.stringify({ type: "pending-prompts", sessionId, requests: null }));
+      });
+  }
+
   function handleBrowserMessage(ws: any, parsed: any): void {
+    if (parsed?.type === "pending-prompts") {
+      handleBrowserPendingPrompts(ws, parsed);
+      return;
+    }
     if (parsed?.type === "voice-capabilities") {
       sendVoiceCapabilities(ws, browserRemoteAddrMap.get(ws));
       return;

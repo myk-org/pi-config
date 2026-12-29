@@ -30,27 +30,27 @@ const HIGHLIGHTER_OPTIONS: WorkerInitializationRenderOptions = {
   langs: ["typescript", "tsx", "javascript", "jsx", "css", "json", "markdown", "python", "sh", "yaml", "html"],
 };
 
-// ── Tree theme (github-dark) ────────────────────────────────────────
+// ── Tree theme (graphite, see shared/ui/theme-tokens.css) ────────────────────────────────────────
 
 const TREE_THEME = themeToTreeStyles({
   type: "dark",
-  bg: "#0d1117",
+  bg: "#232529",
   fg: "#e6edf3",
   colors: {
     "list.activeSelectionBackground": "#1f6feb33",
     "list.activeSelectionForeground": "#e6edf3",
     "list.hoverBackground": "#1f6feb1a",
-    "sideBar.background": "#010409",
+    "sideBar.background": "#151619",
     "sideBar.foreground": "#e6edf3",
-    "sideBarSectionHeader.background": "#010409",
+    "sideBarSectionHeader.background": "#151619",
     "gitDecoration.modifiedResourceForeground": "#d29922",
     "gitDecoration.addedResourceForeground": "#3fb950",
     "gitDecoration.deletedResourceForeground": "#f85149",
     "gitDecoration.untrackedResourceForeground": "#3fb950",
     "gitDecoration.renamedResourceForeground": "#d29922",
     "gitDecoration.ignoredResourceForeground": "#484f58",
-    "input.background": "#0d1117",
-    "input.border": "#30363d",
+    "input.background": "#232529",
+    "input.border": "#3a3d43",
     "input.foreground": "#e6edf3",
     "focusBorder": "#1f6feb",
   },
@@ -617,7 +617,7 @@ export function App() {
               <FileTree
                 className="dark min-h-0 flex-1 overflow-auto rounded-lg py-3 border border-neutral-200 dark:border-neutral-800"
                 model={model}
-                style={{ ...TREE_THEME as React.CSSProperties, height: "100%", colorScheme: "dark", "--trees-search-bg-override": "#010409" } as React.CSSProperties}
+                style={{ ...TREE_THEME as React.CSSProperties, height: "100%", colorScheme: "dark", "--trees-search-bg-override": "#151619" } as React.CSSProperties}
               />
             </div>
 

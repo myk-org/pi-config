@@ -25,18 +25,18 @@ PASSING_BUCKETS = frozenset({"pass", "skipping"})
 SHARED_THEME_TOKENS_PATH = Path(__file__).resolve().parents[2] / "extensions" / "shared" / "ui" / "theme-tokens.css"
 
 _EXPECTED_DARK_TOKENS: dict[str, str] = {
-    "--pi-bg": "#010409",
-    "--pi-card": "#0d1117",
-    "--pi-border": "#30363d",
-    "--surface-0": "#010409",
-    "--surface-1": "#0d1117",
-    "--surface-2": "#161b22",
-    "--border": "#30363d",
-    "--border-strong": "#30363d",
-    "--text-1": "#ffffff",
-    "--text-2": "#c3cbd4",
-    "--text-3": "#8b949e",
-    "--info": "#388bfd",
+    "--pi-bg": "#1b1c1f",
+    "--pi-card": "#232529",
+    "--pi-border": "#3a3d43",
+    "--surface-0": "#1b1c1f",
+    "--surface-1": "#232529",
+    "--surface-2": "#2c2e33",
+    "--border": "#3a3d43",
+    "--border-strong": "#3a3d43",
+    "--text-1": "#ececee",
+    "--text-2": "#a9acb3",
+    "--text-3": "#9599a1",
+    "--info": "#4c8dff",
 }
 
 _VAR_REF_RE = re.compile(r"^var\(\s*(--[a-z0-9-]+)(?:\s*,\s*([^)]+))?\s*\)$", re.IGNORECASE)

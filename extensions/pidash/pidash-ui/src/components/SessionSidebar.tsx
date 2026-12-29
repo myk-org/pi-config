@@ -1,21 +1,21 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { GitBranch, Circle, Pause, PanelLeftClose, ChevronRight, ChevronDown, Folder, Settings, Pencil, Plus, Sun, Moon, Pin, PinOff, Archive, ArchiveRestore, RotateCw } from "lucide-react";
+import { GitBranch, Pause, PanelLeftClose, ChevronRight, ChevronDown, Cpu, BookOpen, Folder, Hash, Keyboard, LayoutGrid, Pencil, Plus, Search, Sun, Moon, Pin, PinOff, Archive, ArchiveRestore, RotateCw } from "lucide-react";
 import { Badge } from "@ui/badge";
 import { Button } from "@ui/button";
 import { Popover, PopoverContent, PopoverTrigger } from "@ui/popover";
-import { CopyButton } from "@/components/CopyButton";
 import { NotificationSettings } from "@/components/NotificationSettings";
 import { cn } from "@/lib/utils";
 import type { SessionInfo, NotificationPreferences } from "@/types";
-import { sessionActivityDisplay } from "@/lib/activity-display";
-import { isPeerBusy } from "../../../../coms/coms-registry-core.ts";
+import { decisionStatsRevision, groupSidebarByState, isSessionBusy, runningAsyncAgentCount, type SidebarGrouping } from "@/lib/session-state";
 import { loadTheme, setTheme, type Theme } from "@/lib/theme";
 import { createLogger } from "@/lib/create-logger";
 import { DiscordStatusSection } from "@/components/DiscordStatusSection";
 import { DecisionModelSection } from "@/components/DecisionModelSection";
 import { SkillsSection } from "@/components/SkillsSection";
+import { HubStatus } from "@/components/HubStatus";
+import { ProjectTile, projectName } from "@/components/ProjectTile";
 import { formatSessionCostTooltip, formatSessionCostUsd } from "../../../../shared/session-usage.ts";
-import { capSessionIdSet, isSessionWaitingForInput, MAX_PERSISTED_SESSION_IDS, partitionSidebarSessions, sessionRowDisplayLabel } from "@/lib/pidash-ux-helpers";
+import { capSessionIdSet, deriveComsProjectFromCwd, isSessionWaitingForInput, MAX_PERSISTED_SESSION_IDS, newSessionTargets, partitionSidebarSessions, sessionRowDisplayLabel } from "@/lib/pidash-ux-helpers";
 
 const log = createLogger("SessionSidebar");
 const EMPTY_SESSION_IDS: ReadonlySet<string> = new Set();
@@ -28,51 +28,10 @@ function ago(iso: string): string {
   return h < 24 ? `${h}h` : `${Math.floor(h / 24)}d`;
 }
 
-function runningAsyncAgentCount(s: SessionInfo): number {
-  return s.active && typeof s.runningAsyncAgents === "number" && s.runningAsyncAgents > 0 ? s.runningAsyncAgents : 0;
-}
-
-function isSessionBusy(s: SessionInfo): boolean {
-  if (!s.active) return false;
-  const status = sessionActivityDisplay(s);
-  return isPeerBusy({ busy: status.isWorking, workload: { agents: runningAsyncAgentCount(s) } });
-}
-
 function compactModelLabel(model: string | undefined): string {
   const trimmed = (model || "").trim();
   if (!trimmed) return "";
   return trimmed.split("/").filter(Boolean).pop() || trimmed;
-}
-
-interface LogsInfo {
-  sizeMb: number;
-  sweptAt: number;
-  overLimit: boolean;
-}
-
-interface DaemonPiWsInfo {
-  running: boolean;
-  healthy: boolean;
-  status: string;
-  port: number | null;
-  bind: string;
-  pid: number | null;
-  sessions: number;
-  peers: number;
-  clients: number;
-  protocolVersion: number | null;
-  url: string | null;
-  service?: string;
-}
-
-const SERVICE_TITLES = { hub: "hub", pidash: "PiDash", statuspage: "Status Page" } as const;
-
-/** One line about `/pi-service`: undefined when the server is too old to say. */
-function serviceLine(service: unknown): string | undefined {
-  if (service === undefined) return undefined;
-  if (!service || typeof service !== "object") return "off (servers start with Pi)";
-  const states = service as Record<string, unknown>;
-  return Object.entries(SERVICE_TITLES).map(([name, title]) => `${title} ${states[name] === "running" ? "running" : "stopped"}`).join(" · ");
 }
 
 interface Props {
@@ -84,6 +43,8 @@ interface Props {
   onToggle: () => void;
   onSettings?: () => void;
   onNewSession?: () => void;
+  /** New session in the Pi of this row. */
+  onNewSessionIn?: (s: SessionInfo) => void;
   onRename?: (sessionId: string, name: string) => void;
   onReload?: (s: SessionInfo) => void;
   reloadingSessionIds?: ReadonlySet<string>;
@@ -92,6 +53,12 @@ interface Props {
   extraAttentionIds?: ReadonlySet<string>;
   onTogglePin?: (sessionId: string) => void;
   onToggleArchive?: (sessionId: string) => void;
+  /** "state" lists Needs you, Working and Idle; "project" lists one group per folder. */
+  groupBy?: SidebarGrouping;
+  onGroupBy?: (grouping: SidebarGrouping) => void;
+  overviewOpen?: boolean;
+  onOverview?: () => void;
+  onFindSession?: () => void;
   notifications?: {
     permission: NotificationPermission;
     supported: boolean;
@@ -162,6 +129,7 @@ export function SessionSidebar({
   onToggle,
   onSettings,
   onNewSession,
+  onNewSessionIn,
   onRename,
   onReload,
   reloadingSessionIds,
@@ -170,6 +138,11 @@ export function SessionSidebar({
   extraAttentionIds,
   onTogglePin,
   onToggleArchive,
+  groupBy = "project",
+  onGroupBy,
+  overviewOpen = false,
+  onOverview,
+  onFindSession,
   notifications,
 }: Props) {
   const [collapsedProjects, setCollapsedProjectsRaw] = useState<Set<string>>(() => loadCollapsedProjects());
@@ -177,93 +150,15 @@ export function SessionSidebar({
   const [editName, setEditName] = useState("");
   const [archivedSectionOpen, setArchivedSectionOpen] = useState(false);
   const [theme, setThemeState] = useState<Theme>(() => loadTheme());
-  const [daemonPiWs, setDaemonPiWs] = useState<DaemonPiWsInfo | null>(null);
-  const [logsInfo, setLogsInfo] = useState<LogsInfo | null>(null);
-  const [piWsOpen, setPiWsOpen] = useState(false);
-  const lastPiWsFetchAtRef = useRef<number>(0);
-  const piWsFetchSeqRef = useRef<number>(0);
-  const piWsAbortRef = useRef<AbortController | null>(null);
-  const mountedRef = useRef<boolean>(true);
-
-  const fetchPiWs = useCallback((opts?: { minIntervalMs?: number }) => {
-    const minIntervalMs = opts?.minIntervalMs ?? 0;
-    const now = Date.now();
-    if (minIntervalMs > 0 && now - lastPiWsFetchAtRef.current < minIntervalMs) return;
-    lastPiWsFetchAtRef.current = now;
-    const seq = ++piWsFetchSeqRef.current;
-    piWsAbortRef.current?.abort();
-    const controller = new AbortController();
-    piWsAbortRef.current = controller;
-    fetch("/api/daemons", { cache: "no-store", signal: controller.signal })
-      .then((res) => (res.ok ? res.json() : null))
-      .then((data) => {
-        if (!mountedRef.current || seq !== piWsFetchSeqRef.current || !data) return;
-        const sweep = data?.logs?.lastSweep;
-        setLogsInfo(
-          typeof sweep?.afterBytes === "number" && typeof sweep?.at === "number"
-            ? { sizeMb: Math.round(sweep.afterBytes / (1024 * 1024)), sweptAt: sweep.at, overLimit: sweep.overLimit === true }
-            : null,
-        );
-        const ws = data?.piWs;
-        if (ws && typeof ws === "object") {
-          setDaemonPiWs({
-            running: Boolean(ws.running),
-            healthy: Boolean(ws.healthy),
-            status: typeof ws.status === "string" ? ws.status : ws.running ? "ok" : "stopped",
-            port: typeof ws.port === "number" ? ws.port : null,
-            bind: typeof ws.bind === "string" ? ws.bind : "127.0.0.1",
-            pid: typeof ws.pid === "number" ? ws.pid : null,
-            sessions: typeof ws.sessions === "number" ? ws.sessions : 0,
-            peers: typeof ws.peers === "number" ? ws.peers : 0,
-            clients: typeof ws.clients === "number" ? ws.clients : 0,
-            protocolVersion: typeof ws.protocolVersion === "number" ? ws.protocolVersion : null,
-            url: typeof ws.url === "string" ? ws.url : null,
-            service: serviceLine(data.service),
-          });
-        } else {
-          setDaemonPiWs(null);
-        }
-      })
-      .catch((err) => {
-        if (controller.signal.aborted || (err && typeof err === "object" && (err as { name?: string }).name === "AbortError")) {
-          return;
-        }
-        if (!mountedRef.current || seq !== piWsFetchSeqRef.current) return;
-        log.warn("failed to fetch pi-ws-server status", { err: err instanceof Error ? err.message : String(err) });
-        setDaemonPiWs(null);
-      });
-  }, []);
-
-  useEffect(() => {
-    mountedRef.current = true;
-    return () => {
-      mountedRef.current = false;
-      piWsAbortRef.current?.abort();
-    };
-  }, []);
-
-  useEffect(() => {
-    if (collapsed) return;
-    fetchPiWs();
-    const onFocus = () => fetchPiWs({ minIntervalMs: 1500 });
-    const onVisibility = () => {
-      if (typeof document !== "undefined" && !document.hidden) {
-        fetchPiWs({ minIntervalMs: 1500 });
-      }
-    };
-    window.addEventListener("focus", onFocus);
-    document.addEventListener("visibilitychange", onVisibility);
-    return () => {
-      window.removeEventListener("focus", onFocus);
-      document.removeEventListener("visibilitychange", onVisibility);
-    };
-  }, [collapsed, connected, fetchPiWs]);
   const { pinned, groups: sortedGroups, archived, subagentsByParent, orphanSubagents } = useMemo(
-    () => partitionSidebarSessions(sessions, {
-      pinnedIds: pinnedSessionIds ?? EMPTY_SESSION_IDS,
-      archivedIds: archivedSessionIds ?? EMPTY_SESSION_IDS,
-    }),
-    [sessions, pinnedSessionIds, archivedSessionIds],
+    () => {
+      const byProject = partitionSidebarSessions(sessions, {
+        pinnedIds: pinnedSessionIds ?? EMPTY_SESSION_IDS,
+        archivedIds: archivedSessionIds ?? EMPTY_SESSION_IDS,
+      });
+      return groupBy === "state" ? groupSidebarByState(byProject, extraAttentionIds) : byProject;
+    },
+    [sessions, pinnedSessionIds, archivedSessionIds, groupBy, extraAttentionIds],
   );
   const [orphanSubagentsOpen, setOrphanSubagentsOpen] = useState(true);
 
@@ -280,7 +175,7 @@ export function SessionSidebar({
 
   const groupCollapseSuffix = useCallback(
     (group: { id: string; name: string }) =>
-      (groupNameCounts.get(group.name) ?? 0) > 1 ? group.id : group.name,
+      group.id.startsWith("state:") || (groupNameCounts.get(group.name) ?? 0) > 1 ? group.id : group.name,
     [groupNameCounts],
   );
 
@@ -407,11 +302,11 @@ export function SessionSidebar({
     return (
       <span
         data-attention-badge="true"
-        className="inline-flex items-center gap-0.5 px-1 rounded-full bg-cyan-500/15 text-cyan-600 dark:text-cyan-400 font-medium shrink-0"
+        className="inline-flex items-center gap-0.5 px-1 rounded-full bg-amber-500/15 text-amber-700 dark:text-amber-400 font-medium shrink-0"
         title={`${waitingCount} session${waitingCount === 1 ? "" : "s"} waiting for input`}
         aria-label={`${waitingCount} waiting for input`}
       >
-        <span className="h-1.5 w-1.5 rounded-full bg-cyan-400" aria-hidden="true" />
+        <span className="h-1.5 w-1.5 rounded-full bg-amber-500" aria-hidden="true" />
         {waitingCount}
       </span>
     );
@@ -451,12 +346,10 @@ export function SessionSidebar({
     const displayLabel = sessionRowDisplayLabel(s, { preferComsName: opts.preferComsName });
     const nestDepth: 0 | 1 | 2 = opts.nestDepth ?? (opts.nested ? 1 : 0);
     const indentClass = nestDepth === 2
-      ? "pl-14 pr-2.5"
+      ? "pl-10 pr-2"
       : nestDepth === 1
-        ? "pl-10 pr-2.5"
-        : opts.compactIndent
-          ? "pl-3 pr-2.5"
-          : "pl-7 pr-2.5";
+        ? "pl-6 pr-2"
+        : "px-2";
 
     if (s.subagentChild === true) {
       const modelPill = compactModelLabel(s.model);
@@ -477,17 +370,14 @@ export function SessionSidebar({
           data-nest-depth={String(nestDepth)}
           title={subagentTooltip}
           className={cn(
-            "group/session py-1.5 cursor-pointer transition-colors border-b border-border/40 min-w-0 overflow-hidden",
+            "group/session mx-2 rounded-md py-1.5 cursor-pointer transition-colors min-w-0 overflow-hidden",
             indentClass,
-            "bg-amber-500/[0.04]",
-            isActive
-              ? "bg-accent border-l-3 border-l-amber-500"
-              : "hover:bg-accent/30",
+            isActive ? "bg-accent" : "hover:bg-accent/50",
             !s.active && "opacity-65",
           )}
           onClick={() => onSelect(s)}
         >
-          <div className="text-[11px] font-medium flex items-center gap-1.5 min-w-0 overflow-hidden text-foreground/90">
+          <div className="text-xs flex items-center gap-1.5 min-w-0 overflow-hidden text-muted-foreground">
             {nestDepth > 0 && (
               <span aria-hidden="true" className="text-[10px] text-muted-foreground/70 shrink-0 select-none">↳</span>
             )}
@@ -504,7 +394,7 @@ export function SessionSidebar({
             {s.active && typeof s.sessionCostUsd === "number" && Number.isFinite(s.sessionCostUsd) && s.sessionCostUsd > 0 && (
               <span
                 data-testid="sidebar-session-cost"
-                className="text-[9px] shrink-0 tabular-nums font-mono text-green-600 dark:text-green-400"
+                className="text-[11px] shrink-0 tabular-nums"
                 title={formatSessionCostTooltip(s.sessionCostUsd, s.sessionUsageTotals)}
               >
                 {formatSessionCostUsd(s.sessionCostUsd)}
@@ -514,7 +404,7 @@ export function SessionSidebar({
               <Badge
                 variant="outline"
                 data-testid="sidebar-subagent-model-pill"
-                className="text-[9px] px-1 py-0 h-3.5 max-w-[6.5rem] truncate shrink-0 font-normal text-muted-foreground"
+                className="text-[10px] px-1 py-0 h-4 max-w-[6.5rem] truncate shrink-0 font-normal text-muted-foreground"
                 title={s.model}
               >
                 {modelPill}
@@ -524,6 +414,102 @@ export function SessionSidebar({
         </div>
       );
     }
+
+    const actions = (onNewSessionIn || onRename || onReload || onTogglePin || onToggleArchive) && editingSessionId !== s.sessionId && (
+      <span
+        className={cn(
+          "absolute right-1 top-1 flex items-center gap-0.5 rounded-md bg-secondary px-0.5 shadow-sm transition-opacity",
+          // A touch screen has no hover: the open session shows its buttons in a row of their own there.
+          "[@media(hover:none)]:static [@media(hover:none)]:mt-1 [@media(hover:none)]:justify-around [@media(hover:none)]:bg-transparent [@media(hover:none)]:opacity-100 [@media(hover:none)]:shadow-none",
+          !isActive && "[@media(hover:none)]:hidden",
+          !reloadingSessionIds?.has(s.sessionId) && "opacity-0 group-hover/session:opacity-100 focus-within:opacity-100",
+        )}
+      >
+          {onNewSessionIn && newSessionTargets([s]).length > 0 && (
+            <button
+              type="button"
+              className="p-1 rounded [@media(hover:none)]:p-2 text-muted-foreground hover:text-primary hover:bg-accent/50 cursor-pointer transition-opacity"
+              title={`New session in ${projectName(s.cwd)}`}
+              aria-label="New session here"
+              onClick={(e) => {
+                e.stopPropagation();
+                onNewSessionIn(s);
+              }}
+            >
+              <Plus className="h-3.5 w-3.5" />
+            </button>
+          )}
+          {onReload && s.active && (
+            <button
+              type="button"
+              data-reload-session={s.sessionId}
+              disabled={Boolean(reloadingSessionIds?.has(s.sessionId))}
+              className={cn(
+                "p-1 rounded [@media(hover:none)]:p-2 hover:bg-accent/50 cursor-pointer transition-opacity disabled:opacity-50",
+                reloadingSessionIds?.has(s.sessionId)
+                  ? "text-primary"
+                  : "text-muted-foreground hover:text-primary",
+              )}
+              title="Reload session via pi-ws-server"
+              aria-label="Reload session"
+              onClick={(e) => {
+                e.stopPropagation();
+                onReload(s);
+              }}
+            >
+              <RotateCw className={cn("h-3.5 w-3.5", reloadingSessionIds?.has(s.sessionId) && "animate-spin")} />
+            </button>
+          )}
+          {onRename && (
+            <button
+              type="button"
+              className="p-1 rounded [@media(hover:none)]:p-2 text-muted-foreground hover:text-primary hover:bg-accent/50 cursor-pointer transition-opacity"
+              title="Rename session"
+              aria-label="Rename session"
+              onClick={(e) => {
+                e.stopPropagation();
+                setEditingSessionId(s.sessionId);
+                setEditName(s.name || s.model || "");
+              }}
+            >
+              <Pencil className="h-3.5 w-3.5" />
+            </button>
+          )}
+          {onTogglePin && (
+            <button
+              type="button"
+              className={cn(
+                "p-1 rounded [@media(hover:none)]:p-2 hover:bg-accent/50 cursor-pointer transition-opacity",
+                isPinned
+                  ? "text-primary"
+                  : "text-muted-foreground hover:text-primary",
+              )}
+              title={isPinned ? "Unpin session" : "Pin session"}
+              aria-label={isPinned ? "Unpin session" : "Pin session"}
+              onClick={(e) => {
+                e.stopPropagation();
+                onTogglePin(s.sessionId);
+              }}
+            >
+              {isPinned ? <PinOff className="h-3.5 w-3.5" /> : <Pin className="h-3.5 w-3.5" />}
+            </button>
+          )}
+          {onToggleArchive && (
+            <button
+              type="button"
+              className="p-1 rounded [@media(hover:none)]:p-2 text-muted-foreground hover:text-primary hover:bg-accent/50 cursor-pointer transition-opacity"
+              title={isArchived ? "Unarchive session" : "Archive session"}
+              aria-label={isArchived ? "Unarchive session" : "Archive session"}
+              onClick={(e) => {
+                e.stopPropagation();
+                onToggleArchive(s.sessionId);
+              }}
+            >
+              {isArchived ? <ArchiveRestore className="h-3.5 w-3.5" /> : <Archive className="h-3.5 w-3.5" />}
+            </button>
+          )}
+      </span>
+    );
 
     return (
       <div
@@ -538,36 +524,26 @@ export function SessionSidebar({
         data-nested-under-project={opts.nestedUnderProject}
         data-nest-depth={nestDepth > 0 ? String(nestDepth) : undefined}
         className={cn(
-          "group/session py-2 cursor-pointer transition-colors border-b border-border/50 min-w-0",
+          "group/session relative mx-2 cursor-pointer rounded-lg py-1.5 text-[13px] transition-colors min-w-0",
           indentClass,
-          nestDepth > 0 && "bg-muted/20",
-          isActive
-            ? cn("bg-accent border-l-3", isWaiting ? "border-l-cyan-500" : "border-l-primary")
-            : isWaiting
-              ? "bg-cyan-500/10 border-l-3 border-l-cyan-500 hover:bg-cyan-500/15"
-              : "hover:bg-accent/30",
-          !s.active && "opacity-65",
+          isActive ? "bg-accent" : isWaiting ? "bg-amber-500/[0.07] hover:bg-amber-500/15" : "hover:bg-accent/50",
+          !s.active && "opacity-70",
         )}
         onClick={() => onSelect(s)}
       >
-        <div className={cn("text-xs font-medium flex items-center gap-1.5 min-w-0", s.active ? "text-primary" : "text-muted-foreground")}>
-          {nestDepth > 0 && (
-            <span aria-hidden="true" className="text-[10px] text-muted-foreground/70 shrink-0 select-none">↳</span>
-          )}
-          {opts.showLocation && (
-            <span
-              className="shrink-0 flex items-center gap-0.5 px-1 rounded border border-border bg-muted text-[9px] font-normal text-muted-foreground"
-              title={`Session lives in ${s.cwd}`}
-            >
-              <Folder className="h-2.5 w-2.5 shrink-0" />
-              <span className="max-w-[5.5rem] truncate">{s.cwd.split("/").pop() || s.cwd}</span>
-            </span>
-          )}
-          {!s.active && <Pause className="h-3 w-3 flex-shrink-0 text-muted-foreground" />}
+        {opts.showLocation && (
+          <div className="mb-0.5 flex min-w-0 items-center gap-2 text-xs text-muted-foreground">
+            <ProjectTile cwd={s.cwd} />
+            <span className="min-w-0 flex-1 truncate" title={`Session lives in ${s.cwd}`}>{projectName(s.cwd)}</span>
+          </div>
+        )}
+        <div className={cn("flex min-w-0 items-center gap-1.5", isActive || isWaiting ? "font-semibold text-foreground" : s.active ? "font-medium text-foreground" : "text-muted-foreground")}>
+          {nestDepth > 0 && <span aria-hidden="true" className="shrink-0 select-none text-[10px] text-muted-foreground">↳</span>}
+          {!s.active && <Pause className="h-3 w-3 flex-shrink-0 text-muted-foreground" aria-label="offline" />}
           {s.active && isBusy && (
             <span className="relative flex h-2 w-2 flex-shrink-0" aria-label="working">
-              <span className="animate-ping absolute inline-flex h-full w-full rounded-full bg-green-400 opacity-75" />
-              <span className="relative inline-flex rounded-full h-2 w-2 bg-green-400" />
+              <span className="animate-ping absolute inline-flex h-full w-full rounded-full bg-green-500 opacity-60" />
+              <span className="relative inline-flex rounded-full h-2 w-2 bg-green-500" />
             </span>
           )}
           {runningAgents > 0 && (
@@ -579,12 +555,10 @@ export function SessionSidebar({
               ⏳{runningAgents}
             </span>
           )}
-          {isWaiting && (
-            <span className="h-2 w-2 flex-shrink-0 rounded-full bg-cyan-400" aria-label="waiting for input" />
-          )}
           {editingSessionId === s.sessionId ? (
             <input
-              className="bg-transparent border-b border-primary outline-none text-xs w-full min-w-0"
+              aria-label="Session name"
+              className="bg-transparent border-b border-primary outline-none text-[13px] w-full min-w-0"
               value={editName}
               onChange={(e) => setEditName(e.target.value)}
               onKeyDown={(e) => {
@@ -600,7 +574,7 @@ export function SessionSidebar({
             />
           ) : (
             <>
-              <span className="truncate min-w-0 flex-1">{displayLabel}</span>
+              <span className="truncate min-w-0 flex-1" title={displayLabel}>{displayLabel}</span>
               {opts.childSummary && (() => {
                 const peerCount = opts.childSummary.count;
                 const subCount = opts.childSummary.subagentCount ?? 0;
@@ -612,7 +586,7 @@ export function SessionSidebar({
                 <button
                   type="button"
                   data-toggle-children={s.sessionId}
-                  className="inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded bg-muted/70 hover:bg-accent text-[10px] font-normal text-muted-foreground hover:text-primary cursor-pointer shrink-0"
+                  className="inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded bg-muted/70 hover:bg-accent text-[11px] font-normal text-muted-foreground hover:text-primary cursor-pointer shrink-0"
                   aria-expanded={opts.childSummary.expanded}
                   aria-label={opts.childSummary.expanded ? `Collapse ${summaryLabel}` : `Expand ${summaryLabel}`}
                   title={opts.childSummary.expanded ? "Collapse nested sessions" : `Expand ${summaryLabel}`}
@@ -630,86 +604,18 @@ export function SessionSidebar({
                 </button>
                 );
               })()}
-              {(onRename || onReload || onTogglePin || onToggleArchive) && (
-                <span className="flex items-center gap-0.5 shrink-0">
-                  {onReload && s.active && (
-                    <button
-                      type="button"
-                      data-reload-session={s.sessionId}
-                      disabled={Boolean(reloadingSessionIds?.has(s.sessionId))}
-                      className={cn(
-                        "p-0.5 rounded hover:bg-accent/50 cursor-pointer transition-opacity disabled:opacity-50",
-                        reloadingSessionIds?.has(s.sessionId)
-                          ? "opacity-100 text-primary"
-                          : "opacity-0 group-hover/session:opacity-100 focus-visible:opacity-100 text-muted-foreground hover:text-primary",
-                      )}
-                      title="Reload session via pi-ws-server"
-                      aria-label="Reload session"
-                      onClick={(e) => {
-                        e.stopPropagation();
-                        onReload(s);
-                      }}
-                    >
-                      <RotateCw className={cn("h-3 w-3", reloadingSessionIds?.has(s.sessionId) && "animate-spin")} />
-                    </button>
-                  )}
-                  {onRename && (
-                    <button
-                      type="button"
-                      className="p-0.5 rounded opacity-0 group-hover/session:opacity-100 focus-visible:opacity-100 text-muted-foreground hover:text-primary hover:bg-accent/50 cursor-pointer transition-opacity"
-                      title="Rename session"
-                      aria-label="Rename session"
-                      onClick={(e) => {
-                        e.stopPropagation();
-                        setEditingSessionId(s.sessionId);
-                        setEditName(s.name || s.model || "");
-                      }}
-                    >
-                      <Pencil className="h-3 w-3" />
-                    </button>
-                  )}
-                  {onTogglePin && (
-                    <button
-                      type="button"
-                      className={cn(
-                        "p-0.5 rounded hover:bg-accent/50 cursor-pointer transition-opacity",
-                        isPinned
-                          ? "text-primary opacity-85 group-hover/session:opacity-100"
-                          : "opacity-0 group-hover/session:opacity-100 focus-visible:opacity-100 text-muted-foreground hover:text-primary",
-                      )}
-                      title={isPinned ? "Unpin session" : "Pin session"}
-                      aria-label={isPinned ? "Unpin session" : "Pin session"}
-                      onClick={(e) => {
-                        e.stopPropagation();
-                        onTogglePin(s.sessionId);
-                      }}
-                    >
-                      {isPinned ? <PinOff className="h-3 w-3" /> : <Pin className="h-3 w-3" />}
-                    </button>
-                  )}
-                  {onToggleArchive && (
-                    <button
-                      type="button"
-                      className="p-0.5 rounded opacity-0 group-hover/session:opacity-100 focus-visible:opacity-100 text-muted-foreground hover:text-primary hover:bg-accent/50 cursor-pointer transition-opacity"
-                      title={isArchived ? "Unarchive session" : "Archive session"}
-                      aria-label={isArchived ? "Unarchive session" : "Archive session"}
-                      onClick={(e) => {
-                        e.stopPropagation();
-                        onToggleArchive(s.sessionId);
-                      }}
-                    >
-                      {isArchived ? <ArchiveRestore className="h-3 w-3" /> : <Archive className="h-3 w-3" />}
-                    </button>
-                  )}
-                </span>
-              )}
             </>
           )}
         </div>
-        <div className="flex items-center gap-1.5 mt-0.5 text-[10px] text-muted-foreground min-w-0 overflow-hidden">
+        <div className="mt-0.5 flex min-w-0 flex-wrap items-center gap-x-1.5 gap-y-1 text-[11px] text-muted-foreground">
+          {isWaiting && (
+            <span className="shrink-0 font-semibold text-amber-700 dark:text-amber-400 whitespace-nowrap" aria-label="waiting for input">
+              waiting for input
+            </span>
+          )}
           {s.branch && (
             <span className="flex items-center gap-0.5 min-w-0">
-              <GitBranch className="h-2.5 w-2.5 shrink-0" />
+              <GitBranch className="h-3 w-3 shrink-0" />
               <span className={cn("shrink-0", s.gitDirty ? "text-red-500" : "text-green-500")}>
                 {s.gitDirty ? "●" : "✓"}
               </span>
@@ -719,22 +625,8 @@ export function SessionSidebar({
           {s.comsProject && !opts.nested && (
             <span className="flex items-center gap-0.5 min-w-0 text-cyan-700 dark:text-cyan-400/90" title={`Coms project: ${s.comsProject}${s.comsName ? ` (you are ${s.comsName})` : ""}`}>
               <span aria-hidden="true" className="shrink-0">◆</span>
-              <span className="truncate max-w-[5rem]">{s.comsProject}</span>
-            </span>
-          )}
-          <span className="shrink-0">{ago(s.startedAt)}</span>
-          {s.active && typeof s.sessionCostUsd === "number" && Number.isFinite(s.sessionCostUsd) && s.sessionCostUsd > 0 && (
-            <span
-              data-testid="sidebar-session-cost"
-              className="shrink-0 tabular-nums font-mono text-green-600 dark:text-green-400"
-              title={formatSessionCostTooltip(s.sessionCostUsd, s.sessionUsageTotals)}
-            >
-              {formatSessionCostUsd(s.sessionCostUsd)}
-            </span>
-          )}
-          {isWaiting && (
-            <span className="shrink-0 rounded px-1 bg-cyan-500/15 text-cyan-600 dark:text-cyan-400 font-medium whitespace-nowrap">
-              waiting for input
+              {/* The usual project name is the folder path again: the tooltip is enough for that. */}
+              {s.comsProject !== deriveComsProjectFromCwd(s.cwd) && <span className="truncate max-w-[5rem]">{s.comsProject}</span>}
             </span>
           )}
           {s.active && s.afkActive && (
@@ -760,7 +652,7 @@ export function SessionSidebar({
               data-machine={s.machine ?? ""}
               data-remote-kind={isDirectRemoteMain ? "main" : "peer"}
               className={cn(
-                "text-[8px] px-1 py-0 h-3 shrink-0",
+                "text-[10px] px-1 py-0 h-4 shrink-0",
                 isDirectRemoteMain
                   ? "border-sky-500/50 bg-sky-500/10 text-sky-700 dark:text-sky-300"
                   : "border-indigo-500/40 text-indigo-700 dark:text-indigo-300",
@@ -783,7 +675,7 @@ export function SessionSidebar({
               variant="outline"
               data-testid="sidebar-peer-runtime-badge"
               data-runtime={containerName ? "podman" : "container"}
-              className="text-[8px] px-1 py-0 h-3 shrink-0"
+              className="text-[10px] px-1 py-0 h-4 shrink-0"
               title={containerName ? `Podman sandbox: ${containerName}` : "Containerized session"}
             >
               {containerName ? "🐳" : "📦"}
@@ -793,7 +685,7 @@ export function SessionSidebar({
               variant="outline"
               data-testid="sidebar-peer-runtime-badge"
               data-runtime="remote-host"
-              className="text-[8px] px-1 py-0 h-3 shrink-0 border-sky-500/40 text-sky-700 dark:text-sky-300"
+              className="text-[10px] px-1 py-0 h-4 shrink-0 border-sky-500/40 text-sky-700 dark:text-sky-300"
               title={s.machine ? `Remote host: ${s.machine}` : "Remote host session"}
             >
               🖥️
@@ -803,17 +695,29 @@ export function SessionSidebar({
               variant="outline"
               data-testid="sidebar-peer-runtime-badge"
               data-runtime="host"
-              className="text-[8px] px-1 py-0 h-3 shrink-0"
+              className="text-[10px] px-1 py-0 h-4 shrink-0"
               title="Host process"
             >
               💻
             </Badge>
           ) : null}
+          <span className="ml-auto flex shrink-0 items-center gap-1.5">
+            <span title={`Started ${new Date(s.startedAt).toLocaleString()}`}>{ago(s.startedAt)}</span>
+            {s.active && typeof s.sessionCostUsd === "number" && Number.isFinite(s.sessionCostUsd) && s.sessionCostUsd > 0 && (
+              <span
+                data-testid="sidebar-session-cost"
+                className="shrink-0 tabular-nums"
+                title={formatSessionCostTooltip(s.sessionCostUsd, s.sessionUsageTotals)}
+              >
+                {formatSessionCostUsd(s.sessionCostUsd)}
+              </span>
+            )}
+          </span>
         </div>
+        {actions}
       </div>
     );
   };
-
 
   const archivedWaitingCount = archived.filter((s) => isSessionWaitingForInput(s, extraAttentionIds)).length;
 
@@ -827,136 +731,79 @@ export function SessionSidebar({
     });
   };
 
+  const waitingCount = sessions.filter((s) => isSessionWaitingForInput(s, extraAttentionIds)).length;
+  const activeCwd = sessions.find((s) => s.sessionId === activeSessionId)?.cwd ?? null;
+  const footerButton = "inline-flex size-8 max-md:size-10 cursor-pointer items-center justify-center rounded-md text-muted-foreground hover:bg-accent hover:text-foreground";
+  const footerPopover = "w-80 max-w-[94vw] max-h-[70vh] overflow-y-auto p-0";
+
   return (
-    <div className="flex flex-col h-full border-r border-border min-w-0 overflow-hidden">
-      <div data-testid="sidebar-header" className="flex flex-wrap items-center justify-between gap-x-1.5 gap-y-1.5 px-3 py-2 border-b border-border shrink-0 min-w-0">
-        <span className="flex items-center gap-1.5 min-w-0 shrink-0">
-          <span className="text-sm font-bold text-primary">pidash</span>
-          {daemonPiWs && (
-            <div
-              data-testid="pidash-piws-status"
-              className="relative inline-flex items-center shrink-0"
-              title={`pi-ws-server: ${daemonPiWs.running ? `running on ${daemonPiWs.bind}:${daemonPiWs.port}` : "stopped"}`}
-            >
-              <Popover
-                open={piWsOpen}
-                onOpenChange={(next) => {
-                  setPiWsOpen(next);
-                  if (next) fetchPiWs({ minIntervalMs: 1500 });
-                }}
-              >
-                <PopoverTrigger
-                  className={cn(
-                    "inline-flex items-center gap-1 text-[11px] leading-none whitespace-nowrap shrink-0 cursor-pointer hover:text-foreground transition-colors",
-                    daemonPiWs.running ? "text-emerald-600 dark:text-emerald-400" : "text-muted-foreground/75",
-                  )}
-                >
-                  <span aria-hidden="true">{daemonPiWs.running ? "●" : "○"}</span>
-                  <span>ws{daemonPiWs.running ? ` · ${daemonPiWs.sessions}` : ""}</span>
-                </PopoverTrigger>
-                <PopoverContent side="bottom" className="w-72 whitespace-normal bg-popover text-popover-foreground border border-border shadow-xl">
-                  <div data-testid="pidash-piws-popover" className="text-xs space-y-2">
-                    <div className="flex items-center justify-between gap-2">
-                      <span className="font-bold text-foreground">pi-ws-server</span>
-                      <div className="flex items-center gap-1.5">
-                        <span
-                          className={cn(
-                            "px-1.5 py-0.5 rounded text-[10px] font-medium",
-                            daemonPiWs.running
-                              ? "bg-emerald-500/15 text-emerald-600 dark:text-emerald-400"
-                              : "bg-muted text-muted-foreground",
-                          )}
-                        >
-                          {daemonPiWs.running ? "running" : "stopped"}
-                        </span>
-                        <CopyButton
-                          text={JSON.stringify(daemonPiWs, null, 2)}
-                          label="Copy"
-                          title="Copy pi-ws-server status JSON"
-                        />
-                      </div>
-                    </div>
-                    <div className="space-y-1 text-[11px] font-mono text-muted-foreground break-all">
-                      <div>bind: <span className="text-foreground">{daemonPiWs.bind}</span></div>
-                      <div>port: <span className="text-foreground">{daemonPiWs.port ?? "—"}</span></div>
-                      {daemonPiWs.url && (
-                        <div>url: <span className="text-foreground">{daemonPiWs.url}</span></div>
-                      )}
-                      <div>
-                        sessions: <span className="text-foreground">{daemonPiWs.sessions}</span>
-                        {" · "}peers: <span className="text-foreground">{daemonPiWs.peers}</span>
-                        {" · "}clients: <span className="text-foreground">{daemonPiWs.clients}</span>
-                      </div>
-                      {daemonPiWs.protocolVersion !== null && (
-                        <div>protocol: <span className="text-foreground">v{daemonPiWs.protocolVersion}</span></div>
-                      )}
-                      {daemonPiWs.service && (
-                        <div data-testid="pidash-service" title="/pi-service on|off keeps the servers running without an open Pi">
-                          service: <span className="text-foreground">{daemonPiWs.service}</span>
-                        </div>
-                      )}
-                      {logsInfo && (
-                        <div data-testid="pidash-logs-size" title="Size of ~/.pi/logs after its last daily cleanup">
-                          logs: <span className="text-foreground">{logsInfo.sizeMb} MB{logsInfo.overLimit ? " (over limit)" : ""}</span>
-                          {" · "}cleaned: <span className="text-foreground">{new Date(logsInfo.sweptAt).toLocaleString()}</span>
-                        </div>
-                      )}
-                    </div>
-                  </div>
-                </PopoverContent>
-              </Popover>
-            </div>
+    <div className="flex flex-col h-full min-w-0 overflow-hidden bg-sidebar">
+      <div data-testid="sidebar-header" className="flex flex-wrap items-center justify-between gap-x-1.5 gap-y-1 px-3.5 pt-2.5 pb-1.5 shrink-0 min-w-0">
+        <span className="flex items-center gap-2 min-w-0 shrink-0">
+          <span className="text-[15px] font-semibold">PiDash</span>
+          <HubStatus connected={connected} />
+          {!connected && (
+            <span role="status" className="text-xs font-medium text-red-600 dark:text-red-400" title="This page lost its connection to PiDash and tries again">Disconnected</span>
           )}
         </span>
-        <span className="flex items-center gap-1 shrink-0 ml-auto">
-          <Circle className={cn("h-2 w-2 fill-current", connected ? "text-green-500" : "text-red-500")} />
+        <span className="flex items-center shrink-0 ml-auto">
           {onNewSession && (
-            <Button variant="ghost" size="sm" className="h-6 w-6 p-0 text-muted-foreground hover:text-primary" onClick={onNewSession} title="New session">
-              <Plus className="h-3.5 w-3.5" />
+            <Button variant="ghost" size="sm" className="size-8 max-md:size-10 p-0 text-muted-foreground hover:text-foreground" onClick={onNewSession} title="New session" aria-label="New session">
+              <Plus className="size-4" />
             </Button>
           )}
-          {notifications && <NotificationSettings
-            permission={notifications.permission}
-            supported={notifications.supported}
-            preferences={notifications.preferences}
-            setPreference={notifications.setPreference}
-            requestPermission={notifications.requestPermission}
-          />}
-          <Button
-            variant="ghost"
-            size="sm"
-            className="h-6 w-6 p-0 text-muted-foreground hover:text-primary"
-            onClick={() => {
-              const next: Theme = theme === "dark" ? "light" : "dark";
-              setThemeState(next);
-              setTheme(next);
-            }}
-            title={theme === "dark" ? "Switch to light theme" : "Switch to dark theme"}
-            aria-label={theme === "dark" ? "Switch to light theme" : "Switch to dark theme"}
-          >
-            {theme === "dark" ? <Sun className="h-3.5 w-3.5" /> : <Moon className="h-3.5 w-3.5" />}
-          </Button>
-          {onSettings && (
-            <Button variant="ghost" size="sm" className="h-6 w-6 p-0 text-muted-foreground" onClick={onSettings}>
-              <Settings className="h-3.5 w-3.5" />
-            </Button>
-          )}
-          <Button variant="ghost" size="sm" className="h-6 w-6 p-0 text-muted-foreground" onClick={onToggle}>
-            <PanelLeftClose className="h-3.5 w-3.5" />
+          <Button variant="ghost" size="sm" className="size-8 max-md:size-10 p-0 text-muted-foreground hover:text-foreground" onClick={onToggle} title="Hide sidebar" aria-label="Hide sidebar">
+            <PanelLeftClose className="size-4" />
           </Button>
         </span>
       </div>
+      <div className="shrink-0 space-y-0.5 px-2.5 pb-1">
+        {onFindSession && (
+          <button type="button" onClick={onFindSession} className="flex w-full cursor-pointer items-center gap-2 rounded-lg border border-border bg-card px-2.5 py-1.5 text-left text-[13px] text-muted-foreground hover:text-foreground max-md:py-2.5">
+            <Search className="size-4 shrink-0" aria-hidden="true" />
+            Find a session
+          </button>
+        )}
+        {onOverview && (
+          <button
+            type="button"
+            aria-pressed={overviewOpen}
+            onClick={onOverview}
+            className={cn("flex w-full cursor-pointer items-center gap-2 rounded-lg px-2.5 py-1.5 text-left text-[13px] max-md:py-2.5", overviewOpen ? "bg-accent" : "hover:bg-accent/50")}
+          >
+            <LayoutGrid className="size-4 shrink-0 text-muted-foreground" aria-hidden="true" />
+            <span className="flex-1">Overview</span>
+            {renderAttentionBadge(waitingCount)}
+          </button>
+        )}
+        {onGroupBy && (
+          <div role="group" aria-label="Group sessions by" className="flex items-center gap-1 px-1.5 pt-2 text-xs text-muted-foreground">
+            <span className="mr-auto">Group by</span>
+            {(["state", "project"] as const).map((g) => (
+              <button
+                key={g}
+                type="button"
+                aria-pressed={groupBy === g}
+                onClick={() => onGroupBy(g)}
+                className={cn("cursor-pointer rounded-md px-2 py-0.5 max-md:py-2", groupBy === g ? "bg-accent text-foreground" : "hover:text-foreground")}
+              >
+                {g === "state" ? "State" : "Project"}
+              </button>
+            ))}
+          </div>
+        )}
+      </div>
       <div
         data-testid="sidebar-session-list"
-        className="flex-1 min-h-0 overflow-y-auto overflow-x-hidden"
+        className="flex-1 min-h-0 overflow-y-auto overflow-x-hidden pb-3"
       >
         {sessions.length === 0 && (
           <p className="p-4 text-center text-xs text-muted-foreground">No sessions</p>
         )}
 
         {pinned.length > 0 && (
-          <div className="border-b border-border" data-section="pinned">
-            <div className="flex items-center gap-1.5 px-3 py-2 text-xs font-semibold text-primary border-b border-border/60">
+          <div data-section="pinned">
+            <div className="flex items-center gap-1.5 mx-2 rounded-md px-2 pt-3 pb-1 text-xs text-muted-foreground">
               <Pin className="h-3 w-3 shrink-0" />
               <span className="truncate">Pinned</span>
               <span className="ml-auto text-[10px] font-normal text-muted-foreground">{pinned.length}</span>
@@ -983,7 +830,6 @@ export function SessionSidebar({
             : "";
           const groupKey = groupCollapseKey(group);
           const isExpanded = !collapsedProjects.has(groupKey);
-          const hasActive = group.sessions.some(s => s.active);
           const count = group.sessions.length;
           const busyCount = group.sessions.filter((s) => isSessionBusy(s)).length;
           const waitingCount = group.sessions.filter((s) => isSessionWaitingForInput(s, extraAttentionIds)).length;
@@ -993,9 +839,7 @@ export function SessionSidebar({
               {/* Project header */}
               <div
                 className={cn(
-                  "flex items-center gap-1.5 px-3 py-2 cursor-pointer text-sm font-semibold border-b border-border",
-                  hasActive ? "text-primary" : "text-muted-foreground",
-                  "hover:bg-accent/30",
+                  "flex items-center gap-1.5 cursor-pointer text-muted-foreground hover:text-foreground mx-2 rounded-md px-2 pt-3 pb-1 text-xs",
                 )}
                 onClick={() => toggleProject(groupKey)}
                 role="button"
@@ -1009,8 +853,8 @@ export function SessionSidebar({
                 }}
               >
                 {isExpanded ? <ChevronDown className="h-3 w-3 shrink-0" /> : <ChevronRight className="h-3 w-3 shrink-0" />}
-                <Folder className="h-3 w-3 shrink-0" />
-                <span className="truncate">
+                {groupBy === "project" && <Folder className="h-3 w-3 shrink-0" />}
+                <span className="truncate font-medium">
                   {name}
                   {parentSegment && (
                     <span className="ml-1 text-[10px] font-normal text-muted-foreground">({parentSegment})</span>
@@ -1019,7 +863,7 @@ export function SessionSidebar({
                 <span className="ml-auto flex items-center gap-1 text-[10px] font-normal shrink-0">
                   {!isExpanded && renderAttentionBadge(waitingCount)}
                   <span>{count}</span>
-                  {busyCount > 0 && (
+                  {busyCount > 0 && groupBy === "project" && (
                     <span
                       data-busy-badge="true"
                       className="text-green-600 dark:text-green-400"
@@ -1048,6 +892,7 @@ export function SessionSidebar({
                     return (
                       <div key={node.session.sessionId}>
                         {renderSession(node.session, {
+                          showLocation: groupBy === "state",
                           childSummary: node.children.length > 0 || nestedSubCount > 0
                             ? {
                                 count: node.children.length,
@@ -1101,7 +946,7 @@ export function SessionSidebar({
                       <div data-project-peers-group={group.id}>
                         <div
                           data-toggle-project-peers={group.id}
-                          className="flex items-center gap-1.5 pl-7 pr-2.5 py-1.5 cursor-pointer text-[11px] font-medium text-muted-foreground border-b border-border/50 bg-muted/15 hover:bg-accent/30 focus:outline-none focus:ring-1 focus:ring-primary focus:ring-inset min-w-0"
+                          className="flex items-center gap-1.5 mx-2 rounded-md px-2 py-1.5 cursor-pointer text-xs text-muted-foreground hover:bg-accent/50 focus:outline-none focus:ring-1 focus:ring-primary focus:ring-inset min-w-0"
                           role="button"
                           tabIndex={0}
                           aria-expanded={fallbackPeersExpanded}
@@ -1163,9 +1008,9 @@ export function SessionSidebar({
           );
         })}
         {orphanSubagents.length > 0 && (
-          <div className="border-t border-border mt-1" data-section="subagents">
+          <div className="mt-1" data-section="subagents">
             <div
-              className="flex items-center gap-1.5 px-3 py-2 cursor-pointer text-sm font-semibold text-muted-foreground hover:bg-accent/30 focus:outline-none focus:ring-1 focus:ring-primary focus:ring-inset"
+              className="flex items-center gap-1.5 mx-2 rounded-md px-2 pt-3 pb-1 text-xs cursor-pointer text-muted-foreground hover:text-foreground focus:outline-none focus:ring-1 focus:ring-primary focus:ring-inset"
               onClick={() => setOrphanSubagentsOpen((prev) => !prev)}
               onKeyDown={(e) => {
                 if (e.key !== "Enter" && e.key !== " ") return;
@@ -1187,9 +1032,9 @@ export function SessionSidebar({
         )}
 
         {archived.length > 0 && (
-          <div className="border-t border-border mt-1" data-section="archived">
+          <div className="mt-1" data-section="archived">
             <div
-              className="flex items-center gap-1.5 px-3 py-2 cursor-pointer text-sm font-semibold text-muted-foreground hover:bg-accent/30 focus:outline-none focus:ring-1 focus:ring-primary focus:ring-inset"
+              className="flex items-center gap-1.5 mx-2 rounded-md px-2 pt-3 pb-1 text-xs cursor-pointer text-muted-foreground hover:text-foreground focus:outline-none focus:ring-1 focus:ring-primary focus:ring-inset"
               onClick={() => {
                 setArchivedSectionOpen((prev) => {
                   const next = !prev;
@@ -1233,25 +1078,52 @@ export function SessionSidebar({
             })}
           </div>
         )}
-
-        <DecisionModelSection
-          activeCwd={sessions.find((s) => s.sessionId === activeSessionId)?.cwd ?? null}
-          statsRevision={sessions
-            .filter((s) => s.decisionModelStats)
-            .map(
-              (s) =>
-                `${s.sessionId}:${s.decisionModelStats!.calls}:${s.decisionModelStats!.flagged}:${s.decisionModelStats!.fallbacks}:${s.decisionModelStats!.totalInputTokens}:${s.decisionModelStats!.costUsd}:${s.decisionModelStats!.lastUpdatedAt ?? ""}`,
-            )
-            .join("|")}
-        />
-
-        <SkillsSection
-          activeCwd={sessions.find((s) => s.sessionId === activeSessionId)?.cwd ?? null}
-        />
-
-        <DiscordStatusSection
-          activeCwd={sessions.find((s) => s.sessionId === activeSessionId)?.cwd ?? null}
-        />
+      </div>
+      <div data-testid="sidebar-footer" className="flex shrink-0 items-center border-t border-border px-2 py-1">
+        <Popover>
+          <PopoverTrigger className={footerButton} title="Decision model"><Cpu className="size-4" /></PopoverTrigger>
+          <PopoverContent className={footerPopover}>
+            <DecisionModelSection
+              activeCwd={activeCwd}
+              statsRevision={decisionStatsRevision(sessions)}
+            />
+          </PopoverContent>
+        </Popover>
+        <Popover>
+          <PopoverTrigger className={footerButton} title="Skills"><BookOpen className="size-4" /></PopoverTrigger>
+          <PopoverContent className={footerPopover}><SkillsSection activeCwd={activeCwd} /></PopoverContent>
+        </Popover>
+        <Popover>
+          <PopoverTrigger className={footerButton} title="Discord"><Hash className="size-4" /></PopoverTrigger>
+          <PopoverContent className={footerPopover}><DiscordStatusSection activeCwd={activeCwd} /></PopoverContent>
+        </Popover>
+        <span className="flex-1" />
+        {notifications && <NotificationSettings
+          permission={notifications.permission}
+          supported={notifications.supported}
+          preferences={notifications.preferences}
+          setPreference={notifications.setPreference}
+          requestPermission={notifications.requestPermission}
+        />}
+        <Button
+          variant="ghost"
+          size="sm"
+          className="size-8 max-md:size-10 p-0 text-muted-foreground hover:text-primary"
+          onClick={() => {
+            const next: Theme = theme === "dark" ? "light" : "dark";
+            setThemeState(next);
+            setTheme(next);
+          }}
+          title={theme === "dark" ? "Switch to light theme" : "Switch to dark theme"}
+          aria-label={theme === "dark" ? "Switch to light theme" : "Switch to dark theme"}
+        >
+          {theme === "dark" ? <Sun className="size-4" /> : <Moon className="size-4" />}
+        </Button>
+        {onSettings && (
+          <Button variant="ghost" size="sm" className="size-8 max-md:size-10 p-0 text-muted-foreground hover:text-foreground" onClick={onSettings} title="Keyboard shortcuts" aria-label="Keyboard shortcuts">
+            <Keyboard className="size-4" />
+          </Button>
+        )}
       </div>
     </div>
   );

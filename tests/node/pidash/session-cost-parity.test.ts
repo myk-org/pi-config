@@ -693,7 +693,7 @@ describe("PiDash daemon state & loopback /api/* sessionCostUsd exposure (#1769)"
 });
 
 describe("PiDash UI live session cost rendering (#1769)", () => {
-  it("renders cumulative $X.XXX cost and tooltip in InfoBar (desktop + mobile) and opens Usage panel on click", async () => {
+  it("renders cumulative $X.XXX cost and tooltip in InfoBar and opens Usage panel on click", async () => {
     const { container } = installReactDomShim();
     const root = createRoot(container);
     mounted.push(root);
@@ -716,19 +716,16 @@ describe("PiDash UI live session cost rendering (#1769)", () => {
       ),
     );
 
-    const desktopCost = elements(container, "button").find((el) => el.getAttribute("data-testid") === "pidash-session-cost");
-    const mobileCost = elements(container, "button").find((el) => el.getAttribute("data-testid") === "pidash-session-cost-mobile");
-    assert.ok(desktopCost, "desktop session cost button should render");
-    assert.ok(mobileCost, "mobile session cost button should render");
-    assert.equal(desktopCost.textContent.trim(), "$43.964");
-    assert.equal(mobileCost.textContent.trim(), "$43.964");
-    assert.match(desktopCost.getAttribute("title") ?? "", /\$43\.964/);
-    assert.match(desktopCost.getAttribute("title") ?? "", /12,345/);
-    assert.match(desktopCost.getAttribute("title") ?? "", /98,765/);
+    const cost = elements(container, "button").find((el) => el.getAttribute("data-testid") === "pidash-session-cost");
+    assert.ok(cost, "session cost button should render");
+    assert.equal(cost.textContent.trim(), "$43.964");
+    assert.match(cost.getAttribute("title") ?? "", /\$43\.964/);
+    assert.match(cost.getAttribute("title") ?? "", /12,345/);
+    assert.match(cost.getAttribute("title") ?? "", /98,765/);
 
     // Clicking opens the Usage panel
     await act(async () => {
-      desktopCost.dispatchEvent(new Event("click", { bubbles: true }));
+      cost.dispatchEvent(new Event("click", { bubbles: true }));
     });
     assert.deepEqual(openedPanels, ["usage"]);
 
@@ -749,7 +746,6 @@ describe("PiDash UI live session cost rendering (#1769)", () => {
       ),
     );
     assert.equal(elements(container, "button").find((el) => el.getAttribute("data-testid") === "pidash-session-cost"), undefined);
-    assert.equal(elements(container, "button").find((el) => el.getAttribute("data-testid") === "pidash-session-cost-mobile"), undefined);
   });
 
   it("renders the Claude plan limits only when the hub sent them, with copyable details (#2134)", async () => {
@@ -764,7 +760,7 @@ describe("PiDash UI live session cost rendering (#1769)", () => {
     const session = makeSession({ planLimits: { five_hour: { percent: 85, resetsAt }, seven_day: { percent: 0, resetsAt }, plan: "claude", warning: true } });
     await render(session);
     assert.equal(trigger()?.textContent, "Claude 5h 85% · week 0%");
-    assert.match(trigger()!.getAttribute("class") ?? "", /orange/);
+    assert.match(trigger()!.getAttribute("class") ?? "", /amber/);
     await render(mergeSessionUpdate(session, { planLimits: null } as any));
     assert.equal(trigger(), undefined);
   });

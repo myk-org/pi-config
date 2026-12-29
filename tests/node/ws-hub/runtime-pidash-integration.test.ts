@@ -355,6 +355,33 @@ describe("pi-ws-server runtime-handler <-> pidash-server real contract (#1893)",
     assert.equal(uiReq.title, "Proceed?");
   });
 
+  it("sends the open questions of a session that the browser does not watch", async () => {
+    const { dir, wsServer, pidash } = await startStack();
+    const fakePi = attachFakePiSession({ dir, wsPort: wsServer.port });
+    fakePi.emitPi("session_start", { reason: "startup" });
+    await waitUntil(() => pidash.piClients.has(fakePi.sessionId), "session registered");
+    const browser = await connectWs(`ws://127.0.0.1:${pidash.port}/ws/browser`);
+
+    browser.send({ type: "pending-prompts", sessionId: "not-a-session" });
+    browser.send({ type: "pending-prompts", sessionId: fakePi.sessionId });
+    const none = await browser.waitFor((m) => m.type === "pending-prompts", "empty answer");
+    assert.deepEqual([none.sessionId, none.requests], [fakePi.sessionId, []]);
+
+    fakePi.events.emit("pidash:ui-request", { type: "extension_ui_request", id: "ask-overview", method: "select", title: "Which?", options: ["A", "B"] });
+    await waitUntil(
+      () => wsServer.runtimeHandler.getPiClients().get(fakePi.sessionId)?.pendingUiRequests.has("ask-overview") === true,
+      "question stored on pi-ws-server",
+    );
+    browser.send({ type: "pending-prompts", sessionId: fakePi.sessionId });
+    const open = await browser.waitFor((m) => m.type === "pending-prompts" && m.requests.length > 0, "open question");
+    assert.deepEqual(open.requests[0].options, ["A", "B"]);
+    assert.equal(browser.messages.some((m) => m.type === "session_snapshot"), false);
+
+    browser.send({ type: "extension_ui_response", sessionId: fakePi.sessionId, id: "ask-overview", value: "B" });
+    await waitUntil(() => fakePi.uiResponses.length === 1, "answer delivered without a watch");
+    assert.equal(fakePi.uiResponses[0].value, "B");
+  });
+
   it("round-trips browser steer prompt through pi-ws-server RPC", async () => {
     const { dir, wsServer, pidash } = await startStack();
     const fakePi = attachFakePiSession({ dir, wsPort: wsServer.port });

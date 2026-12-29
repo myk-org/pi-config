@@ -13,6 +13,7 @@ import type {
   CompactCustomSummary,
   CompactCustomType,
   MessageRole,
+  PendingUiRequestPayload,
   SessionCommandInfo,
   TokenUsage,
   ToolPartialCursor,
@@ -880,6 +881,16 @@ export function appendAsyncAgentEventText(
   return changed;
 }
 
+/** Text and `ask|<id>|<method>|<options>` class of the chat card for one open question. */
+export function promptMessage(req: PendingUiRequestPayload): Pick<ChatMessage, "text" | "className" | "meta"> {
+  const options = req.method === "confirm" ? ["Yes", "No"] : req.options || [];
+  return {
+    text: `${req.title || "Input needed"}${req.message ? "\n" + req.message : ""}`,
+    className: `ask|${req.id}|${req.method}|${options.join("|||")}`,
+    ...(req.freeText === true ? { meta: { freeText: true } } : {}),
+  };
+}
+
 /**
  * Apply one Pi / async / UI transcript event onto `refs` + `sink`.
  * Returns `true` if the event type was handled by the transcript reducer.
@@ -1214,17 +1225,9 @@ export function applyTranscriptEvent(
       if (hooks.shouldSkipUiRequest?.(ev)) return true;
       if (ev.id && (ev.method === "select" || ev.method === "confirm" || ev.method === "input")) {
         const askId = ev.id as string;
-        const prefix = `ask|${askId}|`;
-        if (sink.findLast((m) => Boolean(m.className?.startsWith(prefix)))) return true;
-        const title = ev.title || "Input needed";
-        const opts = ev.method === "confirm" ? ["Yes", "No"] : ev.options || [];
-        sink.add(
-          "ask_user" as MessageRole,
-          `${title}${ev.message ? "\n" + ev.message : ""}`,
-          `${prefix}${ev.method}|${opts.join("|||")}`,
-          undefined,
-          { timestamp: ts },
-        );
+        if (sink.findLast((m) => Boolean(m.className?.startsWith(`ask|${askId}|`)))) return true;
+        const prompt = promptMessage(ev as PendingUiRequestPayload);
+        sink.add("ask_user" as MessageRole, prompt.text, prompt.className, prompt.meta, { timestamp: ts });
       }
       return true;
     }
