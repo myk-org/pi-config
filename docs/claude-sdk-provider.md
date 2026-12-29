@@ -59,7 +59,7 @@ To go on by itself when the plan is used up, turn on [`auto_resume_after_limit`]
 - **`claude` itself** reports the limits with the first answer of a session, and may report them again later. This works with the login and with a token.
 - **Every 5 minutes**, while a `claude-sdk` session is connected, `pi-ws-server` asks the `claude` on its machine for the data behind `/usage`. This sends no prompt and uses no tokens. It needs `claude auth login`.
 
-Values of different plans and accounts are never mixed. Sessions of the same account share the newest value. With `CLAUDE_CODE_OAUTH_TOKEN`, `claude` does not name the account, so sessions with the same token share it, and there is nothing before the first answer of one of them. Two tokens of one account count as two accounts. A limit that has not started yet, because nothing was used, is not shown.
+Values of different plans and accounts are never mixed. Sessions of the same account share the newest value. With `CLAUDE_CODE_OAUTH_TOKEN`, `claude` does not name the account, so sessions with the same token share it, and there is nothing before the first answer of one of them. The values stay when you `/reload`. Two tokens of one account count as two accounts. A limit that has not started yet, because nothing was used, is not shown.
 
 External tools find the same value, with its `plan` (`claude` or `codex`), as `planLimits` of a session in `GET /api/status` ([Daemon and WebSockets](daemon-and-websockets.html)). The account is never part of it.
 
