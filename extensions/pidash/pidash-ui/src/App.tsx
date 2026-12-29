@@ -39,7 +39,19 @@ const log = createLogger("App");
 
 const STORAGE_KEY = "pidash-state";
 
-function loadState(): { sidebarWidth: number; sidebarCollapsed: boolean; watchPid: number | null; watchSessionId: string | null; activePanel?: string | null; sidebarGroupBy?: SidebarGrouping } {
+interface SavedState {
+  sidebarWidth: number;
+  sidebarCollapsed: boolean;
+  watchPid: number | null;
+  watchSessionId: string | null;
+  /** Subagent that was open; when it is gone, `watchSessionId` (its parent) opens. */
+  watchSubagentId?: string | null;
+  overviewOpen?: boolean;
+  activePanel?: string | null;
+  sidebarGroupBy?: SidebarGrouping;
+}
+
+function loadState(): SavedState {
   try {
     const raw = localStorage.getItem(STORAGE_KEY);
     if (raw) return JSON.parse(raw);
@@ -47,7 +59,7 @@ function loadState(): { sidebarWidth: number; sidebarCollapsed: boolean; watchPi
   return { sidebarWidth: 280, sidebarCollapsed: false, watchPid: null, watchSessionId: null, activePanel: null };
 }
 
-function saveState(state: { sidebarWidth: number; sidebarCollapsed: boolean; watchPid: number | null; watchSessionId: string | null; activePanel?: string | null; sidebarGroupBy?: SidebarGrouping }) {
+function saveState(state: SavedState) {
   try { localStorage.setItem(STORAGE_KEY, JSON.stringify(state)); } catch {}
 }
 
@@ -59,6 +71,11 @@ function getBrowserLocationSearch(): string {
   } catch {
     return "";
   }
+}
+
+/** After the user went somewhere else, a refresh must not follow the link that opened this tab. */
+function forgetDeepLink(): void {
+  if (parsePidashDeepLink(getBrowserLocationSearch())) window.history?.replaceState(null, "", window.location.pathname);
 }
 
 export function App() {
@@ -113,7 +130,7 @@ export function App() {
     unarchive: unarchiveSession,
   } = useSidebarSessionFlags();
   const [groupBy, setGroupBy] = useState<SidebarGrouping>(saved.current.sidebarGroupBy === "project" ? "project" : "state");
-  const [overviewOpen, setOverviewOpen] = useState(false);
+  const [overviewOpen, setOverviewOpen] = useState(saved.current.overviewOpen === true && !pendingDeepLinkRef.current);
   const sidebarRef = useRef<HTMLDivElement>(null);
 
   useEffect(() => {
@@ -202,6 +219,7 @@ export function App() {
     }
     clearProvisionalDeepLinkTimer();
     restoredRef.current = true;
+    forgetDeepLink();
     setOverviewOpen(false);
     // Opening the session that is already watched returns from the overview: close the drawer here too.
     if (typeof window !== "undefined" && window.innerWidth <= 768) setSidebarCollapsed(true);
@@ -256,19 +274,23 @@ export function App() {
     document.title = "pidash";
   }, []);
 
-  // Persist UI state to localStorage (never persist ephemeral subagent children)
+  // Persist UI state to localStorage. Until a session is open, keep the saved one: the server may not answer yet.
   useEffect(() => {
     const mobile = typeof window !== 'undefined' && window.innerWidth <= 768;
-    const persistSessionId = session?.subagentChild ? (session.parentSessionId ?? null) : (session?.sessionId ?? null);
+    const watched = !session
+      ? { watchPid: saved.current.watchPid, watchSessionId: saved.current.watchSessionId, watchSubagentId: saved.current.watchSubagentId }
+      : session.subagentChild
+        ? { watchPid: null, watchSessionId: session.parentSessionId ?? null, watchSubagentId: session.sessionId }
+        : { watchPid: session.pid ?? null, watchSessionId: session.sessionId };
     saveState({
       sidebarWidth,
       sidebarCollapsed: mobile ? true : sidebarCollapsed,
-      watchPid: session?.subagentChild ? null : (session?.pid ?? null),
-      watchSessionId: persistSessionId,
+      ...watched,
+      overviewOpen,
       activePanel,
       sidebarGroupBy: groupBy,
     });
-  }, [sidebarWidth, sidebarCollapsed, session, activePanel, groupBy]);
+  }, [sidebarWidth, sidebarCollapsed, session, overviewOpen, activePanel, groupBy]);
 
   // Receive voice capability & ephemeral session token over /ws/browser.
   useEffect(() => {
@@ -384,7 +406,9 @@ export function App() {
     // Restore from localStorage
     const sid = saved.current.watchSessionId;
     const pid = saved.current.watchPid;
-    const s = sid ? sessions.find((x) => x.sessionId === sid) : pid ? sessions.find((x) => x.pid === pid) : null;
+    const subagentId = saved.current.watchSubagentId;
+    const subagent = subagentId ? sessions.find((x) => x.sessionId === subagentId && x.active) : undefined;
+    const s = subagent ?? (sid ? sessions.find((x) => x.sessionId === sid) : pid ? sessions.find((x) => x.pid === pid) : null);
     if (s) { restoredRef.current = true; watchSession(s); }
   }, [connected, sessions, watchSession, clearProvisionalDeepLinkTimer]);
 
@@ -495,7 +519,7 @@ export function App() {
             groupBy={groupBy}
             onGroupBy={setGroupBy}
             overviewOpen={showOverview}
-            onOverview={() => { setOverviewOpen(true); if (isMobileViewport) setSidebarCollapsed(true); }}
+            onOverview={() => { forgetDeepLink(); setOverviewOpen(true); if (isMobileViewport) setSidebarCollapsed(true); }}
             onFindSession={() => setShowSwitcher(true)}
             collapsed={false}
             onToggle={() => setSidebarCollapsed(true)}

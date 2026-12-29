@@ -734,3 +734,53 @@ describe("App URL deep-link integration (#1537)", () => {
     assert.ok(peerRow, "expected collapsed project and parent peer group to auto-expand for deep-linked peer");
   });
 });
+
+describe("A refresh returns to the last place (#2357)", () => {
+  const click = (el: any) => act(async () => { el.dispatchEvent(new Event("click", { bubbles: true })); });
+  const overviewButton = (container: any) => elements(container, "button").find((b) => b.getAttribute("aria-pressed") !== null && b.textContent.startsWith("Overview"))!;
+  const overviewShown = (container: any) => elements(container, "main").some((el) => el.getAttribute("data-testid") === "pidash-overview");
+  const storage = () => ({ "pidash-state": localStorage.getItem("pidash-state")! });
+  const one = makeSession("one", { name: "One" });
+  const saved = (state: object) => ({ "pidash-state": JSON.stringify({ sidebarWidth: 280, sidebarCollapsed: false, watchPid: null, watchSessionId: "one", ...state }) });
+
+  it("opens the overview again, and the session after it was left", async () => {
+    let view = await mountApp({ search: "", initialSessions: [one], storage: saved({}) });
+    assert.equal(overviewShown(view.container), false);
+    await click(overviewButton(view.container));
+
+    view = await mountApp({ search: "", initialSessions: [one], storage: storage() });
+    assert.equal(overviewShown(view.container), true);
+    assert.deepEqual(watchedSessionIds(view.ws), ["one"], "the chat behind it is still the last session");
+  });
+
+  it("opens a linked session, not the saved overview, and forgets the link once the user goes elsewhere", async () => {
+    const urls: string[] = [];
+    const originalHistory = (window as any).history;
+    (window as any).history = { replaceState: (_s: unknown, _t: string, url: string) => urls.push(url) };
+    try {
+      const { container } = await mountApp({ search: "?session=one", initialSessions: [one], storage: saved({ overviewOpen: true }) });
+      assert.equal(overviewShown(container), false);
+      assert.equal(urls.length, 0);
+      await click(overviewButton(container));
+      assert.equal(urls.length, 1);
+    } finally {
+      (window as any).history = originalHistory;
+    }
+  });
+
+  it("keeps the saved session while the server shows none", async () => {
+    await mountApp({ search: "", initialSessions: [], storage: saved({}) });
+    assert.equal(JSON.parse(storage()["pidash-state"]).watchSessionId, "one");
+  });
+
+  it("opens a running subagent again, or its parent when it has ended", async () => {
+    const sub = makeSession("sub", { subagentChild: true, parentSessionId: "one" });
+    const state = saved({ watchSubagentId: "sub" });
+    const running = await mountApp({ search: "", initialSessions: [one, sub], storage: state });
+    assert.deepEqual(watchedSessionIds(running.ws), ["sub"]);
+    assert.equal(JSON.parse(storage()["pidash-state"]).watchSubagentId, "sub");
+
+    const ended = await mountApp({ search: "", initialSessions: [one], storage: state });
+    assert.deepEqual(watchedSessionIds(ended.ws), ["one"]);
+  });
+});
