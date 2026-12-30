@@ -542,6 +542,15 @@ export function createWsHub(opts: WsHubOptions = {}): WsHub {
     return Boolean(peer && peer.ws.readyState === WS_OPEN);
   }
 
+  /** A Pi session of a connected machine manages peers, machines and reloads like a session on this machine. */
+  function isConnectedMachineSession(peer: PeerConn | undefined): boolean {
+    return isConnectedMachineToken(peer?.meta.token) && peer?.session?.supervised === false;
+  }
+
+  function getsRedactedEvents(peer: PeerConn): boolean {
+    return peer.meta.remoteCaller && !isConnectedMachineSession(peer);
+  }
+
   function sendEventToPeer(sessionId: string, ev: WsHubEventInput): boolean {
     const peer = peers.get(sessionId);
     if (!peer || peer.ws.readyState !== WS_OPEN) return false;
@@ -550,7 +559,7 @@ export function createWsHub(opts: WsHubOptions = {}): WsHub {
       return false;
     }
     const baseMsg = makeEventMessage(ev);
-    if (peer.meta.remoteCaller) {
+    if (getsRedactedEvents(peer)) {
       return safeSend(peer.ws, redactEventForRemote(baseMsg));
     }
     return safeSend(peer.ws, baseMsg);
@@ -566,7 +575,7 @@ export function createWsHub(opts: WsHubOptions = {}): WsHub {
         closeDisabledRemotePeer(peer);
         continue;
       }
-      if (peer.meta.remoteCaller) {
+      if (getsRedactedEvents(peer)) {
         if (!redactedMsg) {
           redactedMsg = redactEventForRemote(baseMsg);
         }
@@ -730,11 +739,9 @@ export function createWsHub(opts: WsHubOptions = {}): WsHub {
     }
 
     if (handler?.onRpc) {
-      // A Pi session of a connected machine manages peers, machines and reloads like a session on this machine.
       const asLocal =
-        isConnectedMachineToken(meta.token) &&
         callerSessionId !== undefined &&
-        peers.get(callerSessionId)?.session?.supervised === false &&
+        isConnectedMachineSession(peers.get(callerSessionId)) &&
         (req.domain === "machines" || (req.domain === "session" && SESSION_RELOAD.test(req.method)) || (req.domain === "coms" && COMS_COORDINATION.test(req.method)));
       const ctx: WsHubRpcContext = {
         callerRole,

@@ -1,8 +1,8 @@
-/** A subagent on another machine than the hub asks its parent with nothing but its own one-time token (#2378). */
+/** Sessions and subagents on another machine than the hub, without a network (#2378). */
 import assert from "node:assert/strict";
 import { EventEmitter } from "node:events";
 import { describe, it } from "node:test";
-import { createConfirmHandler } from "../../../scripts/ws-hub/coms-handler.ts";
+import { createComsHandler, createConfirmHandler } from "../../../scripts/ws-hub/coms-handler.ts";
 import { createWsHub } from "../../../scripts/ws-hub/hub.ts";
 
 const settle = () => new Promise((resolve) => setImmediate(resolve));
@@ -20,6 +20,31 @@ function fakeSocket(onFrame: (msg: any, reply: (msg: unknown) => void) => void =
 }
 
 const rpc = (msgId: string, domain: string, method: string, params = {}, extra = {}) => ({ type: "rpc.request", msgId, domain, method, params, ...extra });
+
+describe("a session of a connected machine", () => {
+  it("recognizes the peer that it started when the peer joins; other peers do not see the start id", async () => {
+    const hub = createWsHub();
+    hub.registerHandler(createComsHandler({ hub, queueStorePath: null, isPidAlive: () => true, isSupervisorAlive: () => true }));
+    const join = (sessionId: string, tokenId: string, supervised: boolean) => {
+      const peer = fakeSocket();
+      const token = { tokenId, role: "peer" as const, label: tokenId, remote: true, createdAt: "2026-01-01T00:00:00Z" };
+      hub.attachPeerSocket(peer.socket, { remoteCaller: true, isLoopback: false, token, remoteMachine: null });
+      peer.receive({ type: "hello", protocolVersion: 1, sessionId, project: "demo", cwd: "/home/dev/demo", hostname: "desk", supervised });
+      return peer;
+    };
+    const session = join("main", "static-hub-token", false);
+    const other = join("other", "tok_1", true);
+    const started = join("started", "tok_2", true);
+    started.receive(rpc("register", "coms", "register", { name: "worker", project: "demo", instance_id: "start-1" }));
+    await settle();
+
+    const seen = (peer: typeof session) => peer.sent.find((msg) => msg.event === "coms.peer.joined")?.payload.peer;
+    assert.equal(seen(session)?.instance_id, "start-1");
+    assert.equal(seen(other)?.name, "worker");
+    assert.equal(seen(other)?.instance_id, undefined);
+    hub.close();
+  });
+});
 
 describe("a client with the token of a subagent", () => {
   it("reaches its parent with a prompt, and can do and hear nothing else", async () => {
