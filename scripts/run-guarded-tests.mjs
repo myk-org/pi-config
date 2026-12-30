@@ -489,12 +489,12 @@ function reportReducedIsolation(stderr) {
   for (const line of missing) stderr.write(`run-guarded-tests: warning: ${line}\n`);
 }
 
-/** macOS has no /proc, but `ps -E` prints the environment of the user's own processes after the command. */
+/** Null when the processes cannot be listed. macOS has no /proc, but `ps -E` prints the environment of the user's own processes after the command. */
 export function findLeftoverProcessesWithPs(isoRoot, spawn = spawnSync) {
   const result = spawn("ps", ["-axww", "-E", "-o", "pid=", "-o", "command="], {
     encoding: "utf8", maxBuffer: 64 * 1024 * 1024, timeout: 10_000,
   });
-  if (result.status !== 0) return [];
+  if (result.status !== 0) return null;
   return result.stdout.split("\n").flatMap((line) => {
     const match = /^\s*(\d+)\s+(.*)$/.exec(line);
     if (!match || Number(match[1]) === process.pid || !match[2].includes(`=${isoRoot}${path.sep}`)) return [];
@@ -502,14 +502,14 @@ export function findLeftoverProcessesWithPs(isoRoot, spawn = spawnSync) {
   });
 }
 
-/** Find live processes whose environment points into `isoRoot`: only a test can have started them. */
+/** Find live processes whose environment points into `isoRoot`: only a test can have started them. Null when unknown. */
 export function findLeftoverProcesses(isoRoot, procDir = "/proc", platform = process.platform) {
   if (platform === "darwin") return findLeftoverProcessesWithPs(isoRoot);
   let pids;
   try {
     pids = fs.readdirSync(procDir).filter((name) => /^\d+$/.test(name) && Number(name) !== process.pid);
   } catch {
-    return []; // No /proc on this platform.
+    return null; // No /proc on this platform.
   }
   const found = [];
   for (const pid of pids) {
@@ -529,11 +529,11 @@ export function findLeftoverProcesses(isoRoot, procDir = "/proc", platform = pro
 function stopLeftoverProcesses(isoRoot, { graceMs = 2000, find = findLeftoverProcesses, kill = process.kill } = {}) {
   const deadline = Date.now() + graceMs;
   let left = find(isoRoot);
-  while (left.length > 0 && Date.now() < deadline) {
+  while (left?.length > 0 && Date.now() < deadline) {
     Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 100);
     left = find(isoRoot);
   }
-  for (const { pid } of left) {
+  for (const { pid } of left ?? []) {
     try {
       kill(pid, "SIGKILL");
     } catch {
@@ -639,8 +639,10 @@ export function runGuardedTests(argv, options = {}) {
     tripwireTripped = true;
     log.error("guarded_tests_time_limit", { cmd, limitMs: RUN_LIMIT_MS });
     stderr.write(
-      `ERROR: the tests did not finish within ${RUN_LIMIT_MS / 60_000} minutes and were stopped. ` +
-        "The processes listed below, if any, were still running: a test file among them is stuck.\n",
+      `ERROR: the tests did not finish within ${RUN_LIMIT_MS / 60_000} minutes, so the run was stopped. ` +
+        (leftovers
+          ? "The processes listed below, if any, were still running: a test file among them is stuck.\n"
+          : "Processes they started may still be running: this machine cannot list them.\n"),
     );
   }
 
@@ -673,7 +675,7 @@ export function runGuardedTests(argv, options = {}) {
     }
   }
 
-  if (leftovers.length > 0) {
+  if (leftovers?.length > 0) {
     tripwireTripped = true;
     log.error("guarded_tests_leftover_processes", { leftovers });
     stderr.write("ERROR: unit tests left process(es) running (now stopped)!\n");

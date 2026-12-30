@@ -4,15 +4,12 @@ import { describe, it } from "node:test";
 import { parentPathsStayInside } from "../../../extensions/orchestrator/parent-paths.js";
 
 const ROOT = "/virtual/project";
-const FOLDERS = new Set([ROOT, `${ROOT}/a`, `${ROOT}/a/b`]);
+const FOLDERS = new Set(["/virtual", ROOT, `${ROOT}/a`, `${ROOT}/a/b`]);
 const stays = (command: string, env: NodeJS.ProcessEnv = {}, cwd = ROOT) =>
   parentPathsStayInside(command, {
     cwd,
     env,
-    enterFolder: (target, from) => {
-      const path = posix.resolve(from, target);
-      return FOLDERS.has(path) ? path : null;
-    },
+    isRealFolder: (path) => FOLDERS.has(path),
     isInside: (path, from) => path === "/dev/null" || `${posix.resolve(from, path)}/`.startsWith(`${ROOT}/`),
   });
 
@@ -22,6 +19,7 @@ describe("commands with `..` that stay inside the project (#2368)", () => {
     "cat a/../b.txt",
     "cd a && cat ../b.txt 2>/dev/null | head -5",
     'cd a && F=../b.txt && cat "${F}" 2>&1',
+    "cd a/b/../../a; cat ../b.txt",
     "cd a/b; cd ..; cat ../b.txt",
     "cd a\ngrep -n 'some $text' ../b.txt; mkdir -p ../c;",
   ]) {
@@ -37,6 +35,9 @@ describe("commands with `..` that stay inside the project (#2368)", () => {
     "cd a; cat < ../../x",
     // The folder or the value is not certain.
     "cd missing; cat ../x",
+    "cd missing/../a; cat ../b.txt",
+    "cd a/b/../../missing/../a; cat ../b.txt",
+    "cd ..; cat project/../project/x",
     "false && cd a; cat ../b.txt",
     "ls x && cd a && cat ../b.txt",
     "ls x && D=a; cat $D/../b.txt",

@@ -5905,15 +5905,13 @@ function isCommandStrictlyInsideWorkspaceOrExempt(
     parentPathsStayInside(command, {
       cwd,
       env,
-      enterFolder: (target, from) => {
-        const path = resolve(from, target);
+      isRealFolder: (path) => {
         try {
           // A link would make `..` mean two things: `cd` goes back the way it came, programs go to the real parent.
-          if (realpathSync(path) !== path || !statSync(path).isDirectory()) return null;
           accessSync(path, fsConstants.X_OK);
-          return isPathInsideFolder(path, boundaryRoot) ? path : null;
+          return realpathSync(path) === path && statSync(path).isDirectory();
         } catch {
-          return null;
+          return false;
         }
       },
       isInside: (path, from) => {

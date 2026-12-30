@@ -779,14 +779,14 @@ describe("test temp-tree repo-root ceiling (issue #1659)", () => {
     ].join("\n");
     const ps = (status: number) => (() => ({ status, stdout })) as any;
     assert.deepEqual(findLeftoverProcessesWithPs("/tmp/pi-test-iso-a", ps(0)), [{ pid: 900001, command: "node stuck.test.ts" }]);
-    assert.deepEqual(findLeftoverProcessesWithPs("/tmp/pi-test-iso-a", ps(1)), []);
+    assert.deepEqual(findLeftoverProcessesWithPs("/tmp/pi-test-iso-a", ps(1)), null);
   });
 
   it("limits the UI install too", () => {
     assert.ok(runWithMissingUiDependencies()[0]!.timeout! > 0);
   });
 
-  it("stops a run that takes too long and says so", () => {
+  function runPastTheLimit(left: Array<{ pid: number; command: string }> | null) {
     let errOut = "";
     let spawnOptions: any;
     const exitCode = runGuardedTests(["fake-cmd"], {
@@ -805,12 +805,21 @@ describe("test temp-tree repo-root ceiling (issue #1659)", () => {
         spawnOptions = o;
         return { status: null, error: Object.assign(new Error("timed out"), { code: "ETIMEDOUT" }) } as any;
       },
-      leftovers: { graceMs: 0, find: () => [{ pid: 900001, command: "node stuck.test.ts" }], kill: () => {} },
+      leftovers: { graceMs: 0, find: () => left, kill: () => {} },
     });
     assert.equal(exitCode, 1);
     assert.ok(spawnOptions.timeout > 0);
     assert.equal(spawnOptions.killSignal, "SIGKILL");
+    return errOut;
+  }
+
+  it("stops a run that takes too long and names what still ran", () => {
+    const errOut = runPastTheLimit([{ pid: 900001, command: "node stuck.test.ts" }]);
     assert.match(errOut, /did not finish within 20 minutes[\s\S]*900001: node stuck\.test\.ts/);
+  });
+
+  it("says that processes may still run when it cannot list them", () => {
+    assert.match(runPastTheLimit(null), /may still be running/);
   });
 
   it("finds only live processes that belong to the test workspace", () => {
@@ -825,6 +834,6 @@ describe("test temp-tree repo-root ceiling (issue #1659)", () => {
     add("900003", "/home/user", "node\0real.ts\0");
     add("900004", "/tmp/pi-test-iso-a/home", "");
     assert.deepEqual(findLeftoverProcesses("/tmp/pi-test-iso-a", proc, "linux"), [{ pid: 900001, command: "node server.ts" }]);
-    assert.deepEqual(findLeftoverProcesses("/tmp/pi-test-iso-a", path.join(proc, "missing"), "linux"), []);
+    assert.deepEqual(findLeftoverProcesses("/tmp/pi-test-iso-a", path.join(proc, "missing"), "linux"), null);
   });
 });

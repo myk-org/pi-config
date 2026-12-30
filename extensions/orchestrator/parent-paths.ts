@@ -5,6 +5,8 @@
  * and a few programs whose arguments are plain text or paths. Anything else is not cleared.
  */
 
+import { posix } from "node:path";
+
 /** They run nothing, create no links, move no folders, and use every path as it is written. */
 const PLAIN_PROGRAMS = new Set(["cat", "echo", "grep", "head", "ls", "mkdir", "pwd", "rg", "tail", "touch", "wc"]);
 /** Short options only: a long one can hold a path or a program (`rg --pre`). `R`, `L` and `S` can follow links. */
@@ -22,8 +24,8 @@ export interface ParentPathChecks {
   /** The folder the command starts in, without links. */
   cwd: string;
   env: NodeJS.ProcessEnv;
-  /** The folder `cd target` surely leads to, or null. */
-  enterFolder: (target: string, from: string) => string | null;
+  /** True for a folder that exists, can be entered, and has no link in its path. */
+  isRealFolder: (path: string) => boolean;
   isInside: (path: string, from: string) => boolean;
 }
 
@@ -38,6 +40,17 @@ function expandWord(raw: string, vars: ReadonlyMap<string, string>): string | nu
     });
   const word = raw.replace(PIECE_RE, (piece, single?: string, double?: string) => single ?? expand(double ?? piece));
   return isKnown ? word : null;
+}
+
+/** The folder `cd target` surely leads to, or null. Like the shell, it needs every folder that `..` leaves again. */
+function enterFolder(target: string, from: string, isRealFolder: ParentPathChecks["isRealFolder"]): string | null {
+  let path = target.startsWith("/") ? "/" : from;
+  for (const part of target.split("/")) {
+    if (!part || part === ".") continue;
+    path = posix.join(path, part);
+    if (!isRealFolder(path)) return null;
+  }
+  return path;
 }
 
 export function parentPathsStayInside(command: string, checks: ParentPathChecks): boolean {
@@ -74,8 +87,8 @@ export function parentPathsStayInside(command: string, checks: ParentPathChecks)
         vars.set(assignment, value);
       } else {
         if (args.length !== 1 || !args[0] || args[0].startsWith("-") || checks.env.CDPATH) return false;
-        const next = checks.enterFolder(args[0], folder);
-        if (next === null) return false;
+        const next = enterFolder(args[0], folder, checks.isRealFolder);
+        if (next === null || !checks.isInside(next, folder)) return false;
         folder = next;
       }
       surelyRuns = true;
