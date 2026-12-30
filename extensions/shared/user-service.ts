@@ -55,7 +55,6 @@ export interface ServiceTarget {
   enabled: boolean;
   port: number;
   bind: string;
-  remoteReadOnly: boolean;
 }
 
 /** What the service runs: the global settings only, because it has no project and no shell. */
@@ -63,14 +62,13 @@ export function serviceTarget(name: ServiceName, settings: Record<string, unknow
   const value = (key: string): unknown => settings[key] ?? SETTINGS_KEYS[key].default;
   const local = !String(settings.pi_ws_remote_url ?? "").trim();
   const wsBind = parseBindAddress(value("pi_ws_bind")) ?? DEFAULT_BIND_ADDRESS;
-  if (name === "hub") return { enabled: local, port: Number(value("pi_ws_port")), bind: wsBind, remoteReadOnly: false };
+  if (name === "hub") return { enabled: local, port: Number(value("pi_ws_port")), bind: wsBind };
   // The hub's address wins over the server's own, as in the extensions: for PiDiff and the Status Page when it is set at all.
   const useHubBind = name === "pidash" ? wsBind !== DEFAULT_BIND_ADDRESS : settings.pi_ws_bind !== undefined;
   return {
     enabled: local && value(`${name}_enable`) !== false,
     port: Number(value(`${name}_port`)),
     bind: useHubBind ? wsBind : (parseBindAddress(value(`${name}_bind`)) ?? DEFAULT_BIND_ADDRESS),
-    remoteReadOnly: useHubBind && name === "statuspage",
   };
 }
 

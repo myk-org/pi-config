@@ -2507,25 +2507,21 @@ export function getPiWsHubToken(cwd: string = process.cwd()): string {
  * `resolveSetting` reports an explicitly stored default as source "D", and the server treats the presence of a key as
  * a decision, so this looks into the global file itself.
  */
-function resolveBindNextToHub(cwd: string, ownKey: "pidiff_bind" | "statuspage_bind"): { bind: string; fromHub: boolean } {
+function resolveBindNextToHub(cwd: string, ownKey: "pidiff_bind" | "statuspage_bind"): string {
   const globalSettings = readSettingsFile(getGlobalSettingsPath());
-  for (const [key, fromHub] of [["pi_ws_bind", true], [ownKey, false]] as const) {
+  for (const key of ["pi_ws_bind", ownKey] as const) {
     const env = resolveSetting(cwd, key);
-    if (env?.source === "E") return { bind: parseBindAddress(env.value) ?? DEFAULT_BIND_ADDRESS, fromHub };
+    if (env?.source === "E") return parseBindAddress(env.value) ?? DEFAULT_BIND_ADDRESS;
     if (globalSettings && Object.prototype.hasOwnProperty.call(globalSettings, key)) {
-      return { bind: parseBindAddress(globalSettings[key]) ?? DEFAULT_BIND_ADDRESS, fromHub };
+      return parseBindAddress(globalSettings[key]) ?? DEFAULT_BIND_ADDRESS;
     }
   }
-  return { bind: DEFAULT_BIND_ADDRESS, fromHub: false };
+  return DEFAULT_BIND_ADDRESS;
 }
 
-/** `remoteReadOnly`: exposed only through the hub's bind. */
-export function resolveStatuspageBind(cwd: string): { bind: string; remoteReadOnly: boolean } {
-  const { bind, fromHub } = resolveBindNextToHub(cwd, "statuspage_bind");
-  return { bind, remoteReadOnly: fromHub };
-}
+export const resolveStatuspageBind = (cwd: string): string => resolveBindNextToHub(cwd, "statuspage_bind");
 
-export const resolvePidiffBind = (cwd: string): string => resolveBindNextToHub(cwd, "pidiff_bind").bind;
+export const resolvePidiffBind = (cwd: string): string => resolveBindNextToHub(cwd, "pidiff_bind");
 
 let inMemoryFallbackHubToken: string | null = null;
 

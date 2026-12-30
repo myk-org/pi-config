@@ -2748,7 +2748,7 @@ export async function collectDaemons(deps: PidashApiDeps, cwd: string, opts: { r
         : configuredPiWsBind;
   const pidashBind = deps.getBind?.() || resolvedConfiguredPidashBind;
   const configuredPidiffBind = resolvePidiffBind(cwd);
-  const configuredStatuspageBind = resolveStatuspageBind(cwd).bind;
+  const configuredStatuspageBind = resolveStatuspageBind(cwd);
   const startupError = deps.getStartupError?.() ?? null;
   const piClients = deps.getPiClients();
 

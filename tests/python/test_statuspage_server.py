@@ -234,7 +234,15 @@ def test_try_register_remote_bypasses_http_proxy(tmp_path: Path, monkeypatch: py
 
 # --- pi-ws-server discovery & live-hub contracts (#1894) -------------------------------
 
-_PI_WS_ENV_VARS = ("PI_WS_URL", "PI_WS_PORT", "PI_WS_BIND", "PI_WS_TOKEN", "PI_WS_LOCKFILE")
+_PI_WS_ENV_VARS = (
+    "PI_WS_URL",
+    "PI_WS_PORT",
+    "PI_WS_BIND",
+    "PI_WS_TOKEN",
+    "PI_WS_LOCKFILE",
+    "PI_WS_REMOTE_URL",
+    "PI_WS_REMOTE_TOKEN",
+)
 
 
 def _isolate_pi_ws_env(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> Path:
@@ -433,7 +441,7 @@ def test_pi_ws_api_base_discovery(mode: str, tmp_path: Path, monkeypatch: pytest
             monkeypatch.setenv("PI_WS_PORT", "19443")
             expected = "http://127.0.0.1:19443"
 
-        assert sp._pi_ws_api_base(repo_arg) == expected
+        assert sp._pi_ws_target(repo_arg)[0] == expected
     finally:
         server.stop()
 
@@ -861,7 +869,91 @@ def test_pi_ws_api_base_normalizes_ws_urls(
 ) -> None:
     _isolate_pi_ws_env(monkeypatch, tmp_path)
     monkeypatch.setenv("PI_WS_URL", raw_url)
-    assert sp._pi_ws_api_base() == expected
+    assert sp._pi_ws_target()[0] == expected
+
+
+@pytest.mark.parametrize(
+    ("env", "settings", "expected"),
+    [
+        ({}, {"url": "ws://192.0.2.10:19192/ws/peer", "token": "a"}, ("http://192.0.2.10:19192", "a")),
+        (
+            {"PI_WS_REMOTE_URL": "wss://hub.example.com/ws/peer"},
+            {"url": "ws://192.0.2.10:1"},
+            ("https://hub.example.com", ""),
+        ),
+        (
+            {"PI_WS_REMOTE_TOKEN": "b", "PI_WS_TOKEN": "c"},
+            {"url": "ws://192.0.2.10:1", "token": "a"},
+            ("http://192.0.2.10:1", "b"),
+        ),
+        ({"PI_WS_TOKEN": "c"}, {"url": "ws://192.0.2.10:1"}, ("http://192.0.2.10:1", "c")),
+        # The token of the remote hub goes to no other server.
+        ({"PI_WS_URL": "http://192.0.2.20:2"}, {"url": "ws://192.0.2.10:1", "token": "a"}, ("http://192.0.2.20:2", "")),
+        ({}, {"url": "", "token": "a"}, ("http://127.0.0.1:19192", "")),
+        # Like Pi: an address that is not usable never leads to a local hub.
+        ({}, {"url": "ws://[broken", "token": "a"}, ("", "a")),
+        ({}, {"url": "http://192.0.2.10:1", "token": "a"}, ("", "a")),
+        ({"PI_WS_REMOTE_URL": "nonsense"}, {"url": "ws://192.0.2.10:1", "token": "a"}, ("", "a")),
+    ],
+)
+def test_pi_ws_target_uses_the_remote_hub_of_the_settings(
+    env: dict[str, str], settings: dict[str, str], expected: tuple[str, str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    for var in _PI_WS_ENV_VARS:
+        monkeypatch.delenv(var, raising=False)
+    for name, value in env.items():
+        monkeypatch.setenv(name, value)
+    stored = {f"pi_ws_remote_{key}": value for key, value in settings.items()}
+    monkeypatch.setattr(sp, "_unavailable_network_mount", lambda _path: None)
+    # The old file next to it names another hub, and must not count.
+    old = {"pi_ws_remote_url": "ws://192.0.2.99:1", "pi_ws_remote_token": "old"}
+    monkeypatch.setattr(Path, "is_file", lambda _path: True)
+    monkeypatch.setattr(sp, "_read_json_object", lambda path: stored if path.name.endswith(".json") else old)
+    monkeypatch.setattr(sp, "_read_pi_ws_lockfile", lambda: (None, None))
+    assert sp._pi_ws_target() == expected
+
+
+def test_a_remote_hub_answers_for_its_own_machine(monkeypatch: pytest.MonkeyPatch) -> None:
+    """PiDash is asked where the hub runs, and never about a folder of this machine."""
+    monkeypatch.delenv("PI_WS_URL", raising=False)
+    asked: list[str] = []
+
+    def pidash(path: str) -> dict[str, Any]:
+        asked.append(f"{sp._pidash_api_base()}{path}")
+        return {"pidiff": {"running": False}}
+
+    def no_local_lock() -> tuple[None, None]:
+        raise AssertionError("the lock file of this machine says nothing about the remote hub")
+
+    monkeypatch.setattr(sp, "_remote_hub", lambda: ("http://192.0.2.10:19192", ""))
+    monkeypatch.setattr(sp, "_probe_pi_ws_health", lambda *_a: {"port": 19192, "bind": "0.0.0.0", "pidashPort": 18000})
+    monkeypatch.setattr(sp, "_fetch_pidash_json", pidash)
+    monkeypatch.setattr(sp, "_read_pidiff_lockfile", no_local_lock)
+    sp.collect_daemons("/virtual/project")
+    assert sp._fetch_pidash_worktrees("/virtual/project") is None
+    assert asked == ["http://192.0.2.10:18000/api/daemons"]
+
+
+def test_daemon_link_names_the_machine_of_the_remote_hub(monkeypatch: pytest.MonkeyPatch) -> None:
+    health = {"port": 19192, "bind": "0.0.0.0", "pidiffPort": 19290}
+    monkeypatch.delenv("PI_WS_URL", raising=False)
+    monkeypatch.setattr(sp, "_remote_hub", lambda: ("http://192.0.2.10:19192", ""))
+    monkeypatch.setattr(sp, "_probe_pi_ws_health", lambda *_a: health)
+    monkeypatch.setattr(sp, "_probe_pidiff_health", lambda _port, _bind: {})
+    monkeypatch.setattr(sp, "_fetch_pidash_json", lambda _path: None)  # PiDash is off, PiDiff is not
+    monkeypatch.setattr(sp, "_read_pidiff_lockfile", lambda: (None, None))
+    daemons = sp.collect_daemons("")
+    assert daemons is not None
+    # The page puts its own machine into a link whose bind is a wildcard.
+    assert {name: (d["bind"], d["url"]) for name, d in daemons.items()} == {
+        "piWs": ("192.0.2.10", "http://192.0.2.10:19192"),
+        "pidiff": ("192.0.2.10", "http://192.0.2.10:19290"),
+    }
+
+    monkeypatch.setenv("PI_WS_URL", "http://127.0.0.1:19192")
+    daemons = sp.collect_daemons("")
+    assert daemons is not None
+    assert "192.0.2.10" not in daemons["piWs"]["url"]
 
 
 def test_pi_ws_api_base_ignores_project_pi_ws_bind(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -871,7 +963,7 @@ def test_pi_ws_api_base_ignores_project_pi_ws_bind(tmp_path: Path, monkeypatch: 
     (repo_dir / ".pi" / "pi-config-settings.json").write_text(
         json.dumps({"pi_ws_port": 19555, "pi_ws_bind": "198.51.100.9"}), encoding="utf-8"
     )
-    assert sp._pi_ws_api_base(repo_dir) == "http://127.0.0.1:19555"
+    assert sp._pi_ws_target(repo_dir)[0] == "http://127.0.0.1:19555"
 
 
 def test_pidash_api_base_resolves_unified_bind(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:

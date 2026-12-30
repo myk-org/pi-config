@@ -132,7 +132,6 @@ export interface StatuspageRegisterOptions {
     lockfilePath: string,
     bind?: string,
     refreshIntervalMinutes?: number | null,
-    remoteReadOnly?: boolean,
   ) => void;
   stopPidFn?: (pid: number) => boolean;
   registerRepoFn?: (
@@ -527,16 +526,12 @@ function defaultSpawnServer(
   lockfilePath: string,
   bind = DEFAULT_BIND_ADDRESS,
   refreshIntervalMinutes?: number | null,
-  remoteReadOnly = false,
 ): void {
   if (refreshIntervalMinutes == null && startThroughService("statuspage", { port, bind })) return;
   const serverScript = resolveStatuspageServerScript();
   const logFile = path.join(path.dirname(lockfilePath), "statuspage-server.log");
   fs.mkdirSync(path.dirname(logFile), { recursive: true });
   const args = [serverScript, "--hub", "--port", String(port), "--bind", bind, "--lockfile", lockfilePath];
-  if (remoteReadOnly) {
-    args.push("--remote-read-only");
-  }
   if (repoRoot) {
     args.push("--repo-dir", repoRoot);
   }
@@ -601,9 +596,7 @@ export function registerStatuspage(pi: ExtensionAPI, opts: StatuspageRegisterOpt
   const isStatuspageEnabled = (ctx?: any): boolean => Boolean(getSetting(getSpCwd(ctx), "statuspage_enable"));
   const resolveConfiguredPort = (ctx?: any): number =>
     Number(getSetting(getSpCwd(ctx), "statuspage_port")) || DEFAULT_STATUSPAGE_PORT;
-  const resolveConfiguredBindInfo = (ctx?: any): { bind: string; remoteReadOnly: boolean } =>
-    resolveStatuspageBind(getSpCwd(ctx));
-  const resolveConfiguredBind = (ctx?: any): string => resolveConfiguredBindInfo(ctx).bind;
+  const resolveConfiguredBind = (ctx?: any): string => resolveStatuspageBind(getSpCwd(ctx));
   // Forward an explicit env override (PI_STATUSPAGE_REFRESH_INTERVAL_MINUTES) to the daemon;
   // leave global-file/default unset so statuspage_server.py hot-reloads ~/.pi/pi-config-settings.json live.
   const resolveRefreshIntervalOverride = (ctx?: any): number | null => {
@@ -950,8 +943,7 @@ export function registerStatuspage(pi: ExtensionAPI, opts: StatuspageRegisterOpt
 
     const repoRoot = resolveEligibleRepoRoot(cwd);
     const configuredPort = resolveConfiguredPort(ctx);
-    const bindInfo = resolveConfiguredBindInfo(ctx);
-    const configuredBindForSpawn = bindInfo.bind;
+    const configuredBindForSpawn = resolveConfiguredBind(ctx);
     const refreshOverride = resolveRefreshIntervalOverride(ctx);
     if (notifyProgress && ctx?.hasUI && isLiveExtensionCtx(ctx)) {
       const displayHost = configuredBindForSpawn.includes(":")
@@ -965,7 +957,6 @@ export function registerStatuspage(pi: ExtensionAPI, opts: StatuspageRegisterOpt
       lockfilePath,
       configuredBindForSpawn,
       refreshOverride,
-      bindInfo.remoteReadOnly,
     );
     const ready = await waitReady(configuredPort, STARTUP_WAIT_SECONDS);
     if (isStale()) return { ok: false, running: false, port: null, text: "statuspage start superseded." };

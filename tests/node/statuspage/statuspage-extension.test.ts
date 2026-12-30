@@ -2043,15 +2043,13 @@ describe("extensions/statuspage", () => {
 
     const { pi, handlers } = makeFakePi();
     let spawnedBind: string | undefined;
-    let spawnedReadOnly: boolean | undefined;
     registerStatuspage(pi, {
       lockfilePath: path.join(tmpDir, "bind-sp.lock"),
       probeHealthFn: async () => null,
       waitReadyFn: async () => false,
       resolveRepoRootFn: (cwd) => cwd,
-      spawnServerFn: (_port, _root, _lock, bind, _refresh, remoteReadOnly) => {
+      spawnServerFn: (_port, _root, _lock, bind) => {
         spawnedBind = bind;
-        spawnedReadOnly = remoteReadOnly;
       },
     });
 
@@ -2059,7 +2057,6 @@ describe("extensions/statuspage", () => {
     handlers.get("session_start")![0]({ reason: "startup" }, ctx);
     await new Promise((resolve) => setTimeout(resolve, 20));
     assert.equal(spawnedBind, "0.0.0.0");
-    assert.equal(spawnedReadOnly, true);
   });
 
   it("prefers pi_ws_bind over legacy statuspage_bind", async () => {
@@ -2072,15 +2069,13 @@ describe("extensions/statuspage", () => {
 
     const { pi, handlers } = makeFakePi();
     let spawnedBind: string | undefined;
-    let spawnedReadOnly: boolean | undefined;
     registerStatuspage(pi, {
       lockfilePath: path.join(tmpDir, "bind-sp.lock"),
       probeHealthFn: async () => null,
       waitReadyFn: async () => false,
       resolveRepoRootFn: (cwd) => cwd,
-      spawnServerFn: (_port, _root, _lock, bind, _refresh, remoteReadOnly) => {
+      spawnServerFn: (_port, _root, _lock, bind) => {
         spawnedBind = bind;
-        spawnedReadOnly = remoteReadOnly;
       },
     });
 
@@ -2088,7 +2083,6 @@ describe("extensions/statuspage", () => {
     handlers.get("session_start")![0]({ reason: "startup" }, ctx);
     await new Promise((resolve) => setTimeout(resolve, 20));
     assert.equal(spawnedBind, "0.0.0.0");
-    assert.equal(spawnedReadOnly, true);
   });
 
   it("falls back to legacy statuspage_bind when pi_ws_bind is absent", async () => {
@@ -2101,15 +2095,13 @@ describe("extensions/statuspage", () => {
 
     const { pi, handlers } = makeFakePi();
     let spawnedBind: string | undefined;
-    let spawnedReadOnly: boolean | undefined;
     registerStatuspage(pi, {
       lockfilePath: path.join(tmpDir, "bind-sp.lock"),
       probeHealthFn: async () => null,
       waitReadyFn: async () => false,
       resolveRepoRootFn: (cwd) => cwd,
-      spawnServerFn: (_port, _root, _lock, bind, _refresh, remoteReadOnly) => {
+      spawnServerFn: (_port, _root, _lock, bind) => {
         spawnedBind = bind;
-        spawnedReadOnly = remoteReadOnly;
       },
     });
 
@@ -2117,7 +2109,6 @@ describe("extensions/statuspage", () => {
     handlers.get("session_start")![0]({ reason: "startup" }, ctx);
     await new Promise((resolve) => setTimeout(resolve, 20));
     assert.equal(spawnedBind, "0.0.0.0");
-    assert.equal(spawnedReadOnly, false);
   });
 
   it("honors an explicit loopback pi_ws_bind over legacy statuspage_bind", async () => {
@@ -2130,15 +2121,13 @@ describe("extensions/statuspage", () => {
 
     const { pi, handlers } = makeFakePi();
     let spawnedBind: string | undefined;
-    let spawnedReadOnly: boolean | undefined;
     registerStatuspage(pi, {
       lockfilePath: path.join(tmpDir, "bind-sp.lock"),
       probeHealthFn: async () => null,
       waitReadyFn: async () => false,
       resolveRepoRootFn: (cwd) => cwd,
-      spawnServerFn: (_port, _root, _lock, bind, _refresh, remoteReadOnly) => {
+      spawnServerFn: (_port, _root, _lock, bind) => {
         spawnedBind = bind;
-        spawnedReadOnly = remoteReadOnly;
       },
     });
 
@@ -2146,7 +2135,6 @@ describe("extensions/statuspage", () => {
     handlers.get("session_start")![0]({ reason: "startup" }, ctx);
     await new Promise((resolve) => setTimeout(resolve, 20));
     assert.equal(spawnedBind, "127.0.0.1");
-    assert.equal(spawnedReadOnly, true);
   });
 
   it("rebinds a running loopback statuspage when pi_ws_bind is non-loopback", async () => {

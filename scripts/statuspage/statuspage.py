@@ -2622,17 +2622,59 @@ def _probe_pidiff_health(port: int, bind: str | None = None, *, timeout: float =
     return None
 
 
-def _pi_ws_api_base(repo_path: Path | str | None = None) -> str:
-    """Discover pi-ws-server HTTP base URL from PI_WS_URL, lockfile, env, settings, or defaults."""
-    raw_url = (os.environ.get("PI_WS_URL") or "").strip()
-    if raw_url:
-        parsed = urllib.parse.urlsplit(raw_url)
-        scheme = parsed.scheme.lower()
-        if scheme in ("http", "https", "ws", "wss") and parsed.netloc:
-            http_scheme = "https" if scheme in ("https", "wss") else "http"
-            trimmed_path = re.sub(r"/ws/(?:client|peer)$", "", parsed.path.rstrip("/"), flags=re.IGNORECASE)
-            base_path = "" if trimmed_path == "/" else trimmed_path
-            return f"{http_scheme}://{parsed.netloc}{base_path}"
+def _http_base(raw_url: str) -> str:
+    """The HTTP address of a hub given as ``ws://host:port/ws/peer`` or similar; empty when it is not usable."""
+    try:
+        parsed = urllib.parse.urlsplit(raw_url.strip())
+    except ValueError:
+        return ""
+    scheme = parsed.scheme.lower()
+    if scheme not in ("http", "https", "ws", "wss") or not parsed.netloc:
+        return ""
+    trimmed_path = re.sub(r"/ws/(?:client|peer)$", "", parsed.path.rstrip("/"), flags=re.IGNORECASE)
+    return f"{'https' if scheme in ('https', 'wss') else 'http'}://{parsed.netloc}{trimmed_path}"
+
+
+def _remote_hub() -> tuple[str, str] | None:
+    """``(address, token)`` of the hub on another machine, chosen as Pi does; ``None`` when the hub runs here.
+
+    The address is empty when the configured one is not usable: like Pi, this never falls back to a local hub.
+    """
+    settings: dict[str, Any] = {}
+    global_dir = Path.home() / ".pi"
+    if _unavailable_network_mount(global_dir) is None:
+        for name in ("pi-config-settings.json", "pi-config-settings.jsonc"):
+            if (global_dir / name).is_file():
+                settings = _read_json_object(global_dir / name)
+                break
+    url, token = (
+        str(os.environ.get(key.upper()) or settings.get(key) or "").strip()
+        for key in ("pi_ws_remote_url", "pi_ws_remote_token")
+    )
+    if not url:
+        return None
+    # The same rules as `parseRemoteWsUrl`.
+    if re.fullmatch(r"wss?://[^\s/?#@]+(?:/|/ws/peer)?", url, flags=re.IGNORECASE) is None:
+        return "", token
+    return _http_base(url), token
+
+
+def _remote_hub_host() -> str:
+    """The machine of the remote hub, ready for a URL; empty when another hub is asked."""
+    if _http_base(os.environ.get("PI_WS_URL") or ""):
+        return ""
+    base, _token = _remote_hub() or ("", "")
+    host = urllib.parse.urlsplit(base).hostname or ""
+    return f"[{host}]" if ":" in host else host
+
+
+def _pi_ws_target(repo_path: Path | str | None = None) -> tuple[str, str]:
+    """``(address, token)`` of pi-ws-server: PI_WS_URL, the remote hub, then the server of this machine."""
+    token = (os.environ.get("PI_WS_TOKEN") or "").strip()
+    if base := _http_base(os.environ.get("PI_WS_URL") or ""):
+        return base, token
+    if (remote := _remote_hub()) is not None:
+        return remote[0], remote[1] or token
 
     port, bind = _read_pi_ws_lockfile()
     if port is None:
@@ -2648,16 +2690,18 @@ def _pi_ws_api_base(repo_path: Path | str | None = None) -> str:
             bind = cfg_bind
 
     host = _resolve_local_probe_host(bind or "127.0.0.1")
-    return f"http://{host}:{port or DEFAULT_PI_WS_PORT}"
+    return f"http://{host}:{port or DEFAULT_PI_WS_PORT}", token
 
 
 def _fetch_pi_ws_json_status(
     path: str, *, timeout: float = 2.0, repo_path: Path | str | None = None
 ) -> tuple[int | None, Any | None]:
     """GET a pi-ws-server JSON endpoint, returning ``(http_status, data)``."""
-    url = f"{_pi_ws_api_base(repo_path)}{path}"
+    base, token = _pi_ws_target(repo_path)
+    if not base:
+        return None, None
+    url = f"{base}{path}"
     headers = {"Accept": "application/json"}
-    token = (os.environ.get("PI_WS_TOKEN") or "").strip()
     if token:
         headers["Authorization"] = f"Bearer {token}"
     req = urllib.request.Request(url, method="GET", headers=headers)
@@ -2746,7 +2790,10 @@ def match_remote_interactive_sessions(sessions: list[dict[str, Any]] | None, ide
 
 
 def _pidash_api_base() -> str:
-    """Discover PiDash HTTP base URL from PI_PIDASH_PORT, ~/.pi/pidash.lock, PI_WS_BIND, or pi_ws_bind."""
+    """PiDash of the remote hub's machine, else from PI_PIDASH_PORT, ~/.pi/pidash.lock, PI_WS_BIND, or pi_ws_bind."""
+    if remote_host := _remote_hub_host():
+        health = _probe_pi_ws_health() or {}
+        return f"http://{remote_host}:{_parse_port(health.get('pidashPort')) or DEFAULT_PIDASH_PORT}"
     env_port = _parse_port(os.environ.get("PI_PIDASH_PORT"))
     port = env_port
     bind: str | None = None
@@ -2886,9 +2933,10 @@ def collect_coms_peers(repo_path: Path) -> list[dict[str, Any]]:
     if ws_peers is None:
         if slugs:
             log.warning(
-                "pi-ws-server unreachable at %s while collecting COMS peers for %s — run /pi-ws start",
-                _pi_ws_api_base(repo_path),
+                "pi-ws-server unreachable at %s while collecting COMS peers for %s — %s",
+                _pi_ws_target(repo_path)[0],
                 repo_path,
+                "check pi_ws_remote_url" if _remote_hub() is not None else "run /pi-ws start",
             )
         return []
     return ws_peers
@@ -2908,6 +2956,8 @@ def collect_remote_coms_peers(remote: RemoteRepo) -> list[dict[str, Any]]:
 
 def _fetch_pidash_worktrees(repo_path: str) -> dict[str, Any] | None:
     """Fetch PiDash /api/worktrees?cwd=... once so callers can share branch and health data."""
+    if _remote_hub_host():
+        return None  # That PiDash sees the folders of its own machine, not this checkout.
     abs_repo = str(Path(repo_path).resolve())
     query = urllib.parse.urlencode({"cwd": abs_repo})
     data = _fetch_pidash_json(f"/api/worktrees?{query}")
@@ -3353,7 +3403,10 @@ def collect_daemons(repo_path: str) -> dict[str, Any] | None:
     """Probe pi-ws-server ``/api/health`` directly and supplement with PiDash ``/api/daemons``."""
     abs_repo = str(Path(repo_path).resolve()) if repo_path else ""
     pi_ws_health = _probe_pi_ws_health(repo_path)
-    path = f"/api/daemons?{urllib.parse.urlencode({'cwd': abs_repo})}" if abs_repo else "/api/daemons"
+    remote_host = _remote_hub_host()
+    # The folder is only known to a PiDash on this machine.
+    has_folder = abs_repo and not remote_host
+    path = f"/api/daemons?{urllib.parse.urlencode({'cwd': abs_repo})}" if has_folder else "/api/daemons"
     data = _fetch_pidash_json(path)
     lan_host = str(data.get("lanHost") or "").strip() if isinstance(data, dict) else ""
     result: dict[str, Any] = {}
@@ -3415,7 +3468,7 @@ def collect_daemons(repo_path: str) -> dict[str, Any] | None:
     # When PiDash is unavailable or did not report a running pidiff port, probe
     # ~/.pi/pidiff-server.lock + /api/health directly (never scan nonexistent diffPort on /api/sessions).
     pidiff_info = result.get("pidiff") or {}
-    if not (pidiff_info.get("running") and pidiff_info.get("port")):
+    if not remote_host and not (pidiff_info.get("running") and pidiff_info.get("port")):
         lock_port, lock_bind = _read_pidiff_lockfile()
         if lock_port is not None:
             probe_bind = (
@@ -3443,6 +3496,15 @@ def collect_daemons(repo_path: str) -> dict[str, Any] | None:
                     "bind": pidiff_bind,
                     "url": _format_daemon_display_url(effective_port, pidiff_bind, lan_host=lan_host),
                 }
+    if remote_host and "pidiff" not in result and pi_ws_health is not None:
+        port = _parse_port(pi_ws_health.get("pidiffPort"))
+        if port and _probe_pidiff_health(port, remote_host.strip("[]")) is not None:
+            result["pidiff"] = {"running": True, "healthy": True, "port": port, "bind": "0.0.0.0", "url": ""}
+    for daemon in result.values() if remote_host else ():
+        # The page would replace "every address" with its own machine, but these servers run next to the hub.
+        if daemon["bind"] in ("0.0.0.0", "::") and daemon["port"]:
+            daemon["bind"] = remote_host.strip("[]")
+            daemon["url"] = f"http://{remote_host}:{daemon['port']}"
     return result or None
 
 

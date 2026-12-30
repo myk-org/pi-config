@@ -4,9 +4,9 @@ import { parseEnv } from "node:util";
 import { commandOf, formatServiceEnv, jitiOfUnit, launchdPlist, restartThroughService, serviceTarget, systemdUnit, variablesTheServiceLacks } from "../../../extensions/shared/user-service.ts";
 
 test("the service uses the addresses the sessions expect", () => {
-  assert.deepEqual(serviceTarget("pidash", { pi_ws_bind: "127.0.0.1", pidash_bind: "0.0.0.0", pidash_port: 5000 }), { enabled: true, port: 5000, bind: "0.0.0.0", remoteReadOnly: false });
-  assert.deepEqual(serviceTarget("statuspage", { pi_ws_bind: "0.0.0.0", statuspage_enable: false, statuspage_port: 5001 }), { enabled: false, port: 5001, bind: "0.0.0.0", remoteReadOnly: true });
-  assert.deepEqual(serviceTarget("pidiff", { pi_ws_bind: "127.0.0.1", pidiff_bind: "0.0.0.0" }), { enabled: true, port: 19290, bind: "127.0.0.1", remoteReadOnly: false });
+  assert.deepEqual(serviceTarget("pidash", { pi_ws_bind: "127.0.0.1", pidash_bind: "0.0.0.0", pidash_port: 5000 }), { enabled: true, port: 5000, bind: "0.0.0.0" });
+  assert.deepEqual(serviceTarget("statuspage", { pi_ws_bind: "0.0.0.0", statuspage_enable: false, statuspage_port: 5001 }), { enabled: false, port: 5001, bind: "0.0.0.0" });
+  assert.deepEqual(serviceTarget("pidiff", { pi_ws_bind: "127.0.0.1", pidiff_bind: "0.0.0.0" }), { enabled: true, port: 19290, bind: "127.0.0.1" });
   assert.equal(serviceTarget("hub", { pi_ws_remote_url: "ws://host.example.com:19192/ws/peer" }).enabled, false, "another machine runs the hub");
 });
 

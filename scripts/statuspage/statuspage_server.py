@@ -1836,7 +1836,6 @@ class StatusPageHTTPServer(ThreadingHTTPServer):
         usage_db_path: Path | None = None,
         auto_refresh: AutoRefreshManager | None = None,
         settings_dir: Path | None = None,
-        remote_read_only: bool = False,
     ) -> None:
         self.targets_lock = threading.RLock()
         loaded_targets = list(targets)
@@ -1857,7 +1856,6 @@ class StatusPageHTTPServer(ThreadingHTTPServer):
         # Registered repos whose folder could not be read at the last check: reported once, not on every check.
         self.unreadable_repos: set[Path] = set()
         self.stop_event = stop_event
-        self.remote_read_only = bool(remote_read_only)
         self.out_dir = str(self.targets[0].out_dir) if self.targets else ""
         bind_host = server_address[0]
         self.bind_address = bind_host
@@ -2180,19 +2178,6 @@ class StatusPageHandler(BaseHTTPRequestHandler):
         ):
             log.warning("rejected cross-origin request origin=%s host=%s client=%s", origin, host, client_ip)
             self._send_json(403, {"error": "forbidden origin"})
-            return True
-        if (
-            getattr(self.server, "remote_read_only", False)
-            and not _is_loopback_client(client_ip)
-            and self.command not in ("GET", "HEAD")
-        ):
-            log.warning(
-                "rejected remote mutation in read-only mode method=%s path=%s client=%s",
-                self.command,
-                self.path,
-                client_ip,
-            )
-            self._send_json(403, {"error": "read-only remote status page"})
             return True
         return False
 
@@ -2684,11 +2669,6 @@ def build_parser() -> argparse.ArgumentParser:
         default=_resolve_default_bind(),
         help="Bind address (default: PI_WS_BIND, global pi_ws_bind, or 127.0.0.1)",
     )
-    parser.add_argument(
-        "--remote-read-only",
-        action="store_true",
-        help="When bound non-loopback, allow remote clients to read the dashboard but reject mutations",
-    )
     parser.add_argument("--out", "--out-dir", dest="out", default="", help="Output directory (single-repo mode)")
     parser.add_argument(
         "--repo-dir",
@@ -2994,7 +2974,6 @@ def main(argv: list[str] | None = None) -> int:
         registry_path=registry_path,
         default_skip_qodo=bool(args.skip_qodo),
         auto_refresh=AutoRefreshManager(fixed_interval_minutes=fixed_refresh_interval),
-        remote_read_only=bool(args.remote_read_only),
     )
 
     def _request_shutdown(_signum: int, _frame: Any) -> None:

@@ -641,7 +641,7 @@ export function resolveStatusPageEndpoint(opts: {
   let configuredBind: string | null = opts.configuredBind !== undefined ? (opts.configuredBind?.trim() || null) : null;
   if (opts.configuredBind === undefined) {
     try {
-      configuredBind = resolveStatuspageBind(cwd).bind;
+      configuredBind = resolveStatuspageBind(cwd);
     } catch {
       /* ignore settings lookup errors */
     }
@@ -805,7 +805,7 @@ export async function fetchStatusPageSnapshots(opts: {
   let configuredBind: string | null = opts.configuredBind !== undefined ? (opts.configuredBind?.trim() || null) : null;
   if (opts.configuredBind === undefined) {
     try {
-      configuredBind = resolveStatuspageBind(opts.cwd ?? process.cwd()).bind;
+      configuredBind = resolveStatuspageBind(opts.cwd ?? process.cwd());
     } catch {
       /* ignore settings lookup errors */
     }
