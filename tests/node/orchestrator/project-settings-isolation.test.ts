@@ -814,8 +814,8 @@ describe("test temp-tree repo-root ceiling (issue #1659)", () => {
   }
 
   it("stops a run that takes too long and names what still ran", () => {
-    const errOut = runPastTheLimit([{ pid: 900001, command: "node stuck.test.ts" }]);
-    assert.match(errOut, /did not finish within 20 minutes[\s\S]*900001: node stuck\.test\.ts/);
+    const errOut = runPastTheLimit([{ pid: 900001, command: `node ${"--option=0 ".repeat(100)}stuck.test.ts` }]);
+    assert.match(errOut, /did not finish within 20 minutes[\s\S]*900001: node --option=0 .* \.\.\. .*--option=0 stuck\.test\.ts\n/);
   });
 
   it("says that processes may still run when it cannot list them", () => {

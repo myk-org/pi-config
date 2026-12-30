@@ -680,7 +680,9 @@ export function runGuardedTests(argv, options = {}) {
     log.error("guarded_tests_leftover_processes", { leftovers });
     stderr.write("ERROR: unit tests left process(es) running (now stopped)!\n");
     for (const { pid, command } of leftovers) {
-      stderr.write(`  ${pid}: ${command.slice(0, 300)}\n`);
+      // Node passes many options to a test process, and the name of the test file comes last.
+      const shown = command.length > 300 ? `${command.slice(0, 60)} ... ${command.slice(-240)}` : command;
+      stderr.write(`  ${pid}: ${shown}\n`);
     }
   }
 
