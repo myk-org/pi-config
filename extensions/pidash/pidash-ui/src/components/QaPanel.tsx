@@ -17,9 +17,15 @@ function nextQaRequestId(prefix: string): string {
 
 interface QaSectionItem {
   index: number;
-  kind: "heading" | "item";
+  kind: "heading" | "item" | "reply";
   label: string;
   lineIndex: number;
+}
+
+interface QaLaterReplyItem {
+  entryId: string;
+  text: string;
+  timestamp?: string;
 }
 
 interface QaPairItem {
@@ -33,6 +39,7 @@ interface QaPairItem {
   answer: string;
   answerTitle: string;
   sections: QaSectionItem[];
+  laterReplies?: QaLaterReplyItem[];
   timestamp?: string;
   label?: string;
   onActiveBranch?: boolean;
@@ -55,6 +62,11 @@ function formatShortTime(ts?: string): string {
   if (!Number.isFinite(ms)) return "";
   const d = new Date(ms);
   return `${String(d.getHours()).padStart(2, "0")}:${String(d.getMinutes()).padStart(2, "0")}`;
+}
+
+function laterReplyTitle(reply: QaLaterReplyItem): string {
+  const time = formatShortTime(reply.timestamp);
+  return `Later reply${time ? ` · ${time}` : ""}`;
 }
 
 /**
@@ -225,7 +237,8 @@ export function QaPanel({ sendCmd, onMessage, notify }: Props) {
     const tokens = query.trim().toLowerCase().split(/\s+/).filter(Boolean);
     if (tokens.length === 0) return scopedPairs;
     return scopedPairs.filter((pair) => {
-      const haystack = `${pair.question}\n${pair.answer}\n${pair.label ?? ""}`.toLowerCase();
+      const replies = (pair.laterReplies ?? []).map((reply) => reply.text).join("\n");
+      const haystack = `${pair.question}\n${pair.answer}\n${replies}\n${pair.label ?? ""}`.toLowerCase();
       return tokens.every((tok) => haystack.includes(tok));
     });
   }, [scopedPairs, query]);
@@ -299,7 +312,11 @@ export function QaPanel({ sendCmd, onMessage, notify }: Props) {
         {visiblePairs.map((pair) => {
           const isOpen = expandedIds.has(pair.id);
           const time = formatShortTime(pair.timestamp);
-          const fullText = `Q: ${pair.question}\n\nA:\n${pair.answer}`;
+          const laterReplies = pair.laterReplies ?? [];
+          const fullText = [
+            `Q: ${pair.question}\n\nA:\n${pair.answer}`,
+            ...laterReplies.map((reply) => `${laterReplyTitle(reply)}:\n${reply.text}`),
+          ].join("\n\n");
           const canJump = canNavigateTree && !pair.hasUnfinishedToolCall;
           return (
             <div
@@ -337,6 +354,7 @@ export function QaPanel({ sendCmd, onMessage, notify }: Props) {
                     <div className="text-[11px] text-muted-foreground min-w-0 max-w-full [overflow-wrap:anywhere]">
                       → {pair.answerTitle}
                       {time ? ` · ${time}` : ""}
+                      {laterReplies.length > 0 ? ` · +${laterReplies.length} later` : ""}
                     </div>
                   </div>
                 </button>
@@ -401,6 +419,24 @@ export function QaPanel({ sendCmd, onMessage, notify }: Props) {
                       {pair.answer}
                     </pre>
                   </div>
+
+                  {laterReplies.map((reply) => (
+                    <div key={reply.entryId} className="space-y-1 pt-1 border-t border-border/40 min-w-0">
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="text-[10px] font-semibold uppercase tracking-wide text-muted-foreground">
+                          {laterReplyTitle(reply)}
+                        </span>
+                        <CopyButton
+                          text={reply.text}
+                          title="Copy later reply"
+                          onCopied={() => notify("Copied later reply")}
+                        />
+                      </div>
+                      <pre className="text-xs whitespace-pre-wrap min-w-0 max-w-full [overflow-wrap:anywhere] font-sans text-foreground/90">
+                        {reply.text}
+                      </pre>
+                    </div>
+                  ))}
 
                   {pair.sections.length > 0 && (
                     <div className="space-y-1 pt-1 border-t border-border/40 min-w-0">
