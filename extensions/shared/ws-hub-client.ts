@@ -193,7 +193,7 @@ export function resolveWsHubConnection(opts?: {
   if (env.PI_WS_DISABLE === "1" || env.PI_WS_DISABLE === "true") return null;
 
   const givenUrl = (opts?.wsHubUrl ?? env.PI_WS_URL ?? "").trim();
-  const remoteHub = givenUrl || env.PI_WS_HOST?.trim() || opts?.lockfilePath?.trim() ? null : getRemoteHubConfig();
+  const remoteHub = givenUrl || env.PI_WS_HOST?.trim() || opts?.lockfilePath?.trim() ? null : getRemoteHubConfig(process.cwd(), env);
   const token = (opts?.wsHubToken ?? (remoteHub?.token || env.PI_WS_TOKEN) ?? "").trim() || undefined;
   const rawUrl = givenUrl || remoteHub?.url || "";
   if (rawUrl) {

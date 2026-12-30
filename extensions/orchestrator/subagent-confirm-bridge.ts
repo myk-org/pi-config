@@ -119,8 +119,6 @@ export interface ParentConfirmBridgeUiOptions {
   selectTimeoutMs?: number;
   /** Timeout for `notify` round-trip in ms (default 5_000). */
   notifyTimeoutMs?: number;
-  /** Optional bearer token when forwarding confirmations over `pi-ws-server` (`ws://` / `wss://`). */
-  wsHubToken?: string;
 }
 
 export interface ParentConfirmBridgeSelectOptions extends SelectCallOptions {
@@ -931,6 +929,7 @@ export function sendWsHubConfirmRequest(
 ): Promise<BridgeResponse | null> {
   return new Promise((resolve) => {
     let settled = false;
+    let welcomed = false;
     const client = createWsHubClient({
       url: wsUrl,
       token: wsToken,
@@ -955,8 +954,10 @@ export function sendWsHubConfirmRequest(
     }, timeoutMs + 1_000);
     timer.unref?.();
 
-    client.onClose(() => finish(null));
+    // Refused before anything was sent: the hub does not know the token yet, or not any more
+    client.onClose(() => finish(welcomed ? null : { ok: false, error: "unauthorized" }));
     client.onWelcome(() => {
+      welcomed = true;
       void client
         .rpc<BridgeResponse>(
           "confirm",
@@ -993,7 +994,6 @@ export function createParentConfirmBridgeUi(
 
   const wsUrl = (env[CONFIRM_BRIDGE_URL_ENV] ?? "").trim();
   const token = (env[CONFIRM_BRIDGE_TOKEN_ENV] ?? "").trim();
-  const wsHubToken = (options?.wsHubToken ?? env.PI_WS_TOKEN ?? "").trim() || undefined;
   const shouldConsume = options?.consumeEnv ?? (options?.env === undefined || env === process.env);
   if (shouldConsume) {
     delete env[CONFIRM_BRIDGE_URL_ENV];
@@ -1015,7 +1015,8 @@ export function createParentConfirmBridgeUi(
     payload: Record<string, unknown>,
     timeoutMs: number,
   ): Promise<BridgeResponse | null> {
-    const first = await sendWsHubConfirmRequest(wsUrl, payload, timeoutMs, wsHubToken);
+    // The token of this prompt channel also opens the connection: the hub accepts nothing but prompts on it.
+    const first = await sendWsHubConfirmRequest(wsUrl, payload, timeoutMs, token);
     if (
       first &&
       !first.ok &&
@@ -1032,7 +1033,7 @@ export function createParentConfirmBridgeUi(
         wsUrl,
         payload,
         Math.max(1, timeoutMs - INITIAL_AUTH_RETRY_DELAY_MS),
-        wsHubToken,
+        token,
       );
     }
     return first;

@@ -308,6 +308,8 @@ export interface ConfirmHandlerOptions {
 
 export interface ConfirmDomainHandler extends WsHubDomainHandler {
   readonly domain: "confirm";
+  /** True for the token of a running subagent. */
+  isActiveToken(token: string): boolean;
   activeTokenCount(): number;
   pendingRequestCount(): number;
 }
@@ -3823,6 +3825,8 @@ export function createConfirmHandler(opts: ConfirmHandlerOptions): ConfirmDomain
   return {
     domain: "confirm",
     handlesTargetedRpc: true,
+
+    isActiveToken: (token) => findTokenConstantTime(token) !== null,
 
     activeTokenCount(): number {
       return tokens.size;

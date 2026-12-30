@@ -2477,13 +2477,20 @@ export function isRemoteHubMode(cwd: string = process.cwd()): boolean {
 
 /**
  * Return the configured remote-hub target (`{ url, token }`) when `pi_ws_remote_url` is set,
- * or `null` when operating in standard local-hub mode.
+ * or `null` when operating in standard local-hub mode. `env` replaces the environment of this process.
  */
-export function getRemoteHubConfig(cwd: string = process.cwd()): { url: string; token: string } | null {
-  const url = String(getSetting(cwd, "pi_ws_remote_url") || "").trim();
-  if (!url) return null;
-  const token = String(getSetting(cwd, "pi_ws_remote_token") || "").trim();
-  return { url, token };
+export function getRemoteHubConfig(
+  cwd: string = process.cwd(),
+  env: NodeJS.ProcessEnv = process.env,
+): { url: string; token: string } | null {
+  const read = (key: "pi_ws_remote_url" | "pi_ws_remote_token"): string => {
+    const value = env === process.env
+      ? getSetting(cwd, key)
+      : env[SETTINGS_KEYS[key].env!] || (readCachedLayer("global", cwd).parsed as Record<string, unknown>)[key];
+    return String(value || "").trim();
+  };
+  const url = read("pi_ws_remote_url");
+  return url ? { url, token: read("pi_ws_remote_token") } : null;
 }
 
 /** Actionable hint shown when `remote_machines_enabled` is off. */

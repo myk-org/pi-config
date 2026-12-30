@@ -166,14 +166,24 @@ async function run(config: RunConfig): Promise<void> {
   const outputStream = fs.createWriteStream(outputPath, { flags: "w", mode: 0o600 });
 
   // Stream async worker events to pi-ws-server /ws/client, or through the Pi that started this worker
-  const hubEvents = workersConnectToHub(config.cwd) ? null : openHubEventsFile(config.workerDir);
-  hubEvents?.on("error", (e) => log.warn("async_hub_events_write_failed", { id: config.id, error: e.message }));
+  const reportsThroughPi = !workersConnectToHub(config.cwd);
+  let hubEvents: ReturnType<typeof openHubEventsFile> | null = null;
+  // Only the live view needs this file, so the job goes on without it
+  const tryHubEvents = (action: () => void): void => {
+    try {
+      action();
+    } catch (e: any) {
+      hubEvents = null;
+      log.warn("async_hub_events_write_failed", { id: config.id, error: e?.message ?? String(e) });
+    }
+  };
+  if (reportsThroughPi) tryHubEvents(() => { hubEvents = openHubEventsFile(config.workerDir); });
   const runtimeSessionId = resolveAsyncRunnerSessionId(config);
   let wsHubConn: any = null;
   const sendRuntimeAsyncEvent = (event: "async.register" | "async.event" | "async.complete", payload: Record<string, unknown>): void => {
-    if (hubEvents) {
+    if (reportsThroughPi) {
       const line = event === "async.event" ? hubEventLine(payload.event) : null;
-      if (line) hubEvents.write(line);
+      if (line) tryHubEvents(() => hubEvents?.write(line));
       return;
     }
     if (wsHubConn?.readyState !== 1) return;
@@ -190,7 +200,7 @@ async function run(config: RunConfig): Promise<void> {
       log.debug("async_ws_send_failed", { event, id: config.id, error: e?.message ?? String(e) });
     }
   };
-  if (!hubEvents) try {
+  if (!reportsThroughPi) try {
     const piWsUrl = resolvePiWsClientUrl(config.cwd);
     const _require = createRequire(import.meta.url);
     const WebSocket = _require("ws");
@@ -559,9 +569,6 @@ async function run(config: RunConfig): Promise<void> {
       error: terminalErrorDetail,
     });
   }
-
-  // Pi reads the events for the last time when it sees the final status
-  if (hubEvents && !hubEvents.closed) await new Promise<void>((resolve) => { hubEvents.once("close", resolve).end(); });
 
   // Write final status
   delete status.tool;

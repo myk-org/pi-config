@@ -495,6 +495,7 @@ export async function startPiWsServer(opts: StartPiWsServerOptions = {}): Promis
         token: WsHubTokenMetadata | null;
         remoteMachine: WsHubAuthenticatedRemoteMachine | null;
         staticHubAuth?: boolean;
+        confirmOnly?: boolean;
       }
     | { ok: false; status: number; error: string };
 
@@ -955,6 +956,7 @@ export async function startPiWsServer(opts: StartPiWsServerOptions = {}): Promis
           remoteMachine: auth.remoteMachine,
           remoteAddress: req.socket.remoteAddress,
           ...(auth.staticHubAuth ? { staticHubAuth: true } : {}),
+          ...(auth.confirmOnly ? { confirmOnly: true } : {}),
         };
         if (role === "peer") {
           hub.attachPeerSocket(ws, meta);
@@ -963,6 +965,13 @@ export async function startPiWsServer(opts: StartPiWsServerOptions = {}): Promis
         }
       });
     };
+
+    // A subagent has no other token, and the hub may be on another machine.
+    const bearer = role === "client" ? extractBearerToken(req) : null;
+    if (bearer && confirmHandler.isActiveToken(bearer)) {
+      completeUpgrade({ ok: true, remoteCaller: true, isLoopback: false, token: null, remoteMachine: null, confirmOnly: true });
+      return;
+    }
 
     const authOrPromise = authorizeRequestSyncOrAsync(req, role);
     if (authOrPromise instanceof Promise) {

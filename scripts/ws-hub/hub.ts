@@ -63,6 +63,14 @@ export interface WsHubConnectionMeta {
   remoteAddress?: string;
   /** True when `/ws/peer` authenticated via the reusable static `pi_ws_hub_token`. */
   staticHubAuth?: boolean;
+  /** The client authenticated with the token of a subagent: it may only ask its parent, and hears nothing else. */
+  confirmOnly?: boolean;
+}
+
+function isConfirmOnlyFrame(msg: WsHubMessage): boolean {
+  if (msg.type === "ping" || msg.type === "pong") return true;
+  return msg.type === "rpc.request" && msg.domain === "confirm" && !msg.targetSessionId &&
+    (msg.method === "request" || msg.method === "confirm.request");
 }
 
 export interface WsHubEventInput {
@@ -504,6 +512,7 @@ export function createWsHub(opts: WsHubOptions = {}): WsHub {
     const baseMsg = makeEventMessage(ev);
     let redactedMsg: WsHubEventMessage | null = null;
     for (const client of clients) {
+      if (client.meta.confirmOnly) continue;
       if (ev.filterForClient) {
         const decision = ev.filterForClient(client.meta);
         if (decision === "drop") continue;
@@ -1152,6 +1161,18 @@ export function createWsHub(opts: WsHubOptions = {}): WsHub {
       const msg = decodeRaw(rawData);
       if (!msg) {
         log.debug("ws_hub_client_invalid_frame");
+        return;
+      }
+      if (meta.confirmOnly && !isConfirmOnlyFrame(msg)) {
+        log.warn("ws_hub_confirm_client_refused", { type: msg.type });
+        if (msg.type === "rpc.request") {
+          safeSend(ws, {
+            type: "rpc.response",
+            msgId: msg.msgId,
+            ok: false,
+            error: { code: "unauthorized", message: "The token of a subagent only allows prompts to its parent" },
+          });
+        }
         return;
       }
 

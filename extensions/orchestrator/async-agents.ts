@@ -1117,8 +1117,9 @@ export function registerAsyncAgents(
   function updateAsyncWidget() {
     try {
       const ctx = getLiveAsyncCtx();
-      if (!ctx?.hasUI) return;
+      if (!ctx) return;
       if (!workersConnectToHub(ctx.cwd)) workerJobs.update(asyncState.jobs.values());
+      if (!ctx.hasUI) return;
       const running = Array.from(asyncState.jobs.values()).filter(j => j.status === "running" || j.status === "queued");
       const names = running.map(j => j.name || j.agent).join(", ");
       // Sync agents are real child processes too; count both so nothing running is hidden.
@@ -1225,7 +1226,10 @@ export function registerAsyncAgents(
         return;
       }
       try {
-        if (!liveCtx.hasUI) return;
+        if (!liveCtx.hasUI) {
+          updateAsyncWidget(); // the hub shows the jobs also without a UI here
+          return;
+        }
       } catch {
         if (asyncState.poller) { clearInterval(asyncState.poller); asyncState.poller = null; }
         return;
