@@ -890,7 +890,10 @@ def test_pi_ws_api_base_normalizes_ws_urls(
         # The token of the remote hub goes to no other server.
         ({"PI_WS_URL": "http://192.0.2.20:2"}, {"url": "ws://192.0.2.10:1", "token": "a"}, ("http://192.0.2.20:2", "")),
         ({}, {"url": "", "token": "a"}, ("http://127.0.0.1:19192", "")),
-        ({}, {"url": "ws://[broken", "token": "a"}, ("http://127.0.0.1:19192", "")),
+        # Like Pi: an address that is not usable never leads to a local hub.
+        ({}, {"url": "ws://[broken", "token": "a"}, ("", "a")),
+        ({}, {"url": "http://192.0.2.10:1", "token": "a"}, ("", "a")),
+        ({"PI_WS_REMOTE_URL": "nonsense"}, {"url": "ws://192.0.2.10:1", "token": "a"}, ("", "a")),
     ],
 )
 def test_pi_ws_target_uses_the_remote_hub_of_the_settings(
@@ -902,13 +905,17 @@ def test_pi_ws_target_uses_the_remote_hub_of_the_settings(
         monkeypatch.setenv(name, value)
     stored = {f"pi_ws_remote_{key}": value for key, value in settings.items()}
     monkeypatch.setattr(sp, "_unavailable_network_mount", lambda _path: None)
-    monkeypatch.setattr(sp, "_read_json_object", lambda path: stored if path.name.endswith(".json") else {})
+    # The old file next to it names another hub, and must not count.
+    old = {"pi_ws_remote_url": "ws://192.0.2.99:1", "pi_ws_remote_token": "old"}
+    monkeypatch.setattr(Path, "is_file", lambda _path: True)
+    monkeypatch.setattr(sp, "_read_json_object", lambda path: stored if path.name.endswith(".json") else old)
     monkeypatch.setattr(sp, "_read_pi_ws_lockfile", lambda: (None, None))
     assert sp._pi_ws_target() == expected
 
 
 def test_a_remote_hub_answers_for_its_own_machine(monkeypatch: pytest.MonkeyPatch) -> None:
     """PiDash is asked where the hub runs, and never about a folder of this machine."""
+    monkeypatch.delenv("PI_WS_URL", raising=False)
     asked: list[str] = []
 
     def pidash(path: str) -> dict[str, Any]:
@@ -928,13 +935,25 @@ def test_a_remote_hub_answers_for_its_own_machine(monkeypatch: pytest.MonkeyPatc
 
 
 def test_daemon_link_names_the_machine_of_the_remote_hub(monkeypatch: pytest.MonkeyPatch) -> None:
+    health = {"port": 19192, "bind": "0.0.0.0", "pidiffPort": 19290}
+    monkeypatch.delenv("PI_WS_URL", raising=False)
     monkeypatch.setattr(sp, "_remote_hub", lambda: ("http://192.0.2.10:19192", ""))
-    monkeypatch.setattr(sp, "_probe_pi_ws_health", lambda _repo: {"port": 19192, "bind": "0.0.0.0"})
-    monkeypatch.setattr(sp, "_fetch_pidash_json", lambda _path: None)
+    monkeypatch.setattr(sp, "_probe_pi_ws_health", lambda *_a: health)
+    monkeypatch.setattr(sp, "_probe_pidiff_health", lambda _port, _bind: {})
+    monkeypatch.setattr(sp, "_fetch_pidash_json", lambda _path: None)  # PiDash is off, PiDiff is not
     monkeypatch.setattr(sp, "_read_pidiff_lockfile", lambda: (None, None))
     daemons = sp.collect_daemons("")
     assert daemons is not None
-    assert daemons["piWs"]["url"] == "http://192.0.2.10:19192"
+    # The page puts its own machine into a link whose bind is a wildcard.
+    assert {name: (d["bind"], d["url"]) for name, d in daemons.items()} == {
+        "piWs": ("192.0.2.10", "http://192.0.2.10:19192"),
+        "pidiff": ("192.0.2.10", "http://192.0.2.10:19290"),
+    }
+
+    monkeypatch.setenv("PI_WS_URL", "http://127.0.0.1:19192")
+    daemons = sp.collect_daemons("")
+    assert daemons is not None
+    assert "192.0.2.10" not in daemons["piWs"]["url"]
 
 
 def test_pi_ws_api_base_ignores_project_pi_ws_bind(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:

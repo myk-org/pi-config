@@ -20,6 +20,7 @@ from collections.abc import Generator
 from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
 import pytest
@@ -2084,23 +2085,20 @@ def test_statuspage_server_bind_admission_and_loopback_guards(tmp_path: Path, mo
             assert resp.status == 200, f"expected 200 for loopback Host={ok_host} Origin={ok_origin}, got {resp.status}"
 
 
-def test_statuspage_server_another_computer_can_refresh(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """A server that listens on the network takes changes from there, but not from another website."""
-
-    def _remote_setup(handler_self: Any) -> None:
-        handler_self.client_address = ("192.0.2.50", 54321)
-        sp_srv.StatusPageHandler.setup(handler_self)
-
-    monkeypatch.setattr(sp_srv, "regenerate_target", lambda *_a, **_kw: (0, "ok", "now"))
-    remote_handler_cls = type("_RemoteClientHandler", (sp_srv.StatusPageHandler,), {"setup": _remote_setup})
-    with _running_demo_statuspage_server(tmp_path, handler_cls=remote_handler_cls) as (port, _out_dir):
-        for origin, expected in ((f"http://203.0.113.5:{port}", 200), ("http://evil.example.com", 403)):
-            conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
-            conn.request("POST", "/refresh", body=b"{}", headers={"Host": f"203.0.113.5:{port}", "Origin": origin})
-            resp = conn.getresponse()
-            resp.read()
-            conn.close()
-            assert resp.status == expected, origin
+@pytest.mark.parametrize("command", ["POST", "DELETE"])
+@pytest.mark.parametrize(
+    ("origin", "refused"), [("http://203.0.113.5:47145", False), ("http://evil.example.com", True)]
+)
+def test_another_computer_can_change_the_page_but_not_another_website(command: str, origin: str, refused: bool) -> None:
+    handler = sp_srv.StatusPageHandler.__new__(sp_srv.StatusPageHandler)
+    handler.server = SimpleNamespace(is_loopback_bind=False)
+    handler.client_address = ("192.0.2.50", 54321)
+    handler.command, handler.path = command, "/refresh"
+    handler.headers = {"Host": "203.0.113.5:47145", "Origin": origin}
+    answers: list[int] = []
+    handler._send_json = lambda status, _payload: answers.append(status)
+    assert handler._reject_disallowed_request() is refused
+    assert answers == ([403] if refused else [])
 
 
 def test_statuspage_server_remote_origin_out_dir_and_file_allowlist_guards(tmp_path: Path) -> None:
