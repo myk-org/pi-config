@@ -314,7 +314,9 @@ pi-config/
 │   └── 60-task-tracking.md
 ├── docs/                           # Hand-written docs source (pi-docsite renders HTML, llms.txt, search index)
 ├── contributing/                   # Contributor docs (repo structure, testing/packaging, enforcement honesty map, disposition audits)
-├── development/                    # Local contributor deploy scripts (deploy-*.sh; excluded from npm tarball & release-map.toml)
+├── development/                    # Contributor deploy scripts (deploy-*.sh; excluded from npm tarball & release-map.toml)
+│   ├── remote-hub-target.ts        # Machine of the remote hub and a hash of the server code, for deploy-remote.sh
+│   └── remote-servers.mjs          # Runs on that machine: installs, starts, checks and rolls back the servers
 ├── myk_pi_tools/                    # Python CLI tooling package
 │   ├── __init__.py
 │   ├── cli.py

@@ -81,6 +81,12 @@ echo ""
 "$SCRIPT_DIR/deploy-pidiff.sh"
 echo ""
 
+# With a remote hub the servers run on its machine. A failure there must not keep
+# this computer from loading what is already deployed here.
+REMOTE_STATUS=0
+"$SCRIPT_DIR/deploy-remote.sh" || REMOTE_STATUS=$?
+echo ""
+
 # Record the deployed commit atomically for Status Page's per-PR deployed chips.
 # Best-effort: all files are already deployed, so a stamp failure must never
 # block writing the reload flag below.
@@ -122,5 +128,10 @@ mkdir -p "$REPO_DIR/.pi/run"
   mv -f -- "$reload_tmp" "$REPO_DIR/.pi/run/reload.flag"
 )
 echo "🔁 Reload flag written (the watching session in this checkout reloads within ~0.5s; run /reload in any other open sessions)"
+
+if [ "$REMOTE_STATUS" -ne 0 ]; then
+  echo "❌ This computer is deployed, but the servers on the machine of the hub are not (see above)." >&2
+  exit "$REMOTE_STATUS"
+fi
 
 echo "=== Deploy Complete ==="

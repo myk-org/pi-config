@@ -46,7 +46,7 @@ immediately.
 
 | Script | What it deploys |
 | --- | --- |
-| `development/deploy-all.sh` | Runs all 8 scripts below in order (building and deploying `extensions-dist/` via `deploy-extensions.sh`), then writes `.pi/run/reload.flag` once so the watching session in this checkout reloads (run `/reload` in any other open sessions) |
+| `development/deploy-all.sh` | Runs all scripts below in order (building and deploying `extensions-dist/` via `deploy-extensions.sh`), then writes `.pi/run/reload.flag` once so the watching session in this checkout reloads (run `/reload` in any other open sessions) |
 | `development/deploy-extensions.sh` | Builds (`npm run build:extensions`) and deploys `extensions-dist/`, extension `.ts`/`.mjs` sources, `settings-keys.json`, `Containerfile.peer`, and `scripts/*` (prunes deleted files and writes `.pi/run/reload.flag`), and restarts this install's host `statuspage_server.py`, through its user service when that runs it |
 | `development/deploy-pidash.sh` | Installs UI deps if needed, builds `extensions/pidash/pidash-ui`, deploys PiDash files/scripts, and restarts this install's `pidash-server` |
 | `development/deploy-pidiff.sh` | Installs UI deps if needed, builds `extensions/pidiff/pidiff-ui`, deploys PiDiff files/scripts, and restarts this install's `pidiff-server` |
@@ -55,6 +55,26 @@ immediately.
 | `development/deploy-rules.sh` | `rules/*.md` (removes stale rules) |
 | `development/deploy-skills.sh` | `skills/*` (removes stale skills) |
 | `development/deploy-python.sh` | Reinstalls `myk-pi-tools` via `uv tool install --force .` |
+| `development/deploy-remote.sh` | With a remote hub (`pi_ws_remote_url`): deploys the hub, PiDash, PiDiff and the Status Page to its machine, see below |
+
+### Servers on another machine
+
+`deploy-all.sh` reads the current settings on every run. With a local hub everything is deployed to this computer. With
+a remote hub (`pi_ws_remote_url` or `PI_WS_REMOTE_URL`) the session code is deployed here, and `deploy-remote.sh`
+deploys the four servers to the machine in that address:
+
+1. It stops here when the servers already run the same code, so a change that does not touch them does not restart them.
+2. It packs the checkout, copies the package over SSH and installs it in `~/.pi/stage-servers`. The installed release is
+   not changed, so Pi sessions on that machine keep it.
+3. It restarts the four services from the test build and checks each one. When one does not answer, the servers go back
+   to the installed release.
+
+The services use the test build until another release is installed on that machine.
+`development/deploy-remote.sh --rollback` goes back at once and removes the test build.
+
+It needs `ssh <machine>` without a password, Linux with systemd and `/pi-service on` on that machine, and it deploys only
+from the main checkout on branch `stage`. If SSH knows the machine under another name, run
+`development/deploy-remote.sh <ssh-host>`.
 
 `development/` is excluded from the published npm tarball (`package.json` `files`) and from scoped
 releases (`release-map.toml` `exclude-paths`), and is exempted from `enforce_agent_routing`. Keep local
