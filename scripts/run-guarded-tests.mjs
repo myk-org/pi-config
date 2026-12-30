@@ -524,6 +524,9 @@ function stopLeftoverProcesses(isoRoot, { graceMs = 2000, find = findLeftoverPro
   return left;
 }
 
+/** The full suite takes a few minutes. Without a limit, one stuck test blocks a commit forever (#2368). */
+const RUN_LIMIT_MS = 20 * 60 * 1000;
+
 /** Execute `<cmd> [...args]` with isolated env and fail if any host tripwire fires. */
 export function runGuardedTests(argv, options = {}) {
   const cwd = options.cwd ?? process.cwd();
@@ -593,7 +596,7 @@ export function runGuardedTests(argv, options = {}) {
     const privateNetwork = options.privateNetwork ?? (spawn === spawnSync && supportsPrivateNetwork());
     if (!privateNetwork && spawn === spawnSync && options.privateNetwork === undefined) reportReducedIsolation(stderr);
     const [runCmd, runArgs] = privateNetwork ? ["unshare", [...PRIVATE_NETWORK_PREFIX, cmd, ...args]] : [cmd, args];
-    result = spawn(runCmd, runArgs, { cwd, env: childEnv, stdio: options.stdio ?? "inherit" });
+    result = spawn(runCmd, runArgs, { cwd, env: childEnv, stdio: options.stdio ?? "inherit", timeout: RUN_LIMIT_MS, killSignal: "SIGKILL" });
     leftovers = stopLeftoverProcesses(isolation.isoRoot, options.leftovers);
   } finally {
     if (autoAfkFile) {
@@ -615,6 +618,15 @@ export function runGuardedTests(argv, options = {}) {
   const reloadFlagChanges = diffReloadFlags(beforeReloadFlags, afterReloadFlags);
 
   let tripwireTripped = false;
+
+  if (result.error?.code === "ETIMEDOUT") {
+    tripwireTripped = true;
+    log.error("guarded_tests_time_limit", { cmd, limitMs: RUN_LIMIT_MS });
+    stderr.write(
+      `ERROR: the tests did not finish within ${RUN_LIMIT_MS / 60_000} minutes and were stopped. ` +
+        "The processes listed below, if any, were still running: a test file among them is stuck.\n",
+    );
+  }
 
   if (settingsChanges.length > 0) {
     tripwireTripped = true;

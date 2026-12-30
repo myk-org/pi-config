@@ -1,0 +1,109 @@
+/**
+ * Clears a shell command that uses `..` when every path in it surely stays inside the project (#2368).
+ *
+ * It understands only a small part of the shell: plain words, quotes, `NAME=text`, `cd`, `;`, `&&`, `|`, redirects,
+ * and a few programs whose arguments are plain text or paths. Anything else is not cleared.
+ */
+
+/** They run nothing, create no links, move no folders, and use every path as it is written. */
+const PLAIN_PROGRAMS = new Set(["cat", "echo", "grep", "head", "ls", "mkdir", "pwd", "rg", "tail", "touch", "wc"]);
+/** Short options only: a long one can hold a path or a program (`rg --pre`). `R`, `L` and `S` can follow links. */
+const PLAIN_OPTION_RE = /^-(?!.*[RLS])[A-Za-z0-9]*$/;
+const TOKEN_RE =
+  /[ \t]+|(;|&&|\||\n)|(\d?>&\d(?![\w./$"'-]))|(\d?>>?|<)|((?:[\w@%+:,./=-]|\$\w+|\$\{\w+\}|"[^"\\`]*"|'[^']*')+)/y;
+const PIECE_RE = /'([^']*)'|"([^"]*)"|[^'"]+/g;
+const ASSIGNMENT_RE = /^([A-Za-z_]\w*)=/;
+/** The shell or the programs above act on these. */
+const SPECIAL_NAME_RE = /^(?:PATH|CDPATH|HOME|PWD|OLDPWD|IFS|ENV|TMPDIR|SHELLOPTS|LANG|(?:BASH|LD_|LC_|GREP_|RIPGREP_).*)$/;
+
+export interface ParentPathChecks {
+  /** The folder the command starts in, without links. */
+  cwd: string;
+  env: NodeJS.ProcessEnv;
+  /** The folder `cd target` surely leads to, or null. */
+  enterFolder: (target: string, from: string) => string | null;
+  isInside: (path: string, from: string) => boolean;
+}
+
+/** Put known values in place of `$NAME`. Null when a value is unknown. */
+function expandWord(raw: string, vars: ReadonlyMap<string, string>): string | null {
+  let isKnown = true;
+  const expand = (text: string): string =>
+    text.replace(/\$(?:\{(\w+)\}|(\w+))?/g, (_, braced?: string, bare?: string) => {
+      const value = vars.get(braced ?? bare ?? "");
+      if (value === undefined) isKnown = false;
+      return value ?? "";
+    });
+  const word = raw.replace(PIECE_RE, (piece, single?: string, double?: string) => single ?? expand(double ?? piece));
+  return isKnown ? word : null;
+}
+
+export function parentPathsStayInside(command: string, checks: ParentPathChecks): boolean {
+  const vars = new Map<string, string>();
+  let folder = checks.cwd;
+  let words: string[] = [];
+  let targets: string[] = [];
+  let expectsTarget = false;
+  let previousEnd = ";";
+  /** False after `other-command &&`: what follows may not run. */
+  let surelyRuns = true;
+
+  const finish = (end: string): boolean => {
+    if (expectsTarget) return false;
+    if (words.length === 0) {
+      if (targets.length > 0 || previousEnd === "|" || end === "|") return false;
+      previousEnd = end;
+      return true;
+    }
+    const expanded = words.map((word) => expandWord(word, vars));
+    const files = targets.map((word) => expandWord(word, vars));
+    if (expanded.includes(null) || files.includes(null)) return false;
+    const [program, ...args] = expanded as string[];
+    const assignment = words.length === 1 ? ASSIGNMENT_RE.exec(words[0]!)?.[1] : undefined;
+
+    if (assignment || program === "cd") {
+      // In a pipe, or when it may not run, the change would not surely count for what follows.
+      if (!surelyRuns || targets.length > 0 || previousEnd === "|" || end === "|") return false;
+      if (assignment) {
+        const value = program!.slice(assignment.length + 1);
+        if (!/^[\w@%+:,./=-]+$/.test(value) || assignment in checks.env || SPECIAL_NAME_RE.test(assignment)) return false;
+        vars.set(assignment, value);
+      } else {
+        if (args.length !== 1 || !args[0] || args[0].startsWith("-") || checks.env.CDPATH) return false;
+        const next = checks.enterFolder(args[0], folder);
+        if (next === null) return false;
+        folder = next;
+      }
+      surelyRuns = true;
+    } else {
+      if (!PLAIN_PROGRAMS.has(program!)) return false;
+      const paths = args.filter((arg) => !PLAIN_OPTION_RE.test(arg));
+      // Text such as a search pattern is checked like a path: that can only refuse too much.
+      if (paths.some((path) => path.startsWith("-"))) return false;
+      if (![...paths, ...(files as string[])].every((path) => checks.isInside(path, folder))) return false;
+      surelyRuns = end !== "&&" && end !== "|";
+    }
+    if (end === ";" || end === "\n") surelyRuns = true;
+    previousEnd = end;
+    words = [];
+    targets = [];
+    return true;
+  };
+
+  TOKEN_RE.lastIndex = 0;
+  while (TOKEN_RE.lastIndex < command.length) {
+    const token = TOKEN_RE.exec(command);
+    if (!token) return false;
+    const [, end, , redirect, word] = token;
+    if (end) {
+      if (!finish(end)) return false;
+    } else if (redirect) {
+      if (expectsTarget) return false;
+      expectsTarget = true;
+    } else if (word) {
+      (expectsTarget ? targets : words).push(word);
+      expectsTarget = false;
+    }
+  }
+  return finish(";");
+}

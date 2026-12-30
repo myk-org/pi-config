@@ -769,6 +769,28 @@ describe("test temp-tree repo-root ceiling (issue #1659)", () => {
     assert.match(errOut, /left process[\s\S]*900001: node server\.ts/);
   });
 
+  it("stops a run that takes too long and says so", () => {
+    let errOut = "";
+    let spawnOptions: any;
+    const exitCode = runGuardedTests(["fake-cmd"], {
+      cwd: makeTempDir("time-limit-"),
+      env: { PATH: process.env.PATH },
+      guardedPaths: [],
+      daemonLockPaths: [],
+      reloadFlagPaths: [],
+      stderr: { write: (s: string) => { errOut += s; return true; } },
+      spawnSyncFn: (_c: string, _a: string[], o: any) => {
+        spawnOptions = o;
+        return { status: null, error: Object.assign(new Error("timed out"), { code: "ETIMEDOUT" }) } as any;
+      },
+      leftovers: { graceMs: 0, find: () => [{ pid: 900001, command: "node stuck.test.ts" }], kill: () => {} },
+    });
+    assert.equal(exitCode, 1);
+    assert.ok(spawnOptions.timeout > 0);
+    assert.equal(spawnOptions.killSignal, "SIGKILL");
+    assert.match(errOut, /did not finish within 20 minutes[\s\S]*900001: node stuck\.test\.ts/);
+  });
+
   it("finds only live processes that belong to the test workspace", () => {
     const proc = makeTempDir("fake-proc-");
     const add = (pid: string, home: string, cmdline: string) => {

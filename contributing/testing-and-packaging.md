@@ -41,6 +41,7 @@ and `scripts/check-test-isolation.mjs`) so missing mocks can never touch real ho
 3. **Private network (Node runs on Linux):** Tests get their own network, so no real port or outside host is reachable.
    It needs `unshare`, `ip`, `setpriv` and user namespaces; without them the runner prints a warning.
 4. **Leftover-process check (Node runs with `/proc`):** A process that a test leaves running is stopped and fails the run.
+   A run that takes longer than 20 minutes is stopped too, and what was still running is listed.
 5. **Before/after host tripwires:** Before and after execution, the harness snapshots real settings files
    (`pi-config-settings.{json,jsonc}`), live host daemon lockfiles (`~/.pi/{pi-ws-server,pidash-server,pidash,pidiff-server,statuspage-server}.lock`
    PIDs and liveness), and `<repo>/.pi/run/reload.flag`. Any mutation, daemon death, or PID change fails loudly.
