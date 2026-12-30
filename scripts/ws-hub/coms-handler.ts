@@ -3131,6 +3131,11 @@ export function createComsHandler(opts: ComsHandlerOptions): ComsDomainHandler {
             }
           }
 
+          // A reload resumes the session of the record, which may still be the one of an earlier peer with this name.
+          if (card.supervised && card.remote !== true && card.pi_session_id) {
+            setSupervisionSession({ name, project, piSessionId: card.pi_session_id, expectedChildPid: card.pid }, sessionId);
+          }
+
           if (!wasKnown || readoptedSupervision) persistState();
 
           emitComsEvent(prev ? "coms.peer.updated" : "coms.peer.joined", sessionId, {

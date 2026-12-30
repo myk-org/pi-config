@@ -688,6 +688,17 @@ describe("a connected machine works like the machine of the hub (#2378)", { conc
     assert.equal((await origin(unknown, "by-hostname", HUB_TOKEN)).originMachine, "desk.example.com");
   });
 
+  it("reloads a new peer in its own session, not in the one of an earlier peer with its name", async () => {
+    const { server, call } = await startHubWithBothTokens();
+    const record = { cname: "again", project: "demo", sandbox: "podman", pid: FOREIGN_PID, cwd: "/w", piSessionId: "old-session" };
+    await call("POST", "/api/coms/supervision", HUB_TOKEN, { record });
+    const { body: minted } = await call("POST", "/api/tokens", HUB_TOKEN, { role: "peer", machine: "box-1" });
+    const peer = await openPeerSession(server.port, minted.token, "again-1", { supervised: true });
+    await peer.client.rpc("coms", "register", { name: "again", project: "demo", pi_session_id: "new-session" });
+    const { records } = (await call("GET", "/api/coms/supervision", HUB_TOKEN)).body;
+    assert.equal(records[0].piSessionId, "new-session");
+  });
+
   it("gives the token of a peer none of these rights, also when its name copies one of a machine", async () => {
     const { server, call } = await startHubWithBothTokens();
     for (const remote of [undefined, true]) {
