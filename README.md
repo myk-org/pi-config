@@ -725,7 +725,7 @@ Pidiff shows branch diffs of all your sessions in the browser, with inline revie
 
 - Branch diff and commit comparison
 - One sidebar with the session list, the changed files with search, and your pending comments
-- Light and dark, a layout for phones, and a link back to PiDash
+- Light and dark, and a layout for phones
 - **View** menu: code theme, font size, changed words, hidden lines, change marks, backgrounds, wrapping, line numbers
 - **Copy** on every file: its changes as a patch
 - Header **Refresh** (and the stale-file banner) updates the current diff in place — the file tree and panes stay mounted; only the button spins

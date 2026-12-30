@@ -2,7 +2,6 @@ import { useCallback, useEffect, useRef, useState, type ReactNode } from "react"
 import { Activity, Bot, Brain, Check, ChevronDown, ExternalLink, FileDiff, GitBranch, GitFork, Radio, Timer } from "lucide-react";
 import { Popover, PopoverContent, PopoverTrigger } from "@ui/popover";
 import { CopyButton } from "@ui/copy-button";
-import { resolveCrossDaemonHost } from "@ui/daemon-host";
 import { cn } from "@/lib/utils";
 import type { SessionInfo, TokenUsage } from "@/types";
 import type { PanelTab } from "@/components/SidePanel";
@@ -13,6 +12,7 @@ import { contextUsage } from "@/lib/context-usage";
 import { createLogger } from "@/lib/create-logger";
 import { supportsReasoning, THINKING_LEVELS } from "@/lib/model-capabilities";
 import {
+  resolveCrossDaemonHost,
   buildStatuspageUrl,
   deriveStatuspageRepoSlug,
 } from "@/lib/pidash-ux-helpers";

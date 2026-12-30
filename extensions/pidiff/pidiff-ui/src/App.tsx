@@ -3,7 +3,7 @@ import { parseDiffFromFile, type FileDiffMetadata } from "@pierre/diffs";
 import { FileDiff, useWorkerPool, WorkerPoolContextProvider } from "@pierre/diffs/react";
 import type { FileContents, WorkerPoolOptions, WorkerInitializationRenderOptions } from "@pierre/diffs/react";
 import { useFileTree, FileTree, useFileTreeSelection } from "@pierre/trees/react";
-import { ChevronDown, GitBranch, LayoutDashboard, Menu, Moon, Pencil, RefreshCw, Send, Sun, X } from "lucide-react";
+import { ChevronDown, GitBranch, Menu, Moon, Pencil, RefreshCw, Send, Sun, X } from "lucide-react";
 import { themeToTreeStyles, type GitStatusEntry } from "@pierre/trees";
 import { cn } from "./lib/utils";
 import { countChangedLines, toPatch, type FileChange, type LineCounts } from "./lib/file-diff";
@@ -12,7 +12,6 @@ import { createLogger } from "./lib/create-logger";
 import { useDiffSessionController, type RefreshButtonState } from "./lib/diff-session-controller";
 import { Button } from "@ui/button";
 import { CopyButton } from "@ui/copy-button";
-import { resolveCrossDaemonHost } from "@ui/daemon-host";
 import { loadTheme, setTheme, type Theme } from "@ui/theme";
 import { PILL, SessionList, SessionPicker, sessionTitle } from "./components/SessionPicker";
 import { DEFAULT_VIEW, Segments, TOOL_BUTTON, ViewMenu, type ViewOptions } from "./components/ViewMenu";
@@ -194,29 +193,6 @@ export function prepareFileDiffs(files: readonly PreparedDiffFile[]): Map<string
   return diffs;
 }
 
-/** Link to this session in PiDash. Null while PiDash does not run or this browser cannot reach it. */
-function usePidashUrl(sessionId: string | undefined): string | null {
-  const [pidash, setPidash] = useState<{ port: number; bind: string } | null>(null);
-  useEffect(() => {
-    let live = true;
-    const ask = () => {
-      fetch("/api/pidash", { cache: "no-store" })
-        .then((res) => (res.ok ? res.json() : null))
-        .then((address) => { if (live) setPidash(address); })
-        .catch((error) => log.warn("could not ask for the PiDash address", { error: String(error) }));
-    };
-    ask();
-    window.addEventListener("focus", ask);
-    return () => {
-      live = false;
-      window.removeEventListener("focus", ask);
-    };
-  }, []);
-  if (!pidash) return null;
-  const host = resolveCrossDaemonHost(window.location.hostname, "localhost", pidash.bind);
-  return host ? `http://${host}:${pidash.port}/${sessionId ? `?session=${encodeURIComponent(sessionId)}` : ""}` : null;
-}
-
 function LineCountsText({ added, removed }: LineCounts) {
   return (
     <span className="shrink-0 whitespace-nowrap tabular-nums">
@@ -332,7 +308,6 @@ export function App() {
   const changeView = useCallback((change: Partial<ViewOptions>) => setView((v) => ({ ...v, ...change })), []);
   const [pageTheme, setPageTheme] = useState<Theme>(loadTheme);
   const [sidebarOpen, setSidebarOpen] = useState(false);
-  const pidashUrl = usePidashUrl(activeSession?.sessionId);
 
   useEffect(() => {
     if (!sidebarOpen) return;
@@ -530,13 +505,7 @@ export function App() {
           </div>
         )}
 
-        <div className="flex items-center justify-between border-t border-sidebar-border px-2.5 py-2">
-          {pidashUrl ? (
-            <a href={pidashUrl} target="_blank" rel="noreferrer" title="Open this session in PiDash"
-              className="inline-flex h-8 items-center gap-1.5 rounded-lg px-2 text-muted-foreground hover:bg-accent hover:text-foreground">
-              <LayoutDashboard className="size-4" />PiDash
-            </a>
-          ) : <span />}
+        <div className="flex justify-end border-t border-sidebar-border px-2.5 py-2">
           <button
             type="button"
             title={pageTheme === "dark" ? "Switch to light" : "Switch to dark"}

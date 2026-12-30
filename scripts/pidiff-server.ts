@@ -36,7 +36,7 @@ import {
   type WsHubSessionRecord,
 } from "../extensions/shared/ws-hub-protocol.ts";
 import { pidiffStoppedPath, writePidiffLock } from "../extensions/pidiff/lockfile.ts";
-import { getSetting, resolvePidashBind } from "../extensions/orchestrator/project-settings.ts";
+import { getSetting } from "../extensions/orchestrator/project-settings.ts";
 import { checkHealth } from "../extensions/shared/daemon-health.ts";
 import { normalizeRemoteMachinesList } from "../extensions/shared/remote-machines.ts";
 import { buildRexAttachPlan } from "../extensions/shared/rex-remote.ts";
@@ -900,16 +900,6 @@ export async function startPidiffServer(opts: StartPidiffServerOptions = {}): Pr
           uptime: process.uptime(),
         }),
       );
-      return;
-    }
-
-    // For the link back to PiDash. `null` while it does not run.
-    if (url.pathname === "/api/pidash") {
-      const address = { port: Number(getSetting(os.homedir(), "pidash_port")), bind: resolvePidashBind(os.homedir()) };
-      void checkHealth(address.port, resolveLocalProbeHost(address.bind)).then((running) => {
-        res.writeHead(200, { "Content-Type": "application/json" });
-        res.end(JSON.stringify(running ? address : null));
-      });
       return;
     }
 
