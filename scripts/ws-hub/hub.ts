@@ -27,7 +27,7 @@ import {
   type WsHubSessionPatch,
   type WsHubSessionRecord,
 } from "../../extensions/shared/ws-hub-protocol.ts";
-import { isConnectedMachineToken, type WsHubTokenMetadata } from "./auth.ts";
+import { isConnectedMachineToken, isPeerOfOtherMachine, type WsHubTokenMetadata } from "./auth.ts";
 
 const log = createLogger("pi-ws-hub");
 
@@ -554,7 +554,7 @@ export function createWsHub(opts: WsHubOptions = {}): WsHub {
   }
 
   function getsRedactedEvents(peer: PeerConn): boolean {
-    return peer.meta.remoteCaller && !isConnectedMachineSession(peer);
+    return (peer.meta.remoteCaller || isPeerOfOtherMachine(peer.meta.token)) && !isConnectedMachineSession(peer);
   }
 
   function sendEventToPeer(sessionId: string, ev: WsHubEventInput): boolean {
@@ -755,7 +755,7 @@ export function createWsHub(opts: WsHubOptions = {}): WsHub {
         callerConnId,
         ...(asLocal
           ? { remoteCaller: false, isLoopback: true, token: null, remoteMachine: null }
-          : { remoteCaller: meta.remoteCaller, isLoopback: meta.isLoopback, token: meta.token, remoteMachine: meta.remoteMachine ?? null }),
+          : { remoteCaller: meta.remoteCaller || isPeerOfOtherMachine(meta.token), isLoopback: meta.isLoopback, token: meta.token, remoteMachine: meta.remoteMachine ?? null }),
         machineSessionSecret,
         broadcastEvent,
         callPeerRpc,

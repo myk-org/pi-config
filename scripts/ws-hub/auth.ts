@@ -55,6 +55,11 @@ export function isConnectedMachineToken(token: WsHubTokenMetadata | null | undef
   return token?.tokenId === "static-hub-token" || token?.tokenId.startsWith("machine:") === true;
 }
 
+/** A peer that a connected machine started. It gets the same redacted data as other remote peers. */
+export function isPeerOfOtherMachine(token: WsHubTokenMetadata | null | undefined): boolean {
+  return Boolean(token?.originMachine);
+}
+
 export interface WsHubMintedToken extends WsHubTokenMetadata {
   token: string;
 }

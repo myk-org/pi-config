@@ -99,6 +99,17 @@ describe("what a Podman peer has", () => {
     assert.equal(fs.existsSync(path.join(agentDir, "mcp.json")), false);
   });
 
+  it("gets the settings without the hub tokens of the host, which may do everything on the hub", () => {
+    const home = makeTempDir();
+    const file = (hub: string, remote: string) => `{\n  // mine\n  "dco": true,\n  "pi_ws_hub_token": "${hub}",\n  "pi_ws_remote_token" : "${remote}"\n}\n`;
+    for (const name of ["pi-config-settings.json", "pi-config-settings.jsonc"]) write(home, { [`.pi/${name}`]: file('a\\"b', "secret") });
+    const { hostMounts } = prepare(home);
+    for (const name of ["pi-config-settings.json", "pi-config-settings.jsonc"]) {
+      assert.equal(readInContainer(hostMounts, `/home/peer/.pi/${name}`), file("", ""));
+      assert.equal(fs.readFileSync(path.join(home, ".pi", name), "utf8"), file('a\\"b', "secret"));
+    }
+  });
+
   it("renews logins under the lock of the host's sessions", () => {
     const home = makeTempDir();
     write(home, { "logins/auth.json": "auth", ".pi/agent/.approval-hmac-key": "secret", ".pi/agent/mcp-auth.json": "mcp" });

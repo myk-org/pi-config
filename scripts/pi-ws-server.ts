@@ -48,7 +48,7 @@ import {
   isPeerAuthorizedComsHttpRoute,
   isConnectedMachineHttpPath,
 } from "../extensions/shared/ws-hub-protocol.ts";
-import { WsHubTokenStore, extractBearerToken, isConnectedMachineToken, type WsHubTokenMetadata } from "./ws-hub/auth.ts";
+import { WsHubTokenStore, extractBearerToken, isConnectedMachineToken, isPeerOfOtherMachine, type WsHubTokenMetadata } from "./ws-hub/auth.ts";
 import {
   createComsHandler,
   createConfirmHandler,
@@ -319,6 +319,8 @@ export function isAllowedHostHeader(
     // Allow rootless Podman peers/clients over `host.containers.internal` only when presenting a Bearer token.
     if (hasBearerAuth && (pathname === "/ws/peer" || pathname === "/api/coms/peers" || pathname === SUPERVISION_SESSION_PATH || pathname === WS_HUB_MEMORY_PATH || pathname === WS_HUB_LOGINS_PATH)) return true;
   }
+  // Other machines look here for the hub before they send a token. It needs none on an address either.
+  if (pathname === "/api/health" && !isLoopbackBindAddress(bind) && extractHostnameFromHostHeader(hostHeader) !== null) return true;
   // Allow authenticated remote machines/clients addressing the non-loopback hub via a DNS/Tailscale hostname.
   if (
     !isLoopbackBindAddress(bind) &&
@@ -653,10 +655,11 @@ export async function startPiWsServer(opts: StartPiWsServerOptions = {}): Promis
         machineAlias: auth.token?.machine,
       };
     }
-    if (auth.token?.remote === true && !forPeers) {
+    const ofOtherMachine = auth.token?.remote === true || isPeerOfOtherMachine(auth.token);
+    if (ofOtherMachine && !forPeers) {
       return { ok: false, status: 403, error: "The token of a peer is not authorized for this route" };
     }
-    return auth;
+    return ofOtherMachine ? { ...auth, remoteCaller: true } : auth;
   }
 
   const server = http.createServer(async (req, res) => {

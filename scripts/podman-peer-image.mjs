@@ -1266,6 +1266,20 @@ function readBoundedJsonObject(filePath) {
   }
 }
 
+const HUB_TOKEN_RE = /("pi_ws_(?:hub|remote)_token"\s*:\s*)"(?:[^"\\]|\\.)*"/g;
+
+/** Copy of a settings file for a peer, which has its own hub token. The tokens in the file may do everything on the hub. */
+function settingsWithoutHubTokens(filePath, outDir) {
+  const name = path.basename(filePath);
+  if (!name.startsWith("pi-config-settings.json")) return null;
+  const text = fs.readFileSync(filePath, "utf8");
+  const clean = text.replace(HUB_TOKEN_RE, '$1""');
+  if (clean === text) return null;
+  const copy = path.join(outDir, name);
+  fs.writeFileSync(copy, clean, { mode: 0o600 });
+  return copy;
+}
+
 function isInsideOsTmpDir(dirPath) {
   try {
     const resolvedTmp = path.resolve(os.tmpdir());
@@ -2281,7 +2295,10 @@ export function prepareSandboxAgentDir(opts) {
   for (const name of [...HOST_AGENT_FILES, ...HOST_AGENT_DIRS].filter((entry) => !linkedLogins.has(entry))) mountInAgentDir(path.join(hostAgentDir, name), name);
   for (const name of [...HOST_PI_FILES, "skills"]) {
     const hostPath = path.join(hostPiDir, name);
-    if (fs.existsSync(hostPath)) hostMounts.push({ hostPath, containerPath: `${CONTAINER_HOME}/.pi/${name}` });
+    if (!fs.existsSync(hostPath)) continue;
+    // `packHostForRemotePeer` cleans the settings for another machine.
+    const clean = opts.remote ? null : settingsWithoutHubTokens(hostPath, sandboxDir);
+    hostMounts.push({ hostPath: clean ?? hostPath, containerPath: `${CONTAINER_HOME}/.pi/${name}` });
   }
   const agentsSkills = path.join(homeDir, ".agents", "skills");
   if (fs.existsSync(agentsSkills)) hostMounts.push({ hostPath: agentsSkills, containerPath: `${CONTAINER_HOME}/.agents/skills` });

@@ -676,8 +676,15 @@ describe("a connected machine works like the machine of the hub (#2378)", { conc
       const minted = await call("POST", "/api/tokens", token, { role: "peer", machine: `box-${name}`, hostname: "desk.example.com", originMachine: "liar" });
       const peer = await openPeerSession(server.port, minted.body.token, name, { supervised: true });
       await peer.client.rpc("coms", "register", { name, project: "demo", originMachine: "liar" });
-      const { peers } = (await call("GET", "/api/coms/peers", token)).body;
-      return peers.find((p: { name: string }) => p.name === name);
+      for (const route of ["/api/sessions", "/api/peers", "/api/agents"]) {
+        assert.equal((await call("GET", route, minted.body.token)).status, 403, route);
+      }
+      const row = async (as: string) => (await call("GET", "/api/coms/peers", as)).body.peers.find((p: { name: string }) => p.name === name);
+      const full = await row(token);
+      const redacted = await row(minted.body.token);
+      assert.equal(path.isAbsolute(full.cwd), true);
+      assert.notEqual(redacted.cwd, full.cwd, "a peer does not see full paths");
+      return full;
     };
     const known = await startHubWithBothTokens();
     const own = await origin(known, "by-machine", known.machineToken);
