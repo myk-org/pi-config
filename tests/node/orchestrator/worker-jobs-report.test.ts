@@ -3,6 +3,7 @@ import { join } from "node:path";
 import { describe, it } from "node:test";
 import { hubEventLine, openHubEventsFile, reportWorkerJobs, workersConnectToHub, type WorkerJob } from "../../../extensions/orchestrator/worker-jobs-report.ts";
 import { resolveWsHubConnection } from "../../../extensions/shared/ws-hub-client.ts";
+import { stubFileSystem } from "../helpers/stub-file-system.js";
 
 const dir = "/worker";
 const path = join(dir, "hub-events.jsonl");
@@ -99,7 +100,8 @@ describe("live output of async jobs for a hub on another machine", () => {
     assert.equal(hubEventLine({ type: "tool_execution_end", result: "x".repeat(300_000) }), null);
   });
 
-  it("lets a worker connect only where the hub accepts one", () => {
+  it("lets a worker connect only where the hub accepts one", (t) => {
+    stubFileSystem(t);
     assert.equal(workersConnectToHub(dir, {}), true);
     assert.equal(workersConnectToHub(dir, { PI_WS_HOST: "127.0.0.1" }), true);
     assert.equal(workersConnectToHub(dir, { PI_WS_URL: "ws://192.0.2.1:19192/ws/peer", PI_WS_TOKEN: "peer" }), false);
@@ -109,7 +111,8 @@ describe("live output of async jobs for a hub on another machine", () => {
 });
 
 describe("resolveWsHubConnection with a remote hub in the settings", () => {
-  it("finds it for a caller that passes nothing else, and prefers an address of the caller or the environment", () => {
+  it("finds it for a caller that passes nothing else, and prefers an address of the caller or the environment", (t) => {
+    stubFileSystem(t);
     const find = (env: NodeJS.ProcessEnv, wsHubUrl?: string) => {
       const target = resolveWsHubConnection({ env, wsHubUrl });
       return target && `${target.httpBaseUrl} ${target.token ?? "-"}`;

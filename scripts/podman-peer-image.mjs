@@ -1266,14 +1266,26 @@ function readBoundedJsonObject(filePath) {
   }
 }
 
-const HUB_TOKEN_RE = /("pi_ws_(?:hub|remote)_token"\s*:\s*)"(?:[^"\\]|\\.)*"/g;
+const HUB_TOKEN_KEYS = new Set(["pi_ws_hub_token", "pi_ws_remote_token"]);
+const JSON_STRING = String.raw`"(?:[^"\\]|\\.)*"`;
+const JSON_COMMENT = String.raw`\/\/[^\n]*(?:\n|$)|\/\*[^*]*\*+(?:[^/*][^*]*\*+)*\/`;
+/** A comment, or a string with the string value that belongs to it when it is a key. */
+const JSON_ENTRY_RE = new RegExp(`${JSON_COMMENT}|(${JSON_STRING})((?:\\s|${JSON_COMMENT})*:(?:\\s|${JSON_COMMENT})*)${JSON_STRING}|${JSON_STRING}`, "g");
+
+function isHubTokenKey(literal) {
+  try {
+    return HUB_TOKEN_KEYS.has(JSON.parse(literal));
+  } catch {
+    return false;
+  }
+}
 
 /** Copy of a settings file for a peer, which has its own hub token. The tokens in the file may do everything on the hub. */
-function settingsWithoutHubTokens(filePath, outDir) {
+export function settingsWithoutHubTokens(filePath, outDir) {
   const name = path.basename(filePath);
   if (!name.startsWith("pi-config-settings.json")) return null;
   const text = fs.readFileSync(filePath, "utf8");
-  const clean = text.replace(HUB_TOKEN_RE, '$1""');
+  const clean = text.replace(JSON_ENTRY_RE, (entry, key, gap) => (key && isHubTokenKey(key) ? `${key}${gap}""` : entry));
   if (clean === text) return null;
   const copy = path.join(outDir, name);
   fs.writeFileSync(copy, clean, { mode: 0o600 });

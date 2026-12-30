@@ -216,7 +216,7 @@ describe("parseWorktreePorcelain & listWorktreesAsync (#1316)", () => {
   });
 });
 
-describe("COMS peer matching & cleanup guards (#1316)", () => {
+describe("sessions of other machines (#2378)", () => {
   it("leaves out the same path on another machine, and keeps everything it is not sure about (#2378)", () => {
     const row = (sessionId: string, machine: string, more = {}) => ({ sessionId, machine, remote: true, backend: "native", supervised: false, cwd: "/home/dev/demo", ...more });
     const rows = [
@@ -232,7 +232,9 @@ describe("COMS peer matching & cleanup guards (#1316)", () => {
     assert.equal(left("container").length, 5, "a container does not know its machine");
     assert.equal(left(null).length, 5);
   });
+});
 
+describe("COMS peer matching & cleanup guards (#1316)", () => {
   let tmpDir: string;
 
   beforeEach(() => {

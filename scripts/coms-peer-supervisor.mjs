@@ -731,6 +731,26 @@ export async function runPodmanReloadCycle({
   };
 }
 
+/** So many 5 s checks may find the process of a container gone before a silent `podman wait` is given up. */
+const WAIT_ANSWER_POLLS = 6;
+
+/**
+ * Whether a peer whose process is gone has ended. `podman wait` answers only after the cleanup of the container,
+ * and only it knows the exit code of a reload.
+ */
+export function isPeerGone(waiter, deadPolls) {
+  const waiting = waiter?.pid && waiter.exitCode === null && waiter.signalCode === null;
+  return !waiting || deadPolls > WAIT_ANSWER_POLLS;
+}
+
+/**
+ * True for the session that this peer made itself. Pi saves it with the first answer, so `--session` fails for
+ * a peer that has none yet. `--session-id` opens it, or starts one with the same ID.
+ */
+export function isOwnSession({ isReload, resumeSession, givenSession }) {
+  return isReload && resumeSession !== givenSession;
+}
+
 function isDirectExecution() {
   if (!process.argv[1]) return false;
   const selfPath = fileURLToPath(import.meta.url);
@@ -846,8 +866,6 @@ const log = createLoggerCore("coms-peer-supervisor", `supervisor:${cname}`, {
 const STOP_TIMEOUT_DEFAULT_MS = 5000;
 /** `podman rm` must not be cut off: a killed one leaves a container that stays in "Removing". On a busy disk it takes over 10 s. */
 const REMOVE_TIMEOUT_MS = 60_000;
-/** So many 5 s checks may find the process of a container gone before a silent `podman wait` is given up. */
-const WAIT_ANSWER_POLLS = 6;
 /** What a further attempt gets when Podman already used up that time. */
 const REMOVE_RETRY_MS = 5000;
 const STOP_TIMEOUT_MS = (() => {
@@ -1629,7 +1647,7 @@ async function startPodmanPeer() {
       cname,
       project,
       purpose,
-      ...(resumeSession ? { [isOwnSession(isReload, resumeSession) ? "sessionId" : "session"]: resumeSession } : {}),
+      ...(resumeSession ? { [isOwnSession({ isReload, resumeSession, givenSession: session }) ? "sessionId" : "session"]: resumeSession } : {}),
       ...(isReload && !resumeSession ? { continueSession: true } : {}),
       ...(isReload ? { reloaded: true } : {}),
       ...(peerProvider ? { provider: peerProvider } : {}),
@@ -1805,10 +1823,7 @@ async function startPodmanPeer() {
     let deadPolls = 0;
     pollTimer = setInterval(() => {
       if (stopping || reloading || !hostPid || isPidAlive(hostPid)) return;
-      // `podman wait` answers only after the cleanup of the container, and only it knows the exit code of a reload.
-      const waiting = waiter?.pid && waiter.exitCode === null && waiter.signalCode === null;
-      if (waiting && ++deadPolls <= WAIT_ANSWER_POLLS) return;
-      finalize(null, null);
+      if (isPeerGone(waiter, ++deadPolls)) finalize(null, null);
     }, 5000);
     pollTimer.unref?.();
 
@@ -1851,14 +1866,6 @@ async function startPodmanPeer() {
   }
 }
 
-/**
- * True for the session that this peer made itself. Pi saves it with the first answer, so `--session` fails for
- * a peer that has none yet. `--session-id` opens it, or starts one with the same ID.
- */
-function isOwnSession(isReload, resumeSession) {
-  return isReload && resumeSession !== session;
-}
-
 // ── Native host process mode (default) ────────────────────────────────
 
 function startNativePeer() {
@@ -1876,7 +1883,7 @@ function startNativePeer() {
 
   const buildNativeArgs = ({ isReload, resumeSession }) => {
     const nextArgs = ["--mode", "rpc", "--coms", "--cname", cname, "--project", project];
-    if (resumeSession) nextArgs.push(isOwnSession(isReload, resumeSession) ? "--session-id" : "--session", resumeSession);
+    if (resumeSession) nextArgs.push(isOwnSession({ isReload, resumeSession, givenSession: session }) ? "--session-id" : "--session", resumeSession);
     else if (isReload) nextArgs.push("--continue");
     if (peerProvider) nextArgs.push("--provider", peerProvider);
     if (peerModel) nextArgs.push("--model", peerModel);

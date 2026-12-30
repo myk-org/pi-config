@@ -383,6 +383,7 @@ export interface HostPiWsTarget {
   secure?: boolean;
   remote?: boolean;
 }
+export declare function settingsWithoutHubTokens(filePath: string, outDir: string): string | null;
 export declare function resolveHostPiWsTarget(opts?: {
   env?: Record<string, string | undefined>;
   homeDir?: string;

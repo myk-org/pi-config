@@ -19,7 +19,6 @@ import { registerComs, type RegisteredComs } from "../../../extensions/coms/coms
 import { clearSettingsCache } from "../../../extensions/orchestrator/project-settings.js";
 import {
   mintRemoteMachineToken,
-  resolveHubProbeUrlForRemote,
   type RemoteMachineRecord,
 } from "../../../extensions/shared/remote-machines.js";
 import {
@@ -30,11 +29,6 @@ import {
 import { createWsHubClient, type WsHubClient } from "../../../extensions/shared/ws-hub-client.js";
 import { registerWsHub } from "../../../extensions/ws-hub/index.js";
 import { startPiWsServer, type PiWsServerHandle } from "../../../scripts/pi-ws-server.js";
-import {
-  mintHostPiWsPeerToken,
-  resolveHostPiWsTarget,
-  revokeHostPiWsPeerToken,
-} from "../../../scripts/podman-peer-image.mjs";
 import { withIsolatedComsEnv } from "../helpers/isolated-env.js";
 import { useSupportedPiVersion } from "../helpers/pi-version-env.js";
 import { makeTempDir } from "../helpers/temp-dirs.js";
@@ -642,138 +636,6 @@ describe("pi-ws-server remote COMS HTTP route authorization (#2073)", { concurre
     assert.deepEqual(res, { ok: false, status: 401 });
   });
 
-});
-
-describe("a connected machine works like the machine of the hub (#2378)", { concurrency: false }, () => {
-  const HUB_TOKEN = "pihub_static_2378"; // pragma: allowlist secret
-  /** No process of this machine has it. */
-  const FOREIGN_PID = 2 ** 30;
-
-  async function startHubWithBothTokens(host = "127.0.0.1") {
-    const rec = makeMachine({ alias: "build-host", host, enabled: true });
-    const server = await startRemoteAuthServer({ machines: [rec.machine], hubToken: HUB_TOKEN });
-    const call = (method: "GET" | "POST" | "DELETE", route: string, token: string, body?: Record<string, unknown>) =>
-      httpRequest(server.port, method, route, { headers: { Authorization: `Bearer ${token}` }, ...(body ? { body } : {}) });
-    return { server, call, machineToken: rec.plaintextToken };
-  }
-
-  it("creates, lists and revokes the tokens of its peers, and nothing more", async () => {
-    const { server, call, machineToken } = await startHubWithBothTokens();
-    for (const token of [HUB_TOKEN, machineToken]) {
-      const minted = await call("POST", "/api/tokens", token, { role: "peer", machine: "box-1" });
-      assert.equal(minted.status, 201);
-      assert.equal((await call("GET", "/api/tokens", token)).status, 200);
-      assert.equal((await call("POST", "/api/tokens", token, { role: "client" })).status, 403);
-      const client = server.tokenStore.mint({ role: "client", label: "ui" });
-      assert.equal((await call("DELETE", `/api/tokens/${client.tokenId}`, token)).status, 403);
-      assert.equal((await call("DELETE", `/api/tokens/${minted.body.tokenId}`, token)).status, 200);
-    }
-    assert.equal((await httpRequest(server.port, "GET", "/api/tokens")).status, 403);
-  });
-
-  it("notes which machine started a peer, whatever the peer says", async () => {
-    const origin = async ({ server, call }: Awaited<ReturnType<typeof startHubWithBothTokens>>, name: string, token: string) => {
-      const minted = await call("POST", "/api/tokens", token, { role: "peer", machine: `box-${name}`, hostname: "desk.example.com", originMachine: "liar" });
-      const peer = await openPeerSession(server.port, minted.body.token, name, { supervised: true });
-      await peer.client.rpc("coms", "register", { name, project: "demo", originMachine: "liar" });
-      for (const route of ["/api/sessions", "/api/peers", "/api/agents"]) {
-        assert.equal((await call("GET", route, minted.body.token)).status, 403, route);
-      }
-      const row = async (as: string) => (await call("GET", "/api/coms/peers", as)).body.peers.find((p: { name: string }) => p.name === name);
-      const full = await row(token);
-      const redacted = await row(minted.body.token);
-      assert.equal(path.isAbsolute(full.cwd), true);
-      assert.notEqual(redacted.cwd, full.cwd, "a peer does not see full paths");
-      return full;
-    };
-    const known = await startHubWithBothTokens();
-    const own = await origin(known, "by-machine", known.machineToken);
-    assert.equal(own.originMachine, "build-host");
-    assert.equal(own.supervised, true);
-    assert.equal((await origin(known, "by-hub-token", HUB_TOKEN)).originMachine, "build-host");
-    const unknown = await startHubWithBothTokens("192.0.2.10");
-    assert.equal((await origin(unknown, "by-hostname", HUB_TOKEN)).originMachine, "desk.example.com");
-  });
-
-  it("reloads a new peer in its own session, not in the one of an earlier peer with its name", async () => {
-    const { server, call } = await startHubWithBothTokens();
-    const record = { cname: "again", project: "demo", sandbox: "podman", pid: FOREIGN_PID, cwd: "/w", piSessionId: "old-session" };
-    await call("POST", "/api/coms/supervision", HUB_TOKEN, { record });
-    const { body: minted } = await call("POST", "/api/tokens", HUB_TOKEN, { role: "peer", machine: "box-1" });
-    const peer = await openPeerSession(server.port, minted.token, "again-1", { supervised: true });
-    await peer.client.rpc("coms", "register", { name: "again", project: "demo", pi_session_id: "new-session" });
-    const { records } = (await call("GET", "/api/coms/supervision", HUB_TOKEN)).body;
-    assert.equal(records[0].piSessionId, "new-session");
-  });
-
-  it("gives the token of a peer none of these rights, also when its name copies one of a machine", async () => {
-    const { server, call } = await startHubWithBothTokens();
-    for (const remote of [undefined, true]) {
-      const peer = server.tokenStore.mint({ role: "peer", machine: "build-host", label: "machine:build-host", remote });
-      for (const [method, route] of [["GET", "/api/tokens"], ["POST", "/api/tokens"], ["POST", "/api/reload"], ["POST", "/api/coms/shutdown"], ["POST", "/api/coms/slots/reserve"], ["POST", "/api/coms/supervision"]] as const) {
-        const res = await call(method, route, peer.token, method === "POST" ? { role: "peer", name: "x" } : undefined);
-        assert.ok(res.status === 401 || res.status === 403, `${method} ${route} (remote: ${remote}): ${res.status}`);
-      }
-    }
-  });
-
-  it("keeps a reservation although its process does not run on the machine of the hub", async () => {
-    const { call } = await startHubWithBothTokens();
-    const reserve = (name: string) => call("POST", "/api/coms/slots/reserve", HUB_TOKEN, { name, project: "demo", ownerPid: FOREIGN_PID });
-    const first = await reserve("one");
-    assert.equal(first.body.allowed, true);
-    assert.equal((await reserve("two")).body.activeCount, first.body.activeCount + 1);
-  });
-
-  it("lets its sessions reserve slots and reload, but not its supervised peers", async () => {
-    const { server, machineToken } = await startHubWithBothTokens();
-    for (const [name, token] of [["static", HUB_TOKEN], ["machine", machineToken]] as const) {
-      const main = await openPeerSession(server.port, token, `main-${name}`);
-      main.client.handleRpc("session", "reload", async () => ({ ok: true, reloaded: true, mode: "reload" }));
-      const slot = await main.client.rpc<{ allowed: boolean }>("coms", "slot.reserve", { name: `peer-${name}`, project: "demo", ownerPid: FOREIGN_PID });
-      assert.equal(slot.allowed, true);
-      const res = await main.client.rpc<{ results: Array<{ reloaded: boolean }> }>("session", "reload", { sessionId: `main-${name}` });
-      assert.equal(res.results[0].reloaded, true);
-
-      const worker = await openPeerSession(server.port, token, `worker-${name}`, { supervised: true });
-      await assert.rejects(worker.client.rpc("coms", "slot.reserve", { name: "x", project: "demo" }), /restricted to local interactive sessions/);
-      await assert.rejects(worker.client.rpc("session", "reload", { sessionId: `main-${name}` }), /not authorized to reload/);
-      await assert.rejects(worker.client.rpc("machines", "probe", { alias: "build-host" }), /not authorized|Only trusted/);
-    }
-  });
-
-  it("starts local peers through the remote hub with the token of the settings, and never through a local hub", async () => {
-    const { server, call } = await startHubWithBothTokens();
-    const home = makeTempDir("pi-remote-hub-home-");
-    cleanupFns.push(() => fs.rmSync(home, { recursive: true, force: true }));
-    const globalSettingsPath = path.join(home, "settings.json");
-    const lockfilePath = path.join(home, "pi-ws-server.lock");
-    fs.writeFileSync(lockfilePath, JSON.stringify({ pid: process.pid, port: server.port, bind: "127.0.0.1" }));
-    const resolveTarget = (settings: Record<string, unknown>) => {
-      fs.writeFileSync(globalSettingsPath, JSON.stringify(settings));
-      return resolveHostPiWsTarget({ env: {}, homeDir: home, lockfilePath, globalSettingsPath });
-    };
-
-    const target = await resolveTarget({ pi_ws_remote_url: `ws://127.0.0.1:${server.port}`, pi_ws_remote_token: HUB_TOKEN });
-    assert.equal(target?.remote, true);
-    const minted = await mintHostPiWsPeerToken(target, { machine: "box-1" });
-    assert.ok(minted?.token);
-    assert.equal(await revokeHostPiWsPeerToken(target, minted.tokenId), true);
-    assert.deepEqual((await call("GET", "/api/tokens", HUB_TOKEN)).body.tokens, []);
-
-    assert.equal((await resolveTarget({}))?.remote, undefined, "without a remote hub the local one is used");
-    await server.stop();
-    assert.equal(await resolveTarget({ pi_ws_remote_url: `ws://127.0.0.1:${server.port}` }), null);
-  });
-
-  it("tells pool machines the address of the remote hub", () => {
-    const resolve = (remoteUrl: string) => resolveHubProbeUrlForRemote({ bind: "127.0.0.1", port: 1, remoteUrl });
-    const hub = resolve("wss://hub.example.com");
-    assert.equal(hub.ok && hub.wsPeerUrl, "wss://hub.example.com:443/ws/peer");
-    const plain = resolve("ws://[2001:db8::1]:19192/ws/peer");
-    assert.equal(plain.ok && plain.probeUrl, "http://[2001:db8::1]:19192/api/health");
-    assert.equal(resolve("ws://127.0.0.1:19192").ok, false, "a tunnel on this machine is of no use to others");
-  });
 });
 
 describe("coms_peers HTTP 401/403 error surfacing (#2073)", { concurrency: false }, () => {
