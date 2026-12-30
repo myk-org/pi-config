@@ -786,6 +786,20 @@ describe("test temp-tree repo-root ceiling (issue #1659)", () => {
     assert.ok(runWithMissingUiDependencies()[0]!.timeout! > 0);
   });
 
+  it("refuses the option that loses test results (#2389)", () => {
+    let errOut = "";
+    let started = false;
+    const exitCode = runGuardedTests(["node", "--test", "--test-force-exit", "a.test.ts"], {
+      cwd: "/virtual/project",
+      env: {},
+      stderr: { write: (s: string) => { errOut += s; return true; } },
+      spawnSyncFn: () => { started = true; return { status: 0 } as any; },
+    });
+    assert.equal(exitCode, 2);
+    assert.equal(started, false);
+    assert.match(errOut, /--test-force-exit loses test results/);
+  });
+
   function runPastTheLimit(left: Array<{ pid: number; command: string }> | null) {
     let errOut = "";
     let spawnOptions: any;

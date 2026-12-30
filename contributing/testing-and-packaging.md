@@ -26,6 +26,12 @@ No test suite may depend on ambient environment variables for asserted behavior:
 - Never wrap async test bodies in `withSubagentChildEnv`.
 - Cover `PI_SUBAGENT_CHILD=1` behavior in its own dedicated test.
 
+### Test files must end on their own
+
+Never run the tests with `--test-force-exit`: a test process then exits before all its results are sent, and the run passes without them.
+`scripts/run-guarded-tests.mjs` refuses the option. When a test file does not end, close what keeps it open (a timer, a server, a child process).
+The guarded run stops after 20 minutes and names the test files that still run.
+
 ### Mechanical Test Isolation
 
 Unit tests must never use a real resource: port, process, file, service or account. They run under a host-isolation harness (`scripts/run-guarded-tests.mjs`, `tests/python/conftest.py`,

@@ -558,6 +558,11 @@ export function runGuardedTests(argv, options = {}) {
   }
 
   const [cmd, ...args] = argv;
+  if (args.includes("--test-force-exit")) {
+    // A test process that is forced to exit drops the results it has not sent yet, and the run still passes (#2389).
+    stderr.write("run-guarded-tests: --test-force-exit loses test results. Remove it, and close what keeps a test file open.\n");
+    return 2;
+  }
   if (cmd === "npx" && args[0] === "tsx" && !fs.existsSync(path.join(cwd, "node_modules", ".bin", "tsx"))) {
     log.error("guarded_tests_missing_tsx", { cwd, mode: "npx-tsx" });
     stderr.write("run-guarded-tests: node_modules/.bin/tsx missing — run npm install first\n");
