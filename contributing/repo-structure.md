@@ -57,6 +57,7 @@ pi-config/
 │   │   ├── settings-authority.ts    # Unified authorized settings-mutation interface (non-forgeable proofs + pi-ws-server HMAC gate) (#1941)
 │   │   ├── async-capability.ts      # Internal ops provider settings lookup (getInternalOpsProvider)
 │   │   ├── async-runner.ts          # Standalone async runner (spawned detached)
+│   │   ├── worker-jobs-report.ts    # Live output of async jobs for a hub on another machine: worker -> file -> Pi -> hub
 │   │   ├── background-command.ts    # Runs one shell command as an async job without an LLM (used by async-runner)
 │   │   ├── background-command-tool.ts # The `background_command` tool
 │   │   ├── background-move.ts       # `background_key` and `/background`: a running `bash` or `subagent` call goes on in the background

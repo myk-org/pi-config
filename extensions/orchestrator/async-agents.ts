@@ -62,6 +62,7 @@ import {
   syncAgentRunCount,
 } from "./sync-agent-runs.js";
 import { reportMovedAgents } from "./moved-agents-report.js";
+import { reportWorkerJobs, workersConnectToHub } from "./worker-jobs-report.js";
 import { clearSlot, clearSlotTooltip, setSlot, setSlotTooltip } from "./status-bar.js";
 import {
   buildPreviewTooltipContent,
@@ -1111,10 +1112,14 @@ export function registerAsyncAgents(
     return emitIfLive(pi, event, data);
   }
 
+  const workerJobs = reportWorkerJobs((report) => safeEmit("pidash:moved-agent", report));
+
   function updateAsyncWidget() {
     try {
       const ctx = getLiveAsyncCtx();
-      if (!ctx?.hasUI) return;
+      if (!ctx) return;
+      if (!workersConnectToHub(ctx.cwd)) workerJobs.update(asyncState.jobs.values());
+      if (!ctx.hasUI) return;
       const running = Array.from(asyncState.jobs.values()).filter(j => j.status === "running" || j.status === "queued");
       const names = running.map(j => j.name || j.agent).join(", ");
       // Sync agents are real child processes too; count both so nothing running is hidden.
@@ -1221,7 +1226,10 @@ export function registerAsyncAgents(
         return;
       }
       try {
-        if (!liveCtx.hasUI) return;
+        if (!liveCtx.hasUI) {
+          updateAsyncWidget(); // the hub shows the jobs also without a UI here
+          return;
+        }
       } catch {
         if (asyncState.poller) { clearInterval(asyncState.poller); asyncState.poller = null; }
         return;
@@ -3100,6 +3108,7 @@ export function registerAsyncAgents(
   // Replay live async + sync subagent snapshot whenever pidash reconnects so running sync
   // children remain visible on /api/agents and /api/status without waiting for a new event.
   pi.events.on("pidash:request-async-status", () => {
+    workerJobs.reset();
     updateAsyncWidget();
     movedAgents.resend();
   });

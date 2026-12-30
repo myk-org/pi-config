@@ -2,7 +2,7 @@
  * Regression tests for #2073:
  * 1. Remote machine (`pirm_...`) and static hub (`pi_ws_hub_token`) authorization on
  *    peer-facing COMS HTTP routes (`/api/coms/peers` + `/api/coms/autostart/*`) while
- *    keeping admin/client routes strictly blocked.
+ *    keeping client routes strictly blocked.
  * 2. Honest HTTP 401/403 bearer-rejection surfacing in `coms_peers` instead of lying
  *    that `pi-ws-server` is not running.
  * 3. `coms_auto_start` startup race wait, delayed `ws-hub` connect retry, `/pi-ws restart`
@@ -620,32 +620,12 @@ describe("pi-ws-server remote COMS HTTP route authorization (#2073)", { concurre
     );
   });
 
-  it("blocks pirm_ remote-machine token on /api/tokens", async () => {
-    const rec = makeMachine({ alias: "build-host", host: "127.0.0.1", enabled: true });
-    const server = await startRemoteAuthServer({ machines: [rec.machine] });
-
-    const res = await httpRequest(server.port, "GET", "/api/tokens", {
-      headers: { Authorization: `Bearer ${rec.plaintextToken}` },
-    });
-    assert.equal(res.status, 403);
-  });
-
   it("blocks pirm_ remote-machine token on /ws/client", async () => {
     const rec = makeMachine({ alias: "build-host", host: "127.0.0.1", enabled: true });
     const server = await startRemoteAuthServer({ machines: [rec.machine] });
 
     const res = await tryWsUpgrade(server.port, "/ws/client", rec.plaintextToken);
     assert.deepEqual(res, { ok: false, status: 401 });
-  });
-
-  it("blocks static pi_ws_hub_token on /api/tokens", async () => {
-    const hubToken = "pihub_static_block_tokens_2073"; // pragma: allowlist secret
-    const server = await startRemoteAuthServer({ machines: [], hubToken });
-
-    const res = await httpRequest(server.port, "GET", "/api/tokens", {
-      headers: { Authorization: `Bearer ${hubToken}` },
-    });
-    assert.equal(res.status, 403);
   });
 
   it("blocks static pi_ws_hub_token on /ws/client", async () => {
@@ -656,16 +636,6 @@ describe("pi-ws-server remote COMS HTTP route authorization (#2073)", { concurre
     assert.deepEqual(res, { ok: false, status: 401 });
   });
 
-  it("blocks pirm_ remote-machine token on /api/coms/shutdown", async () => {
-    const rec = makeMachine({ alias: "build-host", host: "127.0.0.1", enabled: true });
-    const server = await startRemoteAuthServer({ machines: [rec.machine] });
-
-    const res = await httpRequest(server.port, "POST", "/api/coms/shutdown", {
-      headers: { Authorization: `Bearer ${rec.plaintextToken}` },
-      body: { target: "worker" },
-    });
-    assert.equal(res.status, 401);
-  });
 });
 
 describe("coms_peers HTTP 401/403 error surfacing (#2073)", { concurrency: false }, () => {

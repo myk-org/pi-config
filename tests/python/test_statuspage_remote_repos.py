@@ -329,6 +329,20 @@ def test_peers_of_a_remote_repo_are_those_on_its_machine(monkeypatch: pytest.Mon
     assert [p["name"] for p in found] == ["there"]
 
 
+def test_podman_peer_belongs_to_the_machine_that_started_it(monkeypatch: pytest.MonkeyPatch) -> None:
+    raw = {"supervised": True, "project": "demo", "machine": "pi-peer-demo-1"}
+    peers = [{**raw, "name": "theirs", "originMachine": "build-host"}, {**raw, "name": "ours"}]
+    monkeypatch.setattr(sp, "_fetch_pi_ws_json", lambda _path, **_kw: {"peers": peers})
+    monkeypatch.setattr(sp, "coms_cwd_slugs", lambda _path: ["demo"])
+    found = sp.collect_remote_coms_peers(_remote(_worktree("/home/dev/example-repo")))
+    assert [p["name"] for p in found] == ["theirs"]
+
+    # The same path on the machine of the hub shows only its own peer; a client of a remote hub shows all.
+    for remote_hub, names in ((None, ["ours"]), (("hub.example.com", "token"), ["ours", "theirs"])):
+        monkeypatch.setattr(sp, "_remote_hub", lambda hub=remote_hub: hub)
+        assert [p["name"] for p in sp.collect_coms_peers(Path("/demo"))] == names
+
+
 def test_unreadable_repo_is_reported_once_until_it_is_readable_again(
     hub: Any, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
 ) -> None:
@@ -347,3 +361,57 @@ def test_closed_browser_connection_is_not_printed_as_a_crash(hub: Any, capsys: p
         except (OSError, ValueError):
             hub.handle_error(None, ("127.0.0.1", 1))
         assert ("Traceback" in capsys.readouterr().err) is printed
+
+
+def test_local_repos_are_refreshed_at_start_also_when_one_fails(monkeypatch: pytest.MonkeyPatch) -> None:
+    done: list[str] = []
+
+    def regenerate(target: Any, **_: Any) -> None:
+        done.append(target.slug)
+        if target.slug == "broken":
+            raise OSError("no access")
+
+    monkeypatch.setattr(srv, "regenerate_target", regenerate)
+    targets = [SimpleNamespace(slug="broken"), SimpleNamespace(slug="example-repo")]
+    server = SimpleNamespace(stop_event=threading.Event(), snapshot_targets=lambda: targets, multi_repo=True)
+    srv.refresh_local_repos(server)
+    assert done == ["broken", "example-repo"]
+    server.stop_event.set()
+    srv.refresh_local_repos(server)
+    assert len(done) == 2, "nothing is refreshed while the server stops"
+
+
+@pytest.mark.parametrize("multi_repo", [False, True])
+def test_server_refreshes_its_repos_at_start_in_every_mode(monkeypatch: pytest.MonkeyPatch, multi_repo: bool) -> None:
+    refreshed = threading.Event()
+    locks: list[bool] = []
+    target = SimpleNamespace(slug="example-repo", out_dir="out")
+
+    class FakeServer:
+        server_port = 47145
+
+        def __init__(self, *_: Any, **kwargs: Any) -> None:
+            self.stop_event = kwargs["stop_event"]
+            self.multi_repo = multi_repo
+
+        def snapshot_targets(self) -> list[Any]:
+            return [target]
+
+        def serve_forever(self) -> None:
+            assert refreshed.wait(5)
+
+        def server_close(self) -> None:
+            pass
+
+    def regenerate(_target: Any, *, use_global_lock: bool, **_: Any) -> None:
+        locks.append(use_global_lock)
+        refreshed.set()
+
+    monkeypatch.setattr(srv, "StatusPageHTTPServer", FakeServer)
+    monkeypatch.setattr(srv, "build_targets", lambda _args: ([target], multi_repo))
+    monkeypatch.setattr(srv, "auto_refresh_loop", lambda _server: None)
+    monkeypatch.setattr(srv, "regenerate_target", regenerate)
+    monkeypatch.setattr(srv.signal, "signal", lambda *_: None)
+    args = ["--bind", "127.0.0.1", "--refresh-interval-minutes", "0", "--no-watch", "--no-lockfile"]
+    assert srv.main(args) == 0
+    assert locks == [not multi_repo]

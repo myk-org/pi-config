@@ -46,8 +46,9 @@ import {
   WS_HUB_LOGINS_PATH,
   WS_HUB_MEMORY_PATH,
   isPeerAuthorizedComsHttpRoute,
+  isConnectedMachineHttpPath,
 } from "../extensions/shared/ws-hub-protocol.ts";
-import { WsHubTokenStore, extractBearerToken, type WsHubTokenMetadata } from "./ws-hub/auth.ts";
+import { WsHubTokenStore, extractBearerToken, isConnectedMachineToken, isPeerOfOtherMachine, type WsHubTokenMetadata } from "./ws-hub/auth.ts";
 import {
   createComsHandler,
   createConfirmHandler,
@@ -58,9 +59,11 @@ import { pollClaudeUsage, pollCodexUsage } from "./ws-hub/plan-limits.ts";
 import { createDiffHandler } from "./ws-hub/diff-handler.ts";
 import {
   createWsHub,
+  unverifiedMachineLabel,
   type WsHub,
   type WsHubAuthenticatedRemoteMachine,
   type WsHubDomainHandler,
+  type WsHubOptions,
 } from "./ws-hub/hub.ts";
 import {
   createMachinesHandler,
@@ -316,6 +319,8 @@ export function isAllowedHostHeader(
     // Allow rootless Podman peers/clients over `host.containers.internal` only when presenting a Bearer token.
     if (hasBearerAuth && (pathname === "/ws/peer" || pathname === "/api/coms/peers" || pathname === SUPERVISION_SESSION_PATH || pathname === WS_HUB_MEMORY_PATH || pathname === WS_HUB_LOGINS_PATH)) return true;
   }
+  // Other machines look here for the hub before they send a token. It needs none on an address either.
+  if (pathname === "/api/health" && !isLoopbackBindAddress(bind) && extractHostnameFromHostHeader(hostHeader) !== null) return true;
   // Allow authenticated remote machines/clients addressing the non-loopback hub via a DNS/Tailscale hostname.
   if (
     !isLoopbackBindAddress(bind) &&
@@ -333,7 +338,8 @@ export function isAllowedHostHeader(
       pathname === "/api/coms/capacity" ||
       pathname === "/api/machines" ||
       pathname === "/api/machines/sync-image" ||
-      pathname === "/api/usage")
+      pathname === "/api/usage" ||
+      (isConnectedMachineHttpPath(pathname) && !isContainerHostHeader(hostHeader)))
   ) {
     return true;
   }
@@ -367,13 +373,14 @@ export async function startPiWsServer(opts: StartPiWsServerOptions = {}): Promis
 
   const tokenStore = new WsHubTokenStore({ storePath: tokenStorePath });
   let machinesHandlerRef: MachinesDomainHandler | null = null;
+  const resolveStaticHubMachine: NonNullable<WsHubOptions["resolveStaticHubMachine"]> = (info) => {
+    const m = machinesHandlerRef?.findMatchingMachine(info) ?? null;
+    return m ? { alias: m.alias, host: m.host, backend: m.backend } : null;
+  };
   const hub = createWsHub({
     serverId: opts.serverId,
     isRemoteMachinesEnabled: () => machinesHandlerRef?.isEnabled() ?? true,
-    resolveStaticHubMachine: (info) => {
-      const m = machinesHandlerRef?.findMatchingMachine(info) ?? null;
-      return m ? { alias: m.alias, host: m.host, backend: m.backend } : null;
-    },
+    resolveStaticHubMachine,
   });
   const sessionsHandler = createSessionsHandler({
     broadcastEvent: (ev) => hub.broadcastEvent(ev),
@@ -490,6 +497,7 @@ export async function startPiWsServer(opts: StartPiWsServerOptions = {}): Promis
         token: WsHubTokenMetadata | null;
         remoteMachine: WsHubAuthenticatedRemoteMachine | null;
         staticHubAuth?: boolean;
+        confirmOnly?: boolean;
       }
     | { ok: false; status: number; error: string };
 
@@ -623,6 +631,37 @@ export async function startPiWsServer(opts: StartPiWsServerOptions = {}): Promis
     return await authorizeRequestSyncOrAsync(req, requiredRole, allowRemotePeerHttpAuth);
   }
 
+  /**
+   * Authorization of an HTTP route. `otherMachine`: a connected machine, which counts as local on its routes.
+   * `machineAlias` is its configured name, when its address or token matches one.
+   */
+  async function authorizeHttpRoute(
+    req: IncomingMessage,
+    method: string,
+    pathname: string,
+  ): Promise<AuthorizeResult & { otherMachine?: boolean; machineAlias?: string }> {
+    const forPeers = isPeerAuthorizedComsHttpRoute(method, pathname);
+    const forMachines = isConnectedMachineHttpPath(pathname);
+    const auth = await authorizeRequest(req, undefined, forPeers || forMachines);
+    if (!auth.ok || !forMachines) return auth;
+    if (isConnectedMachineToken(auth.token)) {
+      return {
+        ok: true,
+        remoteCaller: false,
+        isLoopback: true,
+        token: null,
+        remoteMachine: null,
+        otherMachine: true,
+        machineAlias: auth.token?.machine,
+      };
+    }
+    const ofOtherMachine = auth.token?.remote === true || isPeerOfOtherMachine(auth.token);
+    if (ofOtherMachine && !forPeers) {
+      return { ok: false, status: 403, error: "The token of a peer is not authorized for this route" };
+    }
+    return ofOtherMachine ? { ...auth, remoteCaller: true } : auth;
+  }
+
   const server = http.createServer(async (req, res) => {
     let url: URL;
     try {
@@ -685,11 +724,17 @@ export async function startPiWsServer(opts: StartPiWsServerOptions = {}): Promis
       return;
     }
 
-    // Token management endpoints are strictly loopback-only.
+    // Token management: loopback, or a connected machine for the tokens of the peers it starts.
     if (url.pathname === "/api/tokens" || url.pathname.startsWith("/api/tokens/")) {
-      if (!checkLocal(req, bind)) {
-        sendJson(res, 403, { error: "Token management is restricted to loopback clients" });
-        return;
+      const local = checkLocal(req, bind);
+      let machineAlias: string | undefined;
+      if (!local) {
+        const auth = await authorizeHttpRoute(req, method, url.pathname);
+        if (!auth.ok || !auth.otherMachine) {
+          sendJson(res, 403, { error: "Token management is restricted to loopback clients and connected machines" });
+          return;
+        }
+        machineAlias = auth.machineAlias;
       }
 
       if (url.pathname === "/api/tokens" && method === "GET") {
@@ -707,6 +752,10 @@ export async function startPiWsServer(opts: StartPiWsServerOptions = {}): Promis
         const role = body.role;
         if (role !== "peer" && role !== "client") {
           sendJson(res, 400, { error: "role must be \"peer\" or \"client\"" });
+          return;
+        }
+        if (!local && role !== "peer") {
+          sendJson(res, 403, { error: "Another machine can only create peer tokens" });
           return;
         }
         if (body.sessionId !== undefined && !isValidSessionId(body.sessionId)) {
@@ -741,6 +790,11 @@ export async function startPiWsServer(opts: StartPiWsServerOptions = {}): Promis
           sessionId: body.sessionId as string | undefined,
           machine: body.machine as string | undefined,
           remote: body.remote === true ? true : undefined,
+          // The same name that the sessions of that machine have.
+          originMachine: local
+            ? undefined
+            : machineAlias ??
+              unverifiedMachineLabel(typeof body.hostname === "string" ? body.hostname : undefined, resolveStaticHubMachine),
           ttlMs: body.ttlMs as number | undefined,
         });
         sendJson(res, 201, minted);
@@ -757,6 +811,10 @@ export async function startPiWsServer(opts: StartPiWsServerOptions = {}): Promis
         }
         if (!tokenId || tokenId.includes("/")) {
           sendJson(res, 400, { error: "Invalid tokenId" });
+          return;
+        }
+        if (!local && tokenStore.list().some((token) => token.tokenId === tokenId && token.role !== "peer")) {
+          sendJson(res, 403, { error: "Another machine can only revoke peer tokens" });
           return;
         }
         const revoked = tokenStore.revoke(tokenId);
@@ -783,7 +841,7 @@ export async function startPiWsServer(opts: StartPiWsServerOptions = {}): Promis
         sendJson(res, 403, { error: "Forbidden Origin header" });
         return;
       }
-      const auth = await authorizeRequest(req);
+      const auth = await authorizeHttpRoute(req, method, url.pathname);
       if (!auth.ok) {
         sendJson(res, auth.status, { error: auth.error });
         return;
@@ -819,7 +877,7 @@ export async function startPiWsServer(opts: StartPiWsServerOptions = {}): Promis
     }
 
     if (method === "GET" && (url.pathname === "/api/sessions" || url.pathname === "/api/peers")) {
-      const auth = await authorizeRequest(req);
+      const auth = await authorizeHttpRoute(req, method, url.pathname);
       if (!auth.ok) {
         sendJson(res, auth.status, { error: auth.error });
         return;
@@ -838,8 +896,7 @@ export async function startPiWsServer(opts: StartPiWsServerOptions = {}): Promis
     }
 
     // Delegate remaining routes to registered domain handlers after auth.
-    const allowRemotePeerHttpAuth = isPeerAuthorizedComsHttpRoute(method, url.pathname);
-    const auth = await authorizeRequest(req, undefined, allowRemotePeerHttpAuth);
+    const auth = await authorizeHttpRoute(req, method, url.pathname);
     if (!auth.ok) {
       sendJson(res, auth.status, { error: auth.error });
       return;
@@ -847,6 +904,7 @@ export async function startPiWsServer(opts: StartPiWsServerOptions = {}): Promis
     const handled = await hub.handleHttpRoute(url, req, res, {
       remoteCaller: auth.remoteCaller,
       isLoopback: auth.isLoopback,
+      otherMachine: auth.otherMachine,
       token: auth.token,
     });
     if (!handled && !res.writableEnded) {
@@ -901,6 +959,7 @@ export async function startPiWsServer(opts: StartPiWsServerOptions = {}): Promis
           remoteMachine: auth.remoteMachine,
           remoteAddress: req.socket.remoteAddress,
           ...(auth.staticHubAuth ? { staticHubAuth: true } : {}),
+          ...(auth.confirmOnly ? { confirmOnly: true } : {}),
         };
         if (role === "peer") {
           hub.attachPeerSocket(ws, meta);
@@ -909,6 +968,13 @@ export async function startPiWsServer(opts: StartPiWsServerOptions = {}): Promis
         }
       });
     };
+
+    // A subagent has no other token, and the hub may be on another machine.
+    const bearer = role === "client" ? extractBearerToken(req) : null;
+    if (bearer && confirmHandler.isActiveToken(bearer)) {
+      completeUpgrade({ ok: true, remoteCaller: true, isLoopback: false, token: null, remoteMachine: null, confirmOnly: true });
+      return;
+    }
 
     const authOrPromise = authorizeRequestSyncOrAsync(req, role);
     if (authOrPromise instanceof Promise) {

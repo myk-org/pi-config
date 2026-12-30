@@ -11,6 +11,7 @@ import { execFile, execFileSync, spawn, spawnSync } from "node:child_process";
 import { createHash, randomBytes } from "node:crypto";
 import fs from "node:fs";
 import http from "node:http";
+import https from "node:https";
 import { createRequire } from "node:module";
 import net from "node:net";
 import os from "node:os";
@@ -1265,6 +1266,32 @@ function readBoundedJsonObject(filePath) {
   }
 }
 
+const HUB_TOKEN_KEYS = new Set(["pi_ws_hub_token", "pi_ws_remote_token"]);
+const JSON_STRING = String.raw`"(?:[^"\\]|\\.)*"`;
+const JSON_COMMENT = String.raw`\/\/[^\n]*(?:\n|$)|\/\*[^*]*\*+(?:[^/*][^*]*\*+)*\/`;
+/** A comment, or a string with the string value that belongs to it when it is a key. */
+const JSON_ENTRY_RE = new RegExp(`${JSON_COMMENT}|(${JSON_STRING})((?:\\s|${JSON_COMMENT})*:(?:\\s|${JSON_COMMENT})*)${JSON_STRING}|${JSON_STRING}`, "g");
+
+function isHubTokenKey(literal) {
+  try {
+    return HUB_TOKEN_KEYS.has(JSON.parse(literal));
+  } catch {
+    return false;
+  }
+}
+
+/** Copy of a settings file for a peer, which has its own hub token. The tokens in the file may do everything on the hub. */
+export function settingsWithoutHubTokens(filePath, outDir) {
+  const name = path.basename(filePath);
+  if (!name.startsWith("pi-config-settings.json")) return null;
+  const text = fs.readFileSync(filePath, "utf8");
+  const clean = text.replace(JSON_ENTRY_RE, (entry, key, gap) => (key && isHubTokenKey(key) ? `${key}${gap}""` : entry));
+  if (clean === text) return null;
+  const copy = path.join(outDir, name);
+  fs.writeFileSync(copy, clean, { mode: 0o600 });
+  return copy;
+}
+
 function isInsideOsTmpDir(dirPath) {
   try {
     const resolvedTmp = path.resolve(os.tmpdir());
@@ -2280,7 +2307,10 @@ export function prepareSandboxAgentDir(opts) {
   for (const name of [...HOST_AGENT_FILES, ...HOST_AGENT_DIRS].filter((entry) => !linkedLogins.has(entry))) mountInAgentDir(path.join(hostAgentDir, name), name);
   for (const name of [...HOST_PI_FILES, "skills"]) {
     const hostPath = path.join(hostPiDir, name);
-    if (fs.existsSync(hostPath)) hostMounts.push({ hostPath, containerPath: `${CONTAINER_HOME}/.pi/${name}` });
+    if (!fs.existsSync(hostPath)) continue;
+    // `packHostForRemotePeer` cleans the settings for another machine.
+    const clean = opts.remote ? null : settingsWithoutHubTokens(hostPath, sandboxDir);
+    hostMounts.push({ hostPath: clean ?? hostPath, containerPath: `${CONTAINER_HOME}/.pi/${name}` });
   }
   const agentsSkills = path.join(homeDir, ".agents", "skills");
   if (fs.existsSync(agentsSkills)) hostMounts.push({ hostPath: agentsSkills, containerPath: `${CONTAINER_HOME}/.agents/skills` });
@@ -2530,6 +2560,16 @@ export function prepareSandboxAgentDir(opts) {
 /** Caches of the tools in `HOST_HOME_ITEMS`. They can be large, and a tool fills them again by itself. */
 const CACHE_DIR_NAMES = new Set(["cache", "logs", "virtenv"]);
 
+/** What development tools create in a repository, often gigabytes. `.venv` and `node_modules` stay: an MCP server may run from them. */
+const REPO_CACHE_DIR_NAMES = new Set([".git", ".tox", ".nox", ".mypy_cache", ".pytest_cache", ".ruff_cache", "__pycache__", ".worktrees"]);
+
+/** A folder that a peer on another machine does not need. A mounted folder itself is only left out when it holds Git data. */
+export function isLeftOutOfPack(dir, isHomeItem, isMountRoot = false) {
+  const name = path.basename(dir);
+  if (isMountRoot) return name === ".git";
+  return REPO_CACHE_DIR_NAMES.has(name) || (name === "tmp" && path.basename(path.dirname(dir)) === ".pi") || (isHomeItem && CACHE_DIR_NAMES.has(name));
+}
+
 /**
  * Copy what a local peer mounts into `outDir`, for a peer on another machine: `agent/` and one `mounts/<n>` for
  * each mounted file or folder. Podman cannot mount from another machine, so only the way there differs.
@@ -2600,17 +2640,19 @@ export function packHostMounts(opts) {
   const result = [];
   for (const { hostPath, containerPath, readOnly } of hostMounts) {
     if (fs.statSync(hostPath).isSocket()) continue; // the SSH agent, which only this machine can reach
+    const root = fs.realpathSync(hostPath);
+    if (isLeftOutOfPack(root, false, true)) continue;
     if (!packed.has(hostPath)) {
       const rel = `mounts/${packed.size}`;
       const isHomeItem = HOST_HOME_ITEMS.some((item) => containerPath === `${CONTAINER_HOME}/${item}`);
       // A link would mean nothing on the other machine, and a change to the copy would change the user's own file.
-      fs.cpSync(fs.realpathSync(hostPath), path.join(opts.outDir, rel), {
+      fs.cpSync(root, path.join(opts.outDir, rel), {
         recursive: true,
         verbatimSymlinks: true,
         filter: (src) => {
           const stat = fs.lstatSync(src);
           if (!stat.isDirectory()) return stat.isFile() || stat.isSymbolicLink();
-          return path.basename(src) !== ".git" && !(isHomeItem && CACHE_DIR_NAMES.has(path.basename(src)));
+          return src === root || !isLeftOutOfPack(src, isHomeItem);
         },
       });
       packed.set(hostPath, rel);
@@ -3693,10 +3735,11 @@ export function runPeerImageBuildWorker(opts) {
 
 // ── Host `pi-ws-server` discovery, per-peer token mint/revoke, and graceful shutdown (#1891) ──
 
-function piWsHttpJson(probeHost, port, method, pathname, body, timeoutMs = 1500) {
+/** `target`: what `resolveHostPiWsTarget` returns. */
+function piWsHttpJson(target, method, pathname, body, timeoutMs = 1500) {
   return new Promise((resolve) => {
     const payload = body === undefined ? null : JSON.stringify(body);
-    const headers = {};
+    const headers = target.token ? { Authorization: `Bearer ${target.token}` } : {};
     if (payload !== null) {
       headers["Content-Type"] = "application/json";
       headers["Content-Length"] = String(Buffer.byteLength(payload, "utf8"));
@@ -3707,10 +3750,10 @@ function piWsHttpJson(probeHost, port, method, pathname, body, timeoutMs = 1500)
       settled = true;
       resolve(res);
     };
-    const req = http.request(
+    const req = (target.secure ? https : http).request(
       {
-        hostname: probeHost,
-        port,
+        hostname: target.probeHost,
+        port: target.port,
         path: pathname,
         method,
         headers,
@@ -3760,13 +3803,40 @@ function readPiWsLockfile(lockfilePath) {
 }
 
 /**
+ * The hub on another machine (`pi_ws_remote_url`). Its token stays in this process: peers get their own one, because
+ * the token of a machine may do everything on the hub.
+ */
+function readRemoteHub(opts) {
+  const env = opts.env ?? process.env;
+  const settingsPath = resolveEffectiveGlobalSettingsPath(opts);
+  const settings = (settingsPath && readBoundedJsonObject(settingsPath)) || {};
+  const url = String(env.PI_WS_REMOTE_URL || settings.pi_ws_remote_url || "").trim();
+  if (!url) return null;
+  try {
+    const parsed = new URL(url);
+    const secure = parsed.protocol === "wss:" || parsed.protocol === "https:";
+    const probeHost = parsed.hostname.replace(/^\[|\]$/g, "");
+    const token = String(env.PI_WS_REMOTE_TOKEN || settings.pi_ws_remote_token || env.PI_WS_TOKEN || "").trim();
+    return { probeHost, bind: probeHost, port: Number(parsed.port) || (secure ? 443 : 19192), secure, token, remote: true };
+  } catch {
+    return null;
+  }
+}
+
+/**
  * Probe host `pi-ws-server` (`/api/health`) via `PI_WS_LOCKFILE` / `~/.pi/pi-ws-server.lock`
- * (or `PI_WS_PORT` / `PI_WS_BIND`). Returns `{ port, bind, probeHost }` when healthy, else `null`.
+ * (or `PI_WS_PORT` / `PI_WS_BIND`), or the hub on another machine. Returns `{ port, bind, probeHost }` when healthy
+ * (with `token`, `secure` and `remote` for another machine), else `null`.
  */
 export async function resolveHostPiWsTarget(opts = {}) {
   const env = opts.env ?? process.env;
   if (env.PI_WS_DISABLE === "1" || env.PI_WS_DISABLE === "true") return null;
   const homeDir = opts.homeDir ?? os.homedir();
+  const remote = env.PI_WS_URL?.trim() ? null : readRemoteHub(opts);
+  if (remote) {
+    const res = await piWsHttpJson(remote, "GET", "/api/health", undefined, opts.timeoutMs ?? 1000);
+    return res?.status === 200 && res.body?.service === "pi-ws-server" && res.body?.status === "ok" ? remote : null;
+  }
   const lockfilePath = (opts.lockfilePath ?? env.PI_WS_LOCKFILE ?? "").trim()
     || path.join(homeDir, ".pi", "pi-ws-server.lock");
   const timeoutMs = opts.timeoutMs ?? 1000;
@@ -3794,7 +3864,7 @@ export async function resolveHostPiWsTarget(opts = {}) {
 
   for (const cand of candidates) {
     const probeHost = resolveLocalProbeHost(cand.bind);
-    const res = await piWsHttpJson(probeHost, cand.port, "GET", "/api/health", undefined, timeoutMs);
+    const res = await piWsHttpJson({ probeHost, port: cand.port }, "GET", "/api/health", undefined, timeoutMs);
     if (res && res.status === 200 && res.body?.service === "pi-ws-server" && res.body?.status === "ok") {
       return {
         port: Number.isInteger(res.body.port) ? res.body.port : cand.port,
@@ -3825,7 +3895,9 @@ export function validatePodmanWsHubBind(wsHubTarget) {
     return {
       ok: false,
       bind: wsHubTarget.bind,
-      error:
+      error: wsHubTarget.remote
+        ? `pi_ws_remote_url points to this machine (${wsHubTarget.bind}:${wsHubTarget.port}), which Podman containers cannot reach. Set it to an address of the machine of the hub.`
+        :
         `pi-ws-server is bound to loopback (${wsHubTarget.bind}:${wsHubTarget.port}), which is unreachable ` +
         `from Podman containers via ${DEFAULT_PI_WS_HOST}. Set pi_ws_bind to "0.0.0.0" (or a LAN IP) ` +
         `in ~/.pi/pi-config-settings.json (or PI_WS_BIND=0.0.0.0) and restart pi-ws-server.`,
@@ -3838,12 +3910,12 @@ export function validatePodmanWsHubBind(wsHubTarget) {
 export async function mintHostPiWsPeerToken(target, meta = {}) {
   if (!target?.probeHost || !target?.port) return null;
   const res = await piWsHttpJson(
-    target.probeHost,
-    target.port,
+    target,
     "POST",
     "/api/tokens",
     {
       role: "peer",
+      hostname: os.hostname(),
       ...(meta.label ? { label: meta.label } : {}),
       ...(meta.sessionId ? { sessionId: meta.sessionId } : {}),
       ...(meta.machine ? { machine: meta.machine } : {}),
@@ -3860,8 +3932,7 @@ export async function mintHostPiWsPeerToken(target, meta = {}) {
 export async function revokeHostPiWsPeerToken(target, tokenId) {
   if (!target?.probeHost || !target?.port || !tokenId) return false;
   const res = await piWsHttpJson(
-    target.probeHost,
-    target.port,
+    target,
     "DELETE",
     `/api/tokens/${encodeURIComponent(tokenId)}`,
     undefined,
@@ -3880,8 +3951,7 @@ export async function requestHostPiWsPeerShutdown(target, opts = {}) {
       ? opts.timeoutMs
       : 1000;
   const res = await piWsHttpJson(
-    target.probeHost,
-    target.port,
+    target,
     "POST",
     "/api/coms/shutdown",
     {
@@ -3912,7 +3982,7 @@ export async function requestHostPiWsPeerShutdown(target, opts = {}) {
 /** Reserve a provisional supervisor startup slot on host `pi-ws-server` (`POST /api/coms/slots/reserve`). */
 export async function reserveHostPiWsSpawnSlot(target, payload = {}) {
   if (!target?.probeHost || !target?.port) return null;
-  const res = await piWsHttpJson(target.probeHost, target.port, "POST", "/api/coms/slots/reserve", payload, 1500);
+  const res = await piWsHttpJson(target, "POST", "/api/coms/slots/reserve", payload, 1500);
   if (res && res.status === 200 && res.body?.ok && res.body?.slot?.token) {
     return res.body.slot;
   }
@@ -3922,14 +3992,14 @@ export async function reserveHostPiWsSpawnSlot(target, payload = {}) {
 /** Release a supervisor startup slot on host `pi-ws-server` (`POST /api/coms/slots/release`). */
 export async function releaseHostPiWsSpawnSlot(target, payload = {}) {
   if (!target?.probeHost || !target?.port) return false;
-  const res = await piWsHttpJson(target.probeHost, target.port, "POST", "/api/coms/slots/release", payload, 1000);
+  const res = await piWsHttpJson(target, "POST", "/api/coms/slots/release", payload, 1000);
   return Boolean(res && res.status === 200 && res.body?.ok);
 }
 
 /** Upsert a supervised peer lifecycle record on host `pi-ws-server` (`POST /api/coms/supervision`). */
 export async function upsertHostPiWsSupervisionRecord(target, payload = {}) {
   if (!target?.probeHost || !target?.port) return null;
-  const res = await piWsHttpJson(target.probeHost, target.port, "POST", "/api/coms/supervision", payload, 1500);
+  const res = await piWsHttpJson(target, "POST", "/api/coms/supervision", payload, 1500);
   if (res && res.status === 200 && res.body?.ok) {
     return res.body;
   }
@@ -3940,7 +4010,7 @@ export async function upsertHostPiWsSupervisionRecord(target, payload = {}) {
 export async function fetchHostPiWsSupervisionRecord(target, cname, project) {
   if (!target?.probeHost || !target?.port || !cname) return null;
   const qs = project ? `?project=${encodeURIComponent(project)}` : "";
-  const res = await piWsHttpJson(target.probeHost, target.port, "GET", `/api/coms/supervision${qs}`, undefined, 1000);
+  const res = await piWsHttpJson(target, "GET", `/api/coms/supervision${qs}`, undefined, 1000);
   if (!res || res.status !== 200 || !Array.isArray(res.body?.records)) return null;
   return res.body.records.find((r) => r?.cname === cname && (r?.project ?? "default") === (project || "default")) ?? null;
 }

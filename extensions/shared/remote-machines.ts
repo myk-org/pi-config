@@ -1065,6 +1065,18 @@ export function shellQuotePosix(arg: string): string {
 }
 
 
+/** Host and port of a hub address such as `pi_ws_remote_url`. */
+export function parseHubUrl(url: string): { host: string; port: number; secure: boolean } | null {
+  try {
+    const parsed = new URL(url);
+    const secure = parsed.protocol === "wss:" || parsed.protocol === "https:";
+    const host = parsed.hostname.replace(/^\[|\]$/g, "");
+    return host ? { host, port: Number(parsed.port) || (secure ? 443 : 19192), secure } : null;
+  } catch {
+    return null;
+  }
+}
+
 /**
  * Derive a non-loopback hub `/api/health` probe URL and `/ws/peer` URL for remote machines.
  * Immediately fails with an actionable message if `pi_ws_bind` is loopback (`127.0.0.1` / `::1`).
@@ -1072,10 +1084,29 @@ export function shellQuotePosix(arg: string): string {
 export function resolveHubProbeUrlForRemote(opts: {
   bind: string;
   port: number;
+  /** `pi_ws_remote_url`: the hub runs on another machine, so `bind` and `port` of this one do not matter. */
+  remoteUrl?: string;
   interfaces?: NodeJS.Dict<os.NetworkInterfaceInfo[]>;
 }):
   | { ok: true; probeUrl: string; wsUrl: string; wsPeerUrl: string; host: string; port: number }
   | { ok: false; error: string } {
+  if (opts.remoteUrl) {
+    const hub = parseHubUrl(opts.remoteUrl);
+    if (!hub) return { ok: false, error: "Invalid pi_ws_remote_url" };
+    if (isLoopbackBindAddress(hub.host)) {
+      return { ok: false, error: `pi_ws_remote_url points to this machine (${hub.host}); other machines cannot reach the hub there.` };
+    }
+    const authority = `${formatHostForUrl(hub.host)}:${hub.port}`;
+    const wsUrl = `${hub.secure ? "wss" : "ws"}://${authority}`;
+    return {
+      ok: true,
+      host: hub.host,
+      port: hub.port,
+      probeUrl: `${hub.secure ? "https" : "http"}://${authority}/api/health`,
+      wsUrl,
+      wsPeerUrl: `${wsUrl}/ws/peer`,
+    };
+  }
   const parsedBind = parseBindAddress(opts.bind);
   if (!parsedBind) {
     return {

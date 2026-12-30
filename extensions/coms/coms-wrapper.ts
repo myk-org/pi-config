@@ -14,7 +14,7 @@ import * as os from "node:os";
 import * as path from "node:path";
 import { promisify } from "node:util";
 import { isLoopbackBindAddress } from "../shared/lan-host.js";
-import { buildPidashComsPeersPayload, parseFlags, persistState, syncComsActiveTools } from "./coms-shared.js";
+import { buildPidashComsPeersPayload, hubHint, parseFlags, persistState, syncComsActiveTools } from "./coms-shared.js";
 import {
     createComsPeerRuntime,
     type ComsActivationOrigin,
@@ -94,6 +94,7 @@ import {
     validateRemoteMachineAlias,
     type PeerPoolCapacityBreakdown,
     type ProvisionRemoteHubConfigResult,
+    type RedactedRemoteMachineRecord,
     type RemoteMachineProbeResult,
     type RemoteMachineRecord,
     type RemoteMachineTeardownTarget,
@@ -1390,6 +1391,7 @@ function wsHubHttpJson(
     baseUrl: string,
     method: "GET" | "DELETE",
     pathname: string,
+    token?: string,
     timeoutMs = 800,
 ): Promise<{ status: number; body: any } | null> {
     let parsed: URL;
@@ -1413,6 +1415,7 @@ function wsHubHttpJson(
                 path: `${parsed.pathname}${parsed.search}`,
                 method,
                 timeout: timeoutMs,
+                ...(token ? { headers: { Authorization: `Bearer ${token}` } } : {}),
                 agent: false,
             },
             (res) => {
@@ -1441,8 +1444,8 @@ function wsHubHttpJson(
 
 /**
  * Best-effort revocation of persisted `pi-ws-server` peer bearer tokens belonging to killed peers.
- * Because `/api/tokens` is strictly loopback-only on `pi-ws-server`, resolves loopback candidate
- * URLs (`127.0.0.1:<port>` / `[::1]:<port>`) when `wsHubUrl` uses a non-loopback address (#1921).
+ * `/api/tokens` answers on loopback or to the token of a connected machine: a hub on this machine is asked on
+ * `127.0.0.1:<port>` / `[::1]:<port>` also when `wsHubUrl` uses another address (#1921), a remote hub directly.
  */
 export async function revokePeerWsTokens(
     entries: readonly Pick<KillPlanEntry, "name" | "project" | "container">[],
@@ -1456,14 +1459,14 @@ export async function revokePeerWsTokens(
     if (!target) return 0;
 
     const proto = target.httpBaseUrl.startsWith("https://") ? "https" : "http";
-    const candidateBaseUrls = isLoopbackBindAddress(target.host)
+    const candidateBaseUrls = isLoopbackBindAddress(target.host) || getRemoteHubConfig()
         ? [target.httpBaseUrl]
         : [`${proto}://127.0.0.1:${target.port}`, `${proto}://[::1]:${target.port}`];
 
     let activeBaseUrl: string | null = null;
     let listRes: { status: number; body: any } | null = null;
     for (const baseUrl of candidateBaseUrls) {
-        const res = await wsHubHttpJson(baseUrl, "GET", "/api/tokens");
+        const res = await wsHubHttpJson(baseUrl, "GET", "/api/tokens", target.token);
         if (res?.status === 200) {
             activeBaseUrl = baseUrl;
             listRes = res;
@@ -1504,6 +1507,7 @@ export async function revokePeerWsTokens(
             activeBaseUrl,
             "DELETE",
             `/api/tokens/${encodeURIComponent(tok.tokenId)}`,
+            target.token,
         );
         if (delRes?.status === 200) {
             revoked++;
@@ -3241,8 +3245,37 @@ export function registerComs(pi: ExtensionAPI, options: RegisterComsOptions = {}
         };
     };
 
+    /** Machines of the remote hub, which decides which exist and are enabled. */
+    let hubMachines: RemoteMachineRecord[] | null = null;
+
+    /** SSH and Rex details are different on each machine, so they come from the settings here. */
+    const rememberHubMachines = (cwd: string, machines: RedactedRemoteMachineRecord[]): void => {
+        if (!getRemoteHubConfig(cwd)) return;
+        hubMachines = null;
+        const own = readConfiguredRemoteMachines(cwd);
+        hubMachines = machines.map((m) => {
+            const { identityFile, rexId, rexHostId } = own.find((o) => o.alias === m.alias) ?? {};
+            return { ...m, tokenHash: "", identityFile, rexId, rexHostId };
+        });
+    };
+
+    const refreshHubMachines = async (cwd: string): Promise<void> => {
+        const client = getRemoteHubConfig(cwd) ? runtime.getWsHubClient() : null;
+        if (!client?.isConnected()) return;
+        try {
+            const res = await client.rpc<{ machines?: RedactedRemoteMachineRecord[] }>("machines", "list", {});
+            if (Array.isArray(res?.machines)) rememberHubMachines(cwd, res.machines);
+        } catch (err) {
+            log.warn("hub_machines_refresh_failed", { error: err instanceof Error ? err.message : String(err) });
+        }
+    };
+
+    /** The machines belong to the remote hub: without it, a change here would be lost. */
+    const noRemoteHub = () => ({ ok: false as const, error: `The remote hub did not make the change — ${hubHint()}` });
+
     const readConfiguredRemoteMachines = (cwdOverride?: string): RemoteMachineRecord[] => {
         const cwd = cwdOverride || liveCtx?.cwd || process.cwd();
+        if (hubMachines && getRemoteHubConfig(cwd)) return hubMachines;
         try {
             const raw = readSettingFn(cwd, "remote_machines");
             const normalized = normalizeRemoteMachinesList(raw, { mode: "lenient" });
@@ -3354,7 +3387,10 @@ export function registerComs(pi: ExtensionAPI, options: RegisterComsOptions = {}
             if (hub) {
                 try {
                     const res = await hub.rpc<{ machines?: RemoteMachineView[] }>("machines", "list", {});
-                    if (Array.isArray(res?.machines)) return res.machines;
+                    if (Array.isArray(res?.machines)) {
+                        rememberHubMachines(cwd, res.machines);
+                        return res.machines;
+                    }
                 } catch { /* fallback to local global settings */ }
             }
             clearSettingsCache();
@@ -3383,14 +3419,14 @@ export function registerComs(pi: ExtensionAPI, options: RegisterComsOptions = {}
         const resolveLocalHubWsUrl = (): string | null => {
             const hubBind = String(getSetting(cwd, "pi_ws_bind") || "127.0.0.1");
             const hubPort = Number(getSetting(cwd, "pi_ws_port")) || 19192;
-            const target = resolveHubProbeUrlForRemote({ bind: hubBind, port: hubPort });
+            const target = resolveHubProbeUrlForRemote({ bind: hubBind, port: hubPort, remoteUrl: getRemoteHubConfig(cwd)?.url });
             return target.ok ? target.wsUrl : null;
         };
 
         const provisionLocally = async (machine: RemoteMachineRecord): Promise<ProvisionRemoteHubConfigResult> => {
             const hubBind = String(getSetting(cwd, "pi_ws_bind") || "127.0.0.1");
             const hubPort = Number(getSetting(cwd, "pi_ws_port")) || 19192;
-            const target = resolveHubProbeUrlForRemote({ bind: hubBind, port: hubPort });
+            const target = resolveHubProbeUrlForRemote({ bind: hubBind, port: hubPort, remoteUrl: getRemoteHubConfig(cwd)?.url });
             if (!target.ok) return { ok: false, error: target.error };
             const hubToken = ensurePiWsHubToken(cwd);
             return await provisionRemoteHubConfigViaRex(machine, target.wsUrl, hubToken, { logger: log });
@@ -3540,6 +3576,7 @@ export function registerComs(pi: ExtensionAPI, options: RegisterComsOptions = {}
                                 _settingsAuth: mintSettingsRpcAuth(tuiProof, {
                                     action: "machines.import_rex",
                                     binding: buildSettingsRpcSessionBinding(hub.getSessionId() ?? ""),
+                                    secret: hub.getSettingsSecret?.(),
                                 }),
                             },
                             { timeoutMs: isAuto ? 4_000 : 25_000 },
@@ -3557,6 +3594,7 @@ export function registerComs(pi: ExtensionAPI, options: RegisterComsOptions = {}
                         return { ok: false, error: err instanceof Error ? err.message : String(err) };
                     }
                 }
+                if (getRemoteHubConfig(cwd)) return noRemoteHub();
                 const maxPeersOpts = normalizeRexImportMaxPeersOptions({
                     maxPeers: opts?.maxPeers,
                     maxPeersByAlias: opts?.maxPeersByAlias,
@@ -3770,6 +3808,7 @@ export function registerComs(pi: ExtensionAPI, options: RegisterComsOptions = {}
                                 _settingsAuth: mintSettingsRpcAuth(tuiProof, {
                                     action: "machines.add",
                                     binding: buildSettingsRpcSessionBinding(hub.getSessionId() ?? ""),
+                                    secret: hub.getSettingsSecret?.(),
                                 }),
                             },
                             { timeoutMs: 25_000 },
@@ -3787,6 +3826,7 @@ export function registerComs(pi: ExtensionAPI, options: RegisterComsOptions = {}
                         return { ok: false, error: err instanceof Error ? err.message : String(err) };
                     }
                 }
+                if (getRemoteHubConfig(cwd)) return noRemoteHub();
                 const { plaintextToken, tokenHash } = mintRemoteMachineToken();
                 const normalized = normalizeRemoteMachineEntry({
                     ...input,
@@ -3850,6 +3890,7 @@ export function registerComs(pi: ExtensionAPI, options: RegisterComsOptions = {}
                                 _settingsAuth: mintSettingsRpcAuth(tuiProof, {
                                     action: "machines.update",
                                     binding: buildSettingsRpcSessionBinding(hub.getSessionId() ?? ""),
+                                    secret: hub.getSettingsSecret?.(),
                                 }),
                             },
                             { timeoutMs: 25_000 },
@@ -3868,6 +3909,7 @@ export function registerComs(pi: ExtensionAPI, options: RegisterComsOptions = {}
                         return { ok: false, error: err instanceof Error ? err.message : String(err) };
                     }
                 }
+                if (getRemoteHubConfig(cwd)) return noRemoteHub();
                 clearSettingsCache();
                 const current = readConfiguredRemoteMachines(cwd);
                 const idx = current.findIndex((m) => m.alias === input.alias);
@@ -3920,6 +3962,7 @@ export function registerComs(pi: ExtensionAPI, options: RegisterComsOptions = {}
                                 _settingsAuth: mintSettingsRpcAuth(tuiProof, {
                                     action: "machines.sync",
                                     binding: buildSettingsRpcSessionBinding(hub.getSessionId() ?? ""),
+                                    secret: hub.getSettingsSecret?.(),
                                 }),
                             },
                             { timeoutMs: 25_000 },
@@ -3934,6 +3977,7 @@ export function registerComs(pi: ExtensionAPI, options: RegisterComsOptions = {}
                         return { ok: false, error: err instanceof Error ? err.message : String(err) };
                     }
                 }
+                if (getRemoteHubConfig(cwd)) return noRemoteHub();
                 clearSettingsCache();
                 const machine = readConfiguredRemoteMachines(cwd).find((m) => m.alias === alias);
                 if (!machine) return { ok: false, error: `Remote machine "${alias}" not found` };
@@ -4077,7 +4121,7 @@ export function registerComs(pi: ExtensionAPI, options: RegisterComsOptions = {}
                 const machine = readConfiguredRemoteMachines(cwd).find((m) => m.alias === alias);
                 const hubBind = String(getSetting(cwd, "pi_ws_bind") || "127.0.0.1");
                 const hubPort = Number(getSetting(cwd, "pi_ws_port")) || 19192;
-                const probeTarget = resolveHubProbeUrlForRemote({ bind: hubBind, port: hubPort });
+                const probeTarget = resolveHubProbeUrlForRemote({ bind: hubBind, port: hubPort, remoteUrl: getRemoteHubConfig(cwd)?.url });
                 const hubProbeUrl = probeTarget.ok ? probeTarget.probeUrl : `http://${hubBind}:${hubPort}/api/health`;
                 if (!machine) {
                     return {
@@ -4135,6 +4179,7 @@ export function registerComs(pi: ExtensionAPI, options: RegisterComsOptions = {}
                                 _settingsAuth: mintSettingsRpcAuth(tuiProof, {
                                     action: "machines.set_enabled",
                                     binding: buildSettingsRpcSessionBinding(hub.getSessionId() ?? ""),
+                                    secret: hub.getSettingsSecret?.(),
                                 }),
                             },
                         );
@@ -4145,6 +4190,7 @@ export function registerComs(pi: ExtensionAPI, options: RegisterComsOptions = {}
                         return { ok: false, error: err instanceof Error ? err.message : String(err) };
                     }
                 }
+                if (getRemoteHubConfig(cwd)) return noRemoteHub();
                 clearSettingsCache();
                 const current = readConfiguredRemoteMachines(cwd);
                 const idx = current.findIndex((m) => m.alias === alias);
@@ -4174,6 +4220,7 @@ export function registerComs(pi: ExtensionAPI, options: RegisterComsOptions = {}
                                 _settingsAuth: mintSettingsRpcAuth(tuiProof, {
                                     action: "machines.rotate_token",
                                     binding: buildSettingsRpcSessionBinding(hub.getSessionId() ?? ""),
+                                    secret: hub.getSettingsSecret?.(),
                                 }),
                             },
                             { timeoutMs: 25_000 },
@@ -4191,6 +4238,7 @@ export function registerComs(pi: ExtensionAPI, options: RegisterComsOptions = {}
                         return { ok: false, error: err instanceof Error ? err.message : String(err) };
                     }
                 }
+                if (getRemoteHubConfig(cwd)) return noRemoteHub();
                 clearSettingsCache();
                 const current = readConfiguredRemoteMachines(cwd);
                 const idx = current.findIndex((m) => m.alias === alias);
@@ -4216,6 +4264,7 @@ export function registerComs(pi: ExtensionAPI, options: RegisterComsOptions = {}
                                 _settingsAuth: mintSettingsRpcAuth(tuiProof, {
                                     action: "machines.remove",
                                     binding: buildSettingsRpcSessionBinding(hub.getSessionId() ?? ""),
+                                    secret: hub.getSettingsSecret?.(),
                                 }),
                             },
                         );
@@ -4226,6 +4275,7 @@ export function registerComs(pi: ExtensionAPI, options: RegisterComsOptions = {}
                         return { ok: false, error: err instanceof Error ? err.message : String(err) };
                     }
                 }
+                if (getRemoteHubConfig(cwd)) return noRemoteHub();
                 clearSettingsCache();
                 const current = readConfiguredRemoteMachines(cwd);
                 const next = current.filter((m) => m.alias !== alias);
@@ -4839,7 +4889,10 @@ export function registerComs(pi: ExtensionAPI, options: RegisterComsOptions = {}
                           message: string;
                       }
                 >("coms", "slot.reserve", params, { timeoutMs: 3_000 });
-            } catch { /* fall through to HTTP */ }
+            } catch (err) {
+                // Next try: HTTP.
+                log.warn("coms_spawn_slot_rpc_failed", { error: err instanceof Error ? err.message : String(err) });
+            }
         }
         return await reserveWsHubSpawnSlot(params, {
             wsHubUrl: options.wsHubUrl,
@@ -4912,6 +4965,7 @@ export function registerComs(pi: ExtensionAPI, options: RegisterComsOptions = {}
         const isExplicitLocal = requestedMachineRaw.toLowerCase() === "local";
         const isExplicitRemote = requestedMachineRaw.length > 0 && !isExplicitLocal;
         const remoteEnabled = readRemoteMachinesEnabled(resolvedCwd);
+        if (remoteEnabled && !isExplicitLocal) await refreshHubMachines(resolvedCwd);
         const configuredMachines = readConfiguredRemoteMachines(resolvedCwd);
         const maxConcurrentPeers = readMaxConcurrentPeers(resolvedCwd);
 
@@ -4951,6 +5005,7 @@ export function registerComs(pi: ExtensionAPI, options: RegisterComsOptions = {}
                 wsHubToken: options.wsHubToken,
             });
             const localHubHttpBaseUrl = hubConn?.httpBaseUrl ?? `http://127.0.0.1:${hubPort}`;
+            const remoteHubUrl = getRemoteHubConfig(resolvedCwd)?.url;
             const liveRows = liveRowsOverride ?? (await fetchHubRows("*")) ?? cachedHubRows;
             let remoteRes: Awaited<ReturnType<typeof spawnRemotePeerFn>>;
             try {
@@ -4967,6 +5022,8 @@ export function registerComs(pi: ExtensionAPI, options: RegisterComsOptions = {}
                     hubBind,
                     hubPort,
                     localHubHttpBaseUrl,
+                    ...(remoteHubUrl ? { hubUrl: remoteHubUrl } : {}),
+                    ...(hubConn?.token ? { hubToken: hubConn.token } : {}),
                     agentDir: resolvePiAgentDir(),
                     podmanBaseImage: String(readSettingFn(resolvedCwd, "coms_peer_sandbox_base_image") || "").trim() || undefined,
                     podmanCpus: Number(readSettingFn(resolvedCwd, "coms_peer_sandbox_cpus")) || 4,
@@ -5034,7 +5091,7 @@ export function registerComs(pi: ExtensionAPI, options: RegisterComsOptions = {}
                 return {
                     ok: false,
                     pid: null,
-                    message: `Cannot spawn peer "${trimmedName || "peer"}": pi-ws-server is unreachable (run /pi-ws start) — cannot verify remote machine "${targetMachine.alias}" maxPeers cap.`,
+                    message: `Cannot spawn peer "${trimmedName || "peer"}": pi-ws-server is unreachable (${hubHint()}) — cannot verify remote machine "${targetMachine.alias}" maxPeers cap.`,
                 };
             }
             if (!slotRes.allowed) {
@@ -5097,7 +5154,7 @@ export function registerComs(pi: ExtensionAPI, options: RegisterComsOptions = {}
                     return {
                         ok: false,
                         pid: null,
-                        message: `Cannot spawn peer "${trimmedName || "peer"}": pi-ws-server is unreachable (run /pi-ws start) — cannot verify peer pool capacity.`,
+                        message: `Cannot spawn peer "${trimmedName || "peer"}": pi-ws-server is unreachable (${hubHint()}) — cannot verify peer pool capacity.`,
                     };
                 }
                 if (slotRes.poolCapacity) cachedPoolCapacity = slotRes.poolCapacity;
@@ -5190,7 +5247,7 @@ export function registerComs(pi: ExtensionAPI, options: RegisterComsOptions = {}
                 return {
                     ok: false,
                     pid: null,
-                    message: `Cannot spawn peer "${trimmedName || "peer"}": pi-ws-server is unreachable (run /pi-ws start) — cannot verify coms_max_concurrent_peers cap.`,
+                    message: `Cannot spawn peer "${trimmedName || "peer"}": pi-ws-server is unreachable (${hubHint()}) — cannot verify coms_max_concurrent_peers cap.`,
                 };
             }
             if (slotRes.poolCapacity) cachedPoolCapacity = slotRes.poolCapacity;
@@ -5443,7 +5500,7 @@ export function registerComs(pi: ExtensionAPI, options: RegisterComsOptions = {}
         const killedEntries: KillPlanEntry[] = [];
         const remoteKillPromises: Promise<void>[] = [];
         const killCwd = liveCtx?.cwd || process.cwd();
-        const configuredMachines = getSetting(killCwd, "remote_machines");
+        const configuredMachines = readConfiguredRemoteMachines(killCwd);
         const rawGlobalMachines = getCachedSettingsLayers(killCwd).global.remote_machines;
         const hubConn = resolveWsHubConnection({
             wsHubUrl: options.wsHubUrl,
@@ -5575,7 +5632,7 @@ export function registerComs(pi: ExtensionAPI, options: RegisterComsOptions = {}
                 log.debug("coms_peers_scope", { project: effectiveProject ?? null, everyProject: scope.everyProject, include_explicit: includeExplicit });
                 const hubRows = await fetchHubRows(effectiveProject, { throwOnAuthError: true });
                 if (hubRows === null) {
-                    throw new Error("pi-ws-server is not running — run /pi-ws start");
+                    throw new Error(`pi-ws-server is not running — ${hubHint()}`);
                 }
                 const { rows, text } = queryLivePeers(
                     { project: effectiveProject, name: params?.name, includeExplicit },

@@ -27,7 +27,7 @@ import {
   type WsHubSessionPatch,
   type WsHubSessionRecord,
 } from "../../extensions/shared/ws-hub-protocol.ts";
-import type { WsHubTokenMetadata } from "./auth.ts";
+import { isConnectedMachineToken, isPeerOfOtherMachine, type WsHubTokenMetadata } from "./auth.ts";
 
 const log = createLogger("pi-ws-hub");
 
@@ -37,6 +37,9 @@ const DEFAULT_RPC_TIMEOUT_MS = 15_000;
 const MAX_RPC_TIMEOUT_MS = 60_000;
 const MAX_CONFIRM_RPC_TIMEOUT_MS = 360_000;
 const WS_OPEN = 1;
+const SESSION_RELOAD = /^(?:session\.)?reload$/;
+/** Peer coordination that is open to sessions on the machine of the hub only. Autostart has its own rule. */
+const COMS_COORDINATION = /^(?:coms\.)?(?:peers|list|list_peers|(?:slot|waiter|supervision)\.\w+)$/;
 
 export interface WsHubSocketLike {
   readyState: number;
@@ -60,6 +63,14 @@ export interface WsHubConnectionMeta {
   remoteAddress?: string;
   /** True when `/ws/peer` authenticated via the reusable static `pi_ws_hub_token`. */
   staticHubAuth?: boolean;
+  /** The client authenticated with the token of a subagent: it may only ask its parent, and hears nothing else. */
+  confirmOnly?: boolean;
+}
+
+function isConfirmOnlyFrame(msg: WsHubMessage): boolean {
+  if (msg.type === "ping" || msg.type === "pong") return true;
+  return msg.type === "rpc.request" && msg.domain === "confirm" && !msg.targetSessionId &&
+    (msg.method === "request" || msg.method === "confirm.request");
 }
 
 export interface WsHubEventInput {
@@ -90,6 +101,8 @@ export interface WsHubRpcContext {
   isLoopback?: boolean;
   token?: WsHubTokenMetadata | null;
   remoteMachine?: WsHubAuthenticatedRemoteMachine | null;
+  /** Connection secret of a Pi session on a connected machine, which has another settings key file than this one. */
+  machineSessionSecret?: (sessionId: string) => string | undefined;
   broadcastEvent: (ev: WsHubEventInput) => void;
   callPeerRpc: <T = unknown>(
     targetSessionId: string,
@@ -123,6 +136,8 @@ export interface WsHubEventContext {
 export interface WsHubHttpContext {
   remoteCaller: boolean;
   isLoopback?: boolean;
+  /** The request comes from a connected machine and counts as local, but its process ids are not of this machine. */
+  otherMachine?: boolean;
   token?: WsHubTokenMetadata | null;
 }
 
@@ -321,7 +336,7 @@ function canReplaceExistingPeer(
  * `remote_machines` entry. The hostname is only a claim, so a name that belongs to a configured
  * machine gets a suffix: the peer connects, but is never taken for that machine.
  */
-function unverifiedMachineLabel(
+export function unverifiedMachineLabel(
   claimedHostname: string | undefined,
   resolveMachine: WsHubOptions["resolveStaticHubMachine"],
 ): string {
@@ -499,6 +514,7 @@ export function createWsHub(opts: WsHubOptions = {}): WsHub {
     const baseMsg = makeEventMessage(ev);
     let redactedMsg: WsHubEventMessage | null = null;
     for (const client of clients) {
+      if (client.meta.confirmOnly) continue;
       if (ev.filterForClient) {
         const decision = ev.filterForClient(client.meta);
         if (decision === "drop") continue;
@@ -528,6 +544,19 @@ export function createWsHub(opts: WsHubOptions = {}): WsHub {
     return Boolean(peer && peer.ws.readyState === WS_OPEN);
   }
 
+  /** A Pi session of a connected machine manages peers, machines and reloads like a session on this machine. */
+  function isConnectedMachineSession(peer: PeerConn | undefined): boolean {
+    return isConnectedMachineToken(peer?.meta.token) && peer?.session?.supervised === false;
+  }
+
+  function machineSessionSecret(sessionId: string): string | undefined {
+    return isConnectedMachineSession(peers.get(sessionId)) ? peerSessionSecrets.get(sessionId)?.secret : undefined;
+  }
+
+  function getsRedactedEvents(peer: PeerConn): boolean {
+    return (peer.meta.remoteCaller || isPeerOfOtherMachine(peer.meta.token)) && !isConnectedMachineSession(peer);
+  }
+
   function sendEventToPeer(sessionId: string, ev: WsHubEventInput): boolean {
     const peer = peers.get(sessionId);
     if (!peer || peer.ws.readyState !== WS_OPEN) return false;
@@ -536,7 +565,7 @@ export function createWsHub(opts: WsHubOptions = {}): WsHub {
       return false;
     }
     const baseMsg = makeEventMessage(ev);
-    if (peer.meta.remoteCaller) {
+    if (getsRedactedEvents(peer)) {
       return safeSend(peer.ws, redactEventForRemote(baseMsg));
     }
     return safeSend(peer.ws, baseMsg);
@@ -552,7 +581,7 @@ export function createWsHub(opts: WsHubOptions = {}): WsHub {
         closeDisabledRemotePeer(peer);
         continue;
       }
-      if (peer.meta.remoteCaller) {
+      if (getsRedactedEvents(peer)) {
         if (!redactedMsg) {
           redactedMsg = redactEventForRemote(baseMsg);
         }
@@ -716,14 +745,18 @@ export function createWsHub(opts: WsHubOptions = {}): WsHub {
     }
 
     if (handler?.onRpc) {
+      const asLocal =
+        callerSessionId !== undefined &&
+        isConnectedMachineSession(peers.get(callerSessionId)) &&
+        (req.domain === "machines" || (req.domain === "session" && SESSION_RELOAD.test(req.method)) || (req.domain === "coms" && COMS_COORDINATION.test(req.method)));
       const ctx: WsHubRpcContext = {
         callerRole,
         callerSessionId,
         callerConnId,
-        remoteCaller: meta.remoteCaller,
-        isLoopback: meta.isLoopback,
-        token: meta.token,
-        remoteMachine: meta.remoteMachine ?? null,
+        ...(asLocal
+          ? { remoteCaller: false, isLoopback: true, token: null, remoteMachine: null }
+          : { remoteCaller: meta.remoteCaller || isPeerOfOtherMachine(meta.token), isLoopback: meta.isLoopback, token: meta.token, remoteMachine: meta.remoteMachine ?? null }),
+        machineSessionSecret,
         broadcastEvent,
         callPeerRpc,
         forwardToPeer: (targetSessionId, fwdReq) =>
@@ -1142,6 +1175,18 @@ export function createWsHub(opts: WsHubOptions = {}): WsHub {
       const msg = decodeRaw(rawData);
       if (!msg) {
         log.debug("ws_hub_client_invalid_frame");
+        return;
+      }
+      if (meta.confirmOnly && !isConfirmOnlyFrame(msg)) {
+        log.warn("ws_hub_confirm_client_refused", { type: msg.type });
+        if (msg.type === "rpc.request") {
+          safeSend(ws, {
+            type: "rpc.response",
+            msgId: msg.msgId,
+            ok: false,
+            error: { code: "unauthorized", message: "The token of a subagent only allows prompts to its parent" },
+          });
+        }
         return;
       }
 

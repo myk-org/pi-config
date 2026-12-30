@@ -40,6 +40,7 @@ import {
   formatWorktreeStatusSummary,
   formatWorktreeTable,
   inspectLiveComsPeers,
+  withoutOtherMachines,
   isGitForceRemoveError,
   runClipboardCommand,
   type GhPrListRunner,
@@ -212,6 +213,24 @@ describe("parseWorktreePorcelain & listWorktreesAsync (#1316)", () => {
     } finally {
       rmSync(tmpRepo, { recursive: true, force: true });
     }
+  });
+});
+
+describe("sessions of other machines (#2378)", () => {
+  it("leaves out the same path on another machine, and keeps everything it is not sure about (#2378)", () => {
+    const row = (sessionId: string, machine: string, more = {}) => ({ sessionId, machine, remote: true, backend: "native", supervised: false, cwd: "/home/dev/demo", ...more });
+    const rows = [
+      row("own", "desk"),
+      row("same-machine", "desk"),
+      row("other-machine", "build-host"),
+      row("container", "build-host", { backend: "podman", supervised: true }),
+      row("next-to-hub", "hub-host", { remote: undefined }),
+    ];
+    const left = (own: string | null, list = rows) => withoutOtherMachines(list, own).map((r: any) => r.sessionId);
+    assert.deepEqual(left("own"), ["own", "same-machine", "container", "next-to-hub"]);
+    assert.deepEqual(left("next-to-hub"), ["container", "next-to-hub"], "on the machine of the hub");
+    assert.equal(left("container").length, 5, "a container does not know its machine");
+    assert.equal(left(null).length, 5);
   });
 });
 

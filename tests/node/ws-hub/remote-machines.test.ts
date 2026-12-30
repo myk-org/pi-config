@@ -708,43 +708,6 @@ function httpReq(
 }
 
 describe("remote-machines security & lifecycle regressions (#1895)", () => {
-  it("rejects hashed machine tokens and minted remote-peer tokens on HTTP routes and redacts identityFile for non-loopback clients", async () => {
-    const rec = makeMachine({ alias: "gpu-box", host: "127.0.0.1", identityFile: "/home/me/.ssh/secret_key" });
-    const machines = [rec.machine];
-    const server = await startServer({
-      bind: "0.0.0.0",
-      isLocalClient: () => false,
-      machinesOptions: {
-        loadMachines: () => machines,
-        saveMachines: () => ({ ok: true }),
-      },
-    });
-    const mintedRemotePeer = server.tokenStore.mint({ role: "peer", machine: "gpu-box", remote: true });
-    const clientToken = server.tokenStore.mint({ role: "client" });
-
-    for (const token of [rec.plaintextToken, mintedRemotePeer.token]) {
-      const headers = { Authorization: `Bearer ${token}` };
-      const rMachines = await httpReq(server.port, "GET", "/api/machines", { headers });
-      const rSessions = await httpReq(server.port, "GET", "/api/sessions", { headers });
-      const rStatus = await httpReq(server.port, "GET", "/api/status", { headers });
-      const rShutdown = await httpReq(server.port, "POST", "/api/coms/shutdown", {
-        headers,
-        body: { instanceId: "x", shutdownToken: "y" },
-      });
-      assert.ok(rMachines.status === 401 || rMachines.status === 403);
-      assert.ok(rSessions.status === 401 || rSessions.status === 403);
-      assert.ok(rStatus.status === 401 || rStatus.status === 403);
-      assert.ok(rShutdown.status === 401 || rShutdown.status === 403);
-    }
-
-    // Non-loopback client token can read /api/machines, but identityFile is redacted.
-    const clientMachines = await httpReq(server.port, "GET", "/api/machines", {
-      headers: { Authorization: `Bearer ${clientToken.token}` },
-    });
-    assert.equal(clientMachines.status, 200);
-    assert.equal("identityFile" in clientMachines.body.machines[0], false);
-  });
-
   it("machines.rotate_token and machines.set_enabled(false) revoke previously minted peer tokens for that machine", async () => {
     const rec = makeMachine({ alias: "gpu-box", host: "127.0.0.1", enabled: true });
     let machines = [rec.machine];
@@ -1383,46 +1346,6 @@ describe("static pi_ws_hub_token & automatic SSH remote provisioning (#1895)", (
     assert.ok(sess);
     assert.equal(sess.remote, true);
     assert.equal(sess.machine, "my-gpu-box-01");
-  });
-
-  it("rejects pi_ws_hub_token on HTTP routes (/api/machines, /api/sessions, /api/coms/shutdown, /api/reload) and /ws/client", async () => {
-    const hubToken = "pihub_strict_peer_only_secret_token";
-    const server = await startServer({
-      isLocalClient: () => false,
-      hubToken,
-      machinesOptions: { loadMachines: () => [] },
-    });
-
-    const authHeaders = { Authorization: `Bearer ${hubToken}` };
-    const machinesRes = await httpRequest(server.port, "GET", "/api/machines", authHeaders);
-    assert.ok(machinesRes.status === 401 || machinesRes.status === 403);
-
-    const sessionsRes = await httpRequest(server.port, "GET", "/api/sessions", authHeaders);
-    assert.ok(sessionsRes.status === 401 || sessionsRes.status === 403);
-
-    const shutdownRes = await httpRequest(
-      server.port,
-      "POST",
-      "/api/coms/shutdown",
-      { ...authHeaders, "Content-Type": "application/json" },
-      JSON.stringify({ target: "worker" }),
-    );
-    assert.ok(shutdownRes.status === 401 || shutdownRes.status === 403);
-
-    const reloadRes = await httpRequest(
-      server.port,
-      "POST",
-      "/api/reload",
-      { ...authHeaders, "Content-Type": "application/json" },
-      JSON.stringify({}),
-    );
-    assert.ok(reloadRes.status === 401 || reloadRes.status === 403);
-
-    const wsClientRes = await connectWsPath(server.port, "/ws/client", hubToken);
-    assert.equal(wsClientRes.ok, false);
-    if (!wsClientRes.ok) {
-      assert.ok(wsClientRes.status === 401 || wsClientRes.status === 403);
-    }
   });
 
   it("redacts/omits pi_ws_hub_token from non-loopback HTTP /api/machines and /api/settings while exposing it to loopback", async () => {

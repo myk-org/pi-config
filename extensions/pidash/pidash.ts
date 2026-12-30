@@ -2655,6 +2655,7 @@ export function registerPidash(
             binding: buildSettingsRpcTargetBinding(getActiveSessionId(), parsed.scope, parsed.key),
             ctx: client.lastCtx,
             source: "pidash-browser-ui",
+            secret: attachedSharedHubClient?.getSettingsSecret?.(),
           });
           if (!auth.ok) {
             log.warn("pidash_browser_settings_set_forbidden", {
