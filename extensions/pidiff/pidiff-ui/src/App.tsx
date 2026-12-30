@@ -6,7 +6,7 @@ import { useFileTree, FileTree, useFileTreeSelection } from "@pierre/trees/react
 import { ChevronDown, GitBranch, LayoutDashboard, Menu, Moon, Pencil, RefreshCw, Send, Sun, X } from "lucide-react";
 import { themeToTreeStyles, type GitStatusEntry } from "@pierre/trees";
 import { cn } from "./lib/utils";
-import { countChangedLines, toPatch, type LineCounts } from "./lib/file-diff";
+import { countChangedLines, toPatch, type FileChange, type LineCounts } from "./lib/file-diff";
 import { pierreFileCacheKey } from "./lib/file-cache-key";
 import { createLogger } from "./lib/create-logger";
 import { useDiffSessionController, type RefreshButtonState } from "./lib/diff-session-controller";
@@ -90,6 +90,7 @@ export interface PreparedDiffFile {
   key: string;
   path: string;
   area?: "staged" | "unstaged";
+  change: FileChange;
   oldFile: FileContents;
   newFile: FileContents;
   contentUnavailable?: boolean;
@@ -127,6 +128,7 @@ export function prepareDiffFiles(files: readonly FileDiffData[]): PreparedDiffFi
       key: `${file.area}-${file.name}`,
       path: file.name,
       area: file.area !== "committed" ? file.area : undefined,
+      change: { status: file.status, ...(file.oldName ? { oldName: file.oldName } : {}) },
       oldFile: { name: file.name, contents: oldContents, cacheKey: pierreFileCacheKey(file.name, oldContents) },
       newFile: { name: file.name, contents: newContents, cacheKey: pierreFileCacheKey(file.name, newContents) },
       ...(file.contentUnavailable ? { contentUnavailable: true, unavailableReason: file.unavailableReason } : {}),
@@ -192,16 +194,23 @@ export function prepareFileDiffs(files: readonly PreparedDiffFile[]): Map<string
   return diffs;
 }
 
-/** Link to this session in PiDash. Null when PiDash is off or this browser cannot reach it. */
+/** Link to this session in PiDash. Null while PiDash does not run or this browser cannot reach it. */
 function usePidashUrl(sessionId: string | undefined): string | null {
   const [pidash, setPidash] = useState<{ port: number; bind: string } | null>(null);
   useEffect(() => {
     let live = true;
-    fetch("/api/health")
-      .then((res) => res.json())
-      .then((health) => { if (live) setPidash(health.pidash ?? null); })
-      .catch((error) => log.warn("could not ask for the PiDash address", { error: String(error) }));
-    return () => { live = false; };
+    const ask = () => {
+      fetch("/api/pidash", { cache: "no-store" })
+        .then((res) => (res.ok ? res.json() : null))
+        .then((address) => { if (live) setPidash(address); })
+        .catch((error) => log.warn("could not ask for the PiDash address", { error: String(error) }));
+    };
+    ask();
+    window.addEventListener("focus", ask);
+    return () => {
+      live = false;
+      window.removeEventListener("focus", ask);
+    };
   }, []);
   if (!pidash) return null;
   const host = resolveCrossDaemonHost(window.location.hostname, "localhost", pidash.bind);
@@ -223,8 +232,8 @@ function FileCardHeader({ path, area, counts, copyText, copyTitle, collapsed, on
   counts?: LineCounts;
   copyText: string;
   copyTitle: string;
-  collapsed?: boolean;
-  onToggle?: () => void;
+  collapsed: boolean;
+  onToggle: () => void;
 }) {
   const nameStart = path.lastIndexOf("/") + 1;
   const name = (
@@ -236,18 +245,16 @@ function FileCardHeader({ path, area, counts, copyText, copyTitle, collapsed, on
   );
   return (
     <div className="flex min-w-0 items-center gap-2.5 px-3 py-2">
-      {onToggle ? (
-        <button
-          type="button"
-          onClick={onToggle}
-          aria-expanded={!collapsed}
-          title={collapsed ? "Expand" : "Collapse"}
-          className="flex min-w-0 flex-1 cursor-pointer items-center gap-2 text-left"
-        >
-          <ChevronDown className={cn("size-4 shrink-0 text-muted-foreground transition-transform", collapsed && "-rotate-90")} />
-          {name}
-        </button>
-      ) : <span className="flex min-w-0 flex-1">{name}</span>}
+      <button
+        type="button"
+        onClick={onToggle}
+        aria-expanded={!collapsed}
+        title={collapsed ? "Expand" : "Collapse"}
+        className="flex min-w-0 flex-1 cursor-pointer items-center gap-2 text-left"
+      >
+        <ChevronDown className={cn("size-4 shrink-0 text-muted-foreground transition-transform", collapsed && "-rotate-90")} />
+        {name}
+      </button>
       {counts && <LineCountsText {...counts} />}
       {area && (
         <span className={cn(
@@ -421,6 +428,7 @@ export function App() {
         ...(activeSession.peerName ? { peerName: activeSession.peerName } : {}),
       }];
   const selectSession = (next: PiSession) => {
+    setSidebarOpen(false);
     controller.switchSession(next);
     // A reload stays on the chosen session.
     window.history?.replaceState(null, "", `?session=${encodeURIComponent(next.sessionId)}`);
@@ -588,7 +596,7 @@ export function App() {
               options={[["split", "Split"], ["unified", "Unified"]]} />
             <ViewMenu view={view} onChange={changeView} />
             {activeSession && <RefreshButton slot="header" button={refreshButton} onRefresh={controller.refresh} className={TOOL_BUTTON} />}
-            {comments.length > 0 && (
+            {activeSession && comments.length > 0 && (
               <button type="button" onClick={controller.publishReview}
                 className="inline-flex h-8 shrink-0 cursor-pointer items-center gap-1.5 rounded-lg bg-blue-600 px-3 font-medium text-white hover:bg-blue-700">
                 <Send className="size-3.5" />{publishText}
@@ -678,6 +686,7 @@ export function App() {
                 <FileBlock key={file.key}
                   fileDiff={diff.fileDiff}
                   counts={diff.counts}
+                  change={file.change}
                   path={file.path}
                   view={view}
                   pageTheme={pageTheme}
@@ -743,21 +752,23 @@ export function UnavailableFileCard({
   onResolveComment: (index: number) => void;
   onReplyComment: (index: number, body: string) => void;
 }) {
+  const [collapsed, setCollapsed] = useState(false);
   return (
     <div
       data-diff-file={file.path}
       data-pidiff-unavailable={file.unavailableReason || "unavailable"}
       className="scroll-mt-3 overflow-hidden rounded-[14px] border border-border bg-card"
     >
-      <FileCardHeader path={file.path} area={file.area} copyText={file.path} copyTitle="Copy the file name" />
-      <div className="border-t border-border px-4 py-3 text-muted-foreground">
+      <FileCardHeader path={file.path} area={file.area} copyText={file.path} copyTitle="Copy the file name"
+        collapsed={collapsed} onToggle={() => setCollapsed((c) => !c)} />
+      {!collapsed && <div className="border-t border-border px-4 py-3 text-muted-foreground">
         {file.unavailableReason === "oversized"
           ? "Working-tree diff preview unavailable (file exceeds 10 MiB limit)."
           : file.unavailableReason === "symlink"
             ? "Working-tree diff preview unavailable (symlink target not followed)."
             : "Working-tree diff preview unavailable (non-regular file or submodule)."}
-      </div>
-      {comments.length > 0 && (
+      </div>}
+      {!collapsed && comments.length > 0 && (
         <div className="border-t border-border">
           {comments.map(({ comment, globalIndex }) => (
             editingCommentIndex === globalIndex ? (
@@ -947,9 +958,10 @@ function useExplorerWidth(initial: number, min: number, max: number) {
 
 // ── FileBlock ───────────────────────────────────────────────────────
 
-export const FileBlock = memo(function FileBlock({ fileDiff, counts, path, view, pageTheme, area, comments, openForms, hasOpenForm, onAddCommentForm, onSubmitComment, onCancelCommentForm, onEditComment, onDeleteComment, onResolveComment, onReplyComment }: {
+export const FileBlock = memo(function FileBlock({ fileDiff, counts, change, path, view, pageTheme, area, comments, openForms, hasOpenForm, onAddCommentForm, onSubmitComment, onCancelCommentForm, onEditComment, onDeleteComment, onResolveComment, onReplyComment }: {
   fileDiff: FileDiffMetadata;
   counts: LineCounts;
+  change: FileChange;
   path: string;
   view: ViewOptions;
   pageTheme: Theme;
@@ -1023,7 +1035,7 @@ export const FileBlock = memo(function FileBlock({ fileDiff, counts, path, view,
   }) as React.CSSProperties, [fontSize]);
   const toggleCollapsed = useCallback(() => setCollapsed(c => !c), []);
 
-  const patch = useMemo(() => toPatch(fileDiff), [fileDiff]);
+  const patch = useMemo(() => toPatch(fileDiff, change), [fileDiff, change]);
 
   const renderAnnotation = useCallback((annotation: any) => {
     const meta = annotation?.metadata;

@@ -244,6 +244,7 @@ describe("createDiffSessionController — review comments & persistence", () => 
     assert.equal(ctrl.getState().comments.length, 1);
 
     allowSend = true;
+    ctrl.switchSession(makeSession());
     assert.equal(ctrl.publishReview(), true);
     assert.equal(ctrl.getState().comments.length, 0);
     assert.equal(storage.getItem("pidiff-comments"), null);
@@ -317,6 +318,10 @@ describe("createDiffSessionController — URL deep-link, Podman sandboxes & unav
     ctrl.handleMessage({ type: "session_added", session: second });
     assert.equal(ctrl.getState().activeSession, null);
     assert.equal(ctrl.getState().sessions.length, 2);
+    ctrl.addCommentForm("a.ts", "additions", 1);
+    ctrl.submitComment("a.ts", "additions", 1, "keep me");
+    assert.equal(ctrl.publishReview(), false);
+    assert.equal(ctrl.getState().comments.length, 1);
     assert.deepEqual(sent, []);
 
     ctrl.switchSession(second);

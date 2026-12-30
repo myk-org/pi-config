@@ -82,13 +82,20 @@ function PidiffLink({ connected }: { connected: boolean }) {
   const [url, setUrl] = useState<string | null>(null);
   useEffect(() => {
     let live = true;
-    fetch("/api/daemons", { cache: "no-store" })
-      .then((res) => (res.ok ? res.json() : null))
-      .then((data) => {
-        if (live) setUrl(buildPidiffUrl(null, data?.pidiff?.running ? data.pidiff.port : null, undefined, data?.pidiff?.bind, data?.lanHost));
-      })
-      .catch((err) => log.warn("failed to ask for the PiDiff address", { err: String(err) }));
-    return () => { live = false; };
+    const ask = () => {
+      fetch("/api/daemons", { cache: "no-store" })
+        .then((res) => (res.ok ? res.json() : null))
+        .then((data) => {
+          if (live) setUrl(buildPidiffUrl(null, data?.pidiff?.running ? data.pidiff.port : null, undefined, data?.pidiff?.bind, data?.lanHost));
+        })
+        .catch((err) => log.warn("failed to ask for the PiDiff address", { err: String(err) }));
+    };
+    ask();
+    window.addEventListener("focus", ask);
+    return () => {
+      live = false;
+      window.removeEventListener("focus", ask);
+    };
   }, [connected]);
   if (!url) return null;
   return (

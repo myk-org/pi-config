@@ -1050,7 +1050,8 @@ export function createDiffSessionController(
   }
 
   function publishReview(): boolean {
-    if (state.comments.length === 0) return false;
+    // Without a watched session, the server has nobody to send the comments to.
+    if (state.comments.length === 0 || !sessionBound) return false;
     const sent = Boolean(send({ type: "publish-review", comments: state.comments }));
     if (!sent) {
       log.warn("publish-review dropped while disconnected", { count: state.comments.length });

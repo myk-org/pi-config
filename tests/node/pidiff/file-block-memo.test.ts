@@ -118,6 +118,7 @@ describe("FileBlock memoization", () => {
             key: f.key,
             fileDiff: diffs.get(f.key)!.fileDiff,
             counts: diffs.get(f.key)!.counts,
+            change: f.change,
             path: f.path,
             view: DEFAULT_VIEW,
             pageTheme: "dark",

@@ -1,4 +1,5 @@
 import type { FileDiffMetadata } from "@pierre/diffs";
+import type { FileDiffData } from "../types.ts";
 
 export type LineCounts = { added: number; removed: number };
 
@@ -11,9 +12,20 @@ export function countChangedLines(diff: Pick<FileDiffMetadata, "hunks">): LineCo
   return counts;
 }
 
-/** The changes of one file as a patch, for the Copy button. */
-export function toPatch(diff: Pick<FileDiffMetadata, "name" | "hunks" | "additionLines" | "deletionLines">): string {
-  const lines = [`--- a/${diff.name}`, `+++ b/${diff.name}`];
+export type FileChange = { status: FileDiffData["status"]; oldName?: string };
+
+/** The changes of one file as a patch that `git apply` takes, for the Copy button. */
+export function toPatch(
+  diff: Pick<FileDiffMetadata, "name" | "hunks" | "additionLines" | "deletionLines">,
+  { status, oldName = diff.name }: FileChange,
+): string {
+  const lines = status === "renamed"
+    ? [`diff --git a/${oldName} b/${diff.name}`, `rename from ${oldName}`, `rename to ${diff.name}`]
+    : [];
+  if (diff.hunks.length > 0) {
+    lines.push(status === "added" ? "--- /dev/null" : `--- a/${oldName}`);
+    lines.push(status === "deleted" ? "+++ /dev/null" : `+++ b/${diff.name}`);
+  }
   const add = (prefix: string, source: readonly string[], from: number, count: number) => {
     for (let i = from; i < from + count; i++) {
       const text = source[i] ?? "";
