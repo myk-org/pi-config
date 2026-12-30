@@ -1,51 +1,420 @@
 {
+  "default_provider": {
+    "description": "Provider of the model Pi starts with. Used together with default_model (empty = Pi's own default)",
+    "type": "string",
+    "default": "",
+    "group": "Models"
+  },
+  "default_model": {
+    "description": "Model Pi starts with. Used together with default_provider, and replaces the default in Pi's own settings (empty = Pi's own default)",
+    "type": "string",
+    "default": "",
+    "group": "Models"
+  },
+  "default_thinking": {
+    "description": "Thinking level Pi starts with (empty = the level last used with the model)",
+    "type": "string",
+    "enum": [
+      "",
+      "off",
+      "minimal",
+      "low",
+      "medium",
+      "high",
+      "xhigh",
+      "max"
+    ],
+    "default": "",
+    "group": "Models"
+  },
+  "high_tier_models": {
+    "description": "Ordered provider/model-id list for hard work: writing code, debugging, security and design. Empty = the session model",
+    "type": "string_list",
+    "env": "PI_HIGH_TIER_MODELS",
+    "default": [],
+    "group": "Models"
+  },
+  "low_tier_models": {
+    "description": "Ordered provider/model-id list for simple work: searching, documentation, small reviews. Dreaming uses it too, unless internal_operations_model is set. Empty = the session model",
+    "type": "string_list",
+    "env": "PI_LOW_TIER_MODELS",
+    "default": [],
+    "group": "Models"
+  },
+  "free_tier_models": {
+    "description": "Ordered provider/model-id list for mechanical work: git, GitHub, running tests, fetching docs. Empty = low_tier_models",
+    "type": "string_list",
+    "env": "PI_FREE_TIER_MODELS",
+    "default": [],
+    "group": "Models"
+  },
+  "claude_sdk_enabled": {
+    "description": "Offer the models of your Claude plan as claude-sdk when the claude CLI is installed and signed in",
+    "type": "bool",
+    "env": "PI_CLAUDE_SDK_ENABLED",
+    "default": true,
+    "group": "Models"
+  },
+  "codex_acp_enabled": {
+    "description": "Offer the Codex models of your ChatGPT plan as codex-acp when the codex CLI is installed and signed in",
+    "type": "bool",
+    "env": "PI_CODEX_ACP_ENABLED",
+    "default": true,
+    "group": "Models"
+  },
+  "codex_acp_long_context": {
+    "description": "Use the largest context window the ChatGPT plan allows for Codex models (about 828K tokens). Input above 272K costs more",
+    "type": "bool",
+    "env": "PI_CODEX_ACP_LONG_CONTEXT",
+    "default": false,
+    "group": "Models"
+  },
+  "vertex_claude_1m": {
+    "description": "Register Vertex AI Claude models with 1M token context window",
+    "type": "bool",
+    "env": "VERTEX_CLAUDE_1M",
+    "default": false,
+    "group": "Models"
+  },
+  "magic_keywords": {
+    "description": "Enable per-turn magic keywords (ultrathink / chillax) in user prose to temporarily raise or lower thinking effort for one turn",
+    "type": "bool",
+    "env": "PI_MAGIC_KEYWORDS",
+    "default": true,
+    "group": "Models"
+  },
+  "backup_model_failover_enabled": {
+    "description": "Enable opt-in automatic failover to backup_models on pre-stream provider errors (HTTP 429/5xx, rate limits, connection failures before output starts)",
+    "type": "bool",
+    "env": "PI_BACKUP_MODEL_FAILOVER_ENABLED",
+    "default": false,
+    "group": "Model Failover"
+  },
+  "backup_models": {
+    "description": "Ordered list of backup provider/model-id candidates tried on pre-stream provider errors when backup_model_failover_enabled is true",
+    "type": "string_list",
+    "env": "PI_BACKUP_MODELS",
+    "default": [],
+    "group": "Model Failover"
+  },
+  "backup_model_failover_cooldown_minutes": {
+    "description": "Minutes on a backup model before automatically returning to the original primary model on the next turn (0 = stay on backup / sticky, 1-1440 = auto-return after cooldown)",
+    "type": "int",
+    "env": "PI_BACKUP_MODEL_FAILOVER_COOLDOWN_MINUTES",
+    "default": 10,
+    "min": 0,
+    "max": 1440,
+    "group": "Model Failover"
+  },
+  "auto_resume_after_limit": {
+    "description": "When a claude-sdk or codex-acp plan reaches its usage limit: go on with the first usable model of backup_models and return after the reset, or without one wait for the reset and continue the work",
+    "type": "bool",
+    "env": "PI_AUTO_RESUME_AFTER_LIMIT",
+    "default": false,
+    "group": "Model Failover"
+  },
+  "job_first_response_timeout_seconds": {
+    "description": "Seconds an agent or internal operation waits for the first output of its model before it starts again on the next model (rest of its tier, then with backup_model_failover_enabled the main session model and backup_models) (0 = wait for the provider timeout)",
+    "type": "int",
+    "env": "PI_JOB_FIRST_RESPONSE_TIMEOUT_SECONDS",
+    "default": 120,
+    "min": 0,
+    "max": 3600,
+    "group": "Model Failover"
+  },
+  "advisor_enabled": {
+    "description": "Enable opt-in background read-only advisor/watchdog model to catch bugs, spec drift, or stuck retry loops (uses extra LLM tokens)",
+    "type": "bool",
+    "env": "PI_ADVISOR_ENABLED",
+    "default": false,
+    "group": "Helper Models"
+  },
+  "advisor_model": {
+    "description": "Explicit provider/model-id for the background advisor LLM (e.g. google/gemini-2.5-flash; empty = use session model)",
+    "type": "string",
+    "env": "PI_ADVISOR_MODEL",
+    "default": "",
+    "group": "Helper Models"
+  },
+  "advisor_interval_turns": {
+    "description": "Completed turns between background advisor checkpoints (1-50)",
+    "type": "int",
+    "env": "PI_ADVISOR_INTERVAL_TURNS",
+    "default": 5,
+    "min": 1,
+    "max": 50,
+    "group": "Helper Models"
+  },
+  "decision_model_enabled": {
+    "description": "Enable opt-in decision model (single-prefill classifier) for semantic gating and routing with strict fallback to static code paths",
+    "type": "bool",
+    "env": "PI_DECISION_MODEL_ENABLED",
+    "default": false,
+    "group": "Helper Models"
+  },
+  "decision_model_provider": {
+    "description": "Provider for the opt-in decision model (e.g. google, openrouter, opencode, openai, typesafe; empty = unconfigured)",
+    "type": "string",
+    "env": "PI_DECISION_MODEL_PROVIDER",
+    "default": "",
+    "group": "Helper Models"
+  },
+  "decision_model_id": {
+    "description": "Model ID for the opt-in decision model (e.g. gemini-decision-2, google/gemini-decision-2, gpt-6-luna, jev-latest; empty = unconfigured)",
+    "type": "string",
+    "env": "PI_DECISION_MODEL_ID",
+    "default": "",
+    "group": "Helper Models"
+  },
+  "decision_model_timeout_ms": {
+    "description": "Timeout in milliseconds for decision model calls before falling back to static code paths (500-30000)",
+    "type": "int",
+    "env": "PI_DECISION_MODEL_TIMEOUT_MS",
+    "default": 2500,
+    "min": 500,
+    "max": 30000,
+    "group": "Helper Models"
+  },
+  "internal_operations_provider": {
+    "description": "Provider for internal ops like dreaming (empty = use session model)",
+    "type": "string",
+    "env": "PI_INTERNAL_OPERATIONS_PROVIDER",
+    "default": "",
+    "group": "Helper Models"
+  },
+  "internal_operations_model": {
+    "description": "Model for internal ops like dreaming (empty = use session model)",
+    "type": "string",
+    "env": "PI_INTERNAL_OPERATIONS_MODEL",
+    "default": "",
+    "group": "Helper Models"
+  },
+  "agent_provider": {
+    "description": "Default provider for subagents (empty = inherit from parent)",
+    "type": "string",
+    "default": "",
+    "group": "Agents"
+  },
+  "agent_model": {
+    "description": "Default model for subagents (empty = inherit from parent)",
+    "type": "string",
+    "default": "",
+    "group": "Agents"
+  },
+  "agent_overrides": {
+    "description": "Per-agent provider, model, and thinking level overrides",
+    "type": "agent_overrides",
+    "default": {},
+    "group": "Agents"
+  },
+  "enforce_agent_routing": {
+    "description": "Mechanically block test commands that the orchestrator runs itself instead of through test-runner: off (prompt-only), overrides (only when test-runner has a model of its own), or all (always)",
+    "type": "string",
+    "enum": [
+      "off",
+      "overrides",
+      "all"
+    ],
+    "env": "PI_ENFORCE_AGENT_ROUTING",
+    "default": "overrides",
+    "group": "Agents"
+  },
+  "orchestrator_edit_write_block": {
+    "description": "Block orchestrator edit/write — force delegation to specialist subagents",
+    "type": "bool",
+    "default": false,
+    "group": "Agents"
+  },
+  "async_poll_interval_ms": {
+    "description": "Polling interval for async agent status checks (ms)",
+    "type": "int",
+    "env": "PI_ASYNC_POLL_INTERVAL_MS",
+    "default": 3000,
+    "min": 500,
+    "max": 30000,
+    "group": "Agents"
+  },
+  "async_phantom_timeout_ms": {
+    "description": "Timeout before marking async agent as phantom/dead (ms)",
+    "type": "int",
+    "env": "PI_ASYNC_PHANTOM_TIMEOUT_MS",
+    "default": 30000,
+    "min": 5000,
+    "max": 120000,
+    "group": "Agents"
+  },
+  "coms_auto_start": {
+    "description": "Automatically register interactive Pi sessions on COMS at startup so open sessions across repos can discover and message each other",
+    "type": "bool",
+    "env": "PI_COMS_AUTO_START",
+    "default": true,
+    "group": "Peers"
+  },
+  "coms_max_concurrent_peers": {
+    "description": "Maximum concurrently running supervised local COMS peers across projects (0 = unlimited; enabled remote machines enforce their own maxPeers separately; global settings or PI_COMS_MAX_CONCURRENT_PEERS env only)",
+    "type": "int",
+    "env": "PI_COMS_MAX_CONCURRENT_PEERS",
+    "default": 5,
+    "min": 0,
+    "max": 32,
+    "global_only": true,
+    "group": "Peers"
+  },
+  "coms_peer_placement_preference": {
+    "description": "Default target pool for coms_peer_spawn when machine is omitted: 'local' (local first, spill over to enabled remote machines) or 'remote' (enabled remote machines first, spill over to local; global settings or PI_COMS_PEER_PLACEMENT_PREFERENCE env only)",
+    "type": "string",
+    "enum": [
+      "local",
+      "remote"
+    ],
+    "env": "PI_COMS_PEER_PLACEMENT_PREFERENCE",
+    "default": "local",
+    "global_only": true,
+    "group": "Peers"
+  },
+  "coms_peer_sandbox": {
+    "description": "Default runtime sandbox for supervised COMS peers spawned via coms_peer_spawn ('off' = native host process, 'podman' = isolated rootless Podman container; global settings or PI_COMS_PEER_SANDBOX env only)",
+    "type": "string",
+    "env": "PI_COMS_PEER_SANDBOX",
+    "default": "off",
+    "enum": [
+      "off",
+      "podman"
+    ],
+    "global_only": true,
+    "group": "Peers"
+  },
+  "coms_peer_sandbox_cpus": {
+    "description": "CPU limit (--cpus) for rootless Podman COMS peer containers (global settings or PI_COMS_PEER_SANDBOX_CPUS env only)",
+    "type": "int",
+    "env": "PI_COMS_PEER_SANDBOX_CPUS",
+    "default": 4,
+    "min": 1,
+    "max": 128,
+    "global_only": true,
+    "group": "Peers"
+  },
+  "coms_peer_sandbox_memory": {
+    "description": "Memory limit (--memory, e.g. '4g', '8192m', range 128m–512g) for rootless Podman COMS peer containers (global settings or PI_COMS_PEER_SANDBOX_MEMORY env only)",
+    "type": "string",
+    "env": "PI_COMS_PEER_SANDBOX_MEMORY",
+    "default": "4g",
+    "global_only": true,
+    "group": "Peers"
+  },
+  "coms_peer_sandbox_pids_limit": {
+    "description": "PID limit (--pids-limit) for rootless Podman COMS peer containers (global settings or PI_COMS_PEER_SANDBOX_PIDS_LIMIT env only)",
+    "type": "int",
+    "env": "PI_COMS_PEER_SANDBOX_PIDS_LIMIT",
+    "default": 512,
+    "min": 64,
+    "max": 8192,
+    "global_only": true,
+    "group": "Peers"
+  },
+  "coms_peer_sandbox_base_image": {
+    "description": "Pinned base container image for rootless Podman COMS peer builds (never use floating :latest; global settings or PI_COMS_PEER_SANDBOX_BASE_IMAGE env only)",
+    "type": "string",
+    "env": "PI_COMS_PEER_SANDBOX_BASE_IMAGE",
+    "default": "registry.fedoraproject.org/fedora:45",
+    "global_only": true,
+    "group": "Peers"
+  },
+  "coms_max_hops": {
+    "description": "Maximum message relay hops between peers",
+    "type": "int",
+    "env": "PI_COMS_MAX_HOPS",
+    "default": 5,
+    "min": 1,
+    "max": 50,
+    "group": "Peers"
+  },
+  "coms_timeout_ms": {
+    "description": "Coms session inactivity timeout before cleanup (ms)",
+    "type": "int",
+    "env": "PI_COMS_TIMEOUT_MS",
+    "default": 1800000,
+    "min": 1000,
+    "group": "Peers"
+  },
+  "coms_task_heartbeat_ms": {
+    "description": "Interval for coms task heartbeat checks (ms)",
+    "type": "int",
+    "env": "PI_COMS_TASK_HEARTBEAT_MS",
+    "default": 300000,
+    "min": 10000,
+    "group": "Peers"
+  },
+  "coms_dir": {
+    "description": "Override default coms registry directory (empty = auto)",
+    "type": "string",
+    "env": "PI_COMS_DIR",
+    "default": "",
+    "group": "Peers"
+  },
+  "task_reminder_enabled": {
+    "description": "Nudge an idle headless COMS peer that still has open tasks",
+    "type": "bool",
+    "env": "PI_TASK_REMINDER_ENABLED",
+    "default": true,
+    "group": "Peers"
+  },
+  "task_headless_idle_reminder_minutes": {
+    "description": "Base idle minutes before a headless supervised COMS peer is nudged about open unblocked tasks (with bounded backoff)",
+    "type": "int",
+    "env": "PI_TASK_HEADLESS_IDLE_REMINDER_MINUTES",
+    "default": 2,
+    "min": 1,
+    "max": 30,
+    "group": "Peers"
+  },
   "dco": {
     "description": "Auto-inject --signoff flag for DCO compliance on git commit",
     "type": "bool",
     "env": "PI_DCO",
     "default": false,
-    "group": "Git"
+    "group": "Git & Review"
   },
   "commit_trailer": {
     "description": "Commit trailer type (e.g. Assisted-by, Co-authored-by) — comma-separated for random selection",
     "type": "bool_or_string",
     "env": "PI_COMMIT_TRAILER",
     "default": false,
-    "group": "Git"
+    "group": "Git & Review"
+  },
+  "comment_signature": {
+    "description": "Add Assisted-by: PI (model) signature to GitHub PR/issue bodies and comments",
+    "type": "bool",
+    "default": false,
+    "group": "Git & Review"
   },
   "use_worktrees": {
     "description": "Block git checkout/switch — force git worktree for branch operations",
     "type": "bool",
     "env": "PI_USE_WORKTREES",
     "default": false,
-    "group": "Git"
+    "group": "Git & Review"
   },
   "allow_push_to_protected_branches": {
     "description": "Allow commits and pushes to protected branches (main, master, etc.)",
     "type": "bool",
     "env": "PI_ALLOW_PUSH_TO_PROTECTED_BRANCHES",
     "default": false,
-    "group": "Git"
+    "group": "Git & Review"
   },
   "protected_branches_exclude": {
     "description": "Branch names excluded from protected-branch commit/push blocks (e.g. [\"dev\"])",
     "type": "string_list",
     "env": "PI_PROTECTED_BRANCHES_EXCLUDE",
     "default": [],
-    "group": "Git"
-  },
-  "comment_signature": {
-    "description": "Add Assisted-by: PI (model) signature to GitHub PR/issue bodies and comments",
-    "type": "bool",
-    "default": false,
-    "group": "Git"
+    "group": "Git & Review"
   },
   "review_loop_enforcement": {
     "description": "Enable automatic review-agent dispatch and require a clean review before commits; false disables automatic dispatch",
     "type": "bool",
     "env": "PI_REVIEW_LOOP_ENFORCEMENT",
     "default": false,
-    "group": "Review"
+    "group": "Git & Review"
   },
   "review_loop_max_cycles": {
     "description": "Maximum review cycles before stopping",
@@ -55,30 +424,95 @@
     "min": 1,
     "max": 10,
     "strict_digits": true,
-    "group": "Review"
+    "group": "Git & Review"
   },
-  "advisor_enabled": {
-    "description": "Enable opt-in background read-only advisor/watchdog model to catch bugs, spec drift, or stuck retry loops (uses extra LLM tokens)",
+  "review_learning": {
+    "description": "Show addressed review findings again before Pi edits the same files",
     "type": "bool",
-    "env": "PI_ADVISOR_ENABLED",
-    "default": false,
-    "group": "Review"
+    "env": "PI_REVIEW_LEARNING",
+    "default": true,
+    "group": "Git & Review"
   },
-  "advisor_model": {
-    "description": "Explicit provider/model-id for the background advisor LLM (e.g. google/gemini-2.5-flash; empty = use session model)",
+  "tool_permissions": {
+    "description": "Declarative last-match-wins glob permission rules per tool (allow/ask/deny), optional Pi 1.6 annotation selectors (destructive, openWorld), and per-host fetch_content rules (agent-edit protected)",
+    "type": "tool_permissions",
+    "default": {},
+    "group": "Permissions & Security"
+  },
+  "outside_cwd_access": {
+    "description": "Control access to paths outside the current working directory (cwd): allow (unrestricted, default), ask (prompt on outside paths), or deny (block outside paths). Enforced at the tool layer across read/write/edit/grep/find/ls, explicit bash paths, subagent, and coms_peer_spawn on all platforms; opaque scripts are not kernel-contained (opt into `coms_peer_sandbox: \"podman\"` for OS-level container isolation; `coms_peer_spawn` launches a native host process by default). Global-vs-project precedence is most-restrictive-wins (deny > ask > allow)",
     "type": "string",
-    "env": "PI_ADVISOR_MODEL",
-    "default": "",
-    "group": "Review"
+    "enum": [
+      "allow",
+      "ask",
+      "deny"
+    ],
+    "env": "PI_OUTSIDE_CWD_ACCESS",
+    "default": "allow",
+    "group": "Permissions & Security"
   },
-  "advisor_interval_turns": {
-    "description": "Completed turns between background advisor checkpoints (1-50)",
+  "outside_cwd_allowlist": {
+    "description": "Explicit external paths/directories outside cwd allowed under outside_cwd_access (global always applies; project applies only when untracked; agent-edit protected)",
+    "type": "string_list",
+    "default": [],
+    "group": "Permissions & Security"
+  },
+  "outside_symlinks_cwd_allowlist": {
+    "description": "Allowlisted symlinks inside cwd whose targets point outside cwd (supports '<symlink-path>' or target-pinned '<symlink-path> -> <target>'; global always applies; project applies only when untracked; agent-edit protected)",
+    "type": "string_list",
+    "default": [],
+    "group": "Permissions & Security"
+  },
+  "restricted_folders": {
+    "description": "Folder paths requiring explicit user approval before read, write, edit, search, or bash cwd access (symlink-resolved, boundary-safe; agent-edit protected)",
+    "type": "string_list",
+    "default": [],
+    "group": "Permissions & Security"
+  },
+  "dangerous_command_allowlist": {
+    "description": "Glob patterns of pre-approved dangerous commands (* = any run, ? = one char, matched against the full command text; entries added via the 'always allow' prompt option are stored exact/escaped)",
+    "type": "string_list",
+    "default": [],
+    "group": "Permissions & Security"
+  },
+  "enforcement_allowed_commands": {
+    "description": "Comma-separated bash commands exempt from orchestrator enforcement blocking",
+    "type": "string",
+    "env": "PI_ENFORCEMENT_ALLOWED_COMMANDS",
+    "default": "",
+    "group": "Permissions & Security"
+  },
+  "enforcement_sleep_threshold_s": {
+    "description": "Max standalone sleep duration before blocking (s)",
     "type": "int",
-    "env": "PI_ADVISOR_INTERVAL_TURNS",
-    "default": 5,
+    "env": "PI_ENFORCEMENT_SLEEP_THRESHOLD_S",
+    "default": 300,
     "min": 1,
-    "max": 50,
-    "group": "Review"
+    "max": 3600,
+    "group": "Permissions & Security"
+  },
+  "enforcement_loop_sleep_threshold_s": {
+    "description": "Longest sleep allowed in a while/until loop that has no time limit (s)",
+    "type": "int",
+    "env": "PI_ENFORCEMENT_LOOP_SLEEP_THRESHOLD_S",
+    "default": 60,
+    "min": 1,
+    "max": 300,
+    "group": "Permissions & Security"
+  },
+  "secret_obfuscation": {
+    "description": "Reversibly obfuscate secrets (env vars, URL passwords, credential patterns, secrets.jsonc) in provider-bound context/tool results and restore placeholders in tool_call arguments",
+    "type": "bool",
+    "env": "PI_SECRET_OBFUSCATION",
+    "default": false,
+    "group": "Permissions & Security"
+  },
+  "untrusted_tool_fencing": {
+    "description": "Wrap external/untrusted tool outputs (web_search, fetch_content, source_check, get_search_content, MCP resource tools, mcp__*, and codemode calls invoking them) in delimiter-neutralized <untrusted_tool_result> data fences",
+    "type": "bool",
+    "env": "PI_UNTRUSTED_TOOL_FENCING",
+    "default": true,
+    "group": "Permissions & Security"
   },
   "dream_auto_enable": {
     "description": "Enable automatic background memory dreaming (periodic + session end)",
@@ -99,6 +533,14 @@
     "type": "number",
     "env": "PI_MEMORY_TOKEN_BUDGET",
     "default": 1700,
+    "group": "Memory"
+  },
+  "memory_max_active_entries": {
+    "description": "Total cap on active memory entries applied during rebuild",
+    "type": "int",
+    "env": "PI_MEMORY_MAX_ACTIVE_ENTRIES",
+    "default": 40,
+    "min": 1,
     "group": "Memory"
   },
   "memory_inject_similarity": {
@@ -122,59 +564,189 @@
     "default": 0.55,
     "group": "Memory"
   },
-  "memory_max_active_entries": {
-    "description": "Total cap on active memory entries applied during rebuild",
+  "auto_compact_threshold_pct": {
+    "description": "Compact when the context reaches this percentage of the model's window (0 disables; the lower of this and auto_compact_threshold_tokens applies)",
     "type": "int",
-    "env": "PI_MEMORY_MAX_ACTIVE_ENTRIES",
-    "default": 40,
-    "min": 1,
-    "group": "Memory"
+    "env": "PI_AUTO_COMPACT_THRESHOLD_PCT",
+    "default": 0,
+    "min": 20,
+    "max": 99,
+    "allow_zero": true,
+    "group": "Context"
   },
-  "review_learning": {
-    "description": "Show addressed review findings again before Pi edits the same files",
+  "auto_compact_threshold_tokens": {
+    "description": "Compact when the context reaches this many tokens (0 disables). Every turn pays for the whole context, so a lower limit costs less",
+    "type": "int",
+    "env": "PI_AUTO_COMPACT_THRESHOLD_TOKENS",
+    "default": 200000,
+    "min": 100000,
+    "max": 2000000,
+    "allow_zero": true,
+    "group": "Context"
+  },
+  "session_spill_enabled": {
+    "description": "Externalize oversized text tool results to session spill files (<session-dir>/local/<N>.log) with a bounded head/tail preview",
     "type": "bool",
-    "env": "PI_REVIEW_LEARNING",
+    "env": "PI_SESSION_SPILL_ENABLED",
     "default": true,
-    "group": "Memory"
+    "group": "Context"
   },
-  "orchestrator_edit_write_block": {
-    "description": "Block orchestrator edit/write — force delegation to specialist subagents",
+  "session_spill_threshold_chars": {
+    "description": "Character threshold above which text tool results are spilled to disk and replaced with a bounded head/tail preview",
+    "type": "int",
+    "env": "PI_SESSION_SPILL_THRESHOLD_CHARS",
+    "default": 50000,
+    "min": 1000,
+    "max": 5000000,
+    "group": "Context"
+  },
+  "session_blob_externalize": {
+    "description": "Externalize oversized or repeated binary image payloads in tool results to the content-addressed blob store (~/.pi/blobs/<sha256>)",
     "type": "bool",
-    "default": false,
-    "group": "Enforcement"
-  },
-  "enforce_agent_routing": {
-    "description": "Mechanically block test commands that the orchestrator runs itself instead of through test-runner: off (prompt-only), overrides (only when test-runner has a model of its own), or all (always)",
-    "type": "string",
-    "enum": [
-      "off",
-      "overrides",
-      "all"
-    ],
-    "env": "PI_ENFORCE_AGENT_ROUTING",
-    "default": "overrides",
-    "group": "Enforcement"
-  },
-  "pidash_enable": {
-    "description": "Enable pidash browser dashboard",
-    "type": "bool_enable",
-    "env": "PI_PIDASH_ENABLE",
+    "env": "PI_SESSION_BLOB_EXTERNALIZE",
     "default": true,
-    "group": "Dashboard"
+    "group": "Context"
   },
-  "pidiff_enable": {
-    "description": "Enable pidiff visual diff server",
-    "type": "bool_enable",
-    "env": "PI_PIDIFF_ENABLE",
+  "session_kept_images": {
+    "description": "Post-batch target count of most recent tool-result images kept in provider context (for prompt-cache stability, pruning triggers in batches once live images reach N + min(4, max(2, N)), allowing up to N + batchSlack - 1 transiently before pruning back to N; 0 disables image pruning and keeps all)",
+    "type": "int",
+    "env": "PI_SESSION_KEPT_IMAGES",
+    "default": 4,
+    "min": 0,
+    "max": 32,
+    "group": "Context"
+  },
+  "turn_snapshots": {
+    "description": "Capture lightweight git shadow-tree snapshots before mutating turns so /undo and /redo can revert or reapply a turn without touching .git/index or gitignored files",
+    "type": "bool",
+    "env": "PI_TURN_SNAPSHOTS",
     "default": true,
-    "group": "Dashboard"
+    "group": "Context"
   },
   "trail_enable": {
     "description": "Enable local Trail code map integration (requires the trail binary)",
     "type": "bool",
     "env": "PI_TRAIL_ENABLE",
     "default": true,
-    "group": "Trail"
+    "group": "Context"
+  },
+  "widgets_default_mode": {
+    "description": "Default display mode for tasks and coms widgets on session start",
+    "type": "string",
+    "env": "PI_WIDGETS_DEFAULT_MODE",
+    "default": "expanded",
+    "enum": [
+      "expanded",
+      "collapsed"
+    ],
+    "group": "Interface & Notifications"
+  },
+  "widget_tasks_shortcut": {
+    "description": "Keyboard shortcut to collapse/expand the tasks widget (empty string disables)",
+    "type": "string",
+    "env": "PI_WIDGET_TASKS_SHORTCUT",
+    "default": "alt+t",
+    "group": "Interface & Notifications"
+  },
+  "widget_coms_shortcut": {
+    "description": "Keyboard shortcut to collapse/expand the coms widget (empty string disables)",
+    "type": "string",
+    "env": "PI_WIDGET_COMS_SHORTCUT",
+    "default": "alt+c",
+    "group": "Interface & Notifications"
+  },
+  "widget_all_shortcut": {
+    "description": "Keyboard shortcut to collapse/expand both tasks and coms widgets together (empty string disables)",
+    "type": "string",
+    "env": "PI_WIDGET_ALL_SHORTCUT",
+    "default": "alt+w",
+    "group": "Interface & Notifications"
+  },
+  "qa_overlay_shortcut": {
+    "description": "Keyboard shortcut to open the /qa human Q&A reader overlay (empty string disables)",
+    "type": "string",
+    "env": "PI_QA_OVERLAY_SHORTCUT",
+    "default": "alt+q",
+    "group": "Interface & Notifications"
+  },
+  "background_key": {
+    "description": "Key that moves the running command or agents to the background, where they keep running (empty string disables; the /background command does the same). Only taken while something runs",
+    "type": "string",
+    "env": "PI_BACKGROUND_KEY",
+    "default": "ctrl+b",
+    "group": "Interface & Notifications"
+  },
+  "task_auto_clear_enabled": {
+    "description": "Enable automatic removal of completed tasks",
+    "type": "bool",
+    "env": "PI_TASK_AUTO_CLEAR_ENABLED",
+    "default": true,
+    "group": "Interface & Notifications"
+  },
+  "task_auto_clear_minutes": {
+    "description": "Minutes before completed tasks are automatically removed",
+    "type": "int",
+    "env": "PI_TASK_AUTO_CLEAR_MINUTES",
+    "default": 10,
+    "min": 1,
+    "max": 1440,
+    "group": "Interface & Notifications"
+  },
+  "desktop_notifications": {
+    "description": "Send desktop notifications via notify-send when action is required, a task completes, or an async agent finishes",
+    "type": "bool",
+    "env": "PI_DESKTOP_NOTIFICATIONS",
+    "default": true,
+    "group": "Interface & Notifications"
+  },
+  "auto_afk_minutes": {
+    "description": "Opt-in inactivity timeout (minutes) for open interactive prompts (ask_user or bridged approvals/selections): discards/denies the prompt and activates global AFK presence (0 disables)",
+    "type": "int",
+    "env": "PI_AUTO_AFK_MINUTES",
+    "default": 0,
+    "min": 0,
+    "max": 1440,
+    "global_only": true,
+    "group": "Interface & Notifications"
+  },
+  "discord_ask_delay_minutes": {
+    "description": "Delay in minutes before forwarding interactive prompts (ask_user or bridged approvals/selections) to Discord so prompts answered in the TUI within the window do not notify Discord (0 = immediate forwarding)",
+    "type": "int",
+    "env": "PI_DISCORD_ASK_DELAY_MINUTES",
+    "default": 1,
+    "min": 0,
+    "max": 60,
+    "group": "Interface & Notifications"
+  },
+  "pidash_enable": {
+    "description": "Enable pidash browser dashboard",
+    "type": "bool_enable",
+    "env": "PI_PIDASH_ENABLE",
+    "default": true,
+    "group": "PiDash & PiDiff"
+  },
+  "pidash_port": {
+    "description": "Port for pidash server",
+    "type": "port",
+    "env": "PI_PIDASH_PORT",
+    "default": 19190,
+    "min": 1,
+    "group": "PiDash & PiDiff"
+  },
+  "pidash_bind": {
+    "description": "Bind address for pidash server (IPv4/IPv6/wildcard such as 127.0.0.1, 0.0.0.0, ::1, ::, or a specific interface IP)",
+    "type": "string",
+    "env": "PI_PIDASH_BIND",
+    "default": "127.0.0.1",
+    "global_only": true,
+    "group": "PiDash & PiDiff"
+  },
+  "pidiff_enable": {
+    "description": "Enable pidiff visual diff server",
+    "type": "bool_enable",
+    "env": "PI_PIDIFF_ENABLE",
+    "default": true,
+    "group": "PiDash & PiDiff"
   },
   "pidiff_port": {
     "description": "Port for the pidiff server",
@@ -183,7 +755,15 @@
     "default": 19290,
     "min": 1,
     "global_only": true,
-    "group": "Pidiff"
+    "group": "PiDash & PiDiff"
+  },
+  "pidiff_bind": {
+    "description": "Bind address for pidiff server (IPv4/IPv6/wildcard such as 127.0.0.1, 0.0.0.0, ::1, ::, or a specific interface IP)",
+    "type": "string",
+    "env": "PI_PIDIFF_BIND",
+    "default": "127.0.0.1",
+    "global_only": true,
+    "group": "PiDash & PiDiff"
   },
   "pidiff_daemon_startup_timeout_s": {
     "description": "Timeout waiting for pidiff daemon startup (s)",
@@ -192,38 +772,14 @@
     "default": 60,
     "min": 10,
     "max": 300,
-    "group": "Pidiff"
-  },
-  "pidash_port": {
-    "description": "Port for pidash server",
-    "type": "port",
-    "env": "PI_PIDASH_PORT",
-    "default": 19190,
-    "min": 1,
-    "group": "Dashboard"
-  },
-  "pidash_bind": {
-    "description": "Bind address for pidash server (IPv4/IPv6/wildcard such as 127.0.0.1, 0.0.0.0, ::1, ::, or a specific interface IP)",
-    "type": "string",
-    "env": "PI_PIDASH_BIND",
-    "default": "127.0.0.1",
-    "global_only": true,
-    "group": "Dashboard"
-  },
-  "pidiff_bind": {
-    "description": "Bind address for pidiff server (IPv4/IPv6/wildcard such as 127.0.0.1, 0.0.0.0, ::1, ::, or a specific interface IP)",
-    "type": "string",
-    "env": "PI_PIDIFF_BIND",
-    "default": "127.0.0.1",
-    "global_only": true,
-    "group": "Pidiff"
+    "group": "PiDash & PiDiff"
   },
   "statuspage_enable": {
     "description": "Enable built-in PR & work Status Page daemon",
     "type": "bool_enable",
     "env": "PI_STATUSPAGE_ENABLE",
     "default": true,
-    "group": "Dashboard"
+    "group": "Status Page"
   },
   "statuspage_port": {
     "description": "Port for built-in Status Page server",
@@ -231,7 +787,7 @@
     "env": "PI_STATUSPAGE_PORT",
     "default": 47145,
     "min": 1,
-    "group": "Dashboard"
+    "group": "Status Page"
   },
   "statuspage_bind": {
     "description": "Bind address for Status Page server (IPv4/IPv6/wildcard such as 127.0.0.1, 0.0.0.0, ::1, ::, or a specific interface IP)",
@@ -239,72 +795,7 @@
     "env": "PI_STATUSPAGE_BIND",
     "default": "127.0.0.1",
     "global_only": true,
-    "group": "Dashboard"
-  },
-  "pi_ws_port": {
-    "description": "Port for pi-ws-server control-plane WebSocket hub daemon",
-    "type": "port",
-    "env": "PI_WS_PORT",
-    "default": 19192,
-    "min": 1,
-    "group": "Dashboard"
-  },
-  "pi_ws_bind": {
-    "description": "Bind address for pi-ws-server control-plane hub (IPv4/IPv6/wildcard such as 127.0.0.1, 0.0.0.0, ::1, ::, or a specific interface IP)",
-    "type": "string",
-    "env": "PI_WS_BIND",
-    "default": "127.0.0.1",
-    "global_only": true,
-    "group": "Dashboard"
-  },
-  "remote_machines_enabled": {
-    "description": "Enable the Rex-powered remote machine pool for remote peer spawning and remote /ws/peer hub connections (requires rex server on both local hub and remote machines; global-only)",
-    "type": "bool",
-    "env": "PI_REMOTE_MACHINES_ENABLED",
-    "default": false,
-    "global_only": true,
-    "group": "Remote Machines"
-  },
-  "remote_machines": {
-    "description": "Explicit remote machine pool managed strictly via Rex (`rex -S ssh://<target>`) and rootless Podman (`backend: \"podman\"` only — unsandboxed native remote peers are disabled; remote hosts require only rex server + podman, zero host Node/Pi/Git/npm dependencies; stores only sha256 tokenHash, never raw tokens; global-only)",
-    "type": "remote_machines",
-    "default": [],
-    "global_only": true,
-    "group": "Remote Machines"
-  },
-  "remote_peer_hub_lease_seconds": {
-    "description": "Seconds a remote Podman peer tolerates an unreachable pi-ws-server hub before self-terminating (0 = never auto-kill on hub disconnect, so remote peers survive hub-host sleep/suspend/reboot until explicitly stopped via coms_peer_kill; global-only)",
-    "type": "int",
-    "env": "PI_REMOTE_PEER_HUB_LEASE_SECONDS",
-    "default": 0,
-    "min": 0,
-    "global_only": true,
-    "group": "Remote Machines"
-  },
-  "pi_ws_hub_token": {
-    "description": "Reusable static hub bearer token accepted by pi-ws-server /ws/peer for zero-registration remote Pi connections (auto-generated once on first use; viewable locally; global-only)",
-    "type": "string",
-    "env": "PI_WS_HUB_TOKEN",
-    "default": "",
-    "global_only": true,
-    "group": "Remote Machines"
-  },
-  "pi_ws_remote_url": {
-    "description": "Remote pi-ws-server WebSocket hub URL (ws:// or wss://). When configured, Pi connects directly as a /ws/peer and skips spawning all local daemons (global-only)",
-    "type": "string",
-    "env": "PI_WS_REMOTE_URL",
-    "default": "",
-    "global_only": true,
-    "group": "Remote Machines"
-  },
-  "pi_ws_remote_token": {
-    "description": "Bearer token for authenticating to pi_ws_remote_url in remote-hub mode (secret; masked in logs and /api/settings; global-only)",
-    "type": "string",
-    "env": "PI_WS_REMOTE_TOKEN",
-    "default": "",
-    "global_only": true,
-    "secret": true,
-    "group": "Remote Machines"
+    "group": "Status Page"
   },
   "statuspage_refresh_interval_minutes": {
     "description": "Interval in minutes for automatic zero-LLM Status Page background refresh (0 disables auto-refresh)",
@@ -314,7 +805,7 @@
     "min": 0,
     "max": 1440,
     "global_only": true,
-    "group": "Dashboard"
+    "group": "Status Page"
   },
   "statuspage_ai_reviewer": {
     "description": "AI reviewer readiness gate on Status Page: auto (detect repo/PR), qodo, coderabbit, both, or off",
@@ -328,7 +819,7 @@
     ],
     "env": "PI_STATUSPAGE_AI_REVIEWER",
     "default": "auto",
-    "group": "Dashboard"
+    "group": "Status Page"
   },
   "statuspage_e2e_gate": {
     "description": "Local E2E readiness gate on Status Page (.pi/tmp/statuspage/local-checks.json): auto, required, advisory, or off",
@@ -341,402 +832,116 @@
     ],
     "env": "PI_STATUSPAGE_E2E_GATE",
     "default": "auto",
-    "group": "Dashboard"
+    "group": "Status Page"
   },
   "statuspage_stage_branch": {
     "description": "Local integration branch tracked on Status Page: auto (tracks stage when present), off, or a custom branch name",
     "type": "string",
     "env": "PI_STATUSPAGE_STAGE_BRANCH",
     "default": "auto",
-    "group": "Dashboard"
+    "group": "Status Page"
   },
   "statuspage_required_checks": {
     "description": "Extra required CI check names enforced by Status Page in addition to detected checks",
     "type": "string_list",
     "default": [],
-    "group": "Dashboard"
+    "group": "Status Page"
   },
-  "internal_operations_provider": {
-    "description": "Provider for internal ops like dreaming (empty = use session model)",
+  "pi_ws_port": {
+    "description": "Port for pi-ws-server control-plane WebSocket hub daemon",
+    "type": "port",
+    "env": "PI_WS_PORT",
+    "default": 19192,
+    "min": 1,
+    "group": "Hub & Remote Machines"
+  },
+  "pi_ws_bind": {
+    "description": "Bind address for pi-ws-server control-plane hub (IPv4/IPv6/wildcard such as 127.0.0.1, 0.0.0.0, ::1, ::, or a specific interface IP)",
     "type": "string",
-    "env": "PI_INTERNAL_OPERATIONS_PROVIDER",
-    "default": "",
-    "group": "Provider"
+    "env": "PI_WS_BIND",
+    "default": "127.0.0.1",
+    "global_only": true,
+    "group": "Hub & Remote Machines"
   },
-  "internal_operations_model": {
-    "description": "Model for internal ops like dreaming (empty = use session model)",
+  "pi_ws_hub_token": {
+    "description": "Reusable static hub bearer token accepted by pi-ws-server /ws/peer for zero-registration remote Pi connections (auto-generated once on first use; viewable locally; global-only)",
     "type": "string",
-    "env": "PI_INTERNAL_OPERATIONS_MODEL",
+    "env": "PI_WS_HUB_TOKEN",
     "default": "",
-    "group": "Provider"
+    "global_only": true,
+    "group": "Hub & Remote Machines"
   },
-  "default_provider": {
-    "description": "Provider of the model Pi starts with. Used together with default_model (empty = Pi's own default)",
+  "pi_ws_remote_url": {
+    "description": "Remote pi-ws-server WebSocket hub URL (ws:// or wss://). When configured, Pi connects directly as a /ws/peer and skips spawning all local daemons (global-only)",
     "type": "string",
+    "env": "PI_WS_REMOTE_URL",
     "default": "",
-    "group": "Provider"
+    "global_only": true,
+    "group": "Hub & Remote Machines"
   },
-  "default_model": {
-    "description": "Model Pi starts with. Used together with default_provider, and replaces the default in Pi's own settings (empty = Pi's own default)",
+  "pi_ws_remote_token": {
+    "description": "Bearer token for authenticating to pi_ws_remote_url in remote-hub mode (secret; masked in logs and /api/settings; global-only)",
     "type": "string",
+    "env": "PI_WS_REMOTE_TOKEN",
     "default": "",
-    "group": "Provider"
+    "global_only": true,
+    "secret": true,
+    "group": "Hub & Remote Machines"
   },
-  "default_thinking": {
-    "description": "Thinking level Pi starts with (empty = the level last used with the model)",
-    "type": "string",
-    "enum": [
-      "",
-      "off",
-      "minimal",
-      "low",
-      "medium",
-      "high",
-      "xhigh",
-      "max"
-    ],
-    "default": "",
-    "group": "Provider"
-  },
-  "agent_provider": {
-    "description": "Default provider for subagents (empty = inherit from parent)",
-    "type": "string",
-    "default": "",
-    "group": "Provider"
-  },
-  "agent_model": {
-    "description": "Default model for subagents (empty = inherit from parent)",
-    "type": "string",
-    "default": "",
-    "group": "Provider"
-  },
-  "agent_overrides": {
-    "description": "Per-agent provider, model, and thinking level overrides",
-    "type": "agent_overrides",
-    "default": {},
-    "group": "Provider"
-  },
-  "high_tier_models": {
-    "description": "Ordered provider/model-id list for hard work: writing code, debugging, security and design. Empty = the session model",
-    "type": "string_list",
-    "env": "PI_HIGH_TIER_MODELS",
-    "default": [],
-    "group": "Provider"
-  },
-  "low_tier_models": {
-    "description": "Ordered provider/model-id list for simple work: searching, documentation, small reviews. Dreaming uses it too, unless internal_operations_model is set. Empty = the session model",
-    "type": "string_list",
-    "env": "PI_LOW_TIER_MODELS",
-    "default": [],
-    "group": "Provider"
-  },
-  "free_tier_models": {
-    "description": "Ordered provider/model-id list for mechanical work: git, GitHub, running tests, fetching docs. Empty = low_tier_models",
-    "type": "string_list",
-    "env": "PI_FREE_TIER_MODELS",
-    "default": [],
-    "group": "Provider"
-  },
-  "backup_model_failover_enabled": {
-    "description": "Enable opt-in automatic failover to backup_models on pre-stream provider errors (HTTP 429/5xx, rate limits, connection failures before output starts)",
+  "remote_machines_enabled": {
+    "description": "Enable the Rex-powered remote machine pool for remote peer spawning and remote /ws/peer hub connections (requires rex server on both local hub and remote machines; global-only)",
     "type": "bool",
-    "env": "PI_BACKUP_MODEL_FAILOVER_ENABLED",
+    "env": "PI_REMOTE_MACHINES_ENABLED",
     "default": false,
-    "group": "Provider"
+    "global_only": true,
+    "group": "Hub & Remote Machines"
   },
-  "backup_models": {
-    "description": "Ordered list of backup provider/model-id candidates tried on pre-stream provider errors when backup_model_failover_enabled is true",
-    "type": "string_list",
-    "env": "PI_BACKUP_MODELS",
+  "remote_machines": {
+    "description": "Explicit remote machine pool managed strictly via Rex (`rex -S ssh://<target>`) and rootless Podman (`backend: \"podman\"` only — unsandboxed native remote peers are disabled; remote hosts require only rex server + podman, zero host Node/Pi/Git/npm dependencies; stores only sha256 tokenHash, never raw tokens; global-only)",
+    "type": "remote_machines",
     "default": [],
-    "group": "Provider"
+    "global_only": true,
+    "group": "Hub & Remote Machines"
   },
-  "backup_model_failover_cooldown_minutes": {
-    "description": "Minutes on a backup model before automatically returning to the original primary model on the next turn (0 = stay on backup / sticky, 1-1440 = auto-return after cooldown)",
+  "remote_peer_hub_lease_seconds": {
+    "description": "Seconds a remote Podman peer tolerates an unreachable pi-ws-server hub before self-terminating (0 = never auto-kill on hub disconnect, so remote peers survive hub-host sleep/suspend/reboot until explicitly stopped via coms_peer_kill; global-only)",
     "type": "int",
-    "env": "PI_BACKUP_MODEL_FAILOVER_COOLDOWN_MINUTES",
-    "default": 10,
+    "env": "PI_REMOTE_PEER_HUB_LEASE_SECONDS",
+    "default": 0,
     "min": 0,
-    "max": 1440,
-    "group": "Provider"
+    "global_only": true,
+    "group": "Hub & Remote Machines"
   },
-  "auto_resume_after_limit": {
-    "description": "When a claude-sdk or codex-acp plan reaches its usage limit: go on with the first usable model of backup_models and return after the reset, or without one wait for the reset and continue the work",
-    "type": "bool",
-    "env": "PI_AUTO_RESUME_AFTER_LIMIT",
-    "default": false,
-    "group": "Provider"
-  },
-  "job_first_response_timeout_seconds": {
-    "description": "Seconds an agent or internal operation waits for the first output of its model before it starts again on the next model (rest of its tier, then with backup_model_failover_enabled the main session model and backup_models) (0 = wait for the provider timeout)",
+  "logs_retention_days": {
+    "description": "Delete files in ~/.pi/logs not written for this many days (0 disables). An invalid value deletes nothing.",
     "type": "int",
-    "env": "PI_JOB_FIRST_RESPONSE_TIMEOUT_SECONDS",
-    "default": 120,
+    "env": "PI_LOGS_RETENTION_DAYS",
+    "default": 14,
     "min": 0,
-    "max": 3600,
-    "group": "Provider"
-  },
-  "async_poll_interval_ms": {
-    "description": "Polling interval for async agent status checks (ms)",
-    "type": "int",
-    "env": "PI_ASYNC_POLL_INTERVAL_MS",
-    "default": 3000,
-    "min": 500,
-    "max": 30000,
-    "group": "Subagent"
-  },
-  "async_phantom_timeout_ms": {
-    "description": "Timeout before marking async agent as phantom/dead (ms)",
-    "type": "int",
-    "env": "PI_ASYNC_PHANTOM_TIMEOUT_MS",
-    "default": 30000,
-    "min": 5000,
-    "max": 120000,
-    "group": "Subagent"
-  },
-  "vertex_claude_1m": {
-    "description": "Register Vertex AI Claude models with 1M token context window",
-    "type": "bool",
-    "env": "VERTEX_CLAUDE_1M",
-    "default": false,
-    "group": "Provider"
-  },
-  "claude_sdk_enabled": {
-    "description": "Offer the models of your Claude plan as claude-sdk when the claude CLI is installed and signed in",
-    "type": "bool",
-    "env": "PI_CLAUDE_SDK_ENABLED",
-    "default": true,
-    "group": "Provider"
-  },
-  "codex_acp_enabled": {
-    "description": "Offer the Codex models of your ChatGPT plan as codex-acp when the codex CLI is installed and signed in",
-    "type": "bool",
-    "env": "PI_CODEX_ACP_ENABLED",
-    "default": true,
-    "group": "Provider"
-  },
-  "codex_acp_long_context": {
-    "description": "Use the largest context window the ChatGPT plan allows for Codex models (about 828K tokens). Input above 272K costs more",
-    "type": "bool",
-    "env": "PI_CODEX_ACP_LONG_CONTEXT",
-    "default": false,
-    "group": "Provider"
-  },
-  "sidecar_log_level": {
-    "description": "Log level for pi-sidecar server",
-    "type": "string",
-    "env": "PI_SIDECAR_LOG_LEVEL",
-    "default": "info",
+    "max": 3650,
+    "global_only": true,
     "group": "Logging"
   },
-  "enforcement_allowed_commands": {
-    "description": "Comma-separated bash commands exempt from orchestrator enforcement blocking",
+  "logs_max_size": {
+    "description": "Delete the oldest files in ~/.pi/logs until it is under this size. Accepts 2G, 2048M, 1.5G; a bare number is MB. '0' disables. An unparsable value deletes nothing.",
     "type": "string",
-    "env": "PI_ENFORCEMENT_ALLOWED_COMMANDS",
-    "default": "",
-    "group": "Enforcement"
-  },
-  "enforcement_loop_sleep_threshold_s": {
-    "description": "Longest sleep allowed in a while/until loop that has no time limit (s)",
-    "type": "int",
-    "env": "PI_ENFORCEMENT_LOOP_SLEEP_THRESHOLD_S",
-    "default": 60,
-    "min": 1,
-    "max": 300,
-    "group": "Enforcement"
-  },
-  "enforcement_sleep_threshold_s": {
-    "description": "Max standalone sleep duration before blocking (s)",
-    "type": "int",
-    "env": "PI_ENFORCEMENT_SLEEP_THRESHOLD_S",
-    "default": 300,
-    "min": 1,
-    "max": 3600,
-    "group": "Enforcement"
-  },
-  "coms_auto_start": {
-    "description": "Automatically register interactive Pi sessions on COMS at startup so open sessions across repos can discover and message each other",
-    "type": "bool",
-    "env": "PI_COMS_AUTO_START",
-    "default": true,
-    "group": "Coms"
-  },
-  "coms_max_hops": {
-    "description": "Maximum message relay hops between peers",
-    "type": "int",
-    "env": "PI_COMS_MAX_HOPS",
-    "default": 5,
-    "min": 1,
-    "max": 50,
-    "group": "Coms"
-  },
-  "coms_timeout_ms": {
-    "description": "Coms session inactivity timeout before cleanup (ms)",
-    "type": "int",
-    "env": "PI_COMS_TIMEOUT_MS",
-    "default": 1800000,
-    "min": 1000,
-    "group": "Coms"
-  },
-  "coms_dir": {
-    "description": "Override default coms registry directory (empty = auto)",
-    "type": "string",
-    "env": "PI_COMS_DIR",
-    "default": "",
-    "group": "Coms"
-  },
-  "coms_task_heartbeat_ms": {
-    "description": "Interval for coms task heartbeat checks (ms)",
-    "type": "int",
-    "env": "PI_COMS_TASK_HEARTBEAT_MS",
-    "default": 300000,
-    "min": 10000,
-    "group": "Coms"
-  },
-  "coms_peer_sandbox": {
-    "description": "Default runtime sandbox for supervised COMS peers spawned via coms_peer_spawn ('off' = native host process, 'podman' = isolated rootless Podman container; global settings or PI_COMS_PEER_SANDBOX env only)",
-    "type": "string",
-    "env": "PI_COMS_PEER_SANDBOX",
-    "default": "off",
-    "enum": [
-      "off",
-      "podman"
-    ],
+    "env": "PI_LOGS_MAX_SIZE",
+    "default": "2G",
     "global_only": true,
-    "group": "Coms"
-  },
-  "coms_peer_sandbox_cpus": {
-    "description": "CPU limit (--cpus) for rootless Podman COMS peer containers (global settings or PI_COMS_PEER_SANDBOX_CPUS env only)",
-    "type": "int",
-    "env": "PI_COMS_PEER_SANDBOX_CPUS",
-    "default": 4,
-    "min": 1,
-    "max": 128,
-    "global_only": true,
-    "group": "Coms"
-  },
-  "coms_peer_sandbox_memory": {
-    "description": "Memory limit (--memory, e.g. '4g', '8192m', range 128m–512g) for rootless Podman COMS peer containers (global settings or PI_COMS_PEER_SANDBOX_MEMORY env only)",
-    "type": "string",
-    "env": "PI_COMS_PEER_SANDBOX_MEMORY",
-    "default": "4g",
-    "global_only": true,
-    "group": "Coms"
-  },
-  "coms_peer_sandbox_pids_limit": {
-    "description": "PID limit (--pids-limit) for rootless Podman COMS peer containers (global settings or PI_COMS_PEER_SANDBOX_PIDS_LIMIT env only)",
-    "type": "int",
-    "env": "PI_COMS_PEER_SANDBOX_PIDS_LIMIT",
-    "default": 512,
-    "min": 64,
-    "max": 8192,
-    "global_only": true,
-    "group": "Coms"
-  },
-  "coms_max_concurrent_peers": {
-    "description": "Maximum concurrently running supervised local COMS peers across projects (0 = unlimited; enabled remote machines enforce their own maxPeers separately; global settings or PI_COMS_MAX_CONCURRENT_PEERS env only)",
-    "type": "int",
-    "env": "PI_COMS_MAX_CONCURRENT_PEERS",
-    "default": 5,
-    "min": 0,
-    "max": 32,
-    "global_only": true,
-    "group": "Coms"
-  },
-  "coms_peer_placement_preference": {
-    "description": "Default target pool for coms_peer_spawn when machine is omitted: 'local' (local first, spill over to enabled remote machines) or 'remote' (enabled remote machines first, spill over to local; global settings or PI_COMS_PEER_PLACEMENT_PREFERENCE env only)",
-    "type": "string",
-    "enum": [
-      "local",
-      "remote"
-    ],
-    "env": "PI_COMS_PEER_PLACEMENT_PREFERENCE",
-    "default": "local",
-    "global_only": true,
-    "group": "Coms"
-  },
-  "coms_peer_sandbox_base_image": {
-    "description": "Pinned base container image for rootless Podman COMS peer builds (never use floating :latest; global settings or PI_COMS_PEER_SANDBOX_BASE_IMAGE env only)",
-    "type": "string",
-    "env": "PI_COMS_PEER_SANDBOX_BASE_IMAGE",
-    "default": "registry.fedoraproject.org/fedora:45",
-    "global_only": true,
-    "group": "Coms"
-  },
-  "log_pitasks": {
-    "description": "Log level for pitasks module",
-    "type": "string",
-    "env": "PI_LOG_PITASKS",
-    "default": "info",
-    "enum": [
-      "off",
-      "debug",
-      "info",
-      "warn",
-      "error"
-    ],
     "group": "Logging"
   },
-  "log_pidash": {
-    "description": "Log level for pidash module",
+  "log_max_file_size": {
+    "description": "Rotate a log file in ~/.pi/logs at this size, keeping one old copy. Accepts 50M, 1G; a bare number is MB. '0' disables. An unparsable value disables rotation.",
     "type": "string",
-    "env": "PI_LOG_PIDASH",
-    "default": "info",
-    "enum": [
-      "off",
-      "debug",
-      "info",
-      "warn",
-      "error"
-    ],
+    "env": "PI_LOG_MAX_FILE_SIZE",
+    "default": "50M",
+    "global_only": true,
     "group": "Logging"
   },
-  "log_pidiff": {
-    "description": "Log level for pidiff module",
+  "log_orchestrator": {
+    "description": "Log level for orchestrator module",
     "type": "string",
-    "env": "PI_LOG_PIDIFF",
-    "default": "info",
-    "enum": [
-      "off",
-      "debug",
-      "info",
-      "warn",
-      "error"
-    ],
-    "group": "Logging"
-  },
-  "log_coms": {
-    "description": "Log level for coms module",
-    "type": "string",
-    "env": "PI_LOG_COMS",
-    "default": "info",
-    "enum": [
-      "off",
-      "debug",
-      "info",
-      "warn",
-      "error"
-    ],
-    "group": "Logging"
-  },
-  "log_providers": {
-    "description": "Log level for providers module",
-    "type": "string",
-    "env": "PI_LOG_PROVIDERS",
-    "default": "info",
-    "enum": [
-      "off",
-      "debug",
-      "info",
-      "warn",
-      "error"
-    ],
-    "group": "Logging"
-  },
-  "log_dreaming": {
-    "description": "Log level for dreaming module",
-    "type": "string",
-    "env": "PI_LOG_DREAMING",
+    "env": "PI_LOG_ORCHESTRATOR",
     "default": "info",
     "enum": [
       "off",
@@ -761,10 +966,10 @@
     ],
     "group": "Logging"
   },
-  "log_orchestrator": {
-    "description": "Log level for orchestrator module",
+  "log_async_agents": {
+    "description": "Log level for async-agents module",
     "type": "string",
-    "env": "PI_LOG_ORCHESTRATOR",
+    "env": "PI_LOG_ASYNC_AGENTS",
     "default": "info",
     "enum": [
       "off",
@@ -775,10 +980,10 @@
     ],
     "group": "Logging"
   },
-  "log_async_agents": {
-    "description": "Log level for async-agents module",
+  "log_providers": {
+    "description": "Log level for providers module",
     "type": "string",
-    "env": "PI_LOG_ASYNC_AGENTS",
+    "env": "PI_LOG_PROVIDERS",
     "default": "info",
     "enum": [
       "off",
@@ -831,10 +1036,38 @@
     ],
     "group": "Logging"
   },
-  "log_settings_tui": {
-    "description": "Log level for settings-tui module",
+  "log_dreaming": {
+    "description": "Log level for dreaming module",
     "type": "string",
-    "env": "PI_LOG_SETTINGS_TUI",
+    "env": "PI_LOG_DREAMING",
+    "default": "info",
+    "enum": [
+      "off",
+      "debug",
+      "info",
+      "warn",
+      "error"
+    ],
+    "group": "Logging"
+  },
+  "log_coms": {
+    "description": "Log level for coms module",
+    "type": "string",
+    "env": "PI_LOG_COMS",
+    "default": "info",
+    "enum": [
+      "off",
+      "debug",
+      "info",
+      "warn",
+      "error"
+    ],
+    "group": "Logging"
+  },
+  "log_pitasks": {
+    "description": "Log level for pitasks module",
+    "type": "string",
+    "env": "PI_LOG_PITASKS",
     "default": "info",
     "enum": [
       "off",
@@ -887,130 +1120,61 @@
     ],
     "group": "Logging"
   },
-  "task_auto_clear_enabled": {
-    "description": "Enable automatic removal of completed tasks",
-    "type": "bool",
-    "env": "PI_TASK_AUTO_CLEAR_ENABLED",
-    "default": true,
-    "group": "Tasks"
-  },
-  "task_auto_clear_minutes": {
-    "description": "Minutes before completed tasks are automatically removed",
-    "type": "int",
-    "env": "PI_TASK_AUTO_CLEAR_MINUTES",
-    "default": 10,
-    "min": 1,
-    "max": 1440,
-    "group": "Tasks"
-  },
-  "task_reminder_enabled": {
-    "description": "Nudge an idle headless COMS peer that still has open tasks",
-    "type": "bool",
-    "env": "PI_TASK_REMINDER_ENABLED",
-    "default": true,
-    "group": "Tasks"
-  },
-  "task_headless_idle_reminder_minutes": {
-    "description": "Base idle minutes before a headless supervised COMS peer is nudged about open unblocked tasks (with bounded backoff)",
-    "type": "int",
-    "env": "PI_TASK_HEADLESS_IDLE_REMINDER_MINUTES",
-    "default": 2,
-    "min": 1,
-    "max": 30,
-    "group": "Tasks"
-  },
-  "dangerous_command_allowlist": {
-    "description": "Glob patterns of pre-approved dangerous commands (* = any run, ? = one char, matched against the full command text; entries added via the 'always allow' prompt option are stored exact/escaped)",
-    "type": "string_list",
-    "default": [],
-    "group": "Enforcement"
-  },
-  "restricted_folders": {
-    "description": "Folder paths requiring explicit user approval before read, write, edit, search, or bash cwd access (symlink-resolved, boundary-safe; agent-edit protected)",
-    "type": "string_list",
-    "default": [],
-    "group": "Enforcement"
-  },
-  "outside_cwd_access": {
-    "description": "Control access to paths outside the current working directory (cwd): allow (unrestricted, default), ask (prompt on outside paths), or deny (block outside paths). Enforced at the tool layer across read/write/edit/grep/find/ls, explicit bash paths, subagent, and coms_peer_spawn on all platforms; opaque scripts are not kernel-contained (opt into `coms_peer_sandbox: \"podman\"` for OS-level container isolation; `coms_peer_spawn` launches a native host process by default). Global-vs-project precedence is most-restrictive-wins (deny > ask > allow)",
+  "log_settings_tui": {
+    "description": "Log level for settings-tui module",
     "type": "string",
+    "env": "PI_LOG_SETTINGS_TUI",
+    "default": "info",
     "enum": [
-      "allow",
-      "ask",
-      "deny"
+      "off",
+      "debug",
+      "info",
+      "warn",
+      "error"
     ],
-    "env": "PI_OUTSIDE_CWD_ACCESS",
-    "default": "allow",
-    "group": "Enforcement"
+    "group": "Logging"
   },
-  "outside_cwd_allowlist": {
-    "description": "Explicit external paths/directories outside cwd allowed under outside_cwd_access (global always applies; project applies only when untracked; agent-edit protected)",
-    "type": "string_list",
-    "default": [],
-    "group": "Enforcement"
-  },
-  "outside_symlinks_cwd_allowlist": {
-    "description": "Allowlisted symlinks inside cwd whose targets point outside cwd (supports '<symlink-path>' or target-pinned '<symlink-path> -> <target>'; global always applies; project applies only when untracked; agent-edit protected)",
-    "type": "string_list",
-    "default": [],
-    "group": "Enforcement"
-  },
-  "tool_permissions": {
-    "description": "Declarative last-match-wins glob permission rules per tool (allow/ask/deny), optional Pi 1.6 annotation selectors (destructive, openWorld), and per-host fetch_content rules (agent-edit protected)",
-    "type": "tool_permissions",
-    "default": {},
-    "group": "Enforcement"
-  },
-  "secret_obfuscation": {
-    "description": "Reversibly obfuscate secrets (env vars, URL passwords, credential patterns, secrets.jsonc) in provider-bound context/tool results and restore placeholders in tool_call arguments",
-    "type": "bool",
-    "env": "PI_SECRET_OBFUSCATION",
-    "default": false,
-    "group": "Security"
-  },
-  "untrusted_tool_fencing": {
-    "description": "Wrap external/untrusted tool outputs (web_search, fetch_content, source_check, get_search_content, MCP resource tools, mcp__*, and codemode calls invoking them) in delimiter-neutralized <untrusted_tool_result> data fences",
-    "type": "bool",
-    "env": "PI_UNTRUSTED_TOOL_FENCING",
-    "default": true,
-    "group": "Security"
-  },
-  "decision_model_enabled": {
-    "description": "Enable opt-in decision model (single-prefill classifier) for semantic gating and routing with strict fallback to static code paths",
-    "type": "bool",
-    "env": "PI_DECISION_MODEL_ENABLED",
-    "default": false,
-    "group": "Decision Model"
-  },
-  "decision_model_provider": {
-    "description": "Provider for the opt-in decision model (e.g. google, openrouter, opencode, openai, typesafe; empty = unconfigured)",
+  "log_pidash": {
+    "description": "Log level for pidash module",
     "type": "string",
-    "env": "PI_DECISION_MODEL_PROVIDER",
-    "default": "",
-    "group": "Decision Model"
+    "env": "PI_LOG_PIDASH",
+    "default": "info",
+    "enum": [
+      "off",
+      "debug",
+      "info",
+      "warn",
+      "error"
+    ],
+    "group": "Logging"
   },
-  "decision_model_id": {
-    "description": "Model ID for the opt-in decision model (e.g. gemini-decision-2, google/gemini-decision-2, gpt-6-luna, jev-latest; empty = unconfigured)",
+  "log_pidiff": {
+    "description": "Log level for pidiff module",
     "type": "string",
-    "env": "PI_DECISION_MODEL_ID",
-    "default": "",
-    "group": "Decision Model"
+    "env": "PI_LOG_PIDIFF",
+    "default": "info",
+    "enum": [
+      "off",
+      "debug",
+      "info",
+      "warn",
+      "error"
+    ],
+    "group": "Logging"
   },
-  "decision_model_timeout_ms": {
-    "description": "Timeout in milliseconds for decision model calls before falling back to static code paths (500-30000)",
-    "type": "int",
-    "env": "PI_DECISION_MODEL_TIMEOUT_MS",
-    "default": 2500,
-    "min": 500,
-    "max": 30000,
-    "group": "Decision Model"
+  "sidecar_log_level": {
+    "description": "Log level for pi-sidecar server",
+    "type": "string",
+    "env": "PI_SIDECAR_LOG_LEVEL",
+    "default": "info",
+    "group": "Logging"
   },
   "project_tmp_max_size": {
     "description": "Sweep .pi/tmp at session start when it grows above this size. Accepts 2G, 2GB, 2GiB, 2048M, 100M, 1.5G; a bare number is MB (2048 = 2G). '0' disables the sweep. An unparsable value logs a warning and deletes nothing.",
     "type": "string",
     "env": "PI_PROJECT_TMP_MAX_SIZE",
     "default": "2G",
-    "group": "Cleanup"
+    "group": "Storage"
   },
   "project_tmp_retention_days": {
     "description": "Size pressure in .pi/tmp may only delete entries older than this many days (safety floor, never a trigger)",
@@ -1019,33 +1183,7 @@
     "default": 7,
     "min": 1,
     "max": 365,
-    "group": "Cleanup"
-  },
-  "logs_retention_days": {
-    "description": "Delete files in ~/.pi/logs not written for this many days (0 disables). An invalid value deletes nothing.",
-    "type": "int",
-    "env": "PI_LOGS_RETENTION_DAYS",
-    "default": 14,
-    "min": 0,
-    "max": 3650,
-    "global_only": true,
-    "group": "Cleanup"
-  },
-  "logs_max_size": {
-    "description": "Delete the oldest files in ~/.pi/logs until it is under this size. Accepts 2G, 2048M, 1.5G; a bare number is MB. '0' disables. An unparsable value deletes nothing.",
-    "type": "string",
-    "env": "PI_LOGS_MAX_SIZE",
-    "default": "2G",
-    "global_only": true,
-    "group": "Cleanup"
-  },
-  "log_max_file_size": {
-    "description": "Rotate a log file in ~/.pi/logs at this size, keeping one old copy. Accepts 50M, 1G; a bare number is MB. '0' disables. An unparsable value disables rotation.",
-    "type": "string",
-    "env": "PI_LOG_MAX_FILE_SIZE",
-    "default": "50M",
-    "global_only": true,
-    "group": "Cleanup"
+    "group": "Storage"
   },
   "settings_backup_count": {
     "description": "Previous versions of a settings file kept next to it before each write (0 disables backups)",
@@ -1054,144 +1192,6 @@
     "default": 5,
     "min": 0,
     "max": 20,
-    "group": "Settings"
-  },
-  "widget_tasks_shortcut": {
-    "description": "Keyboard shortcut to collapse/expand the tasks widget (empty string disables)",
-    "type": "string",
-    "env": "PI_WIDGET_TASKS_SHORTCUT",
-    "default": "alt+t",
-    "group": "UI"
-  },
-  "widget_coms_shortcut": {
-    "description": "Keyboard shortcut to collapse/expand the coms widget (empty string disables)",
-    "type": "string",
-    "env": "PI_WIDGET_COMS_SHORTCUT",
-    "default": "alt+c",
-    "group": "UI"
-  },
-  "widget_all_shortcut": {
-    "description": "Keyboard shortcut to collapse/expand both tasks and coms widgets together (empty string disables)",
-    "type": "string",
-    "env": "PI_WIDGET_ALL_SHORTCUT",
-    "default": "alt+w",
-    "group": "UI"
-  },
-  "widgets_default_mode": {
-    "description": "Default display mode for tasks and coms widgets on session start",
-    "type": "string",
-    "env": "PI_WIDGETS_DEFAULT_MODE",
-    "default": "expanded",
-    "enum": [
-      "expanded",
-      "collapsed"
-    ],
-    "group": "UI"
-  },
-  "qa_overlay_shortcut": {
-    "description": "Keyboard shortcut to open the /qa human Q&A reader overlay (empty string disables)",
-    "type": "string",
-    "env": "PI_QA_OVERLAY_SHORTCUT",
-    "default": "alt+q",
-    "group": "UI"
-  },
-  "background_key": {
-    "description": "Key that moves the running command or agents to the background, where they keep running (empty string disables; the /background command does the same). Only taken while something runs",
-    "type": "string",
-    "env": "PI_BACKGROUND_KEY",
-    "default": "ctrl+b",
-    "group": "UI"
-  },
-  "desktop_notifications": {
-    "description": "Send desktop notifications via notify-send when action is required, a task completes, or an async agent finishes",
-    "type": "bool",
-    "env": "PI_DESKTOP_NOTIFICATIONS",
-    "default": true,
-    "group": "UI"
-  },
-  "session_spill_enabled": {
-    "description": "Externalize oversized text tool results to session spill files (<session-dir>/local/<N>.log) with a bounded head/tail preview",
-    "type": "bool",
-    "env": "PI_SESSION_SPILL_ENABLED",
-    "default": true,
-    "group": "Session"
-  },
-  "session_spill_threshold_chars": {
-    "description": "Character threshold above which text tool results are spilled to disk and replaced with a bounded head/tail preview",
-    "type": "int",
-    "env": "PI_SESSION_SPILL_THRESHOLD_CHARS",
-    "default": 50000,
-    "min": 1000,
-    "max": 5000000,
-    "group": "Session"
-  },
-  "session_blob_externalize": {
-    "description": "Externalize oversized or repeated binary image payloads in tool results to the content-addressed blob store (~/.pi/blobs/<sha256>)",
-    "type": "bool",
-    "env": "PI_SESSION_BLOB_EXTERNALIZE",
-    "default": true,
-    "group": "Session"
-  },
-  "session_kept_images": {
-    "description": "Post-batch target count of most recent tool-result images kept in provider context (for prompt-cache stability, pruning triggers in batches once live images reach N + min(4, max(2, N)), allowing up to N + batchSlack - 1 transiently before pruning back to N; 0 disables image pruning and keeps all)",
-    "type": "int",
-    "env": "PI_SESSION_KEPT_IMAGES",
-    "default": 4,
-    "min": 0,
-    "max": 32,
-    "group": "Session"
-  },
-  "auto_compact_threshold_pct": {
-    "description": "Compact when the context reaches this percentage of the model's window (0 disables; the lower of this and auto_compact_threshold_tokens applies)",
-    "type": "int",
-    "env": "PI_AUTO_COMPACT_THRESHOLD_PCT",
-    "default": 0,
-    "min": 20,
-    "max": 99,
-    "allow_zero": true,
-    "group": "Session"
-  },
-  "auto_compact_threshold_tokens": {
-    "description": "Compact when the context reaches this many tokens (0 disables). Every turn pays for the whole context, so a lower limit costs less",
-    "type": "int",
-    "env": "PI_AUTO_COMPACT_THRESHOLD_TOKENS",
-    "default": 200000,
-    "min": 100000,
-    "max": 2000000,
-    "allow_zero": true,
-    "group": "Session"
-  },
-  "auto_afk_minutes": {
-    "description": "Opt-in inactivity timeout (minutes) for open interactive prompts (ask_user or bridged approvals/selections): discards/denies the prompt and activates global AFK presence (0 disables)",
-    "type": "int",
-    "env": "PI_AUTO_AFK_MINUTES",
-    "default": 0,
-    "min": 0,
-    "max": 1440,
-    "global_only": true,
-    "group": "Session"
-  },
-  "discord_ask_delay_minutes": {
-    "description": "Delay in minutes before forwarding interactive prompts (ask_user or bridged approvals/selections) to Discord so prompts answered in the TUI within the window do not notify Discord (0 = immediate forwarding)",
-    "type": "int",
-    "env": "PI_DISCORD_ASK_DELAY_MINUTES",
-    "default": 1,
-    "min": 0,
-    "max": 60,
-    "group": "Session"
-  },
-  "magic_keywords": {
-    "description": "Enable per-turn magic keywords (ultrathink / chillax) in user prose to temporarily raise or lower thinking effort for one turn",
-    "type": "bool",
-    "env": "PI_MAGIC_KEYWORDS",
-    "default": true,
-    "group": "Session"
-  },
-  "turn_snapshots": {
-    "description": "Capture lightweight git shadow-tree snapshots before mutating turns so /undo and /redo can revert or reapply a turn without touching .git/index or gitignored files",
-    "type": "bool",
-    "env": "PI_TURN_SNAPSHOTS",
-    "default": true,
-    "group": "Session"
+    "group": "Storage"
   }
 }

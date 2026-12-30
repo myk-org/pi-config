@@ -57,7 +57,7 @@ describe("enforce_agent_routing settings schema (#1648)", () => {
   it("declares metadata, validates enum values, resolves env with fallback, and marks key protected", () => {
     const def = SETTINGS_KEYS.enforce_agent_routing;
     assert.ok(def);
-    assert.equal(def.group, "Enforcement");
+    assert.equal(def.group, "Agents");
     assert.equal(def.type, "string");
     assert.equal(def.env, "PI_ENFORCE_AGENT_ROUTING");
     assert.equal(def.default, "overrides");
@@ -81,7 +81,7 @@ describe("enforce_agent_routing settings schema (#1648)", () => {
 
     const breakdown = buildSettingBreakdown(repoDir, "enforce_agent_routing");
     assert.ok(breakdown);
-    assert.equal(breakdown.category, "Enforcement");
+    assert.equal(breakdown.category, "Agents");
     assert.equal(breakdown.effective, "overrides");
     assert.deepEqual(breakdown.enum, ["off", "overrides", "all"]);
   });
@@ -365,7 +365,7 @@ describe("checkSpecialistDelegationBlock (#1648)", () => {
     await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
     port = (server.address() as { port: number }).port;
     try {
-      const resp = await fetch(`http://127.0.0.1:${port}/api/settings?cwd=${encodeURIComponent(repoDir)}&category=Enforcement`);
+      const resp = await fetch(`http://127.0.0.1:${port}/api/settings?cwd=${encodeURIComponent(repoDir)}&category=Agents`);
       assert.equal(resp.status, 200);
       const body = (await resp.json()) as { settings: Array<Record<string, unknown>> };
       const entry = body.settings.find((s) => s.key === "enforce_agent_routing");

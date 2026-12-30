@@ -691,11 +691,11 @@ describe("pidash loopback /api/* surface", () => {
       assert.equal("terminal_only" in allowlist, false);
       assert.match(allowlist.effective[0], /\[REDACTED\]/);
 
-      const git = (await invokeRouter(router, { urlPath: `/api/settings?cwd=${encodeURIComponent(projDir)}&category=Git` })).response.json();
+      const git = (await invokeRouter(router, { urlPath: `/api/settings?cwd=${encodeURIComponent(projDir)}&category=${encodeURIComponent("Git & Review")}` })).response.json();
       assert.equal(git.settings.find((s: any) => s.key === "dco")?.source, "E");
-      const enf = (await invokeRouter(router, { urlPath: `/api/settings?cwd=${encodeURIComponent(projDir)}&category=Enforcement` })).response.json();
+      const enf = (await invokeRouter(router, { urlPath: `/api/settings?cwd=${encodeURIComponent(projDir)}&category=Agents` })).response.json();
       assert.deepEqual(enf.settings.find((s: any) => s.key === "enforce_agent_routing")?.enum, ["off", "overrides", "all"]);
-      const ui = (await invokeRouter(router, { urlPath: `/api/settings?cwd=${encodeURIComponent(projDir)}&category=UI` })).response.json();
+      const ui = (await invokeRouter(router, { urlPath: `/api/settings?cwd=${encodeURIComponent(projDir)}&category=${encodeURIComponent("Interface & Notifications")}` })).response.json();
       const desktopNotif = ui.settings.find((s: any) => s.key === "desktop_notifications");
       assert.ok(desktopNotif);
       assert.equal(desktopNotif.effective, true);
@@ -1019,7 +1019,7 @@ describe("pidash loopback /api/* surface", () => {
     const statusRes = (await invokeRouter(runningRouter, { urlPath: `/api/status?cwd=${encodeURIComponent(repoDir)}` })).response.json();
     assert.deepEqual(statusRes.daemons.statuspage.autoRefresh, daemonsRes.statuspage.autoRefresh);
 
-    const settingsRes = (await invokeRouter(runningRouter, { urlPath: `/api/settings?cwd=${encodeURIComponent(repoDir)}&category=Dashboard` })).response.json();
+    const settingsRes = (await invokeRouter(runningRouter, { urlPath: `/api/settings?cwd=${encodeURIComponent(repoDir)}&category=${encodeURIComponent("Status Page")}` })).response.json();
     const arSetting = settingsRes.settings.find((s: { key: string }) => s.key === "statuspage_refresh_interval_minutes");
     assert.ok(arSetting, "statuspage_refresh_interval_minutes should appear in /api/settings");
     assert.equal(arSetting.effective, 10);
@@ -2025,7 +2025,7 @@ describe("pidash loopback /api/* surface", () => {
     ]) {
       const entry = setData.settings.find((s: any) => s.key === key);
       assert.ok(entry, `expected ${key} in /api/settings`);
-      assert.equal(entry.category, "Decision Model");
+      assert.equal(entry.category, "Helper Models");
       assert.equal("terminal_only" in entry, false);
     }
   });

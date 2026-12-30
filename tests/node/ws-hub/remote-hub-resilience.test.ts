@@ -225,7 +225,7 @@ describe("remote_peer_hub_lease_seconds setting & parity (#1976)", () => {
     assert.equal(SETTINGS_KEYS.remote_peer_hub_lease_seconds?.min, 0);
     assert.equal(SETTINGS_KEYS.remote_peer_hub_lease_seconds?.global_only, true);
     assert.equal(SETTINGS_KEYS.remote_peer_hub_lease_seconds?.env, "PI_REMOTE_PEER_HUB_LEASE_SECONDS");
-    assert.equal(SETTINGS_KEYS.remote_peer_hub_lease_seconds?.group, "Remote Machines");
+    assert.equal(SETTINGS_KEYS.remote_peer_hub_lease_seconds?.group, "Hub & Remote Machines");
 
     assert.equal(getSetting(projectDir, "remote_peer_hub_lease_seconds"), 0);
     assert.equal(updateSetting(projectDir, "project", "remote_peer_hub_lease_seconds", 600).ok, false);

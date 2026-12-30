@@ -147,7 +147,7 @@ describe("restricted_folders schema, agent-edit protection & tamper-resistant fl
     assert.equal(def.type, "string_list");
     assert.deepEqual(def.default, []);
     assert.equal(def.env, undefined);
-    assert.equal(def.group, "Enforcement");
+    assert.equal(def.group, "Permissions & Security");
   });
 
   it("blocks direct agent file edits to restricted_folders", () => {

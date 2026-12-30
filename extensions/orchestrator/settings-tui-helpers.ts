@@ -40,12 +40,7 @@ export const HOST_RESOURCES_HINT_KEYS: ReadonlySet<string> = new Set([
 ]);
 
 /** Whether the Settings UI should render the cached host hardware hint (`Host: N CPUs · M GiB RAM`). */
-export function shouldShowHostResourcesHint(
-  categoryLabel: string | undefined,
-  visibleKeyIds: readonly string[],
-  isSearchMode: boolean,
-): boolean {
-  if (!isSearchMode) return categoryLabel === "Coms";
+export function shouldShowHostResourcesHint(visibleKeyIds: readonly string[]): boolean {
   return visibleKeyIds.some((id) => HOST_RESOURCES_HINT_KEYS.has(id));
 }
 

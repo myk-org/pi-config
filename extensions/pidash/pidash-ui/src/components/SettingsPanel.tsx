@@ -528,7 +528,7 @@ export function SettingsPanel({ sendCmd, sendRaw, onMessage, notify, cwd, onOpen
                   setGlobalOnlyHintKey(null);
                 }}
               >
-                <span className="truncate">{cat.name}</span>
+                <span className="min-w-0">{cat.name}</span>
                 <span className="text-[10px] opacity-80 shrink-0">{count}</span>
               </button>
             );
@@ -544,8 +544,7 @@ export function SettingsPanel({ sendCmd, sendRaw, onMessage, notify, cwd, onOpen
           </div>
 
           {data?.hostResources &&
-            ((!isSearching && activeCategory === "Coms") ||
-              (isSearching && visibleKeys.some((k) => HOST_RESOURCES_HINT_KEYS.has(k.key)))) && (
+            visibleKeys.some((k) => HOST_RESOURCES_HINT_KEYS.has(k.key)) && (
               <div
                 data-testid="settings-host-resources-hint"
                 className="px-2 py-1 rounded border border-border/70 bg-muted/30 text-[10px] text-muted-foreground"

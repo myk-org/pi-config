@@ -903,14 +903,14 @@ describe("session_kept_images settings & PiDash parity (#1577)", () => {
     const payload = buildSettingsPayload(cwd, "project");
     const entry = payload.keys.find((k) => k.key === "session_kept_images");
     assert.ok(entry);
-    assert.equal(entry!.group, "Session");
+    assert.equal(entry!.group, "Context");
     assert.equal(entry!.default, 4);
     assert.equal(entry!.min, 0);
     assert.equal(entry!.max, 32);
     assert.equal(entry!.effective, 8);
     assert.equal(entry!.source, "P");
 
-    const apiResult = collectSettings(cwd, "Session", null);
+    const apiResult = collectSettings(cwd, "Context", null);
     const apiEntry = apiResult.settings.find((s) => s.key === "session_kept_images");
     assert.ok(apiEntry);
     assert.equal(apiEntry!.effective, 8);

@@ -162,10 +162,8 @@ describe("Podman sandbox resource & concurrency settings (#1562)", () => {
     const copy = getHostResources();
     copy.cpus = 999;
     assert.equal(getHostResources().cpus, 22);
-    assert.equal(shouldShowHostResourcesHint("Coms", [], false), true);
-    assert.equal(shouldShowHostResourcesHint("Git", [], false), false);
-    assert.equal(shouldShowHostResourcesHint("Git", [[...HOST_RESOURCES_HINT_KEYS][0]], true), true);
-    assert.equal(shouldShowHostResourcesHint("Coms", ["coms_dir"], true), false);
+    assert.equal(shouldShowHostResourcesHint(["coms_dir", [...HOST_RESOURCES_HINT_KEYS][0]]), true);
+    assert.equal(shouldShowHostResourcesHint(["coms_dir"]), false);
   });
 });
 

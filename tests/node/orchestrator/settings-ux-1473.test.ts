@@ -134,7 +134,7 @@ describe("scope-aware settings display, sidebar, and cross-category search (#147
     overlay.handleInput(LEFT);
     overlay.handleInput(DOWN);
     overlay.handleInput(RIGHT);
-    assert.match(stripAnsi(overlay.render(120).join("\n")), /Review loop enforcement/);
+    assert.match(stripAnsi(overlay.render(120).join("\n")), /Backup models/);
 
     // Scroll to tail category on short terminal
     const shortOverlay = new SettingsOverlay(makeFakeTui(16), stubTheme, projectDir, undefined, "project", () => {}, () => {});
@@ -152,13 +152,13 @@ describe("scope-aware settings display, sidebar, and cross-category search (#147
 
     const searchOverlay = new SettingsOverlay(makeFakeTui(30), stubTheme, projectDir, undefined, "project", () => {}, () => {});
     for (const ch of "turn snap") searchOverlay.handleInput(ch);
-    assert.match(stripAnsi(searchOverlay.render(120).join("\n")), /❯ Session › Turn snapshots +on +default/);
+    assert.match(stripAnsi(searchOverlay.render(120).join("\n")), /❯ Context › Turn snapshots +on +default/);
   });
 
   it("lists under Changed what does not have its default, and counts a new change at once", () => {
     writeFileSync(join(projectDir, ".pi", "pi-config-settings.json"), JSON.stringify({ use_worktrees: true, commit_trailer: SETTINGS_KEYS.commit_trailer!.default }), "utf8");
     clearSettingsCache();
-    const categories = CATEGORIES.filter((category) => category.label === "Git");
+    const categories = CATEGORIES.filter((category) => category.label === "Git & Review");
     const authProof = testTuiSettingsProof("settings-tui-changed-test");
     const overlay = new SettingsOverlay(makeFakeTui(30), stubTheme, projectDir, undefined, "project", () => {}, () => {}, undefined, { categories, authProof });
     const screen = () => stripAnsi(overlay.render(120).join("\n"));
@@ -168,7 +168,7 @@ describe("scope-aware settings display, sidebar, and cross-category search (#147
     assert.match(screen(), /Changed +2/);
     overlay.handleInput(LEFT);
     overlay.handleInput(UP);
-    assert.match(screen(), /Git › Use worktrees +on +project/);
+    assert.match(screen(), /Git & Review › Use worktrees +on +project/);
     assert.doesNotMatch(screen(), /Commit trailer/);
     overlay.handleInput(RIGHT);
     overlay.handleInput(" "); // DCO is back at its default
@@ -183,7 +183,8 @@ describe("scope-aware settings display, sidebar, and cross-category search (#147
       const lines = overlay.render(width);
       assert.ok(lines.length <= rows, `${lines.length} rows of ${rows}`);
       assert.deepEqual([...new Set(lines.map((line) => visibleWidth(line)))], [width]);
-      assert.match(stripAnsi(lines.join("\n")), /❯ DCO/);
+      assert.match(stripAnsi(lines.join("\n")), /❯ Default provider/);
+      if (width >= 80) assert.match(stripAnsi(lines.join("\n")), /Interface & Notifications +\d/, "the longest name is not cut off");
     }
   });
 

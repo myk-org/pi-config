@@ -2488,7 +2488,7 @@ export function getRemoteHubConfig(cwd: string = process.cwd()): { url: string; 
 
 /** Actionable hint shown when `remote_machines_enabled` is off. */
 export const REMOTE_MACHINES_DISABLED_HINT =
-  "Remote machines pool is disabled. Enable global setting remote_machines_enabled (in /pi-config-settings → Remote Machines, PiDash Settings, or PI_REMOTE_MACHINES_ENABLED=1) to use remote machines.";
+  "Remote machines pool is disabled. Enable global setting remote_machines_enabled (in /pi-config-settings → Hub & Remote Machines, PiDash Settings, or PI_REMOTE_MACHINES_ENABLED=1) to use remote machines.";
 
 /** Return true when the global `remote_machines_enabled` gate is turned on. */
 export function isRemoteMachinesEnabled(cwd: string = process.cwd()): boolean {

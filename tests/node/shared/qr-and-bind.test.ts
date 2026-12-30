@@ -316,9 +316,9 @@ describe("lan-host — bind address validation & reachable URL resolution", () =
 describe("per-service *_bind settings, PiDash API, and daemon origin/loopback guards", () => {
   it("declares pidash_bind, pidiff_bind, and statuspage_bind as global_only with default 127.0.0.1", () => {
     for (const [key, env, group] of [
-      ["pidash_bind", "PI_PIDASH_BIND", "Dashboard"],
-      ["pidiff_bind", "PI_PIDIFF_BIND", "Pidiff"],
-      ["statuspage_bind", "PI_STATUSPAGE_BIND", "Dashboard"],
+      ["pidash_bind", "PI_PIDASH_BIND", "PiDash & PiDiff"],
+      ["pidiff_bind", "PI_PIDIFF_BIND", "PiDash & PiDiff"],
+      ["statuspage_bind", "PI_STATUSPAGE_BIND", "Status Page"],
     ] as const) {
       const def = SETTINGS_KEYS[key];
       assert.ok(def, `missing ${key} in settings-keys.json`);

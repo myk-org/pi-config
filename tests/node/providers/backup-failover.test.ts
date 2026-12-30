@@ -162,7 +162,7 @@ describe("backup-model failover settings schema (#1580)", () => {
     );
     clearSettingsCache();
 
-    const settings = collectSettings(tmpDir, "Provider", null).settings;
+    const settings = collectSettings(tmpDir, "Model Failover", null).settings;
     assert.equal(settings.find((s) => s.key === "backup_model_failover_enabled")?.effective, true);
     assert.deepEqual(settings.find((s) => s.key === "backup_models")?.effective, ["openai/gpt-4o"]);
     assert.equal(settings.find((s) => s.key === "backup_model_failover_cooldown_minutes")?.effective, 15);

@@ -113,12 +113,12 @@ describe("untrusted_tool_fencing settings schema parity (#1576)", () => {
     assert.equal(def.type, "bool");
     assert.equal(def.default, true);
     assert.equal(def.env, "PI_UNTRUSTED_TOOL_FENCING");
-    assert.equal(def.group, "Security");
+    assert.equal(def.group, "Permissions & Security");
     assert.ok(PROTECTED_SETTING_KEYS.has("untrusted_tool_fencing"));
   });
 
   it("exposes untrusted_tool_fencing in Settings TUI categories", () => {
-    const securityCat = CATEGORIES.find((c) => c.label === "Security");
+    const securityCat = CATEGORIES.find((c) => c.label === "Permissions & Security");
     assert.ok(securityCat, "Security category must exist in TUI CATEGORIES");
     assert.ok(securityCat.keys.includes("untrusted_tool_fencing"));
   });
@@ -128,7 +128,7 @@ describe("untrusted_tool_fencing settings schema parity (#1576)", () => {
     const payload = buildSettingsPayload(cwd, "project");
     const entry = payload.keys.find((k) => k.key === "untrusted_tool_fencing");
     assert.ok(entry, "PiDash SettingsPanel payload must include untrusted_tool_fencing");
-    assert.equal(entry.group, "Security");
+    assert.equal(entry.group, "Permissions & Security");
     assert.equal(entry.default, true);
     assert.equal(entry.effective, true);
   });
