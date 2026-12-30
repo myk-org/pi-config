@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { mkdirSync, renameSync, statSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs";
+import fs, { mkdirSync, renameSync, statSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs";
 import { syncBuiltinESMExports } from "node:module";
 import os, { hostname } from "node:os";
 import { dirname, join } from "node:path";
@@ -3016,6 +3016,51 @@ describe("scanBashOutsideCwdTargets false positives (#2137)", () => {
   ]) {
     it(`still blocks: ${command}`, () => assert.notDeepEqual(reported(command), []));
   }
+});
+
+describe("a cd that may fail (#2375)", () => {
+  const root = "/virtual/project";
+  const outside = (command: string) =>
+    scanBashOutsideCwdTargets(command, root, root, "/virtual/home", { HOME: "/virtual/home" })
+      .targets.map((target) => target.path)
+      .filter((path) => !path.startsWith(`${root}/`));
+
+  it("checks relative paths from the folder before it too", (t) => {
+    stubFileSystem(t);
+    for (const command of [
+      "cd nope; cat ../x",
+      "cd nope\ncat ../x",
+      "cd nope && ls; cat ../x",
+      "cd nope || cat ../x",
+      "set -e; cd nope && ls; cat ../x",
+      "(cd nope; cat ../x)",
+      "bash -c 'cd nope; cat ../x'",
+      "cd nope; echo $(cat ../x)",
+      "cd nope; bash <<'EOF'\ncat ../x\nEOF",
+      "cd nope; echo hi > ../x",
+      "cd nope; cd nope2; cat ../x",
+      "cd a; cd b; cd c; cd d; cat ../x",
+    ]) {
+      assert.deepEqual(outside(command), ["/virtual/x"], command);
+    }
+  });
+
+  it("stops at a limit when such commands are nested", (t) => {
+    stubFileSystem(t);
+    const cds = "cd a; cd b; cd c; ";
+    const { unresolved } = scanBashOutsideCwdTargets(`${cds}echo "$(${cds}echo "$(${cds}echo "$(${cds}ls)")")"`, root, root, "/virtual/home", {});
+    assert.deepEqual([...new Set(unresolved.map(({ reason }) => reason))], ["too many nested cd commands that may fail"]);
+  });
+
+  it("does not where the command stops, or the folder is there", (t) => {
+    stubFileSystem(t);
+    const missing = ["cd nope && cat ../x", "cd nope || exit 1; cat ../x", "cd nope || { echo no; exit 1; }; cat ../x", "set -e; cd nope; cat ../x", "(cd nope; ls); cat x"];
+    for (const command of missing) assert.deepEqual(outside(command), [], command);
+    t.mock.method(fs, "statSync", () => ({ isDirectory: () => true }));
+    syncBuiltinESMExports();
+    assert.deepEqual(outside("cd sub; cat ../x"), []);
+    assert.deepEqual(outside("rm -rf sub; cd sub; cat ../x"), ["/virtual/x"]);
+  });
 });
 
 describe("a flagged command with $(...) that stays inside the project (#2348)", () => {

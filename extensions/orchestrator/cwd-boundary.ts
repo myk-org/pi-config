@@ -51,6 +51,7 @@ import {
   unquotedSegments,
 } from "./bash-policy.js";
 import { parentPathsStayInside } from "./parent-paths.js";
+import { escapeRegExp } from "./utils.js";
 import {
   expandWildcards,
   hasLinkOut,
@@ -3524,6 +3525,33 @@ interface BashScanScope {
   functionNames?: ReadonlySet<string>;
   /** The enclosing script reads this one's output, as in `$(...)`. */
   isOutputCaptured?: boolean;
+  /** Segments whose `cd` fails in this pass. */
+  failedCds?: ReadonlySet<number>;
+  /** How many more passes for a failed `cd` the whole scan may make, nested scripts included. */
+  passBudget?: { left: number };
+}
+
+/** With more `cd`s that may fail, only "all" and "one at a time" are scanned, not every combination. */
+const MAX_COMBINED_FAILED_CDS = 3;
+const MAX_FAILED_CD_PASSES = 64;
+
+/**
+ * True when the `cd` in the segment at `start`..`end` can fail while the commands after its `&&` chain still run in the
+ * folder before it. A folder that exists now counts as safe, unless the command removes or replaces it first.
+ */
+function mayGoOnAfterFailedCd(command: string, start: number, end: number, folder: string): boolean {
+  const after = command.slice(end);
+  if (/^\s*\|\|\s*(?:\{[^{}]*[\s;](?:exit|return)\b[^{}|&]*\}|(?:exit|return|break|continue)\b)/.test(after)) return false;
+  const before = command.slice(0, start);
+  // `set -e` stops the script, but not for a `cd` that `&&` or `||` follows.
+  if (/(?:^|[;\n])\s*set\s+-\w*e/.test(before) && !/\bset\s+\+/.test(before) && !/^\s*(?:&&|\|\|)/.test(after)) return false;
+  const name = basename(folder);
+  if (new RegExp(`(?<![\\w-])(?:rm|rmdir|mv|chmod)\\s[^;&|\\n]*${escapeRegExp(name)}`).test(before)) return true;
+  try {
+    return !statSync(folder).isDirectory();
+  } catch {
+    return true;
+  }
 }
 
 export function scanBashOutsideCwdTargets(
@@ -3600,6 +3628,7 @@ export function scanBashOutsideCwdTargets(
   }
 
   const segments = unquotedSegments(command, { preserveCommandSubstitutions: true });
+  const passBudget = scope.passBudget ?? { left: MAX_FAILED_CD_PASSES };
 
   // Scan once per combination of literal loop values, so each path is checked as it really expands.
   if (!scope.loopValues && depth <= 1) {
@@ -3621,7 +3650,7 @@ export function scanBashOutsideCwdTargets(
           depth,
           parentDynamicVars,
           parentSafeForeignExecVars,
-          { ...scope, loopValues },
+          { ...scope, loopValues, passBudget },
         );
         for (const t of pass.targets) recordTarget(t.path, t.isDirectoryHint, t.readExecOnly, t.allowBundledAsset);
         for (const u of pass.unresolved) {
@@ -3683,7 +3712,7 @@ export function scanBashOutsideCwdTargets(
       depth + 1,
       new Set(dynamicVars),
       forceMutating ? undefined : new Map(safeForeignExecVars),
-      { functionNames, isOutputCaptured },
+      { functionNames, isOutputCaptured, passBudget },
     );
     for (const t of nested.targets) {
       recordTarget(
@@ -3734,12 +3763,20 @@ export function scanBashOutsideCwdTargets(
     }
   };
 
+  const fallibleCds: number[] = [];
+  /** Per depth, the folder to go back to once the `&&` chain of a failed `cd` ends. */
+  const folderAfterFailure = new Map<number, string>();
   let controlDepth = 0;
   const openStaticLoops: Array<{ name: string; controlDepth: number }> = [];
 
   for (const [segIdx, seg] of segments.entries()) {
     if (running.length > seg.depth + 1) running.length = seg.depth + 1;
     while (running.length <= seg.depth) running.push(running[running.length - 1]!);
+    for (const [level, folder] of folderAfterFailure) {
+      if (level < seg.depth || (level === seg.depth && /&&\s*$/.test(command.slice(0, seg.start)))) continue;
+      if (level === seg.depth) running[level] = folder;
+      folderAfterFailure.delete(level);
+    }
 
     const curCwd = running[seg.depth]!;
     const scannedTokens = tokenizeBashForCwdScan(seg.text, (offset) =>
@@ -3943,7 +3980,13 @@ export function scanBashOutsideCwdTargets(
       } else if (expandedDest) {
         const nextDir = resolve(curCwd, expandHomePath(expandedDest, homeDir));
         recordTarget(nextDir, true, false);
-        if (!seg.backgrounded) running[seg.depth] = nextDir;
+        if (!seg.backgrounded) {
+          if (nextDir !== curCwd && mayGoOnAfterFailedCd(command, seg.start, seg.start + seg.text.length, nextDir)) {
+            fallibleCds.push(segIdx);
+          }
+          if (scope.failedCds?.has(segIdx)) folderAfterFailure.set(seg.depth, folderAfterFailure.get(seg.depth) ?? curCwd);
+          running[seg.depth] = nextDir;
+        }
       }
     }
 
@@ -5071,6 +5114,26 @@ export function scanBashOutsideCwdTargets(
 
   // Flush any trailing substitutions/heredocs (e.g. at EOF) using the final top-level cwd.
   flushNestedUpTo(command.length, running[0]!);
+
+  // Scan again for each `cd` that may fail, so that a relative path is checked from the folder before it too.
+  if (!scope.failedCds && fallibleCds.some((idx) => idx < segments.length - 1)) {
+    const combos: number[][] =
+      fallibleCds.length > MAX_COMBINED_FAILED_CDS
+        ? [fallibleCds, ...fallibleCds.map((idx) => [idx])]
+        : fallibleCds.reduce<number[][]>((sets, idx) => [...sets, ...sets.map((set) => [...set, idx])], [[]]).slice(1);
+    for (const failed of combos) {
+      if (passBudget.left-- <= 0) {
+        unresolved.push({ raw: command.slice(0, 80), reason: "too many nested cd commands that may fail" });
+        break;
+      }
+      const pass = scanBashOutsideCwdTargets(
+        rawCommand, sessionCwd, boundaryRoot, homeDir, env, parentVars, depth, parentDynamicVars, parentSafeForeignExecVars,
+        { ...scope, passBudget, failedCds: new Set(failed) },
+      );
+      for (const t of pass.targets) recordTarget(t.path, t.isDirectoryHint, t.readExecOnly, t.allowBundledAsset);
+      for (const u of pass.unresolved) if (!unresolved.some((known) => known.reason === u.reason)) unresolved.push(u);
+    }
+  }
 
   const targets: BashBoundaryTarget[] = [];
   for (const [path, meta] of targetMap) {

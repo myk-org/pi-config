@@ -1,0 +1,581 @@
+/**
+ * Decides whether a file that a shell command writes to can be the settings file (#2375).
+ *
+ * It works out what the written word can become: the values of its variables from every place that sets them, and
+ * `ANY` or `PART` for text that is not known. The word is the settings file when one of these values can have its name,
+ * or can be a link to it. Nothing else in the command counts.
+ */
+
+import { lstatSync, readdirSync } from "node:fs";
+import { homedir } from "node:os";
+import { basename, dirname, resolve } from "node:path";
+import {
+  findBalancedCommandSubstEnd,
+  getProtectedSettingsTargets,
+  makesLinks,
+  RUNS_CODE,
+  maskQuotedRegions,
+  preprocessAnsiCQuotes,
+  runsShellCode,
+  SHELL_STATE_WORDS,
+  stripHeredocBodiesPreservingOpeners,
+  stripUnquotedShellComments,
+  unquotedSegments,
+  withoutArgumentWords,
+  withCommandVarValues,
+  withoutQuoteMarks,
+} from "./bash-policy.js";
+import { LEGACY_SETTINGS_FILENAME, SETTINGS_FILENAMES } from "./project-settings.js";
+import { escapeRegExp, realpathNearestExisting } from "./utils.js";
+
+/** Text that is not known. `PART` has no `/`. `NEW` is a `PART` that `mktemp` made up, so nothing had that name before. */
+const ANY = Symbol("any");
+const PART = Symbol("part");
+const NEW = Symbol("new");
+type Piece = string | typeof ANY | typeof PART | typeof NEW;
+type Value = readonly Piece[];
+
+const UNKNOWN: readonly Value[] = [[ANY]];
+const MAX_VALUES = 64;
+const NAMES = [...SETTINGS_FILENAMES, LEGACY_SETTINGS_FILENAME];
+
+interface Word {
+  raw: string;
+  /** The operator, when the word is the target of a redirect. */
+  redirect?: string;
+}
+
+/** Splits a command into words that keep their quotes. `inner` gets the commands in `$(…)`, `<(…)` and backticks. */
+function shellWords(text: string, inner?: string[]): Word[] {
+  const words: Word[] = [];
+  let raw = "";
+  let has = false;
+  let redirect: string | undefined;
+  let inDouble = false;
+  const flush = () => {
+    if (has) {
+      words.push(redirect === undefined ? { raw } : { raw, redirect });
+      redirect = undefined;
+    }
+    raw = "";
+    has = false;
+  };
+  const take = (end: number, from: number) => {
+    raw += text.slice(from, end);
+    has = true;
+    return end - 1;
+  };
+  for (let i = 0; i < text.length; i++) {
+    const ch = text[i]!;
+    if (ch === "\\") i = take(Math.min(i + 2, text.length), i);
+    else if (ch === "'" && !inDouble) {
+      const end = text.indexOf("'", i + 1);
+      i = take(end === -1 ? text.length : end + 1, i);
+    } else if (ch === '"') {
+      inDouble = !inDouble;
+      i = take(i + 1, i);
+    } else if (ch === "`") {
+      let end = i + 1;
+      while (end < text.length && text[end] !== "`") end += text[end] === "\\" ? 2 : 1;
+      inner?.push(text.slice(i + 1, end));
+      i = take(Math.min(end + 1, text.length), i);
+    } else if (text[i + 1] === "(" && (ch === "$" || (!inDouble && /[<>]/.test(ch)))) {
+      const end = findBalancedCommandSubstEnd(text, i);
+      if (end !== -1) inner?.push(text.slice(i + 2, end));
+      i = take(end === -1 ? i + 2 : end + 1, i);
+    } else if (ch === "$" && text[i + 1] === "{") i = take(endOfBraces(text, i + 1), i);
+    else if (inDouble) i = take(i + 1, i);
+    else if (/[<>]/.test(ch)) {
+      if (/^(?:\d+|&)$/.test(raw)) has = false;
+      flush();
+      const op = /^[<>]+[&|]?/.exec(text.slice(i))![0];
+      redirect = op;
+      i += op.length - 1;
+    } else if (/[\s()]/.test(ch)) flush();
+    else i = take(i + 1, i);
+  }
+  flush();
+  return words;
+}
+
+/** The position behind the `}` that closes the `{` at `open`. */
+function endOfBraces(text: string, open: number): number {
+  let depth = 0;
+  for (let i = open; i < text.length; i++) {
+    if (text[i] === "\\") i++;
+    else if (text[i] === "{") depth++;
+    else if (text[i] === "}" && --depth === 0) return i + 1;
+  }
+  return text.length;
+}
+
+/** Every file that a redirect, `tee` or `sponge` in `text` writes to, as it is written there. */
+export function writtenWords(text: string, runsTee: boolean): string[] {
+  const inner: string[] = [];
+  const words = shellWords(text, inner);
+  const found: string[] = [];
+  const tee = runsTee ? words.findIndex(({ raw }) => /^(?:tee|sponge)$/.test(basename(withoutQuoteMarks(raw)))) : -1;
+  for (const [i, { raw, redirect }] of words.entries()) {
+    if (redirect?.includes(">") && !(redirect.endsWith("&") && /^(?:\d+-?|-)$/.test(raw))) found.push(raw);
+    else if (redirect === undefined && tee !== -1 && i > tee && !raw.startsWith("-")) found.push(raw);
+  }
+  return [...found, ...inner.flatMap((command) => unquotedSegments(command).flatMap((seg) => writtenWords(seg.text, /\b(?:tee|sponge)\b/.test(seg.text))))];
+}
+
+const NAME_RE = /^[A-Za-z_]\w*/;
+/** `T=x`, `T+=x` and `T[0]=x`. */
+const ASSIGNMENT_RE = /^([A-Za-z_]\w*)(\[[^\]]*\])?(\+?)=/;
+const DECLARING_WORDS = new Set(["export", "local", "readonly", "declare", "typeset"]);
+const LEADING_WORDS = new Set(["then", "do", "else", "elif", "if", "while", "until", "!", "{", "time"]);
+/** The shell gives them numbers. */
+const NUMBER_VARS = new Set(["RANDOM", "SRANDOM", "SECONDS", "LINENO", "UID", "EUID", "PPID", "EPOCHSECONDS"]);
+/** After these, any variable can have any value: code that is not visible, or a variable that is not named. */
+const HIDES_ASSIGNMENTS =
+  /(?<![\w./-])(?:eval|source|coproc|IFS(?!=\S*\s+read\s)|trap\s+[$`]|(?:declare|typeset|local)\s+-\w*n)(?![\w-])|(?:^|[;&|({\n])[ \t]*\.\s|(?:^|[;&|{\n]|(?<![\w-])case(?![\w-])[^]*?\)|(?<!\$\(|=)\(|\b(?:do|then|else|elif|if|while|until|exec|command|builtin|env)\s)[ \t]*[$`]|(?<![\w./-])(?:read|mapfile|readarray|getopts|let|unset|export|local|readonly|declare|typeset|printf\s+-\w*v)(?![\w-])(?:[^;&|\n<>]*\s)?[$`]/;
+const SETS_NAMED = /(?<![\w./-])(?:read|mapfile|readarray|getopts|let|unset|select|printf\s+-\w*v)(?![\w(-])([^;&|\n<>]*)/g;
+
+/** The start of a command that only reads or removes the files behind it, up to one of them. */
+const ONLY_READS = /(?:^|[;&|(\n])[ \t]*(?:trap\s+["'][ \t]*)?(?:rm|tail|head|cat|ls|wc)[ \t][^;&|()<>\n`]*$/;
+
+export interface SettingsTargetJudge {
+  /** True when the word `raw` can lead to the settings file. */
+  canBeSettings: (raw: string) => boolean;
+  /** The only value the word can have, or null. */
+  onlyValue: (raw: string) => string | null;
+}
+
+/** `isNested` is for a script that another shell runs: its variables can come from the outside. */
+export function settingsTargetJudge(command: string, cwd: string, isNested: boolean): SettingsTargetJudge {
+  const script = stripUnquotedShellComments(stripHeredocBodiesPreservingOpeners(preprocessAnsiCQuotes(command)).stripped);
+  /** What each variable is set to, as it is written. */
+  const assigned = new Map<string, string[]>();
+  const assignmentCount = new Map<string, number>();
+  /** Where an assignment ends that surely counts for what follows in its block, and if it comes after `&&` or `||`. */
+  const setAt = new Map<string, Array<{ end: number; conditional: boolean; inChain: boolean }>>();
+  const cdWords: Array<string | null> = [];
+  let visible = "";
+
+  /** Quoted text can be a script that a shell runs. */
+  const showsQuoted = isNested || runsShellCode(command);
+
+  /** How often the text sets `name`, also where it was not read as an assignment. */
+  const countAssignments = (name: string): number =>
+    withoutQuoteMarks(visible).match(new RegExp(`(?<![\\w$/.-])${name}(?:\\[[^\\]]*\\])?\\+?=`, "g"))?.length ?? 0;
+
+  const readCommands = (text: string, isInner: boolean): void => {
+    for (const seg of unquotedSegments(text, { preserveCommandSubstitutions: true })) {
+      const inner: string[] = [];
+      const words = shellWords(seg.text, inner).filter((word) => word.redirect === undefined).map((word) => word.raw);
+      while (LEADING_WORDS.has(words[0] ?? "")) words.shift();
+      const end = seg.start + seg.text.length;
+      const add = (name: string, raw: string, counts: boolean) => {
+        assigned.set(name, [...(assigned.get(name) ?? []), raw]);
+        if (counts && !isInner) {
+          setAt.set(name, [...(setAt.get(name) ?? []), { end, conditional: seg.conditional, inChain: seg.backgrounded === true }]);
+        }
+      };
+      const declares = DECLARING_WORDS.has(words[0] ?? "");
+      if (declares) words.shift();
+      const isAssignment = declares || words.every((word) => ASSIGNMENT_RE.test(word));
+      while (words.length > 0) {
+        const match = ASSIGNMENT_RE.exec(words[0]!);
+        if (!match && !declares) break;
+        const word = words.shift()!;
+        if (!match) continue;
+        const [start, name, index, appends] = match;
+        const isList = new RegExp(`(?<!\\w)${name}\\+?=\\(`).test(seg.text);
+        add(name!, index || appends || isList ? "`" : word.slice(start.length), isAssignment);
+        assignmentCount.set(name!, (assignmentCount.get(name!) ?? 0) + 1);
+      }
+      if (words[0] === "for" && words[2] === "in") for (const word of words.slice(3)) add(words[1]!, word, true);
+      if (words[0] === "cd") {
+        const [folder, ...more] = words.slice(1).filter((word) => !/^-[LP-]+$/.test(word));
+        cdWords.push(folder === undefined || folder === "-" || more.length > 0 ? null : folder);
+      }
+      // What another program gets in quotes can't change this shell. The commands in `$(…)` follow on their own.
+      const isProgram = /^[\w./~@+-]+$/.test(words[0] ?? "") && (!SHELL_STATE_WORDS.has(words[0]!) || (words[0] === "printf" && !/^["']?-/.test(words[1] ?? "")));
+      let own = seg.text;
+      for (const part of inner) for (const open of ["$(", "<(", ">(", "`"]) own = own.replace(`${open}${part}${open === "`" ? "`" : ")"}`, () => "$x");
+      visible += `${isProgram && !showsQuoted ? maskQuotedRegions(own) : own}${text[end] ?? "\n"}`;
+      for (const part of inner) {
+        visible += "\n";
+        readCommands(part, true);
+        visible += "\n";
+      }
+    }
+  };
+  readCommands(script, false);
+
+  const plain = withoutQuoteMarks(visible);
+  // `Q=/bin/tool; $Q read x` runs the tool, or `read x` where the assignment did not run.
+  visible = visible.replace(
+    /(^|[;&|({\n]|(?<![\w-])(?:do|then|else)\s)([ \t]*)\$(?:(\w+)|\{(\w+)\})([ \t][^;&|\n]*)/g,
+    (all, before: string, space: string, bare: string | undefined, braced: string | undefined, rest: string) => {
+      const name = (bare ?? braced)!;
+      const values = (assigned.get(name) ?? []).map((value) => /^(["']?)([\w./:@%+,=~ -]+)\1$/.exec(value)?.[2]);
+      const isSure = values.length > 0 && !values.includes(undefined) && countAssignments(name) === values.length;
+      return isSure ? before + [...values, ""].map((value) => `${space}${value}${rest}`).join("\n") : all;
+    },
+  );
+  const hidesAssignments = HIDES_ASSIGNMENTS.test(withoutArgumentWords(withoutQuoteMarks(withCommandVarValues(visible))));
+  const setByName = [...withoutArgumentWords(plain).matchAll(SETS_NAMED)].map((match) => ` ${match[1]} `).join("");
+  const isSetByName = (name: string): boolean => new RegExp(`(?<![\\w$/.-]|\\$\\{)${name}(?!\\w)`).test(setByName);
+  const isRedefined = (program: string): boolean =>
+    new RegExp(`(?<![\\w-])${program}\\s*\\(\\s*\\)|\\bfunction\\s+${program}\\b|(?<![\\w-])(?:alias|hash|enable)(?![\\w-])|(?<![\\w$])PATH=`).test(plain);
+
+  /** What a variable has where none of its assignments ran: nothing, or a value from the outside. */
+  const valueWithoutAssignment = (name: string): readonly Value[] => {
+    if (isNested) return UNKNOWN;
+    let mayBeSkipped = false;
+    for (const use of script.matchAll(new RegExp(`\\$\\{?${name}(?!\\w)`, "g"))) {
+      if (ONLY_READS.test(script.slice(0, use.index))) continue;
+      const before = (setAt.get(name) ?? []).filter(
+        ({ end, inChain }) => end <= use.index && staysInBlock(script.slice(end, use.index), inChain),
+      );
+      if (before.length === 0) return UNKNOWN;
+      if (before.every(({ conditional }) => conditional)) mayBeSkipped = true;
+    }
+    if (!mayBeSkipped) return [];
+    return process.env[name] === undefined ? [[""]] : UNKNOWN;
+  };
+
+  const valuesOf = new Map<string, readonly Value[]>();
+  const lookUp = (name: string): readonly Value[] => {
+    const known = valuesOf.get(name);
+    if (known) return known;
+    // While it is worked out, a variable that is made from itself is not known.
+    valuesOf.set(name, UNKNOWN);
+    const words = assigned.get(name);
+    let values: readonly Value[] = UNKNOWN;
+    if (hidesAssignments || isSetByName(name) || plain.includes(`{${name}:=`)) {
+      values = UNKNOWN;
+    } else if (!words) {
+      if (name === "HOME") values = [[homedir()]];
+      else if (name === "PWD") values = [["."]];
+      else if (NUMBER_VARS.has(name)) values = [[PART]];
+    } else if (
+      countAssignments(name) === (assignmentCount.get(name) ?? 0)
+    ) {
+      values = limited([...words.flatMap((word) => evaluate(word)), ...valueWithoutAssignment(name)]);
+    }
+    // Without quotes around it, the shell splits a value with spaces and fills in patterns.
+    values = values.map((value) => (value.some((piece) => typeof piece === "string" && /[\s*?[]/.test(piece)) ? [ANY] : value));
+    valuesOf.set(name, values);
+    return values;
+  };
+
+  const outputOf = (text: string): readonly Value[] => {
+    const parts = unquotedSegments(text, { preserveCommandSubstitutions: true });
+    const [program, ...args] = shellWords(text).filter((word) => word.redirect === undefined).map((word) => word.raw);
+    if (parts.length !== 1 || !program || isRedefined(program)) return UNKNOWN;
+    const plainArgs = args.join(" ");
+    if (program === "mktemp") {
+      const templates = args.filter((arg) => !/^-[dqu]+$/.test(arg));
+      if (templates.length === 0) return [[ANY, "/tmp.", NEW], [""]];
+      if (templates.length > 1 || templates[0]!.startsWith("-")) return UNKNOWN;
+      return [
+        ...evaluate(templates[0]!).map((value) =>
+          value.flatMap((piece): Piece[] => (typeof piece === "string" ? piece.split(/(X{3,})/).map((t) => (/^X{3,}$/.test(t) ? NEW : t)) : [piece])),
+        ),
+        // It gives nothing when it fails.
+        [""],
+      ];
+    }
+    if (program === "pwd" && args.length === 0) return [["."]];
+    if (program === "basename" || program === "seq" || program === "uuidgen") return [[PART]];
+    if (program === "date" && !/\/|%[Dxc]|[$`]/.test(plainArgs)) return [[PART]];
+    if (program === "git" && /^rev-parse(?: --short(?:=\d+)?| --verify| -q)* [\w.~^-]+$/.test(plainArgs)) return [[PART]];
+    return UNKNOWN;
+  };
+
+  const expandBraces = (body: string): readonly Value[] => {
+    const name = /^(?:[A-Za-z_]\w*|\d+)/.exec(body)?.[0];
+    if (!name) return body.startsWith("#") ? [[PART]] : UNKNOWN;
+    const values = /^\d/.test(name) ? UNKNOWN : lookUp(name);
+    const rest = body.slice(name.length);
+    if (rest === "") return values;
+    const fallback = /^:?-/.exec(rest);
+    if (fallback) return [...values, ...evaluate(rest.slice(fallback[0].length))];
+    // A cut value has no `/` that was not there before.
+    if (/^(?:[#%]|:[\s\d(-])/.test(rest) && values.every((value) => value.every((p) => (typeof p === "string" ? !p.includes("/") : p !== ANY)))) {
+      return [[PART]];
+    }
+    return UNKNOWN;
+  };
+
+  /** Every value that a word, written as `raw`, can have. */
+  function evaluate(raw: string): readonly Value[] {
+    let values: Value[] = [[]];
+    const append = (next: readonly Value[]) => {
+      values = limited(values.flatMap((value) => next.map((more) => [...value, ...more])));
+    };
+    let inDouble = false;
+    for (let i = 0; i < raw.length; i++) {
+      const ch = raw[i]!;
+      const isStart = values.every((value) => value.every((piece) => piece === ""));
+      if (ch === '"') inDouble = !inDouble;
+      else if (ch === "\\") {
+        const next = raw[++i] ?? "";
+        if (next !== "\n") append([[inDouble && !/[$`"\\]/.test(next) ? `\\${next}` : next]]);
+      } else if (ch === "'" && !inDouble) {
+        const end = raw.indexOf("'", i + 1);
+        append([[raw.slice(i + 1, end === -1 ? raw.length : end)]]);
+        i = end === -1 ? raw.length : end;
+      } else if (ch === "`") return UNKNOWN;
+      else if (ch === "$") {
+        const next = raw[i + 1] ?? "";
+        if (next === "(") {
+          const end = findBalancedCommandSubstEnd(raw, i);
+          if (end === -1) return UNKNOWN;
+          const isNumber = raw[i + 2] === "(" && findBalancedCommandSubstEnd(raw, i + 2) === end - 1;
+          const output: readonly Value[] = isNumber ? [[PART]] : outputOf(raw.slice(i + 2, end));
+          append(isStart || output.every((value) => value[0] !== ".") ? output : UNKNOWN);
+          i = end;
+        } else if (next === "{") {
+          const end = endOfBraces(raw, i + 1);
+          append(expandBraces(raw.slice(i + 2, end - 1)));
+          i = end - 1;
+        } else if (NAME_RE.test(next)) {
+          const name = NAME_RE.exec(raw.slice(i + 1))![0];
+          append(name === "PWD" && !isStart ? UNKNOWN : lookUp(name));
+          i += name.length;
+        } else if (/[$#?!-]/.test(next)) {
+          append([[PART]]);
+          i++;
+        } else if (/[\d@*]/.test(next)) {
+          append(UNKNOWN);
+          i++;
+        } else append([["$"]]);
+      } else if (inDouble) append([[ch]]);
+      else if (ch === "~" && i === 0) {
+        if (!/^~(?:\/|$)/.test(raw)) return UNKNOWN;
+        append([[homedir()]]);
+      } else if (/[*?]/.test(ch)) append([[PART]]);
+      else if (ch === "[") {
+        const end = raw.indexOf("]", i + 2);
+        if (end === -1) return UNKNOWN;
+        append([[PART]]);
+        i = end;
+      } else if (ch === "{") {
+        const end = raw.lastIndexOf("}");
+        if (end < i || /[/$`"'\\]/.test(raw.slice(i, end))) return UNKNOWN;
+        append([[PART]]);
+        i = end;
+      } else if (/\s/.test(ch)) return UNKNOWN;
+      else append([[ch]]);
+    }
+    return values.map(joined);
+  }
+
+  /** The folders the command can be in, or null when one of them is not known. A `cd` can fail. */
+  const folders = ((): string[] | null => {
+    const seen = withoutArgumentWords(plain).match(/(?<![\w./-])(?:cd|pushd|popd)(?![\w=:./-])|--chdir|\benv\b[^;&|\n]*\s-\w*C/g)?.length ?? 0;
+    if (seen !== cdWords.length) return null;
+    const found = new Set([cwd]);
+    for (const word of cdWords) {
+      if (word === null) return null;
+      for (const value of evaluate(word)) {
+        if (value.length === 0) continue;
+        if (value.length > 1 || typeof value[0] !== "string" || value[0].startsWith("~")) return null;
+        for (const from of [...found]) found.add(resolve(from, value[0]));
+      }
+      if (found.size > MAX_VALUES) return null;
+    }
+    // The system goes up from the real folder, not from the name of a link to it.
+    for (const folder of [...found]) {
+      const real = realpathNearestExisting(folder);
+      if (real === null) return null;
+      found.add(real);
+    }
+    return [...found];
+  })();
+
+  const createsLinks = makesLinks(command);
+  /** A script or program of the user can make a folder, and nothing here names it. */
+  const runsOwnCode =
+    isNested || runsShellCode(command) || RUNS_CODE.test(plain) || /(?:^|[;&|(\n])[ \t]*(?:\w+=\S*[ \t]+)*[\w.~-]*\//.test(plain);
+
+  const namesIn = (folder: string): string[] | null => {
+    try {
+      return readdirSync(folder);
+    } catch (err) {
+      return /^(?:ENOENT|ENOTDIR)$/.test((err as NodeJS.ErrnoException).code ?? "") ? [] : null;
+    }
+  };
+
+  /** True for the folder of a settings file, also under another name. */
+  const isSettingsFolder = (path: string, folder: string): boolean => {
+    const real = realpathNearestExisting(path);
+    return real === null || [...getProtectedSettingsTargets(folder)].some((target) => dirname(target) === real);
+  };
+
+  /**
+   * In `dir/log-$X.json`, `$X` can only have a `/` when a folder `dir/log-…` exists. Without one it is a part of the
+   * name. `mkdir` and others can make that folder first, so the command must not name it anywhere else.
+   */
+  const narrowed = (value: Value): Value => {
+    const [start, unknown] = value;
+    if (typeof start !== "string" || unknown !== ANY) return value;
+    const prefix = basename(start);
+    if (start.endsWith("/") || prefix.startsWith(".")) return value;
+    const makers = plain.match(/(?<![\w-])(?:mkdir|mktemp|install|tar|unzip|git|cp|mv|rsync|wget|cpio|bsdtar|7z|patch|clone|--create-dirs)\s[^;&|\n]*/g) ?? [];
+    if (makers.some((maker) => maker.includes(prefix) || (/[$`*?{]/.test(maker) && plain.split(prefix).length > 2))) return value;
+    for (const from of start.startsWith("/") ? [cwd] : (folders ?? [])) {
+      const parent = dirname(resolve(from, start));
+      for (const name of namesIn(parent) ?? [prefix]) {
+        if (!name.startsWith(prefix)) continue;
+        try {
+          if (!lstatSync(resolve(parent, name)).isFile()) return value;
+        } catch {
+          return value;
+        }
+      }
+    }
+    return !start.startsWith("/") && folders === null ? value : joined([start, PART, ...value.slice(2)]);
+  };
+
+  const isLink = (path: string, folder: string): boolean => {
+    try {
+      const stat = lstatSync(path);
+      if (stat.isSymbolicLink() || stat.nlink > 1) return true;
+    } catch (err) {
+      const { code } = err as NodeJS.ErrnoException;
+      if (code === "ENOTDIR") return false;
+      if (code !== "ENOENT") return true;
+    }
+    const real = realpathNearestExisting(path);
+    return real === null || /\.pi\/pi-config-settings/i.test(real) || getProtectedSettingsTargets(folder).has(real);
+  };
+
+  /** True when a file that fits `value` is a link, or leads to the settings file through a linked folder. */
+  const canBeLink = (value: Value): boolean => {
+    if (value.length === 0) return false;
+    if (createsLinks) return true;
+    const madeAt = value.indexOf(NEW);
+    if (madeAt !== -1 && !value.slice(madeAt).some((piece) => typeof piece === "string" && /(?:^|\/)\.\.(?:\/|$)/.test(piece))) return false;
+    // Behind an unknown folder there is nothing to look at: the name counts, and a `.pi/` in the rest of the path.
+    if (value[0] === ANY) return value.some((piece) => typeof piece === "string" && /(?:^|\/)\.pi\//i.test(piece));
+    if (value.includes(ANY)) return true;
+    const isAbsolute = typeof value[0] === "string" && value[0].startsWith("/");
+    if (!isAbsolute && folders === null) return true;
+    const levels = splitLevels(value);
+    const visit = (path: string, level: number, folder: string): boolean => {
+      for (let i = level; i < levels.length; i++) {
+        const parts = levels[i]!;
+        if (parts.every((piece) => typeof piece === "string")) {
+          path = resolve(path, parts.join(""));
+          continue;
+        }
+        const fits = new RegExp(`^${parts.map((piece) => (typeof piece === "string" ? escapeRegExp(piece) : ".*")).join("")}$`, "s");
+        const names = namesIn(path);
+        if (names === null) return true;
+        return names.filter((name) => fits.test(name)).some((name) => {
+          const next = resolve(path, name);
+          try {
+            lstatSync(next);
+          } catch {
+            return true;
+          }
+          return visit(next, i + 1, folder);
+        }) || (i === levels.length - 1 && isSettingsFolder(path, folder));
+      }
+      return isLink(path, folder);
+    };
+    return (isAbsolute ? [cwd] : folders!).some((folder) => visit(isAbsolute ? "/" : folder, 0, folder));
+  };
+
+  /** True for a folder that is written out and is not a `.pi/`. */
+  const isOtherFolder = (front: Value): boolean => {
+    const last = front.at(-1);
+    if (createsLinks || typeof last !== "string") return false;
+    if (front.length === 1 && /^\/+$/.test(last)) return true;
+    const name = /(?:^|\/)([^/]+)\/+$/.exec(last);
+    if (!name || (front.length > 1 && !last.slice(0, name.index + 1).includes("/"))) return false;
+    return !/^(?:\.{1,2}|\.pi)$/i.test(name[1]!);
+  };
+
+  /** True when `value` can end in `name`, in a folder that can be a `.pi/`. */
+  const canHaveName = (value: Value, name: string): boolean => {
+    const last = value.at(-1);
+    if (last === undefined) return name === "";
+    const front = value.slice(0, -1);
+    if (last === ANY) return true;
+    if (typeof last !== "string") {
+      for (let used = 0; used <= name.length; used++) if (canHaveName(front, name.slice(0, name.length - used))) return true;
+      return false;
+    }
+    if (name === "") return last === "" ? canHaveName(front, name) : last.endsWith("/") && !isOtherFolder(value);
+    const text = last.toLowerCase();
+    if (text.endsWith(name)) return canHaveName([...front, last.slice(0, last.length - name.length)], "");
+    return name.endsWith(text) && canHaveName(front, name.slice(0, name.length - text.length));
+  };
+
+  return {
+    canBeSettings: (raw) =>
+      evaluate(raw).some((value) => {
+        const path = narrowed(value);
+        // A folder that `read` gets from the outside can be one with a link in it.
+        const isReadFolder = path[0] === ANY && isSetByName(/^"?\$\{?(\w+)/.exec(raw)?.[1] ?? "-");
+        return isReadFolder || NAMES.some((name) => canHaveName(runsOwnCode ? value : path, name)) || canBeLink(path);
+      }),
+    onlyValue: (raw) => {
+      const values = evaluate(raw);
+      return values.length === 1 && values[0]!.length === 1 && typeof values[0]![0] === "string" ? values[0]![0] : null;
+    },
+  };
+}
+
+/**
+ * True when a command behind `between` is in the same block as the command before it, or in one inside of it.
+ * `inChain`: also in the same `&&` chain, because the whole chain runs in a shell of its own.
+ */
+function staysInBlock(between: string, inChain: boolean): boolean {
+  const text = maskQuotedRegions(between.replace(/\$\{[^{}]*\}/g, "x"));
+  if (inChain && /[;|\n]|(?<![&>])&(?![&>])/.test(text.replace(/\|\|/g, "&&"))) return false;
+  const marks = /(?<=^|[;&|(){}\n]|(?<![\w-])(?:then|do|else)\s)[ \t]*(if|case|while|until|for|select|fi|esac|done|else|elif)(?![\w-])|[(){}]|;;/g;
+  const open: string[] = [];
+  for (const [mark, word] of text.matchAll(marks)) {
+    if (/^(?:if|case|while|until|for|select)$/.test(word ?? "") || mark === "(" || mark === "{") open.push(word ?? mark);
+    else if (word === "else" || word === "elif" || mark === ";;") {
+      if (open.length === 0) return false;
+    } else if (mark === ")" && open.at(-1) === "case") continue;
+    else if (open.pop() === undefined) return false;
+  }
+  return true;
+}
+
+const limited = (values: Value[]): Value[] => {
+  const unique = new Map(values.map((value) => {
+    const whole = joined(value);
+    return [whole.map((piece) => (typeof piece === "string" ? piece : String(piece))).join("\u0000"), whole] as const;
+  }));
+  return unique.size > MAX_VALUES ? [[ANY]] : [...unique.values()];
+};
+
+/** Puts text next to each other into one piece. */
+function joined(value: Value): Value {
+  const out: Piece[] = [];
+  for (const piece of value) {
+    const last = out.at(-1);
+    if (piece === "") continue;
+    if (typeof piece === "string" && typeof last === "string") out[out.length - 1] = last + piece;
+    else out.push(piece);
+  }
+  return out;
+}
+
+/** The parts of a path between its slashes. */
+function splitLevels(value: Value): Piece[][] {
+  const levels: Piece[][] = [[]];
+  for (const piece of value) {
+    if (typeof piece !== "string") {
+      levels.at(-1)!.push(piece);
+      continue;
+    }
+    for (const [i, text] of piece.split("/").entries()) {
+      if (i > 0) levels.push([]);
+      if (text) levels.at(-1)!.push(text);
+    }
+  }
+  return levels.filter((level) => level.length > 0);
+}
