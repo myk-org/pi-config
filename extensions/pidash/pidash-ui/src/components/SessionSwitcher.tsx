@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from "react";
 import type { SessionInfo } from "@/types";
-import { ProjectTile } from "@/components/ProjectTile";
+import { ProjectTile } from "@ui/project-tile";
 import { sessionActivityDisplay } from "@/lib/activity-display";
 import { sessionRowDisplayLabel } from "@/lib/pidash-ux-helpers";
 

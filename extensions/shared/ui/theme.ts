@@ -1,16 +1,16 @@
 /**
  * Light/dark theme — a switcher over the EXISTING token layer, not a second
- * stylesheet. `styles.css` already defines both palettes (`:root` is light,
- * `.dark` overrides it), and every component styles itself through those
+ * stylesheet. `light-tokens.css` (`:root`) and `theme-tokens.css` (`.dark`)
+ * define both palettes, and every component styles itself through those
  * variables, so flipping one class on <html> restyles the whole app.
  *
  * Dark stays the default: `index.html` ships `class="dark"` so the first paint
  * is already dark, and this module only overrides it when the user chose light.
  */
 
-import { createLogger } from "./create-logger";
+import { createBrowserLogger } from "./create-logger.ts";
 
-const log = createLogger("Theme");
+const log = createBrowserLogger("Theme", { debugFlag: "__PI_UI_DEBUG", logBag: "__piUiLogs" });
 
 export type Theme = "dark" | "light";
 

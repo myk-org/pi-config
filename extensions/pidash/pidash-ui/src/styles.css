@@ -3,6 +3,7 @@
 @import "tw-animate-css";
 @import "shadcn/tailwind.css";
 @import "@fontsource-variable/geist";
+@import "../../../shared/ui/light-tokens.css";
 @import "../../../shared/ui/theme-tokens.css";
 
 @custom-variant dark (&:is(.dark *));
@@ -52,38 +53,12 @@
 }
 
 :root {
-    --background: #fdfdfd;
-    --foreground: #1a1d21;
-    --card: #ffffff;
-    --card-foreground: #1a1d21;
-    --popover: #ffffff;
-    --popover-foreground: #1a1d21;
-    --primary: #1a1d21;
-    --primary-foreground: #ffffff;
-    --secondary: #eceef1;
-    --secondary-foreground: #1a1d21;
-    --muted: #eceef1;
-    --muted-foreground: #59616b;
-    --accent: #e6e9ed;
-    --accent-foreground: #1a1d21;
-    --destructive: #cf222e;
-    --border: #d9dde2;
-    --input: #d9dde2;
-    --ring: #2563eb;
     --chart-1: oklch(0.87 0 0);
     --chart-2: oklch(0.556 0 0);
     --chart-3: oklch(0.439 0 0);
     --chart-4: oklch(0.371 0 0);
     --chart-5: oklch(0.269 0 0);
     --radius: 0.625rem;
-    --sidebar: #f5f6f7;
-    --sidebar-foreground: #1a1d21;
-    --sidebar-primary: #1a1d21;
-    --sidebar-primary-foreground: #ffffff;
-    --sidebar-accent: #e6e9ed;
-    --sidebar-accent-foreground: #1a1d21;
-    --sidebar-border: #e0e3e7;
-    --sidebar-ring: #2563eb;
 }
 
 @layer base {

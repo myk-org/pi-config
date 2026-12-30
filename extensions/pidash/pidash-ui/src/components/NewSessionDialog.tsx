@@ -1,6 +1,6 @@
 import { useEffect, useMemo, useState } from "react";
 import { X } from "lucide-react";
-import { projectName } from "@/components/ProjectTile";
+import { projectName } from "@ui/project-tile";
 import { sessionRowDisplayLabel } from "@/lib/pidash-ux-helpers";
 import { cn } from "@/lib/utils";
 import type { SessionInfo } from "@/types";

@@ -1,9 +1,9 @@
 import { useEffect, useState } from "react";
 import { Archive, Check, Folder, PanelLeftOpen, Search, X } from "lucide-react";
 import { Popover, PopoverContent, PopoverTrigger } from "@ui/popover";
-import { CopyButton } from "@/components/CopyButton";
+import { CopyButton } from "@ui/copy-button";
 import { PANEL_TABS, type PanelTab } from "@/components/SidePanel";
-import { ProjectTile, projectName } from "@/components/ProjectTile";
+import { ProjectTile, projectName } from "@ui/project-tile";
 import { contextUsage } from "@/lib/context-usage";
 import { sessionRowDisplayLabel } from "@/lib/pidash-ux-helpers";
 import { cn } from "@/lib/utils";

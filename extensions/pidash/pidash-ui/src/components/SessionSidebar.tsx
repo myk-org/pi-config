@@ -7,13 +7,13 @@ import { NotificationSettings } from "@/components/NotificationSettings";
 import { cn } from "@/lib/utils";
 import type { SessionInfo, NotificationPreferences } from "@/types";
 import { decisionStatsRevision, groupSidebarByState, isSessionBusy, runningAsyncAgentCount, type SidebarGrouping } from "@/lib/session-state";
-import { loadTheme, setTheme, type Theme } from "@/lib/theme";
+import { loadTheme, setTheme, type Theme } from "@ui/theme";
 import { createLogger } from "@/lib/create-logger";
 import { DiscordStatusSection } from "@/components/DiscordStatusSection";
 import { DecisionModelSection } from "@/components/DecisionModelSection";
 import { SkillsSection } from "@/components/SkillsSection";
 import { HubStatus } from "@/components/HubStatus";
-import { ProjectTile, projectName } from "@/components/ProjectTile";
+import { ProjectTile, projectName } from "@ui/project-tile";
 import { formatSessionCostTooltip, formatSessionCostUsd } from "../../../../shared/session-usage.ts";
 import { capSessionIdSet, deriveComsProjectFromCwd, isSessionWaitingForInput, MAX_PERSISTED_SESSION_IDS, newSessionTargets, partitionSidebarSessions, sessionRowDisplayLabel } from "@/lib/pidash-ux-helpers";
 

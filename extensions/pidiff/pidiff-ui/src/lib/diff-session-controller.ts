@@ -93,7 +93,7 @@ export interface DiffSessionController {
   addCommentForm: (file: string, side: "deletions" | "additions", lineNumber: number) => void;
   submitComment: (file: string, side: "deletions" | "additions", lineNumber: number, body: string) => void;
   cancelCommentForm: (file: string, side: "deletions" | "additions", lineNumber: number) => void;
-  editComment: (index: number, opts?: { inPlace?: boolean }) => void;
+  editComment: (index: number) => void;
   setEditingCommentDraft: (draft: string) => void;
   saveEditedComment: (index: number, body: string) => void;
   cancelEditComment: () => void;
@@ -186,6 +186,11 @@ export function parseDeepLinkParams(search?: string): DeepLinkParams | null {
   }
 }
 
+/** `?view=sessions` (from the PiDash overview) shows all sessions and opens none. */
+export function wantsSessionList(search?: string): boolean {
+  return new URLSearchParams(search ?? "").get("view") === "sessions";
+}
+
 /**
  * Resolve a deep-link request against available pidiff sessions.
  * Priority: exact `sessionId` → session `cwd` matching `worktree` → session containing
@@ -272,7 +277,8 @@ function readStoredComments(storage: StorageLike | undefined): ReviewComment[] {
     const raw = storage.getItem(COMMENTS_STORAGE_KEY);
     if (!raw) return [];
     const parsed = JSON.parse(raw);
-    if (Array.isArray(parsed)) return parsed as ReviewComment[];
+    // Older versions kept resolved comments in the list.
+    if (Array.isArray(parsed)) return (parsed as ReviewComment[]).filter((c) => !c?.resolved);
   } catch (err) {
     log.warn("failed to read stored comments", { error: String(err) });
   }
@@ -335,6 +341,8 @@ export function createDiffSessionController(
   const { send, storage, timeoutMs = DEFAULT_REQUEST_TIMEOUT_MS } = options;
   const initialStale = Boolean(options.initialStale);
   let pendingDeepLink = parseDeepLinkParams(options.locationSearch);
+  /** Until the user picks a session. */
+  let listOnly = !pendingDeepLink && wantsSessionList(options.locationSearch);
 
   const listeners = new Set<() => void>();
   let sessionBound = false;
@@ -345,7 +353,7 @@ export function createDiffSessionController(
   let loadingTimer: ReturnType<typeof setTimeout> | null = null;
   let refreshTimer: ReturnType<typeof setTimeout> | null = null;
 
-  const initialSession = pendingDeepLink ? null : readStoredSession(storage);
+  const initialSession = pendingDeepLink || listOnly ? null : readStoredSession(storage);
   const initialComments = readStoredComments(storage);
 
   let state: DiffSessionState = {
@@ -455,6 +463,7 @@ export function createDiffSessionController(
     const resetWorktree = opts?.resetWorktree ?? false;
     const clearStaleWorktrees = opts?.clearStaleWorktrees ?? false;
     sessionBound = true;
+    listOnly = false;
     endedSession = null;
     commitsRequested = false;
     clearRefreshTimer();
@@ -664,7 +673,7 @@ export function createDiffSessionController(
             return;
           }
         }
-        if (!sessionBound && sessions.length > 0) {
+        if (!sessionBound && !listOnly && sessions.length > 0) {
           // If a pending deep link names an existing session whose worktree is not yet listed,
           // prefer that session over saved/first so sandbox probing targets the right repository.
           const deepLinkSession = pendingDeepLink?.session
@@ -712,7 +721,7 @@ export function createDiffSessionController(
             return;
           }
         }
-        if (!sessionBound && (!endedSession || successorOfEnded([ev.session]))) {
+        if (!sessionBound && !listOnly && (!endedSession || successorOfEnded([ev.session]))) {
           log.info("auto-selected added session", { sessionId: ev.session.sessionId });
           bindSession(ev.session, { resetWorktree: true, sessions: nextSessions });
           maybeProbePendingDeepLinkWorktree(ev.session);
@@ -959,31 +968,10 @@ export function createDiffSessionController(
     commitState({ comments: nextComments, openForms: nextForms });
   }
 
-  function editComment(index: number, opts?: { inPlace?: boolean }): void {
+  function editComment(index: number): void {
     const target = state.comments[index];
     if (!target) return;
-    // Choose in-place editing when explicitly triggered from an unavailable card, or from the
-    // sidebar when no available diff block exists for the file; never redirect an available block click.
-    const useInPlace =
-      opts?.inPlace !== undefined
-        ? opts.inPlace
-        : state.diffData.files.some((f) => f.name === target.file && f.contentUnavailable) &&
-          !state.diffData.files.some((f) => f.name === target.file && !f.contentUnavailable);
-    if (useInPlace) {
-      log.debug("editComment opened in-place editor for unavailable file", { file: target.file, line: target.line });
-      commitState({ editingCommentIndex: index, editingCommentDraft: target.body });
-      return;
-    }
-    const nextComments = state.comments.filter((_, i) => i !== index);
-    const side: "deletions" | "additions" = target.side === "old" ? "deletions" : "additions";
-    const alreadyOpen = state.openForms.some(
-      (f) => f.file === target.file && f.side === side && f.lineNumber === target.line,
-    );
-    const nextForms = alreadyOpen
-      ? state.openForms
-      : [...state.openForms, { file: target.file, side, lineNumber: target.line }];
-    writeStoredComments(storage, nextComments);
-    commitState({ comments: nextComments, openForms: nextForms, editingCommentIndex: null, editingCommentDraft: "" });
+    commitState({ editingCommentIndex: index, editingCommentDraft: target.body });
   }
 
   function setEditingCommentDraft(draft: string): void {
@@ -1020,16 +1008,6 @@ export function createDiffSessionController(
     commitState({ comments: nextComments, editingCommentIndex: nextEditing, editingCommentDraft: nextDraft });
   }
 
-  function resolveComment(index: number): void {
-    if (index < 0 || index >= state.comments.length) return;
-    const nextComments = state.comments.map((c, i) => (i === index ? { ...c, resolved: true } : c));
-    const cleared = state.editingCommentIndex === index;
-    const nextEditing = cleared ? null : state.editingCommentIndex;
-    const nextDraft = cleared ? "" : state.editingCommentDraft;
-    writeStoredComments(storage, nextComments);
-    commitState({ comments: nextComments, editingCommentIndex: nextEditing, editingCommentDraft: nextDraft });
-  }
-
   function replyToComment(index: number, body: string): void {
     if (index < 0 || index >= state.comments.length) return;
     const nextComments = state.comments.map((c, i) => {
@@ -1042,7 +1020,10 @@ export function createDiffSessionController(
   }
 
   function publishReview(): boolean {
-    if (state.comments.length === 0) return false;
+    // Without a watched session, the server has nobody to send the comments to.
+    if (state.comments.length === 0 || !sessionBound) return false;
+    // An edit that is still open is sent as it is on the screen.
+    if (state.editingCommentIndex !== null) saveEditedComment(state.editingCommentIndex, state.editingCommentDraft);
     const sent = Boolean(send({ type: "publish-review", comments: state.comments }));
     if (!sent) {
       log.warn("publish-review dropped while disconnected", { count: state.comments.length });
@@ -1086,7 +1067,8 @@ export function createDiffSessionController(
     saveEditedComment,
     cancelEditComment,
     deleteComment,
-    resolveComment,
+    // A resolved comment needs nothing from Pi, so it is not listed or sent.
+    resolveComment: deleteComment,
     replyToComment,
     publishReview,
     dispose,

@@ -178,7 +178,7 @@ pi-config/
 │   │   ├── pidiff.ts                # Thin UI daemon lifecycle manager + ws-hub `diff.*` RPC & `diff.changed` registration (#1892)
 │   │   ├── diff-ops.ts              # Peer-side hardened git diff/status/file/worktrees/commits executor (#1892)
 │   │   ├── lockfile.ts              # Dedicated pidiff PID, port-probe, `.pi/run` lockfile, server-PID, and spawn-lock module
-│   │   └── pidiff-ui/               # React diff viewer UI (@pierre/diffs + @pierre/trees; deep DiffSessionController in src/lib/diff-session-controller.ts)
+│   │   └── pidiff-ui/               # React diff viewer UI (@pierre/diffs + @pierre/trees; layout in src/App.tsx, SessionPicker and ViewMenu in src/components, deep DiffSessionController in src/lib/diff-session-controller.ts, line counts and patch text in src/lib/file-diff.ts)
 │   ├── claude-sdk/                  # Claude plan provider (claude-sdk/<model>), through the user's own claude
 │   │   ├── index.ts                 # Registers the models, refreshes them and waits for a sign-in in the background
 │   │   ├── runtime.ts               # Downloads the Claude Agent SDK once, without its own copy of claude
@@ -259,7 +259,7 @@ pi-config/
 │   │   ├── thinking-levels.ts       # Zero-dependency canonical Pi thinking levels (`THINKING_LEVELS`, `ThinkingLevel`, `isThinkingLevel`) shared across settings, frontmatter, subagents, providers, and TUI (#1657)
 │   │   ├── skill-frontmatter.ts     # Shared zero-dep YAML frontmatter block reader & `require-before-work` mode parser (`hasRequireBeforeWork`, `parseRequireBeforeWorkMode`) shared by `mandatory-skills.ts` and `scripts/pidash-api.ts` (#2058, #2068)
 │   │   ├── widget-visibility.ts     # Shared collapse/expand widget state (expanded/collapsed, header-always-visible), globalThis reload persistence, shortcut validation/registration, and ui:toggle-all-widgets bridge
-│   │   └── ui/                      # Shared UI components, canonical dark theme CSS (`theme-tokens.css` shared by pidash-ui, pidiff-ui, and statuspage), and browser helpers (cn, createBrowserLogger, useSharedWebSocket)
+│   │   └── ui/                      # Shared UI components, canonical dark theme CSS (`theme-tokens.css` shared by pidash-ui, pidiff-ui, and statuspage; `light-tokens.css` shared by pidash-ui and pidiff-ui), the light/dark switch (`theme.ts`), CopyButton, ProjectTile, and browser helpers (cn, createBrowserLogger, useSharedWebSocket, copyTextInBrowser)
 │   └── providers/                  # Default model restore, thinking-level persistence & opt-in backup-model failover extension
 │       ├── index.ts                # Extension entry — delegates to registerSessionRestore & registerBackupModelFailover (skips meta invocations)
 │       ├── session-restore.ts      # Unified session_start / model_select / thinking_level_select / session_shutdown restore lifecycle (#1360)

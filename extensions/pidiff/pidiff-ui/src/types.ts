@@ -2,6 +2,8 @@ export type DiffMode = "branch" | "commits";
 
 export interface FileDiffData {
   name: string;
+  /** Name before a rename. */
+  oldName?: string;
   oldContents: string;
   newContents: string;
   status: "added" | "modified" | "deleted" | "renamed";

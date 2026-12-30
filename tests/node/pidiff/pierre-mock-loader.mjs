@@ -32,7 +32,6 @@ const mocks = {
   "@pierre/trees/react": pathToFileURL(join(dir, "mocks/pierre-trees-react.mjs")).href,
   "@pierre/trees": pathToFileURL(join(dir, "mocks/pierre-trees.mjs")).href,
   "@ui/button": pathToFileURL(join(dir, "mocks/ui-button.mjs")).href,
-  "@ui/separator": pathToFileURL(join(dir, "mocks/ui-separator.mjs")).href,
   "@/components/ui/switch": pathToFileURL(join(dir, "mocks/ui-switch.mjs")).href,
 };
 

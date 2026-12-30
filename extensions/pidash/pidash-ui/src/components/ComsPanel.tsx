@@ -3,7 +3,7 @@ import { ChevronDown, ChevronRight, RefreshCw, RotateCw } from "lucide-react";
 import { cn } from "@/lib/utils";
 import type { ComsPeer, ComsQueueItem, SessionInfo } from "@/types";
 import { createLogger } from "@/lib/create-logger";
-import { CopyButton } from "@/components/CopyButton";
+import { CopyButton } from "@ui/copy-button";
 import { isPeerBusy, isPeerSandboxed } from "../../../../coms/coms-registry-core.ts";
 
 const log = createLogger("ComsPanel");

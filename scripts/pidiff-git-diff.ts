@@ -6,7 +6,7 @@
 import { sanitizeCommitRef } from "../extensions/pidiff/diff-ops.ts";
 import type { PeerFileContentsData, PeerGitLogEntry, PeerWorktreeInfo } from "../extensions/pidiff/diff-ops.ts";
 
-export type FileContentsData = Omit<PeerFileContentsData, "oldName" | "deferred" | "baseRef" | "headRef">;
+export type FileContentsData = Omit<PeerFileContentsData, "deferred" | "baseRef" | "headRef">;
 export type GitLogEntry = PeerGitLogEntry;
 export type WorktreeInfo = PeerWorktreeInfo;
 

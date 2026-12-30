@@ -1,5 +1,5 @@
 /**
- * Pierre's MultiFileDiff caches parsed diffs by FileContents.cacheKey,
+ * Pierre caches parsed diffs by FileContents.cacheKey,
  * defaulting to file name only. Refresh remounts FileBlock but keeps the
  * worker pool, so a name-only key shows the first parse until a full reload.
  */

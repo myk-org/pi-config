@@ -14,7 +14,7 @@ import {
   parseTypedSetting as parseTyped,
   resolveSettingsPickerOptions,
 } from "@/lib/settings-edit";
-import { copyTextInBrowser } from "@/lib/worktrees-panel-helpers";
+import { copyTextInBrowser } from "@ui/copy-text";
 import { createLogger } from "@/lib/create-logger";
 
 const log = createLogger("SettingsPanel");

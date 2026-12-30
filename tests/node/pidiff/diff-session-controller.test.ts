@@ -219,7 +219,7 @@ describe("createDiffSessionController — WebSocket message dispatch & reconnect
 
 describe("createDiffSessionController — review comments & persistence", () => {
   it("hydrates, submits, edits, replies, resolves, persists, and publishes comments (retaining on send drop)", () => {
-    const storage = createMemoryStorage({ "pidiff-comments": JSON.stringify([{ file: "a.ts", line: 4, side: "new", body: "hydrated" }]) });
+    const storage = createMemoryStorage({ "pidiff-comments": JSON.stringify([{ file: "a.ts", line: 4, side: "new", body: "hydrated" }, { file: "a.ts", line: 5, side: "new", body: "old", resolved: true }]) });
     let allowSend = true;
     const sent: object[] = [];
     const ctrl = createDiffSessionController({ send: (m) => { if (!allowSend) return false; sent.push(m); return true; }, storage });
@@ -232,19 +232,26 @@ describe("createDiffSessionController — review comments & persistence", () => 
     assert.equal(ctrl.getState().comments[1].worktreePath, WORKTREE_A.path);
 
     ctrl.replyToComment(1, "fixed");
-    ctrl.resolveComment(1);
-    assert.equal(ctrl.getState().comments[1].resolved, true);
     assert.equal(ctrl.getState().comments[1].replies?.[0].body, "fixed");
+    ctrl.resolveComment(1); // a resolved comment is not listed and not published
+    assert.equal(ctrl.getState().comments.length, 1);
 
-    ctrl.editComment(0);
-    assert.equal(ctrl.getState().openForms.length, 1);
+    ctrl.editComment(0); // editing never removes the comment, so Cancel cannot lose it
+    assert.equal(ctrl.getState().editingCommentDraft, "hydrated");
+    assert.equal(ctrl.getState().openForms.length, 0);
+    ctrl.cancelEditComment();
+    assert.equal(ctrl.getState().comments[0].body, "hydrated");
 
     allowSend = false;
     assert.equal(ctrl.publishReview(), false);
     assert.equal(ctrl.getState().comments.length, 1);
 
     allowSend = true;
+    ctrl.switchSession(makeSession());
+    ctrl.editComment(0);
+    ctrl.setEditingCommentDraft("changed, not saved");
     assert.equal(ctrl.publishReview(), true);
+    assert.equal((sent.at(-1) as any).comments[0].body, "changed, not saved");
     assert.equal(ctrl.getState().comments.length, 0);
     assert.equal(storage.getItem("pidiff-comments"), null);
     ctrl.dispose();
@@ -303,6 +310,31 @@ describe("useDiffSessionController — React reconnect & SecurityError resilienc
 });
 
 describe("createDiffSessionController — URL deep-link, Podman sandboxes & unavailable-file editing (#1501, #1542)", () => {
+  it("opens no session by itself with ?view=sessions, until one is chosen", () => {
+    const first = makeSession({ sessionId: "one", cwd: "/repo/one" });
+    const second = makeSession({ sessionId: "two", cwd: "/repo/two" });
+    const sent: object[] = [];
+    const ctrl = createDiffSessionController({
+      send: (m) => { sent.push(m); return true; },
+      storage: createMemoryStorage({ "pidiff-session": JSON.stringify(first) }),
+      locationSearch: "?view=sessions",
+    });
+    assert.equal(ctrl.getState().activeSession, null);
+    ctrl.handleMessage({ type: "sessions-list", sessions: [first] });
+    ctrl.handleMessage({ type: "session_added", session: second });
+    assert.equal(ctrl.getState().activeSession, null);
+    assert.equal(ctrl.getState().sessions.length, 2);
+    ctrl.addCommentForm("a.ts", "additions", 1);
+    ctrl.submitComment("a.ts", "additions", 1, "keep me");
+    assert.equal(ctrl.publishReview(), false);
+    assert.equal(ctrl.getState().comments.length, 1);
+    assert.deepEqual(sent, []);
+
+    ctrl.switchSession(second);
+    ctrl.handleMessage({ type: "sessions-list", sessions: [first, second] });
+    assert.equal(ctrl.getState().activeSession?.sessionId, "two");
+  });
+
   it("parses deep-link params, selects by session/worktree/branch over localStorage, ignores stale diff_update, and honors late peer vs manual switch", () => {
     assert.equal(parseDeepLinkParams("?other=1"), null);
     assert.deepEqual(parseDeepLinkParams("?session=42%3A%2Frepo%2Fwt-a&worktree=%2Frepo%2Fwt-a&branch=feat%2Fa"), { session: "42:/repo/wt-a", worktree: "/repo/wt-a", branch: "feat/a" });
@@ -441,11 +473,11 @@ describe("createDiffSessionController — URL deep-link, Podman sandboxes & unav
     ctrl.resolveComment(0);
     assert.equal(ctrl.getState().editingCommentIndex, null);
 
-    ctrl.editComment(0, { inPlace: true });
+    ctrl.editComment(0);
     ctrl.switchWorktree(WORKTREE_A);
     assert.equal(ctrl.getState().editingCommentIndex, null);
 
-    ctrl.editComment(0, { inPlace: true });
+    ctrl.editComment(0);
     ctrl.deleteComment(0);
     assert.equal(ctrl.getState().editingCommentIndex, null);
     ctrl.dispose();

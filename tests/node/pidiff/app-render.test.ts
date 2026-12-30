@@ -295,7 +295,7 @@ describe("Podman sandbox labels & UnavailableFileCard (#1542)", () => {
         );
       });
       assert.match(container.innerHTML, /data-pidiff-unavailable="oversized"/);
-      assert.match(container.innerHTML, /data-pidiff-unavailable-edit-form="true"/);
+      assert.match(container.innerHTML, /data-pidiff-edit-form="true"/);
       const textarea = container.querySelector("textarea")!;
       await act(async () => {
         textarea.focus();

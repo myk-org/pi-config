@@ -504,6 +504,7 @@ export async function startPidiffServer(opts: StartPidiffServerOptions = {}): Pr
             oldContents: f.oldContents,
             newContents: f.newContents,
             status: f.status,
+            ...(f.oldName ? { oldName: f.oldName } : {}),
             ...(f.contentUnavailable ? { contentUnavailable: true, unavailableReason: f.unavailableReason } : {}),
           };
         } else {
@@ -521,7 +522,7 @@ export async function startPidiffServer(opts: StartPidiffServerOptions = {}): Pr
         while (cursor < tasks.length) {
           const { area, index, file: f } = tasks[cursor++];
           try {
-            out[area][index] = await withPeerHydrateSlot(targetSessionId, () =>
+            const file = await withPeerHydrateSlot(targetSessionId, () =>
               wsClient.rpc<FileContentsData>(
                 "diff",
                 "file",
@@ -537,6 +538,7 @@ export async function startPidiffServer(opts: StartPidiffServerOptions = {}): Pr
                 { targetSessionId, timeoutMs: DIFF_RPC_TIMEOUT_MS },
               ),
             );
+            out[area][index] = { ...file, ...(f.oldName ? { oldName: f.oldName } : {}) };
           } catch (err: any) {
             slog.warn("pidiff_hydrate_file_failed", {
               targetSessionId,

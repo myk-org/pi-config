@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useRef, useState, type ReactNode } from "react";
 import { Activity, Bot, Brain, Check, ChevronDown, ExternalLink, FileDiff, GitBranch, GitFork, Radio, Timer } from "lucide-react";
 import { Popover, PopoverContent, PopoverTrigger } from "@ui/popover";
-import { CopyButton } from "@/components/CopyButton";
+import { CopyButton } from "@ui/copy-button";
 import { cn } from "@/lib/utils";
 import type { SessionInfo, TokenUsage } from "@/types";
 import type { PanelTab } from "@/components/SidePanel";
@@ -12,9 +12,9 @@ import { contextUsage } from "@/lib/context-usage";
 import { createLogger } from "@/lib/create-logger";
 import { supportsReasoning, THINKING_LEVELS } from "@/lib/model-capabilities";
 import {
+  resolveCrossDaemonHost,
   buildStatuspageUrl,
   deriveStatuspageRepoSlug,
-  resolveCrossDaemonHost,
 } from "@/lib/pidash-ux-helpers";
 export { buildStatuspageUrl, deriveStatuspageRepoSlug };
 
@@ -45,19 +45,19 @@ interface Props {
   composer?: (controls: ReactNode) => ReactNode;
 }
 
-/** Link to this session in PiDiff. Null without a Git repo, or when this browser cannot reach PiDiff. */
+/** Link to this session in PiDiff, or to its list of sessions without one. Null for a session without a Git repo, or when this browser cannot reach PiDiff. */
 export function buildPidiffUrl(
-  session: Pick<SessionInfo, "sessionId" | "cwd" | "branch" | "repo">,
+  session: Pick<SessionInfo, "sessionId" | "cwd" | "branch" | "repo"> | null,
   port: number | null,
   browserHostname?: string | null,
   targetBind?: string | null,
   lanHost?: string | null,
 ): string | null {
-  if (!port || !(session.branch || session.repo?.worktrees.length)) return null;
-  const parts: string[] = [];
-  if (session.sessionId) parts.push(`session=${encodeURIComponent(session.sessionId)}`);
-  if (session.cwd) parts.push(`worktree=${encodeURIComponent(session.cwd)}`);
-  if (session.branch) parts.push(`branch=${encodeURIComponent(session.branch)}`);
+  if (!port || (session && !(session.branch || session.repo?.worktrees.length))) return null;
+  const parts: string[] = session ? [] : ["view=sessions"];
+  if (session?.sessionId) parts.push(`session=${encodeURIComponent(session.sessionId)}`);
+  if (session?.cwd) parts.push(`worktree=${encodeURIComponent(session.cwd)}`);
+  if (session?.branch) parts.push(`branch=${encodeURIComponent(session.branch)}`);
   const effectiveHostname =
     browserHostname !== undefined
       ? browserHostname

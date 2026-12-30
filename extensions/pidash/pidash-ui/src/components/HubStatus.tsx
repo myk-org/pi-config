@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { ChevronDown, ChevronRight, RefreshCw, Server } from "lucide-react";
 import { Popover, PopoverContent, PopoverTrigger } from "@ui/popover";
-import { CopyButton } from "@/components/CopyButton";
+import { CopyButton } from "@ui/copy-button";
 import { cn } from "@/lib/utils";
 import { createLogger } from "@/lib/create-logger";
 

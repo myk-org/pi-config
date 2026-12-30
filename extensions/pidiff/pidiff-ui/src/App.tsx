@@ -1,16 +1,20 @@
 import { memo, useCallback, useEffect, useMemo, useRef, useState, type PointerEvent as ReactPointerEvent } from "react";
-import { MultiFileDiff, WorkerPoolContextProvider } from "@pierre/diffs/react";
+import { parseDiffFromFile, type FileDiffMetadata } from "@pierre/diffs";
+import { FileDiff, useWorkerPool, WorkerPoolContextProvider } from "@pierre/diffs/react";
 import type { FileContents, WorkerPoolOptions, WorkerInitializationRenderOptions } from "@pierre/diffs/react";
 import { useFileTree, FileTree, useFileTreeSelection } from "@pierre/trees/react";
-import { GitBranch, X, Send, Pencil, RefreshCw } from "lucide-react";
+import { ChevronDown, GitBranch, Menu, Moon, Pencil, RefreshCw, Send, Sun, X } from "lucide-react";
 import { themeToTreeStyles, type GitStatusEntry } from "@pierre/trees";
 import { cn } from "./lib/utils";
+import { countChangedLines, toPatch, type FileChange, type LineCounts } from "./lib/file-diff";
 import { pierreFileCacheKey } from "./lib/file-cache-key";
 import { createLogger } from "./lib/create-logger";
 import { useDiffSessionController, type RefreshButtonState } from "./lib/diff-session-controller";
 import { Button } from "@ui/button";
-import { Separator } from "@ui/separator";
-import { Switch } from "./components/ui/switch";
+import { CopyButton } from "@ui/copy-button";
+import { loadTheme, setTheme, type Theme } from "@ui/theme";
+import { PILL, SessionList, SessionPicker, sessionTitle } from "./components/SessionPicker";
+import { DEFAULT_VIEW, Segments, TOOL_BUTTON, ViewMenu, type ViewOptions } from "./components/ViewMenu";
 import type { FileDiffData, GitCommit, OpenCommentForm, PiSession, ReviewComment, Worktree } from "./types";
 
 export type { OpenCommentForm };
@@ -25,41 +29,67 @@ const WORKER_POOL_OPTIONS: WorkerPoolOptions = {
   },
 };
 
+const PAGE_CODE_THEMES = { dark: "pierre-dark", light: "pierre-light" } as const;
+
 const HIGHLIGHTER_OPTIONS: WorkerInitializationRenderOptions = {
-  theme: { dark: "pierre-dark", light: "pierre-light" },
+  theme: PAGE_CODE_THEMES,
   langs: ["typescript", "tsx", "javascript", "jsx", "css", "json", "markdown", "python", "sh", "yaml", "html"],
 };
 
-// ── Tree theme (graphite, see shared/ui/theme-tokens.css) ────────────────────────────────────────
+/** Graphite instead of the black of pierre-dark. */
+const PAGE_CODE_BACKGROUND = ":host, pre, code { --diffs-dark-bg: #17181b !important; --diffs-bg: light-dark(var(--diffs-light-bg, #fff), #17181b) !important; }";
 
-const TREE_THEME = themeToTreeStyles({
-  type: "dark",
-  bg: "#232529",
-  fg: "#e6edf3",
-  colors: {
-    "list.activeSelectionBackground": "#1f6feb33",
-    "list.activeSelectionForeground": "#e6edf3",
-    "list.hoverBackground": "#1f6feb1a",
-    "sideBar.background": "#151619",
-    "sideBar.foreground": "#e6edf3",
-    "sideBarSectionHeader.background": "#151619",
-    "gitDecoration.modifiedResourceForeground": "#d29922",
-    "gitDecoration.addedResourceForeground": "#3fb950",
-    "gitDecoration.deletedResourceForeground": "#f85149",
-    "gitDecoration.untrackedResourceForeground": "#3fb950",
-    "gitDecoration.renamedResourceForeground": "#d29922",
-    "gitDecoration.ignoredResourceForeground": "#484f58",
-    "input.background": "#232529",
-    "input.border": "#3a3d43",
-    "input.foreground": "#e6edf3",
-    "focusBorder": "#1f6feb",
-  },
-});
+// ── Tree theme (the colours of shared/ui/{theme,light}-tokens.css) ─────────────────────────────
+
+function treeTheme(type: Theme, c: Record<"side" | "fg" | "field" | "border" | "selected" | "hover" | "changed" | "added" | "deleted" | "ignored" | "focus", string>) {
+  return {
+    ...themeToTreeStyles({
+      type,
+      bg: c.side,
+      fg: c.fg,
+      colors: {
+        "list.activeSelectionBackground": c.selected,
+        "list.activeSelectionForeground": c.fg,
+        "list.hoverBackground": c.hover,
+        "sideBar.background": c.side,
+        "sideBar.foreground": c.fg,
+        "sideBarSectionHeader.background": c.side,
+        "gitDecoration.modifiedResourceForeground": c.changed,
+        "gitDecoration.addedResourceForeground": c.added,
+        "gitDecoration.deletedResourceForeground": c.deleted,
+        "gitDecoration.untrackedResourceForeground": c.added,
+        "gitDecoration.renamedResourceForeground": c.changed,
+        "gitDecoration.ignoredResourceForeground": c.ignored,
+        "input.background": c.field,
+        "input.border": c.border,
+        "input.foreground": c.fg,
+        focusBorder: c.focus,
+      },
+    }),
+    height: "100%",
+    colorScheme: type,
+    "--trees-search-bg-override": c.field,
+    "--trees-font-family-override": "var(--font-heading)",
+    "--trees-font-size-override": "13px",
+  } as React.CSSProperties;
+}
+
+const TREE_THEMES: Record<Theme, React.CSSProperties> = {
+  dark: treeTheme("dark", {
+    side: "#151619", fg: "#ececee", field: "#232529", border: "#3a3d43", selected: "#2c2e33", hover: "#232529",
+    changed: "#d29922", added: "#3fb950", deleted: "#f85149", ignored: "#868a92", focus: "#4c8dff",
+  }),
+  light: treeTheme("light", {
+    side: "#f5f6f7", fg: "#1a1d21", field: "#ffffff", border: "#d9dde2", selected: "#e6e9ed", hover: "#eceef1",
+    changed: "#8a5a00", added: "#1a7f37", deleted: "#cf222e", ignored: "#59616b", focus: "#2563eb",
+  }),
+};
 
 export interface PreparedDiffFile {
   key: string;
   path: string;
   area?: "staged" | "unstaged";
+  change: FileChange;
   oldFile: FileContents;
   newFile: FileContents;
   contentUnavailable?: boolean;
@@ -97,6 +127,7 @@ export function prepareDiffFiles(files: readonly FileDiffData[]): PreparedDiffFi
       key: `${file.area}-${file.name}`,
       path: file.name,
       area: file.area !== "committed" ? file.area : undefined,
+      change: { status: file.status, ...(file.oldName ? { oldName: file.oldName } : {}) },
       oldFile: { name: file.name, contents: oldContents, cacheKey: pierreFileCacheKey(file.name, oldContents) },
       newFile: { name: file.name, contents: newContents, cacheKey: pierreFileCacheKey(file.name, newContents) },
       ...(file.contentUnavailable ? { contentUnavailable: true, unavailableReason: file.unavailableReason } : {}),
@@ -108,7 +139,6 @@ export function groupCommentsByFile(comments: readonly ReviewComment[]): Map<str
   const byFile = new Map<string, IndexedFileComment[]>();
   for (let i = 0; i < comments.length; i++) {
     const c = comments[i];
-    if (c.resolved) continue;
     let list = byFile.get(c.file);
     if (!list) { list = []; byFile.set(c.file, list); }
     list.push({ comment: c, globalIndex: i });
@@ -149,6 +179,71 @@ export function formatWorktreeLabel(
     return peer || branch || "podman";
   }
   return wt.branch || "(unknown)";
+}
+
+/** The parsed diff of every file that can be shown, with its line counts. */
+export function prepareFileDiffs(files: readonly PreparedDiffFile[]): Map<string, { fileDiff: FileDiffMetadata; counts: LineCounts }> {
+  const diffs = new Map<string, { fileDiff: FileDiffMetadata; counts: LineCounts }>();
+  for (const file of files) {
+    if (file.contentUnavailable) continue;
+    const fileDiff = parseDiffFromFile(file.oldFile, file.newFile);
+    diffs.set(file.key, { fileDiff, counts: countChangedLines(fileDiff) });
+  }
+  return diffs;
+}
+
+function LineCountsText({ added, removed }: LineCounts) {
+  return (
+    <span className="shrink-0 whitespace-nowrap tabular-nums">
+      <span className="text-green-700 dark:text-green-400">+{added}</span>{" "}
+      <span className="text-red-700 dark:text-red-400">−{removed}</span>
+    </span>
+  );
+}
+
+function FileCardHeader({ path, area, counts, copyText, copyTitle, collapsed, onToggle }: {
+  path: string;
+  area?: "staged" | "unstaged";
+  counts?: LineCounts;
+  copyText: string;
+  copyTitle: string;
+  collapsed: boolean;
+  onToggle: () => void;
+}) {
+  const nameStart = path.lastIndexOf("/") + 1;
+  const name = (
+    // The start of a long path is cut, not the file name.
+    <span className="flex min-w-0 text-[13px]" title={path}>
+      <span className="truncate text-muted-foreground">{path.slice(0, nameStart)}</span>
+      <span className="max-w-full shrink-0 truncate font-semibold text-foreground">{path.slice(nameStart)}</span>
+    </span>
+  );
+  return (
+    <div className="flex min-w-0 items-center gap-2.5 px-3 py-2">
+      <button
+        type="button"
+        onClick={onToggle}
+        aria-expanded={!collapsed}
+        title={collapsed ? "Expand" : "Collapse"}
+        className="flex min-w-0 flex-1 cursor-pointer items-center gap-2 text-left"
+      >
+        <ChevronDown className={cn("size-4 shrink-0 text-muted-foreground transition-transform", collapsed && "-rotate-90")} />
+        {name}
+      </button>
+      {counts && <LineCountsText {...counts} />}
+      {area && (
+        <span className={cn(
+          PILL, "max-md:hidden",
+          area === "staged"
+            ? "bg-green-500/15 text-green-700 dark:text-green-400"
+            : "bg-amber-500/15 text-amber-700 dark:text-amber-400",
+        )}>
+          {area}
+        </span>
+      )}
+      <CopyButton text={copyText} title={copyTitle} className="h-6 rounded-md px-2 text-xs" />
+    </div>
+  );
 }
 
 // ── RefreshButton ───────────────────────────────────────────────────
@@ -204,45 +299,21 @@ export function App() {
     refreshButton,
   } = state;
 
-  // Presentation-only diff viewer preferences
-  const [diffStyle, setDiffStyle] = useState<"unified" | "split">("split");
-  const [diffIndicators, setDiffIndicators] = useState<"bars" | "classic" | "none">("bars");
-  const [lineDiffType, setLineDiffType] = useState<"word-alt" | "word" | "char" | "none">("word-alt");
-  const [disableBackground, setDisableBackground] = useState(false);
-  const [overflow, setOverflow] = useState<"scroll" | "wrap">("scroll");
-  const [disableLineNumbers, setDisableLineNumbers] = useState(false);
-  const [hunkSeparators, setHunkSeparators] = useState<"line-info" | "line-info-basic" | "metadata" | "simple">("line-info");
-  const [fontSize, setFontSize] = useState(13);
-  const [theme, setTheme] = useState<string>("pierre-dark");
-  const [copiedAttachCmd, setCopiedAttachCmd] = useState(false);
-  const copiedAttachTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const [view, setView] = useState<ViewOptions>(() => ({
+    ...DEFAULT_VIEW,
+    // Two columns do not fit on a phone.
+    diffStyle: typeof window !== "undefined" && window.innerWidth < 768 ? "unified" : "split",
+  }));
+  const changeView = useCallback((change: Partial<ViewOptions>) => setView((v) => ({ ...v, ...change })), []);
+  const [pageTheme, setPageTheme] = useState<Theme>(loadTheme);
+  const [sidebarOpen, setSidebarOpen] = useState(false);
 
   useEffect(() => {
-    setCopiedAttachCmd(false);
-    if (copiedAttachTimerRef.current) {
-      clearTimeout(copiedAttachTimerRef.current);
-      copiedAttachTimerRef.current = null;
-    }
-    return () => {
-      if (copiedAttachTimerRef.current) {
-        clearTimeout(copiedAttachTimerRef.current);
-        copiedAttachTimerRef.current = null;
-      }
-    };
-  }, [activeSession?.sessionId, activeSession?.remoteAttachCommand]);
-
-  const handleCopyAttachCmd = useCallback(() => {
-    const cmd = activeSession?.remoteAttachCommand;
-    if (!cmd) return;
-    navigator.clipboard?.writeText(cmd).then(() => {
-      setCopiedAttachCmd(true);
-      if (copiedAttachTimerRef.current) clearTimeout(copiedAttachTimerRef.current);
-      copiedAttachTimerRef.current = setTimeout(() => {
-        setCopiedAttachCmd(false);
-        copiedAttachTimerRef.current = null;
-      }, 1500);
-    }).catch(() => {});
-  }, [activeSession?.remoteAttachCommand]);
+    if (!sidebarOpen) return;
+    const onKey = (e: KeyboardEvent) => { if (e.key === "Escape") setSidebarOpen(false); };
+    document.addEventListener("keydown", onKey);
+    return () => document.removeEventListener("keydown", onKey);
+  }, [sidebarOpen]);
 
   const scrollRef = useRef<HTMLDivElement>(null);
   const explorer = useExplorerWidth(280, 180, 600);
@@ -286,108 +357,98 @@ export function App() {
     if (!newPath) return;
 
     log.debug("scroll diff to selected file", { path: newPath });
+    setSidebarOpen(false);
     const el = scrollRef.current.querySelector(`[data-diff-file="${CSS.escape(newPath)}"]`);
     if (el) el.scrollIntoView({ behavior: "smooth", block: "start" });
   }, [selectedPaths]);
 
-  const sessionOptions = useMemo(
-    () =>
-      sessions
-        .map((session) => ({
-          session,
-          label: [
-            `${formatSessionRepoLabel(session)}${session.branch ? ` (${session.branch})` : ""}`,
-            // A session is often named after its repo.
-            session.peerName === session.repo ? "" : session.peerName,
-          ].filter(Boolean).join(" · "),
-        }))
-        .sort((a, b) => a.label.localeCompare(b.label)),
-    [sessions],
-  );
-
   const empty = diffData.files.length === 0;
   const hasOpenForm = openForms.length > 0;
   const preparedFiles = useMemo(() => prepareDiffFiles(diffData.files), [diffData.files]);
+  const diffs = useMemo(() => prepareFileDiffs(preparedFiles), [preparedFiles]);
+  const totals = useMemo(() => {
+    const sum: LineCounts = { added: 0, removed: 0 };
+    for (const { counts } of diffs.values()) {
+      sum.added += counts.added;
+      sum.removed += counts.removed;
+    }
+    return sum;
+  }, [diffs]);
   const commentsByFile = useMemo(() => groupCommentsByFile(comments), [comments]);
   const openFormsByFile = useMemo(() => groupOpenFormsByFile(openForms), [openForms]);
-  const handleAvailableEditComment = useCallback(
-    (index: number) => controller.editComment(index, { inPlace: false }),
-    [controller],
-  );
-  const handleUnavailableEditComment = useCallback(
-    (index: number) => controller.editComment(index, { inPlace: true }),
-    [controller],
-  );
   const activeSandbox = activeWorktree
     ? (activeWorktree.sandbox === "podman" ? activeWorktree : null)
     : (activeSession?.sandbox === "podman" ? activeSession : null);
 
   // ── Render ────────────────────────────────────────────────────────
 
+  const tabs: Worktree[] = !activeSession ? [] : activeSession.worktrees?.length
+    ? activeSession.worktrees
+    : [{
+        path: activeSession.cwd,
+        branch: diffData.branch || activeSession.branch,
+        head: "",
+        isMain: true,
+        ...(activeSession.sandbox ? { sandbox: activeSession.sandbox } : {}),
+        ...(activeSession.containerName ? { containerName: activeSession.containerName } : {}),
+        ...(activeSession.peerName ? { peerName: activeSession.peerName } : {}),
+      }];
+  const selectSession = (next: PiSession) => {
+    setSidebarOpen(false);
+    controller.switchSession(next);
+    // A reload stays on the chosen session.
+    window.history?.replaceState(null, "", `?session=${encodeURIComponent(next.sessionId)}`);
+  };
+  const publishText = `Publish ${comments.length} comment${comments.length === 1 ? "" : "s"}`;
+
   return (
     <WorkerPoolContextProvider poolOptions={WORKER_POOL_OPTIONS} highlighterOptions={HIGHLIGHTER_OPTIONS}>
-    <div className="flex h-screen w-full min-w-0 flex-col overflow-x-hidden overflow-y-auto bg-background text-foreground">
-      {/* ── Header ─────────────────────────────────────────────── */}
-      <header className="w-full min-w-0 flex-shrink-0 border-b border-border">
-        <div className="flex w-full min-w-0 items-center justify-between gap-2 px-4 h-11 bg-card">
-          <div className="flex min-w-0 items-center gap-3 h-full">
-            {sessions.length > (activeSession ? 1 : 0) ? (
-              <select
-                aria-label="Select Pi session"
-                data-pidiff-session-picker="true"
-                value={activeSession?.sessionId ?? ""}
-                onChange={(e) => {
-                  const next = sessions.find((s) => s.sessionId === e.target.value);
-                  if (!next) return;
-                  controller.switchSession(next);
-                  // A reload stays on the chosen session.
-                  window.history?.replaceState(null, "", `?session=${encodeURIComponent(next.sessionId)}`);
-                }}
-                className="h-7 max-w-[16rem] rounded-md border border-border bg-background px-2 text-xs font-medium text-foreground outline-none"
-              >
-                {!activeSession && <option value="" disabled>Session ended. Choose another one</option>}
-                {sessionOptions.map(({ session: s, label }) => (
-                  <option key={s.sessionId} value={s.sessionId}>
-                    {label}
-                  </option>
-                ))}
-              </select>
-            ) : activeSession ? (
-              <span className="text-xs font-medium text-foreground">{formatSessionRepoLabel(activeSession)}</span>
-            ) : (
-              <span className="text-xs text-muted-foreground">Waiting for session...</span>
-            )}
+    <HighlighterOptions theme={view.theme} lineDiffType={view.lineDiffType} />
+    <div className="flex h-dvh w-full min-w-0 overflow-hidden bg-background text-[13px] text-foreground">
+      {sidebarOpen && <div className="fixed inset-0 z-20 bg-black/50 md:hidden" onClick={() => setSidebarOpen(false)} />}
+
+      {/* ── Sidebar ────────────────────────────────────────────── */}
+      <aside
+        className={cn(
+          "flex w-[300px] shrink-0 flex-col overflow-hidden border-r border-sidebar-border bg-sidebar md:w-[var(--sidebar-width)]",
+          "max-md:fixed max-md:inset-y-0 max-md:left-0 max-md:z-30 max-md:transition-transform",
+          !sidebarOpen && "max-md:invisible max-md:-translate-x-full",
+        )}
+        style={{ "--sidebar-width": `${explorer.width}px` } as React.CSSProperties}
+      >
+        <div className="flex items-center gap-2 px-3.5 pb-2 pt-3.5">
+          <span className="text-[15px] font-semibold">PiDiff</span>
+          <span className={cn("text-[11px] font-medium", connected ? "text-green-700 dark:text-green-400" : "text-red-700 dark:text-red-400")}>
+            ● {connected ? "connected" : "disconnected"}
+          </span>
+        </div>
+        <SessionPicker
+          sessions={sessions}
+          active={activeSession}
+          repoLabelOf={formatSessionRepoLabel}
+          onSelect={selectSession}
+        />
+        {(activeSession?.remote === true || activeSandbox) && (
+          <div className="flex min-w-0 flex-wrap items-center gap-1.5 px-2.5 pt-2">
             {activeSession?.remote === true && (
               <span
                 data-pidiff-remote="true"
                 data-pidiff-machine={activeSession.machine ?? ""}
-                className="inline-flex items-center gap-1 rounded border border-indigo-500/40 bg-indigo-500/10 px-1.5 py-0.5 text-[10px] font-medium text-indigo-400"
+                className={cn(PILL, "bg-blue-500/15 text-blue-700 dark:text-blue-300")}
                 title={activeSession.machine ? `Remote machine: ${activeSession.machine}` : "Remote session"}
               >
                 {activeSession.machine ? `remote · ${activeSession.machine}` : "remote"}
               </span>
             )}
             {activeSession?.remote === true && activeSession.remoteAttachCommand && (
-              <button
-                type="button"
-                data-pidiff-remote-attach={activeSession.remoteAttachCommand}
-                title={activeSession.remoteAttachCommand}
-                onClick={handleCopyAttachCmd}
-                className="inline-flex items-center gap-1 rounded border border-indigo-500/40 bg-indigo-500/10 hover:bg-indigo-500/20 px-1.5 py-0.5 text-[10px] font-medium text-indigo-300 transition-colors cursor-pointer"
-              >
-                {copiedAttachCmd ? "Copied" : "Copy SSH"}
-              </button>
-            )}
-            {activeSession && (
-              <div className="flex items-center gap-1.5">
-                <GitBranch className="h-3.5 w-3.5 text-muted-foreground" />
-                <span className="text-xs text-muted-foreground">{activeWorktree?.branch || diffData.branch || activeSession.branch}</span>
-              </div>
+              <span data-pidiff-remote-attach={activeSession.remoteAttachCommand}>
+                <CopyButton text={activeSession.remoteAttachCommand} label="Copy SSH" title={activeSession.remoteAttachCommand} className="rounded-md text-[11px]" />
+              </span>
             )}
             {activeSandbox && (
               <span
                 data-pidiff-sandbox="podman"
-                className="inline-flex items-center gap-1 rounded border border-border bg-muted/60 px-1.5 py-0.5 text-[10px] font-medium text-foreground"
+                className={cn(PILL, "bg-secondary text-foreground")}
                 title={
                   activeSandbox.containerName
                     ? `Podman sandbox: ${activeSandbox.containerName}`
@@ -397,135 +458,138 @@ export function App() {
                 🐳 {activeSandbox.peerName || activeSandbox.containerName || "podman"}
               </span>
             )}
-            <Separator orientation="vertical" className="h-5" />
-            <div className="flex items-center gap-1">
-              <Button variant={mode === "branch" ? "secondary" : "ghost"} size="sm"
-                className="h-7 px-3 text-xs" onClick={() => controller.switchMode("branch")}>Branch</Button>
-              <Button variant={mode === "commits" ? "secondary" : "ghost"} size="sm"
-                className="h-7 px-3 text-xs" onClick={() => controller.switchMode("commits")}>Commits</Button>
-            </div>
-            {mode === "commits" && diffData.fromRef && diffData.toRef && (
-              <span className="text-[10px] font-mono text-muted-foreground bg-muted px-1.5 py-0.5 rounded">
-                {diffData.fromRef.slice(0, 7)}..{diffData.toRef.slice(0, 7)}
-              </span>
-            )}
           </div>
-          <div className="flex shrink-0 items-center gap-2">
-            <div className="flex rounded-md border border-border overflow-hidden">
-              <Button variant={diffStyle === "split" ? "secondary" : "ghost"} size="sm"
-                className="h-6 px-2.5 text-[11px] rounded-none border-0" onClick={() => setDiffStyle("split")}>Split</Button>
-              <Separator orientation="vertical" className="h-4" />
-              <Button variant={diffStyle === "unified" ? "secondary" : "ghost"} size="sm"
-                className="h-6 px-2.5 text-[11px] rounded-none border-0" onClick={() => setDiffStyle("unified")}>Unified</Button>
-            </div>
-            {!connected && <span className="text-[10px] text-red-400">● disconnected</span>}
-            {activeSession && (
-              <RefreshButton
-                slot="header"
-                button={refreshButton}
-                onRefresh={controller.refresh}
-                className="h-7 px-2.5 text-[11px] rounded-md border border-border"
-              />
-            )}
-            {comments.length > 0 && (
-              <Button size="sm" className="h-7 gap-1.5 bg-green-600 hover:bg-green-500 text-white text-[11px]" onClick={controller.publishReview}>
-                <Send className="h-3 w-3" /> Publish ({comments.length})
-              </Button>
-            )}
-          </div>
+        )}
+
+        <div className="flex items-center justify-between px-4 pb-1 pt-3 text-xs font-medium text-muted-foreground">
+          <span>Changed files</span><span>{paths.length}</span>
+        </div>
+        <div className="min-h-0 flex-1 overflow-hidden px-1">
+          {!empty && <FileTree className="min-h-0 flex-1 overflow-auto" model={model} style={TREE_THEMES[pageTheme]} />}
         </div>
 
-        {/* Settings toolbar */}
-        <div className="flex items-center gap-3 px-4 py-1.5 bg-background/50 border-t border-border flex-wrap">
-          <div className="flex items-center rounded-md border border-border overflow-hidden">
-            {(["bars", "classic", "none"] as const).map(v => (
-              <button key={v} onClick={() => setDiffIndicators(v)}
-                className={cn("h-6 px-2 text-[10px] capitalize", diffIndicators === v ? "bg-secondary text-foreground" : "text-muted-foreground hover:text-foreground")}>
-                {v.charAt(0).toUpperCase() + v.slice(1)}
+        {comments.length > 0 && (
+          <div className="border-t border-sidebar-border pb-1.5">
+            <div className="flex items-center justify-between px-4 pb-1 pt-2.5 text-xs font-medium text-muted-foreground">
+              <span>Pending comments</span><span>{comments.length}</span>
+            </div>
+            <div className="max-h-[200px] overflow-y-auto">
+              {comments.map((c, i) => (
+                <div key={i} className="mx-2 flex items-start gap-1 rounded-lg px-2 py-1.5 hover:bg-accent/50">
+                  <button type="button" className="min-w-0 flex-1 cursor-pointer text-left"
+                    onClick={() => { controller.editComment(i); setSidebarOpen(false); }}>
+                    <span className="block truncate text-xs text-muted-foreground">{c.file.split("/").pop()}, line {c.line}</span>
+                    <span className="block truncate">{c.body}</span>
+                  </button>
+                  <button type="button" title="Edit comment" aria-label="Edit comment"
+                    onClick={() => { controller.editComment(i); setSidebarOpen(false); }}
+                    className="cursor-pointer rounded p-1 text-muted-foreground hover:text-foreground">
+                    <Pencil className="size-3.5" />
+                  </button>
+                  <button type="button" title="Delete comment" aria-label="Delete comment" onClick={() => controller.deleteComment(i)}
+                    className="cursor-pointer rounded p-1 text-muted-foreground hover:text-red-500">
+                    <X className="size-3.5" />
+                  </button>
+                </div>
+              ))}
+            </div>
+          </div>
+        )}
+
+        <div className="flex justify-end border-t border-sidebar-border px-2.5 py-2">
+          <button
+            type="button"
+            title={pageTheme === "dark" ? "Switch to light" : "Switch to dark"}
+            aria-label={pageTheme === "dark" ? "Switch to light" : "Switch to dark"}
+            onClick={() => {
+              const next: Theme = pageTheme === "dark" ? "light" : "dark";
+              setTheme(next);
+              setPageTheme(next);
+            }}
+            className="grid size-8 cursor-pointer place-items-center rounded-lg text-muted-foreground hover:bg-accent hover:text-foreground"
+          >
+            {pageTheme === "dark" ? <Sun className="size-4" /> : <Moon className="size-4" />}
+          </button>
+        </div>
+      </aside>
+
+      {/* Resize handle (from @pierre/trees TreeApp pattern) */}
+      <div
+        role="separator"
+        aria-orientation="vertical"
+        aria-label="Resize sidebar"
+        onPointerDown={explorer.onPointerDown}
+        onPointerMove={explorer.onPointerMove}
+        onPointerUp={explorer.onPointerUp}
+        onPointerCancel={explorer.onPointerUp}
+        className="relative z-10 block w-px shrink-0 cursor-col-resize after:absolute after:inset-y-0 after:-left-1 after:w-2 after:content-[''] max-md:hidden" />
+
+      <div className="flex min-w-0 flex-1 flex-col">
+        {/* ── Top bar ──────────────────────────────────────────── */}
+        <header className="min-w-0 shrink-0 border-b border-border pb-2.5">
+          <div className="flex min-w-0 flex-wrap items-center gap-2 px-3 pb-2.5 pt-3 md:px-6 md:pt-4">
+            <button type="button" title="Sessions and files" aria-label="Sessions and files" onClick={() => setSidebarOpen(true)}
+              className="grid size-8 shrink-0 cursor-pointer place-items-center rounded-lg text-muted-foreground hover:bg-accent md:hidden">
+              <Menu className="size-4" />
+            </button>
+            <div className="min-w-0 flex-1 max-md:basis-[70%]">
+              <h1 className="truncate text-base font-semibold leading-tight md:text-xl">
+                {activeSession ? sessionTitle(activeSession, formatSessionRepoLabel(activeSession)) : "PiDiff"}
+              </h1>
+              <div className="mt-0.5 flex min-w-0 items-center gap-1.5 text-muted-foreground">
+                {!activeSession || loading ? <span>&nbsp;</span> : empty ? <span>No changes</span> : (
+                  <>
+                    <span className="truncate">{paths.length} file{paths.length === 1 ? "" : "s"} changed</span>
+                    <LineCountsText {...totals} />
+                  </>
+                )}
+                {mode === "commits" && diffData.fromRef && diffData.toRef && (
+                  <span className="rounded bg-muted px-1.5 py-px font-mono text-[11px]">
+                    {diffData.fromRef.slice(0, 7)}..{diffData.toRef.slice(0, 7)}
+                  </span>
+                )}
+              </div>
+            </div>
+            <Segments label="What to compare" value={mode} onChange={controller.switchMode}
+              options={[["branch", "Branch"], ["commits", "Commits"]]} />
+            <Segments label="Layout" className="max-md:hidden" value={view.diffStyle} onChange={(diffStyle) => changeView({ diffStyle })}
+              options={[["split", "Split"], ["unified", "Unified"]]} />
+            <ViewMenu view={view} onChange={changeView} />
+            {activeSession && <RefreshButton slot="header" button={refreshButton} onRefresh={controller.refresh} className={TOOL_BUTTON} />}
+            {activeSession && comments.length > 0 && (
+              <button type="button" onClick={controller.publishReview}
+                className="inline-flex h-8 shrink-0 cursor-pointer items-center gap-1.5 rounded-lg bg-blue-600 px-3 font-medium text-white hover:bg-blue-700">
+                <Send className="size-3.5" />{publishText}
               </button>
-            ))}
+            )}
           </div>
 
-          <select value={lineDiffType} onChange={e => setLineDiffType(e.target.value as any)}
-            className="h-6 bg-card border border-border rounded-md px-1.5 text-[10px] text-foreground outline-none">
-            {(["word-alt", "word", "char", "none"] as const).map(v => (
-              <option key={v} value={v}>{v}</option>
-            ))}
-          </select>
-
-          <select value={hunkSeparators} onChange={e => setHunkSeparators(e.target.value as any)}
-            className="h-6 bg-card border border-border rounded-md px-1.5 text-[10px] text-foreground outline-none">
-            {(["line-info", "line-info-basic", "metadata", "simple"] as const).map(v => (
-              <option key={v} value={v}>{v}</option>
-            ))}
-          </select>
-
-          <select value={theme} onChange={e => setTheme(e.target.value)}
-            className="h-6 bg-card border border-border rounded-md px-1.5 text-[10px] text-foreground outline-none">
-            <optgroup label="Pierre">
-              <option value="pierre-dark">pierre-dark</option>
-              <option value="pierre-light">pierre-light</option>
-            </optgroup>
-            <optgroup label="GitHub">
-              <option value="github-dark">github-dark</option>
-              <option value="github-dark-default">github-dark-default</option>
-              <option value="github-dark-dimmed">github-dark-dimmed</option>
-              <option value="github-light">github-light</option>
-              <option value="github-light-default">github-light-default</option>
-            </optgroup>
-            <optgroup label="Popular">
-              <option value="dracula">dracula</option>
-              <option value="dracula-soft">dracula-soft</option>
-              <option value="monokai">monokai</option>
-              <option value="nord">nord</option>
-              <option value="one-dark-pro">one-dark-pro</option>
-              <option value="tokyo-night">tokyo-night</option>
-              <option value="night-owl">night-owl</option>
-              <option value="vitesse-dark">vitesse-dark</option>
-              <option value="vitesse-light">vitesse-light</option>
-              <option value="poimandres">poimandres</option>
-              <option value="rose-pine">rose-pine</option>
-              <option value="rose-pine-moon">rose-pine-moon</option>
-              <option value="catppuccin-mocha">catppuccin-mocha</option>
-              <option value="catppuccin-frappe">catppuccin-frappe</option>
-              <option value="solarized-dark">solarized-dark</option>
-              <option value="solarized-light">solarized-light</option>
-              <option value="min-dark">min-dark</option>
-              <option value="min-light">min-light</option>
-              <option value="synthwave-84">synthwave-84</option>
-              <option value="houston">houston</option>
-              <option value="vesper">vesper</option>
-            </optgroup>
-            <optgroup label="Material">
-              <option value="material-theme">material-theme</option>
-              <option value="material-theme-darker">material-theme-darker</option>
-              <option value="material-theme-ocean">material-theme-ocean</option>
-              <option value="material-theme-palenight">material-theme-palenight</option>
-            </optgroup>
-          </select>
-
-          <select value={fontSize} onChange={e => setFontSize(Number(e.target.value))}
-            className="h-6 bg-card border border-border rounded-md px-1.5 text-[10px] text-foreground outline-none">
-            {[11, 12, 13, 14, 15, 16].map(v => (
-              <option key={v} value={v}>{v}px</option>
-            ))}
-          </select>
-
-          <Separator orientation="vertical" className="h-4" />
-
-          <label className="flex items-center gap-1.5 text-[10px] text-foreground cursor-pointer">
-            <Switch checked={!disableBackground} onCheckedChange={c => setDisableBackground(!c)} />
-            Backgrounds
-          </label>
-          <label className="flex items-center gap-1.5 text-[10px] text-foreground cursor-pointer">
-            <Switch checked={overflow === "wrap"} onCheckedChange={c => setOverflow(c ? "wrap" : "scroll")} />
-            Wrapping
-          </label>
-          <label className="flex items-center gap-1.5 text-[10px] text-foreground cursor-pointer">
-            <Switch checked={!disableLineNumbers} onCheckedChange={c => setDisableLineNumbers(!c)} />
-            Line Numbers
-          </label>
-        </div>
+          {/* Each branch, worktree and Podman sandbox is a tab. */}
+          {tabs.length > 0 && (
+            <div className="flex w-full min-w-0 items-center gap-1 overflow-x-auto px-3 [scrollbar-width:none] md:px-6">
+              {tabs.map(wt => {
+                const isActive = activeWorktree ? activeWorktree.path === wt.path : wt.isMain;
+                const isStale = staleWorktrees.has(wt.path);
+                const isPodman = wt.sandbox === "podman";
+                return (
+                  <button key={wt.path} type="button" onClick={() => controller.switchWorktree(wt)}
+                    title={isPodman ? `Podman sandbox: ${wt.containerName || wt.peerName || wt.path}` : wt.path}
+                    aria-current={isActive ? "true" : undefined}
+                    data-pidiff-sandbox-tab={isPodman ? "podman" : undefined}
+                    className={cn(
+                      "flex cursor-pointer items-center gap-1.5 whitespace-nowrap rounded-lg px-2.5 py-1 font-medium transition-colors",
+                      isActive ? "bg-secondary text-foreground" : "text-muted-foreground hover:bg-secondary/50 hover:text-foreground",
+                    )}>
+                    {isPodman ? <span aria-hidden="true">🐳</span> : <GitBranch className="size-3.5" />}
+                    {formatWorktreeLabel(wt)}
+                    {wt.isMain && !isPodman && tabs.length > 1 && <span className="text-xs font-normal text-muted-foreground">root</span>}
+                    {isStale && !isActive && <span title="Files changed" className="size-2 shrink-0 rounded-full bg-amber-500" />}
+                  </button>
+                );
+              })}
+            </div>
+          )}
+        </header>
 
         {mode === "commits" && (
           <CommitsBar
@@ -539,181 +603,94 @@ export function App() {
           />
         )}
 
-        {/* Workspace tabs — each branch/worktree/Podman sandbox is a tab. */}
-        {activeSession && (() => {
-          const tabs: Worktree[] = activeSession.worktrees && activeSession.worktrees.length > 0
-            ? activeSession.worktrees
-            : [{
-                path: activeSession.cwd,
-                branch: diffData.branch || activeSession.branch,
-                head: "",
-                isMain: true,
-                ...(activeSession.sandbox ? { sandbox: activeSession.sandbox } : {}),
-                ...(activeSession.containerName ? { containerName: activeSession.containerName } : {}),
-                ...(activeSession.peerName ? { peerName: activeSession.peerName } : {}),
-              }];
-          return (
-            <div className="flex w-full min-w-0 items-center gap-1 px-4 py-1 bg-card border-t border-border overflow-x-auto">
-              {tabs.map(wt => {
-                const isActive = activeWorktree ? activeWorktree.path === wt.path : wt.isMain;
-                const isStale = staleWorktrees.has(wt.path);
-                const isPodman = wt.sandbox === "podman";
-                return (
-                  <button key={wt.path} onClick={() => controller.switchWorktree(wt)}
-                    title={isPodman ? `Podman sandbox: ${wt.containerName || wt.peerName || wt.path}` : wt.path}
-                    data-pidiff-sandbox-tab={isPodman ? "podman" : undefined}
-                    className={cn(
-                      "flex items-center gap-1.5 px-3 py-1 rounded-md text-xs whitespace-nowrap transition-colors",
-                      isActive ? "bg-secondary text-foreground" : "text-muted-foreground hover:text-foreground hover:bg-secondary/50",
-                    )}>
-                    {isPodman ? <span aria-hidden="true">🐳</span> : <GitBranch className="h-3 w-3" />}
-                    {formatWorktreeLabel(wt)}
-                    {wt.isMain && !isPodman && tabs.length > 1 && <span className="text-[9px] text-muted-foreground">(root)</span>}
-                    {isStale && !isActive && <span className="h-2 w-2 rounded-full bg-amber-400 flex-shrink-0" />}
-                  </button>
-                );
-              })}
-            </div>
-          );
-        })()}
-      </header>
-
-      {/* Stale banner */}
-      {stale && (
-        <div className="flex items-center justify-between px-4 py-1.5 bg-amber-500/10 border-b border-amber-500/20">
-          <span className="text-xs text-amber-400">Files have changed since this diff was loaded</span>
-          <RefreshButton
-            slot="banner"
-            button={refreshButton}
-            onRefresh={controller.refresh}
-            className="h-6 px-2 text-[11px] rounded-md border border-amber-500/30 text-amber-400"
-          />
-        </div>
-      )}
-
-      {/* ── Body ────────────────────────────────────────────────── */}
-      {!activeSession ? (
-        <div className="flex flex-1 items-center justify-center">
-          <span className="text-sm text-muted-foreground">{sessions.length === 0 ? "Waiting for pi sessions…" : "Select a session"}</span>
-        </div>
-      ) : loading ? (
-        <div className="flex flex-1 items-center justify-center">
-          <div className="flex flex-col items-center gap-2">
-            <div className="h-5 w-5 border-2 border-muted-foreground border-t-transparent rounded-full animate-spin" />
-            <span className="text-sm text-muted-foreground">Loading…</span>
+        {stale && (
+          <div role="status" className="mx-3 mt-3 flex items-center justify-between gap-2 rounded-xl bg-amber-500/15 py-1.5 pl-3 pr-2 text-amber-800 dark:text-amber-300 md:mx-6">
+            <span>Files have changed since this diff was loaded</span>
+            <RefreshButton slot="banner" button={refreshButton} onRefresh={controller.refresh}
+              className="h-7 shrink-0 cursor-pointer rounded-lg border border-amber-500/40 px-2 font-medium" />
           </div>
-        </div>
-      ) : empty ? (
-        <div className="flex flex-1 items-center justify-center">
-          <span className="text-sm text-muted-foreground">
-            {mode === "commits" && !diffData.fromRef ? "Select two commits to compare" : "No changes"}
-          </span>
-        </div>
-      ) : (
-        <div className="flex flex-1 overflow-hidden">
-          {/* ── File tree panel ─────────────────────────────────── */}
-          <aside className="flex flex-shrink-0 flex-col overflow-hidden" style={{ width: explorer.width }}>
-            <div className="flex-1 overflow-hidden p-2">
-              <FileTree
-                className="dark min-h-0 flex-1 overflow-auto rounded-lg py-3 border border-neutral-200 dark:border-neutral-800"
-                model={model}
-                style={{ ...TREE_THEME as React.CSSProperties, height: "100%", colorScheme: "dark", "--trees-search-bg-override": "#151619" } as React.CSSProperties}
-              />
-            </div>
+        )}
 
-            {comments.length > 0 && (
-              <div className="border-t border-border bg-card">
-                <div className="px-3 py-1.5 text-[10px] font-semibold text-muted-foreground uppercase tracking-wider flex items-center justify-between">
-                  <span>Pending ({comments.length})</span>
-                  <Button size="sm" variant="ghost" className="h-5 text-[10px] text-green-400 hover:text-green-300 px-1.5"
-                    onClick={controller.publishReview}>Publish</Button>
-                </div>
-                <div className="max-h-[200px] overflow-y-auto divide-y divide-border">
-                  {comments.map((c, i) => (
-                    <div key={i} className="flex items-start gap-1.5 px-3 py-1.5 text-[11px] group">
-                      <div className="flex-1 min-w-0 cursor-pointer" onClick={() => controller.editComment(i)}>
-                        <div className="text-muted-foreground font-mono text-[10px]">{c.file.split("/").pop()}:{c.line}</div>
-                        <div className="text-foreground truncate">{c.body}</div>
-                      </div>
-                      <div className="flex gap-0.5 opacity-0 group-hover:opacity-100 transition-opacity">
-                        <button onClick={() => controller.editComment(i)} className="text-muted-foreground hover:text-foreground p-0.5">
-                          <Pencil className="h-2.5 w-2.5" />
-                        </button>
-                        <button onClick={() => controller.deleteComment(i)} className="text-muted-foreground hover:text-red-400 p-0.5">
-                          <X className="h-2.5 w-2.5" />
-                        </button>
-                      </div>
-                    </div>
-                  ))}
-                </div>
-              </div>
-            )}
-          </aside>
-
-          {/* Resize handle (from @pierre/trees TreeApp pattern) */}
-          <div
-            role="separator"
-            aria-orientation="vertical"
-            aria-label="Resize explorer"
-            onPointerDown={explorer.onPointerDown}
-            onPointerMove={explorer.onPointerMove}
-            onPointerUp={explorer.onPointerUp}
-            onPointerCancel={explorer.onPointerUp}
-            className="relative block w-px shrink-0 cursor-col-resize bg-white/0 after:absolute after:inset-y-0 after:-left-1 after:w-2 after:content-['']" />
-
-          {/* ── Diff panes ─────────────────────────────────────── */}
-          <main ref={scrollRef} className="flex-1 overflow-y-auto">
-            <div className="p-4 space-y-4">
-              {preparedFiles.map(file => (
-                file.contentUnavailable ? (
-                  <UnavailableFileCard
-                    key={file.key}
-                    file={file}
-                    comments={commentsByFile.get(file.path) ?? EMPTY_FILE_COMMENTS}
-                    editingCommentIndex={editingCommentIndex}
-                    editingCommentDraft={editingCommentDraft}
-                    onEditComment={handleUnavailableEditComment}
-                    onChangeEditingDraft={controller.setEditingCommentDraft}
-                    onSaveEditedComment={controller.saveEditedComment}
-                    onCancelEditComment={controller.cancelEditComment}
-                    onDeleteComment={controller.deleteComment}
-                    onResolveComment={controller.resolveComment}
-                    onReplyComment={controller.replyToComment}
-                  />
-                ) : (
+        {/* ── Diffs ────────────────────────────────────────────── */}
+        {!activeSession ? (
+          sessions.length === 0
+            ? <Notice>Waiting for pi sessions…</Notice>
+            : <SessionList sessions={sessions} repoLabelOf={formatSessionRepoLabel} onSelect={selectSession} />
+        ) : loading ? (
+          <Notice>
+            <span className="size-5 animate-spin rounded-full border-2 border-muted-foreground border-t-transparent" />
+            Loading…
+          </Notice>
+        ) : empty ? (
+          <Notice>{mode === "commits" && !diffData.fromRef ? "Select two commits to compare" : "No changes"}</Notice>
+        ) : (
+          <main ref={scrollRef} className="min-w-0 flex-1 space-y-3.5 overflow-y-auto px-2 py-3 md:px-6">
+            {preparedFiles.map(file => {
+              const diff = diffs.get(file.key);
+              const fileComments = commentsByFile.get(file.path) ?? EMPTY_FILE_COMMENTS;
+              // Only the file with the edited comment gets the draft, so the others are not drawn again.
+              const editing = fileComments.some((c) => c.globalIndex === editingCommentIndex);
+              return !diff ? (
+                <UnavailableFileCard
+                  key={file.key}
+                  file={file}
+                  comments={fileComments}
+                  editingCommentIndex={editingCommentIndex}
+                  editingCommentDraft={editingCommentDraft}
+                  onEditComment={controller.editComment}
+                  onChangeEditingDraft={controller.setEditingCommentDraft}
+                  onSaveEditedComment={controller.saveEditedComment}
+                  onCancelEditComment={controller.cancelEditComment}
+                  onDeleteComment={controller.deleteComment}
+                  onResolveComment={controller.resolveComment}
+                  onReplyComment={controller.replyToComment}
+                />
+              ) : (
                 <FileBlock key={file.key}
-                  oldFile={file.oldFile}
-                  newFile={file.newFile}
+                  fileDiff={diff.fileDiff}
+                  counts={diff.counts}
+                  change={file.change}
                   path={file.path}
-                  diffStyle={diffStyle}
-                  diffIndicators={diffIndicators}
-                  lineDiffType={lineDiffType}
-                  disableBackground={disableBackground}
-                  overflow={overflow}
-                  disableLineNumbers={disableLineNumbers}
-                  hunkSeparators={hunkSeparators}
-                  fontSize={fontSize}
-                  theme={theme}
+                  view={view}
+                  pageTheme={pageTheme}
                   area={file.area}
-                  comments={commentsByFile.get(file.path) ?? EMPTY_FILE_COMMENTS}
+                  comments={fileComments}
+                  editingCommentIndex={editing ? editingCommentIndex : null}
+                  editingCommentDraft={editing ? editingCommentDraft : ""}
                   openForms={openFormsByFile.get(file.path) ?? EMPTY_FILE_FORMS}
                   hasOpenForm={hasOpenForm}
                   onAddCommentForm={controller.addCommentForm}
                   onSubmitComment={controller.submitComment}
                   onCancelCommentForm={controller.cancelCommentForm}
-                  onEditComment={handleAvailableEditComment}
+                  onEditComment={controller.editComment}
+                  onChangeEditingDraft={controller.setEditingCommentDraft}
+                  onSaveEditedComment={controller.saveEditedComment}
+                  onCancelEditComment={controller.cancelEditComment}
                   onDeleteComment={controller.deleteComment}
                   onResolveComment={controller.resolveComment}
                   onReplyComment={controller.replyToComment} />
-                )
-              ))}
-            </div>
+              );
+            })}
           </main>
-        </div>
-      )}
+        )}
+      </div>
     </div>
     </WorkerPoolContextProvider>
   );
+}
+
+/** With a worker pool, the library takes these two from the pool and ignores them on a file. */
+export function HighlighterOptions({ theme, lineDiffType }: Pick<ViewOptions, "theme" | "lineDiffType">) {
+  const pool = useWorkerPool();
+  useEffect(() => {
+    pool?.setRenderOptions({ theme: theme === "auto" ? PAGE_CODE_THEMES : theme as any, lineDiffType })
+      .catch((error) => log.error("could not change the code theme", { theme, error: String(error) }));
+  }, [pool, theme, lineDiffType]);
+  return null;
+}
+
+function Notice({ children }: { children: React.ReactNode }) {
+  return <div className="flex flex-1 flex-col items-center justify-center gap-2 text-sm text-muted-foreground">{children}</div>;
 }
 
 // ── UnavailableFileCard ─────────────────────────────────────────────
@@ -743,31 +720,23 @@ export function UnavailableFileCard({
   onResolveComment: (index: number) => void;
   onReplyComment: (index: number, body: string) => void;
 }) {
+  const [collapsed, setCollapsed] = useState(false);
   return (
     <div
       data-diff-file={file.path}
       data-pidiff-unavailable={file.unavailableReason || "unavailable"}
-      className="overflow-hidden rounded-lg border border-neutral-800 bg-card"
+      className="scroll-mt-3 overflow-hidden rounded-[14px] border border-border bg-card"
     >
-      <div className="flex items-center justify-between px-3 py-2 border-b border-border text-xs font-mono text-foreground">
-        <span>{file.path}</span>
-        {file.area && (
-          <span className={cn(
-            "rounded px-1.5 py-0.5 text-[9px] font-medium uppercase tracking-wider",
-            file.area === "staged" ? "bg-green-500/15 text-green-400" : "bg-yellow-500/15 text-yellow-400",
-          )}>
-            {file.area}
-          </span>
-        )}
-      </div>
-      <div className="px-4 py-3 text-xs text-muted-foreground">
+      <FileCardHeader path={file.path} area={file.area} copyText={file.path} copyTitle="Copy the file name"
+        collapsed={collapsed} onToggle={() => setCollapsed((c) => !c)} />
+      {!collapsed && <div className="border-t border-border px-4 py-3 text-muted-foreground">
         {file.unavailableReason === "oversized"
           ? "Working-tree diff preview unavailable (file exceeds 10 MiB limit)."
           : file.unavailableReason === "symlink"
             ? "Working-tree diff preview unavailable (symlink target not followed)."
             : "Working-tree diff preview unavailable (non-regular file or submodule)."}
-      </div>
-      {comments.length > 0 && (
+      </div>}
+      {!collapsed && comments.length > 0 && (
         <div className="border-t border-border">
           {comments.map(({ comment, globalIndex }) => (
             editingCommentIndex === globalIndex ? (
@@ -807,10 +776,21 @@ function InlineCommentEditForm({
   onSave: (body: string) => void;
   onCancel: () => void;
 }) {
+  const textareaRef = useRef<HTMLTextAreaElement>(null);
+  useEffect(() => {
+    setTimeout(() => {
+      const box = textareaRef.current;
+      box?.focus();
+      box?.setSelectionRange(box.value.length, box.value.length);
+    }, 0);
+  }, []);
+
   return (
-    <div data-pidiff-unavailable-edit-form="true" className="max-w-[95%] sm:max-w-[70%] m-5">
-      <div className="bg-card rounded-lg border p-5 shadow-sm">
+    <div data-pidiff-edit-form="true" className="max-w-[95%] sm:max-w-[70%] m-5"
+      style={{ whiteSpace: "normal", fontFamily: "Geist Variable, sans-serif" }}>
+      <div className="bg-card rounded-xl border p-4 shadow-sm">
         <textarea
+          ref={textareaRef}
           value={draft}
           onChange={e => onChangeDraft(e.target.value)}
           placeholder="Edit comment"
@@ -858,14 +838,14 @@ export function CommitsBar({
   return (
     <div
       data-pidiff-commits-bar="true"
-      className="flex w-full min-w-0 items-end gap-2 px-4 py-2.5 bg-background/50 border-t border-border"
+      className="flex w-full min-w-0 flex-wrap items-end gap-2 px-3 pt-3 md:flex-nowrap md:px-6"
     >
       {commits === null ? (
-        <span className="text-xs text-muted-foreground animate-pulse py-1">Loading commits…</span>
+        <span className="text-muted-foreground animate-pulse py-1">Loading commits…</span>
       ) : commits.length === 0 ? (
-        <span className="text-xs text-muted-foreground py-1">No commits on this branch</span>
+        <span className="text-muted-foreground py-1">No commits on this branch</span>
       ) : (<>
-        <CommitSelect label="Base (older)" value={commitFrom} onChange={onChangeFrom} commits={commits} />
+        <CommitSelect label="From (older)" value={commitFrom} onChange={onChangeFrom} commits={commits} />
         <Button
           type="button"
           variant="outline"
@@ -879,7 +859,7 @@ export function CommitsBar({
         >
           ⇄
         </Button>
-        <CommitSelect label="Head (newer)" value={commitTo} onChange={onChangeTo} commits={commits} />
+        <CommitSelect label="To (newer)" value={commitTo} onChange={onChangeTo} commits={commits} />
         <Button
           type="button"
           size="sm"
@@ -899,12 +879,12 @@ export function CommitSelect({ label, value, onChange, commits }: {
   label: string; value: string; onChange: (v: string) => void; commits: GitCommit[];
 }) {
   return (
-    <div className="flex-1 min-w-0">
-      <label className="block text-[10px] font-medium text-muted-foreground uppercase tracking-wide mb-1 truncate">{label}</label>
+    <div className="min-w-0 basis-full md:flex-1 md:basis-0">
+      <label className="mb-1 block truncate text-xs text-muted-foreground">{label}</label>
       <select
         value={value}
         onChange={e => onChange(e.target.value)}
-        className="block w-full min-w-0 max-w-full truncate bg-card border border-border rounded-md px-2.5 py-1.5 text-xs text-foreground outline-none focus:ring-1 focus:ring-ring"
+        className="block w-full min-w-0 max-w-full truncate bg-card border border-border rounded-md px-2.5 py-1.5 text-[13px] text-foreground outline-none focus:ring-1 focus:ring-ring"
       >
         <option value="">Select commit…</option>
         {commits.map(c => <option key={c.hash} value={c.hash}>{c.short} — {c.subject.slice(0, 80)}</option>)}
@@ -957,27 +937,26 @@ function useExplorerWidth(initial: number, min: number, max: number) {
 
 // ── FileBlock ───────────────────────────────────────────────────────
 
-export const FileBlock = memo(function FileBlock({ oldFile, newFile, path, diffStyle, diffIndicators, lineDiffType, disableBackground, overflow, disableLineNumbers, hunkSeparators, fontSize, theme, area, comments, openForms, hasOpenForm, onAddCommentForm, onSubmitComment, onCancelCommentForm, onEditComment, onDeleteComment, onResolveComment, onReplyComment }: {
-  oldFile: FileContents;
-  newFile: FileContents;
+export const FileBlock = memo(function FileBlock({ fileDiff, counts, change, path, view, pageTheme, area, comments, editingCommentIndex, editingCommentDraft, openForms, hasOpenForm, onAddCommentForm, onSubmitComment, onCancelCommentForm, onEditComment, onChangeEditingDraft, onSaveEditedComment, onCancelEditComment, onDeleteComment, onResolveComment, onReplyComment }: {
+  fileDiff: FileDiffMetadata;
+  counts: LineCounts;
+  change: FileChange;
   path: string;
-  diffStyle: "unified" | "split";
-  diffIndicators: "bars" | "classic" | "none";
-  lineDiffType: "word-alt" | "word" | "char" | "none";
-  disableBackground: boolean;
-  overflow: "scroll" | "wrap";
-  disableLineNumbers: boolean;
-  hunkSeparators: "line-info" | "line-info-basic" | "metadata" | "simple";
-  fontSize: number;
-  theme: string;
+  view: ViewOptions;
+  pageTheme: Theme;
   area?: "staged" | "unstaged";
   comments: readonly IndexedFileComment[];
+  editingCommentIndex: number | null;
+  editingCommentDraft: string;
   openForms: readonly OpenCommentForm[];
   hasOpenForm: boolean;
   onAddCommentForm: (file: string, side: "deletions" | "additions", lineNumber: number) => void;
   onSubmitComment: (file: string, side: "deletions" | "additions", lineNumber: number, body: string) => void;
   onCancelCommentForm: (file: string, side: "deletions" | "additions", lineNumber: number) => void;
   onEditComment: (index: number) => void;
+  onChangeEditingDraft: (draft: string) => void;
+  onSaveEditedComment: (index: number, body: string) => void;
+  onCancelEditComment: () => void;
   onDeleteComment: (index: number) => void;
   onResolveComment: (index: number) => void;
   onReplyComment: (index: number, body: string) => void;
@@ -997,13 +976,11 @@ export const FileBlock = memo(function FileBlock({ oldFile, newFile, path, diffS
     }
 
     for (const { comment, globalIndex } of comments) {
-      if (!comment.resolved) {
-        annotations.push({
-          side: "additions" as const,
-          lineNumber: comment.line,
-          metadata: { type: "thread" as const, comment, globalIndex },
-        });
-      }
+      annotations.push({
+        side: comment.side === "old" ? "deletions" : "additions",
+        lineNumber: comment.line,
+        metadata: { type: "thread" as const, comment, globalIndex },
+      });
     }
 
     return annotations;
@@ -1017,43 +994,32 @@ export const FileBlock = memo(function FileBlock({ oldFile, newFile, path, diffS
     onAddCommentForm(path, side, Math.max(range.end, range.start));
   }, [path, onAddCommentForm]);
 
+  // A comment can be edited from the sidebar while its file is collapsed.
+  const isCollapsed = collapsed && editingCommentIndex === null;
+  const { fontSize, theme, ...diffOptions } = view;
   const options = useMemo(() => ({
-    theme: theme as any,
-    themeType: "dark" as const,
-    diffStyle,
-    diffIndicators,
-    lineDiffType,
-    disableBackground,
-    overflow,
-    disableLineNumbers,
-    hunkSeparators,
+    ...diffOptions,
+    ...(theme === "auto"
+      ? { theme: PAGE_CODE_THEMES, themeType: pageTheme, unsafeCSS: PAGE_CODE_BACKGROUND }
+      : { theme: theme as any, themeType: "dark" as const }),
     expandUnchanged: false,
-    collapsed,
+    disableFileHeader: true,
+    collapsed: isCollapsed,
     enableLineSelection: !hasOpenForm,
     enableGutterUtility: !hasOpenForm,
     onLineSelectionEnd: handleLineSelectionEnd,
     onGutterUtilityClick: handleLineSelectionEnd,
-  }), [diffStyle, diffIndicators, lineDiffType, disableBackground, overflow, disableLineNumbers, hunkSeparators, collapsed, theme, hasOpenForm, handleLineSelectionEnd]);
+  }), [view, pageTheme, isCollapsed, hasOpenForm, handleLineSelectionEnd]);
 
-  const style = useMemo(() => ({ fontSize }), [fontSize]);
+  // The library reads its own variables, not `font-size`.
+  const style = useMemo(() => ({
+    "--diffs-font-size": `${fontSize}px`,
+    "--diffs-line-height": `${Math.round(fontSize * 1.55)}px`,
+    "--diffs-header-font-family": "var(--font-heading)",
+  }) as React.CSSProperties, [fontSize]);
   const toggleCollapsed = useCallback(() => setCollapsed(c => !c), []);
 
-  const renderHeaderMetadata = useCallback(() => (
-    <div className="ml-auto flex items-center gap-2 pr-2">
-      {area && (
-        <span className={cn(
-          "rounded px-1.5 py-0.5 text-[9px] font-medium uppercase tracking-wider",
-          area === "staged" ? "bg-green-500/15 text-green-400" : "bg-yellow-500/15 text-yellow-400",
-        )}>
-          {area}
-        </span>
-      )}
-      <button onClick={toggleCollapsed}
-        className="cursor-pointer px-1.5 py-0.5 text-[10px] text-muted-foreground transition-colors hover:text-foreground">
-        {collapsed ? "Expand" : "Collapse"}
-      </button>
-    </div>
-  ), [area, collapsed, toggleCollapsed]);
+  const patch = useMemo(() => toPatch(fileDiff, change), [fileDiff, change]);
 
   const renderAnnotation = useCallback((annotation: any) => {
     const meta = annotation?.metadata;
@@ -1065,24 +1031,29 @@ export const FileBlock = memo(function FileBlock({ oldFile, newFile, path, diffS
         onSubmit={onSubmitComment} onCancel={onCancelCommentForm} />;
     }
 
+    if (meta.type === "thread" && meta.globalIndex === editingCommentIndex) {
+      return <InlineCommentEditForm draft={editingCommentDraft} onChangeDraft={onChangeEditingDraft}
+        onSave={(body) => onSaveEditedComment(meta.globalIndex, body)} onCancel={onCancelEditComment} />;
+    }
+
     if (meta.type === "thread") {
       return <InlineComment comment={meta.comment} globalIndex={meta.globalIndex}
         onEdit={onEditComment} onDelete={onDeleteComment} onResolve={onResolveComment} onReply={onReplyComment} />;
     }
 
     return null;
-  }, [onSubmitComment, onCancelCommentForm, onEditComment, onDeleteComment, onResolveComment, onReplyComment]);
+  }, [editingCommentIndex, editingCommentDraft, onSubmitComment, onCancelCommentForm, onEditComment, onChangeEditingDraft, onSaveEditedComment, onCancelEditComment, onDeleteComment, onResolveComment, onReplyComment]);
 
   return (
-    <div data-diff-file={path} className="overflow-hidden rounded-lg border border-neutral-800">
-      <MultiFileDiff
-        oldFile={oldFile}
-        newFile={newFile}
+    <div data-diff-file={path} className="scroll-mt-3 overflow-hidden rounded-[14px] border border-border bg-card">
+      <FileCardHeader path={path} area={area} counts={counts} copyText={patch} copyTitle="Copy the changes as a patch"
+        collapsed={isCollapsed} onToggle={toggleCollapsed} />
+      <FileDiff
+        fileDiff={fileDiff}
         options={options}
         style={style}
         selectedLines={selectedRange}
         lineAnnotations={lineAnnotations}
-        renderHeaderMetadata={renderHeaderMetadata}
         renderAnnotation={renderAnnotation}
       />
     </div>
@@ -1119,7 +1090,7 @@ function InlineCommentForm({ file, side, lineNumber, onSubmit, onCancel }: {
     <div style={{ overflow: "hidden", display: "flex", flexDirection: "row", gap: 1 }}>
       <div style={{ width: "100%" }}>
         <div className="max-w-[95%] sm:max-w-[70%]" style={{ whiteSpace: "normal", margin: 20, fontFamily: "Geist Variable, sans-serif" }}>
-          <div className="bg-card rounded-lg border p-5 shadow-sm">
+          <div className="bg-card rounded-xl border p-4 shadow-sm">
             <div className="flex gap-2">
               <div className="relative -mt-0.5 flex-shrink-0">
                 <div className="flex h-6 w-6 items-center justify-center rounded-full bg-blue-500 text-xs font-bold text-white">Y</div>
@@ -1179,7 +1150,7 @@ function InlineComment({ comment, globalIndex, onEdit, onDelete, onResolve, onRe
 
   return (
     <div className="max-w-[95%] sm:max-w-[70%]" style={{ whiteSpace: "normal", margin: 20, fontFamily: "Geist Variable, sans-serif" }}>
-      <div className="bg-card rounded-lg border p-5 shadow-sm">
+      <div className="bg-card rounded-xl border p-4 shadow-sm">
         <div className="flex gap-2">
           <div className="relative -mt-0.5 flex-shrink-0">
             <div className="flex h-6 w-6 items-center justify-center rounded-full bg-blue-500 text-xs font-bold text-white">Y</div>
@@ -1187,7 +1158,8 @@ function InlineComment({ comment, globalIndex, onEdit, onDelete, onResolve, onRe
           <div className="min-w-0 flex-1">
             <div className="flex items-baseline gap-2">
               <span className="font-semibold text-foreground">You</span>
-              <span className="text-sm text-muted-foreground">now</span>
+              <span className="text-sm text-muted-foreground">line {comment.line}</span>
+              <span className={cn(PILL, "bg-amber-500/15 text-amber-700 dark:text-amber-400")}>Pending</span>
             </div>
             <p className="leading-relaxed text-foreground">{comment.body}</p>
           </div>
