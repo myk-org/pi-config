@@ -361,3 +361,21 @@ def test_closed_browser_connection_is_not_printed_as_a_crash(hub: Any, capsys: p
         except (OSError, ValueError):
             hub.handle_error(None, ("127.0.0.1", 1))
         assert ("Traceback" in capsys.readouterr().err) is printed
+
+
+def test_local_repos_are_refreshed_at_start_also_when_one_fails(monkeypatch: pytest.MonkeyPatch) -> None:
+    done: list[str] = []
+
+    def regenerate(target: Any, **_: Any) -> None:
+        done.append(target.slug)
+        if target.slug == "broken":
+            raise OSError("no access")
+
+    monkeypatch.setattr(srv, "regenerate_target", regenerate)
+    targets = [SimpleNamespace(slug="broken"), SimpleNamespace(slug="example-repo")]
+    server = SimpleNamespace(stop_event=threading.Event(), snapshot_targets=lambda: targets)
+    srv.refresh_local_repos(server)
+    assert done == ["broken", "example-repo"]
+    server.stop_event.set()
+    srv.refresh_local_repos(server)
+    assert len(done) == 2, "nothing is refreshed while the server stops"

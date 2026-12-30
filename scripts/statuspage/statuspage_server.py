@@ -1680,6 +1680,17 @@ def _collect_remote_repo_states(
     }
 
 
+def refresh_local_repos(server: StatusPageHTTPServer) -> None:
+    """Build the saved pages of the local repos again: an older version may have written them."""
+    for target in server.snapshot_targets():
+        if server.stop_event.is_set():
+            return
+        try:
+            regenerate_target(target, stop_event=server.stop_event)
+        except Exception:
+            log.exception("local_repo_start_refresh_failed slug=%s", target.slug)
+
+
 def remote_repos_loop(server: StatusPageHTTPServer) -> None:
     """Follow the repos of other machines and refresh each one after its reported state changed."""
     while not server.stop_event.is_set():
@@ -3013,6 +3024,7 @@ def main(argv: list[str] | None = None) -> int:
     bound_port = server.server_port
     if hub_mode:
         threading.Thread(target=remote_repos_loop, args=(server,), name="statuspage-remote-repos", daemon=True).start()
+        threading.Thread(target=refresh_local_repos, args=(server,), name="statuspage-local-repos", daemon=True).start()
 
     lockfile_path: Path | None = None
     if not args.no_lockfile:

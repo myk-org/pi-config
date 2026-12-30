@@ -2220,8 +2220,10 @@ function renderSingleRepoTab() {
     + `</button></div>`;
 }
 
-function buildRepoActionHtml(slug, displayName) {
+function buildRepoActionHtml(slug, displayName, remote) {
   if (!hubMode) return "";
+  // A repo with a connected session would come back at once. The empty space keeps the numbers of all rows aligned.
+  if (remote && remote.state !== "disconnected") return `<span class="repo-remove-space" aria-hidden="true"></span>`;
   if (removingRepoSlug === slug) {
     return `<button type="button" class="repo-remove-confirm" data-repo-remove-confirm="${esc(slug)}" disabled aria-label="Removing ${esc(displayName)}">Removing…</button>`;
   }
@@ -2249,9 +2251,9 @@ function patchRepoItemAction(slug) {
   if (item.classList) item.classList.toggle("confirming", confirmingRemoveSlug === slug);
   updatingRepoTabsDom = true;
   try {
-    const existing = item.querySelector(".repo-remove-btn, .repo-remove-confirm");
+    const existing = item.querySelector(".repo-remove-btn, .repo-remove-confirm, .repo-remove-space");
     if (existing) existing.remove();
-    const html = buildRepoActionHtml(slug, displayName);
+    const html = buildRepoActionHtml(slug, displayName, repo && repo.remote);
     if (html) item.insertAdjacentHTML("beforeend", html);
   } finally {
     updatingRepoTabsDom = false;
@@ -2344,10 +2346,7 @@ function renderHubRepoTabs(repos) {
       const where = r.remote ? `${r.remote.machine}:${r.path || ""}` : (r.path || "");
       const baseTip = `${displayName} — ${ready} ready for you, ${notReady} not ready (${where})`;
       const tip = remoteBadge.tip ? `${baseTip} · ${remoteBadge.tip}` : baseTip;
-      // A repo with a connected session would come back at once. The empty space keeps the numbers of all rows aligned.
-      const actionHtml = r.remote && r.remote.state !== "disconnected"
-        ? `<span class="repo-remove-space" aria-hidden="true"></span>`
-        : buildRepoActionHtml(r.slug, displayName);
+      const actionHtml = buildRepoActionHtml(r.slug, displayName, r.remote);
       const itemCls = confirmingRemoveSlug === r.slug ? "repo-item confirming" : "repo-item";
       return `<div class="${itemCls}" data-repo-item-slug="${esc(r.slug)}">` +
              `<button type="button" class="repo-tab${active}${idleCls}" data-repo-slug="${esc(r.slug)}" title="${esc(tip)}">` +

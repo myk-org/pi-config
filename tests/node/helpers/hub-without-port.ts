@@ -60,8 +60,16 @@ function answer(handler: Handler, method: string, url: string, headers: object, 
   handler(req, { writeHead: (code: number) => { status = code; }, end: (text = "") => done(status, text) });
 }
 
+/** Hub settings of the developer's shell must not change a test. */
+function withoutHubEnv(t: any): void {
+  const own = Object.entries(process.env).filter(([name]) => name.startsWith("PI_WS_"));
+  for (const [name] of own) delete process.env[name];
+  t.after(() => Object.assign(process.env, Object.fromEntries(own)));
+}
+
 export async function startHubWithoutPort(t: any, opts: { hubToken?: string; machines?: RemoteMachineRecord[]; files?: Record<string, string> } = {}) {
   let hub: PiWsServerHandle | undefined;
+  withoutHubEnv(t);
   // Before the stubs: hooks run in this order, and the hub still logs when it stops.
   t.after(() => hub?.stop());
   stubFileSystem(t, {}, opts.files);
