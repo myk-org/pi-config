@@ -373,9 +373,45 @@ def test_local_repos_are_refreshed_at_start_also_when_one_fails(monkeypatch: pyt
 
     monkeypatch.setattr(srv, "regenerate_target", regenerate)
     targets = [SimpleNamespace(slug="broken"), SimpleNamespace(slug="example-repo")]
-    server = SimpleNamespace(stop_event=threading.Event(), snapshot_targets=lambda: targets)
+    server = SimpleNamespace(stop_event=threading.Event(), snapshot_targets=lambda: targets, multi_repo=True)
     srv.refresh_local_repos(server)
     assert done == ["broken", "example-repo"]
     server.stop_event.set()
     srv.refresh_local_repos(server)
     assert len(done) == 2, "nothing is refreshed while the server stops"
+
+
+@pytest.mark.parametrize("multi_repo", [False, True])
+def test_server_refreshes_its_repos_at_start_in_every_mode(monkeypatch: pytest.MonkeyPatch, multi_repo: bool) -> None:
+    refreshed = threading.Event()
+    locks: list[bool] = []
+    target = SimpleNamespace(slug="example-repo", out_dir="out")
+
+    class FakeServer:
+        server_port = 47145
+
+        def __init__(self, *_: Any, **kwargs: Any) -> None:
+            self.stop_event = kwargs["stop_event"]
+            self.multi_repo = multi_repo
+
+        def snapshot_targets(self) -> list[Any]:
+            return [target]
+
+        def serve_forever(self) -> None:
+            assert refreshed.wait(5)
+
+        def server_close(self) -> None:
+            pass
+
+    def regenerate(_target: Any, *, use_global_lock: bool, **_: Any) -> None:
+        locks.append(use_global_lock)
+        refreshed.set()
+
+    monkeypatch.setattr(srv, "StatusPageHTTPServer", FakeServer)
+    monkeypatch.setattr(srv, "build_targets", lambda _args: ([target], multi_repo))
+    monkeypatch.setattr(srv, "auto_refresh_loop", lambda _server: None)
+    monkeypatch.setattr(srv, "regenerate_target", regenerate)
+    monkeypatch.setattr(srv.signal, "signal", lambda *_: None)
+    args = ["--bind", "127.0.0.1", "--refresh-interval-minutes", "0", "--no-watch", "--no-lockfile"]
+    assert srv.main(args) == 0
+    assert locks == [not multi_repo]
