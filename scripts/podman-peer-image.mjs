@@ -2560,6 +2560,15 @@ export function prepareSandboxAgentDir(opts) {
 /** Caches of the tools in `HOST_HOME_ITEMS`. They can be large, and a tool fills them again by itself. */
 const CACHE_DIR_NAMES = new Set(["cache", "logs", "virtenv"]);
 
+/** What development tools create in a repository, often gigabytes. `.venv` and `node_modules` stay: an MCP server may run from them. */
+const REPO_CACHE_DIR_NAMES = new Set([".git", ".tox", ".nox", ".mypy_cache", ".pytest_cache", ".ruff_cache", "__pycache__", ".worktrees"]);
+
+/** A folder inside a mounted one that a peer on another machine does not need. */
+export function isLeftOutOfPack(dir, isHomeItem) {
+  const name = path.basename(dir);
+  return REPO_CACHE_DIR_NAMES.has(name) || (name === "tmp" && path.basename(path.dirname(dir)) === ".pi") || (isHomeItem && CACHE_DIR_NAMES.has(name));
+}
+
 /**
  * Copy what a local peer mounts into `outDir`, for a peer on another machine: `agent/` and one `mounts/<n>` for
  * each mounted file or folder. Podman cannot mount from another machine, so only the way there differs.
@@ -2634,13 +2643,14 @@ export function packHostMounts(opts) {
       const rel = `mounts/${packed.size}`;
       const isHomeItem = HOST_HOME_ITEMS.some((item) => containerPath === `${CONTAINER_HOME}/${item}`);
       // A link would mean nothing on the other machine, and a change to the copy would change the user's own file.
-      fs.cpSync(fs.realpathSync(hostPath), path.join(opts.outDir, rel), {
+      const root = fs.realpathSync(hostPath);
+      fs.cpSync(root, path.join(opts.outDir, rel), {
         recursive: true,
         verbatimSymlinks: true,
         filter: (src) => {
           const stat = fs.lstatSync(src);
           if (!stat.isDirectory()) return stat.isFile() || stat.isSymbolicLink();
-          return path.basename(src) !== ".git" && !(isHomeItem && CACHE_DIR_NAMES.has(path.basename(src)));
+          return src === root || !isLeftOutOfPack(src, isHomeItem);
         },
       });
       packed.set(hostPath, rel);

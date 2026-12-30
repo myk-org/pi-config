@@ -2591,6 +2591,9 @@ export async function inspectRemotePeerViaRex(
   return { capture, process: proc };
 }
 
+/** The folders of the user can be large, and this machine or the network busy. */
+const HOST_MOUNTS_TIMEOUT_MS = 10 * 60_000;
+
 /** Write what a local peer would mount into `outDir`. The work is done by the script that local peers use. */
 async function packHostForRemotePeer(outDir: string, agentDir: string, cwd: string, env: NodeJS.ProcessEnv): Promise<HostMount[]> {
   const packageRoot = resolvePackageRoot();
@@ -2601,7 +2604,7 @@ async function packHostForRemotePeer(outDir: string, agentDir: string, cwd: stri
       "--out", outDir, "--agent-dir", agentDir, "--package-root", packageRoot, "--workspace", "/workspace",
       "--cwd", cwd,
     ],
-    { env, encoding: "utf8", timeout: 60_000, maxBuffer: 16 * 1024 * 1024 },
+    { env, encoding: "utf8", timeout: HOST_MOUNTS_TIMEOUT_MS, maxBuffer: 16 * 1024 * 1024 },
   );
   const mounts = JSON.parse(stdout) as HostMount[];
   for (const mount of mounts) {
@@ -2640,14 +2643,14 @@ async function syncHostMountsViaRex(
     fs.mkdirSync(outDir, { mode: 0o700 });
     const mounts = await (opts.packHost ?? packHostForRemotePeer)(outDir, agentDir, opts.cwd, opts.env);
     const archive = path.join(stageDir, "host.tar.gz");
-    await execFileAsync("tar", ["-czf", archive, "-C", outDir, "."], { timeout: 60_000 });
+    await execFileAsync("tar", ["-czf", archive, "-C", outDir, "."], { timeout: HOST_MOUNTS_TIMEOUT_MS });
     fs.chmodSync(archive, 0o600);
 
     await mustRun(
       `umask 077 && mkdir -p ${base} && chmod 700 ${base} && rm -rf -- ${shellQuotePosix(`${remoteBase}/mounts`)} ${shellQuotePosix(`${remoteBase}/project`)} ${shellQuotePosix(`${remoteBase}/repo.bundle`)} ${shellQuotePosix(`${remoteBase}/agent/ws-hub-endpoint.json`)}`,
       "prepare-host-mounts",
     );
-    const cpRes = await rexCopyToRemote(machine, [archive], remoteArchive, { timeoutMs: 120_000 }, rexDeps);
+    const cpRes = await rexCopyToRemote(machine, [archive], remoteArchive, { timeoutMs: HOST_MOUNTS_TIMEOUT_MS }, rexDeps);
     if (!cpRes.ok) throw new Error(cpRes.error);
     await mustRun(
       `tar -xzpf ${shellQuotePosix(remoteArchive)} -C ${base}; rc=$?; rm -f -- ${shellQuotePosix(remoteArchive)}; chmod 700 ${base}; exit $rc`,

@@ -5,7 +5,7 @@ import os from "node:os";
 import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { afterEach, describe, it } from "node:test";
-import { buildPodmanRunArgs, packHostMounts, prepareSandboxAgentDir } from "../../../scripts/podman-peer-image.mjs";
+import { buildPodmanRunArgs, isLeftOutOfPack, packHostMounts, prepareSandboxAgentDir } from "../../../scripts/podman-peer-image.mjs";
 import {
   collectPodmanPassthroughEnvEntries,
   formatGitconfigSeed,
@@ -193,6 +193,13 @@ describe("what a Podman peer has", () => {
 });
 
 describe("a peer on another machine", () => {
+  it("does not get what development tools create in a repo, but gets what an MCP server runs from", () => {
+    const leftOut = (dirs: string[], isHomeItem = false) => dirs.filter((dir) => isLeftOutOfPack(`/w/${dir}`, isHomeItem));
+    const tools = [".git", ".tox", "a/.mypy_cache", "a/__pycache__", ".worktrees", ".pi/tmp"];
+    assert.deepEqual(leftOut([...tools, ".venv", "node_modules", "src", "tmp", "cache", ".pi/skills"]), tools);
+    assert.deepEqual(leftOut(["cache", "logs", "config"], true), ["cache", "logs"]);
+  });
+
   it("gets the same as a local peer", () => {
     const home = makeTempDir();
     write(home, {

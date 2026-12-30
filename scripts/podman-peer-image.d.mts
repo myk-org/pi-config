@@ -317,6 +317,7 @@ export declare function prepareSandboxAgentDir(opts: {
   remote?: boolean;
   logger?: ReturnType<typeof createPodmanLogger>;
 }): SandboxAgentDirResult;
+export declare function isLeftOutOfPack(dir: string, isHomeItem: boolean): boolean;
 export declare function packHostMounts(
   opts: Omit<Parameters<typeof prepareSandboxAgentDir>[0], "sandboxDir" | "remote"> & { outDir: string },
 ): HostMount[];
