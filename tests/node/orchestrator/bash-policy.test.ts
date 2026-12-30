@@ -493,6 +493,7 @@ describe("evaluateBashPolicy quoting, dangerous commands & workflow guards", () 
         "T=.pi/tmp/tool-1/scripts/run.py\nPORT=$(uv run $T --port); cp a docs/; make > /srv/log/run-$PORT.log",
         "cd sub && P=.pi/tmp/x.txt && : > $P\ncat >> $P <<EOF\na; b | source > $P\nEOF",
         "P=.pi; x+=(\"$a\"); T=$(mktemp .pi/tmp/x-XXXX); trap 'rm -f \"$T\"' EXIT; make > $T",
+        'P=.pi; T=.pi/tmp/log; printf symlink > "$T"',
         'cd a && Q=/srv/tool; for i in 1 2; do $Q read x > .pi/tmp/q-$i.json; done',
       ]) {
         assert.equal(await isRefused(command), false, command);
@@ -509,6 +510,9 @@ describe("evaluateBashPolicy quoting, dangerous commands & workflow guards", () 
         `P=.pi; T=.pi/tmp/a; T+=/../../${S}; echo x > $T`,
         `P=.pi; mkdir .pi/tmp/x-a; F=/../../${S}; echo x > .pi/tmp/x-a$F`,
         "P=.pi; D=x-a; mkdir .pi/tmp/$D; F=$(cat n); echo x > .pi/tmp/x-$F.json",
+        `python3 -c "import os; os.makedirs('.pi/tmp/x')"; read X < n; echo x > ".pi/tmp/x$X"`,
+        `node -e 'mk(".pi/tm"+"p/x")'; X=$(cat n); echo x > .pi/tmp/x$X.json`,
+        "./make-folders; X=$(cat n); echo x > .pi/tmp/x$X",
         "P=.pi; echo x > .pi/PI-CONFIG-SETTINGS.JSON",
         `P=.pi; echo x > .pi/{a,${S}}`,
         "T=.pi/tmp/a; f(){ T=.pi/$B; }; f; echo x > $T",

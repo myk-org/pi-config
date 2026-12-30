@@ -2085,7 +2085,7 @@ function withClosedSubstitution(script: string, start: number, end: number): str
 
 /** Programs that take their text as data. */
 const TEXT_PROGRAMS = /^\s*(?:gh|glab|echo|printf|cat|tee|e?grep|fgrep|rg|jq|git\s+(?:commit|tag|notes|log|grep|diff|show))(?=\s)/;
-const RUNS_CODE = /(?<![\w.-])(?:python[\d.]*|uv|node|tsx|npx|deno|bun|perl|ruby|php|make)(?![\w-])/;
+export const RUNS_CODE = /(?<![\w.-])(?:python[\d.]*|uv|node|tsx|npx|deno|bun|perl|ruby|php|make)(?![\w-])/;
 
 /** True when a program in `command` can make a link. Text that nothing runs does not count. */
 export function makesLinks(command: string): boolean {
@@ -2094,7 +2094,7 @@ export function makesLinks(command: string): boolean {
   const { stripped, heredocs, unclosed } = stripHeredocBodiesPreservingOpeners(command);
   if (unclosed) return true;
   const segments = unquotedSegments(stripped).map(({ text }) => text);
-  const visible = segments.map((text) => (TEXT_PROGRAMS.test(text) && !/\$\(|`/.test(text) ? maskQuotedRegions(text) : text)).join("\n");
+  const visible = segments.filter((text) => !TEXT_PROGRAMS.test(text) || /\$\(|`|[<>]\(/.test(text)).join("\n");
   const runsCode = runsShellCode(command) || RUNS_CODE.test(withoutQuoteMarks(visible));
   // Code that has the name of the settings file can link to it in a way that is not recognized.
   if (runsCode) return namesSettings || mayCreateLink(command);

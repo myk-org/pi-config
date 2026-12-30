@@ -13,6 +13,7 @@ import {
   findBalancedCommandSubstEnd,
   getProtectedSettingsTargets,
   makesLinks,
+  RUNS_CODE,
   maskQuotedRegions,
   preprocessAnsiCQuotes,
   runsShellCode,
@@ -390,6 +391,9 @@ export function settingsTargetJudge(command: string, cwd: string, isNested: bool
   })();
 
   const createsLinks = makesLinks(command);
+  /** A script or program of the user can make a folder, and nothing here names it. */
+  const runsOwnCode =
+    isNested || runsShellCode(command) || RUNS_CODE.test(plain) || /(?:^|[;&|(\n])[ \t]*(?:\w+=\S*[ \t]+)*[\w.~-]*\//.test(plain);
 
   const namesIn = (folder: string): string[] | null => {
     try {
@@ -414,7 +418,7 @@ export function settingsTargetJudge(command: string, cwd: string, isNested: bool
     if (typeof start !== "string" || unknown !== ANY) return value;
     const prefix = basename(start);
     if (start.endsWith("/") || prefix.startsWith(".")) return value;
-    const makers = plain.match(/(?<![\w-])(?:mkdir|mktemp|install|tar|unzip|git|cp|mv|rsync)\s[^;&|\n]*/g) ?? [];
+    const makers = plain.match(/(?<![\w-])(?:mkdir|mktemp|install|tar|unzip|git|cp|mv|rsync|wget|cpio|bsdtar|7z|patch|clone|--create-dirs)\s[^;&|\n]*/g) ?? [];
     if (makers.some((maker) => maker.includes(prefix) || (/[$`*?{]/.test(maker) && plain.split(prefix).length > 2))) return value;
     for (const from of start.startsWith("/") ? [cwd] : (folders ?? [])) {
       const parent = dirname(resolve(from, start));
@@ -512,7 +516,7 @@ export function settingsTargetJudge(command: string, cwd: string, isNested: bool
         const path = narrowed(value);
         // A folder that `read` gets from the outside can be one with a link in it.
         const isReadFolder = path[0] === ANY && isSetByName(/^"?\$\{?(\w+)/.exec(raw)?.[1] ?? "-");
-        return isReadFolder || NAMES.some((name) => canHaveName(path, name)) || canBeLink(path);
+        return isReadFolder || NAMES.some((name) => canHaveName(runsOwnCode ? value : path, name)) || canBeLink(path);
       }),
     onlyValue: (raw) => {
       const values = evaluate(raw);

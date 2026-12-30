@@ -3045,6 +3045,13 @@ describe("a cd that may fail (#2375)", () => {
     }
   });
 
+  it("stops at a limit when such commands are nested", (t) => {
+    stubFileSystem(t);
+    const cds = "cd a; cd b; cd c; ";
+    const { unresolved } = scanBashOutsideCwdTargets(`${cds}echo "$(${cds}echo "$(${cds}echo "$(${cds}ls)")")"`, root, root, "/virtual/home", {});
+    assert.deepEqual([...new Set(unresolved.map(({ reason }) => reason))], ["too many nested cd commands that may fail"]);
+  });
+
   it("does not where the command stops, or the folder is there", (t) => {
     stubFileSystem(t);
     const missing = ["cd nope && cat ../x", "cd nope || exit 1; cat ../x", "cd nope || { echo no; exit 1; }; cat ../x", "set -e; cd nope; cat ../x", "(cd nope; ls); cat x"];

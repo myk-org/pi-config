@@ -3527,10 +3527,13 @@ interface BashScanScope {
   isOutputCaptured?: boolean;
   /** Segments whose `cd` fails in this pass. */
   failedCds?: ReadonlySet<number>;
+  /** How many more passes for a failed `cd` the whole scan may make, nested scripts included. */
+  passBudget?: { left: number };
 }
 
 /** With more `cd`s that may fail, only "all" and "one at a time" are scanned, not every combination. */
 const MAX_COMBINED_FAILED_CDS = 3;
+const MAX_FAILED_CD_PASSES = 64;
 
 /**
  * True when the `cd` in the segment at `start`..`end` can fail while the commands after its `&&` chain still run in the
@@ -3625,6 +3628,7 @@ export function scanBashOutsideCwdTargets(
   }
 
   const segments = unquotedSegments(command, { preserveCommandSubstitutions: true });
+  const passBudget = scope.passBudget ?? { left: MAX_FAILED_CD_PASSES };
 
   // Scan once per combination of literal loop values, so each path is checked as it really expands.
   if (!scope.loopValues && depth <= 1) {
@@ -3646,7 +3650,7 @@ export function scanBashOutsideCwdTargets(
           depth,
           parentDynamicVars,
           parentSafeForeignExecVars,
-          { ...scope, loopValues },
+          { ...scope, loopValues, passBudget },
         );
         for (const t of pass.targets) recordTarget(t.path, t.isDirectoryHint, t.readExecOnly, t.allowBundledAsset);
         for (const u of pass.unresolved) {
@@ -3708,7 +3712,7 @@ export function scanBashOutsideCwdTargets(
       depth + 1,
       new Set(dynamicVars),
       forceMutating ? undefined : new Map(safeForeignExecVars),
-      { functionNames, isOutputCaptured },
+      { functionNames, isOutputCaptured, passBudget },
     );
     for (const t of nested.targets) {
       recordTarget(
@@ -5118,9 +5122,13 @@ export function scanBashOutsideCwdTargets(
         ? [fallibleCds, ...fallibleCds.map((idx) => [idx])]
         : fallibleCds.reduce<number[][]>((sets, idx) => [...sets, ...sets.map((set) => [...set, idx])], [[]]).slice(1);
     for (const failed of combos) {
+      if (passBudget.left-- <= 0) {
+        unresolved.push({ raw: command.slice(0, 80), reason: "too many nested cd commands that may fail" });
+        break;
+      }
       const pass = scanBashOutsideCwdTargets(
         rawCommand, sessionCwd, boundaryRoot, homeDir, env, parentVars, depth, parentDynamicVars, parentSafeForeignExecVars,
-        { ...scope, failedCds: new Set(failed) },
+        { ...scope, passBudget, failedCds: new Set(failed) },
       );
       for (const t of pass.targets) recordTarget(t.path, t.isDirectoryHint, t.readExecOnly, t.allowBundledAsset);
       for (const u of pass.unresolved) if (!unresolved.some((known) => known.reason === u.reason)) unresolved.push(u);
