@@ -196,14 +196,18 @@ async function install(hash, archive) {
     fs.rmSync(next, { recursive: true, force: true });
     throw new Error("The test build could not be installed. Nothing was changed on the running servers.", { cause: error });
   }
+  const version = JSON.parse(fs.readFileSync(path.join(machine.release, "package.json"), "utf8")).version;
+  const root = path.join(next, "node_modules", "pi-orchestrator-config");
   let staged;
   try {
-    staged = await machine.targetsOf(path.join(next, "node_modules", "pi-orchestrator-config"));
+    // With the version of the release, the update check of Pi restarts these servers for every newer release.
+    const manifest = path.join(root, "package.json");
+    fs.writeFileSync(manifest, JSON.stringify({ ...JSON.parse(fs.readFileSync(manifest, "utf8")), version }, null, 2));
+    staged = await machine.targetsOf(root);
   } catch (error) {
     fs.rmSync(next, { recursive: true, force: true });
     throw new Error(`The test build does not load (${error.message}). Nothing was changed on the running servers.`, { cause: error });
   }
-  const version = JSON.parse(fs.readFileSync(path.join(machine.release, "package.json"), "utf8")).version;
   const startFile = path.join(folder, "start.sh");
   let problems;
   try {

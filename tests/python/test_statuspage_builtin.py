@@ -4805,6 +4805,7 @@ def test_deploy_all_writes_atomic_deployed_json_to_main_repo_root(tmp_path: Path
         "deploy-extensions.sh",
         "deploy-pidash.sh",
         "deploy-pidiff.sh",
+        "deploy-remote.sh",
     ):
         stub = dev_dir / sub
         stub.write_text("#!/bin/bash\nexit 0\n", encoding="utf-8")
@@ -4858,6 +4859,7 @@ def _setup_stub_deploy_all(
         "deploy-extensions.sh",
         "deploy-pidash.sh",
         "deploy-pidiff.sh",
+        "deploy-remote.sh",
     ):
         stub = dev_dir / sub
         rc = 1 if sub == fail_script else 0

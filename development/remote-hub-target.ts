@@ -21,7 +21,8 @@ const PLAIN = [
   "settings-keys.json",
   "Containerfile.peer",
 ];
-const SKIP = new Set(["node_modules", "dist", "__pycache__"]);
+// The built UIs count too: another dependency or tool gives another UI from the same sources.
+const SKIP = new Set(["node_modules", "__pycache__"]);
 
 function filesIn(relative: string): string[] {
   const full = path.join(root, relative);
