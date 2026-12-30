@@ -5,7 +5,7 @@
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import { EventEmitter } from "node:events";
-import { mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { createRequire } from "node:module";
 import { join, resolve } from "node:path";
 import { after, afterEach, before, describe, it } from "node:test";
@@ -46,6 +46,7 @@ interface RunnerOutcome {
   status: any;
   result: any;
   wsMessages: any[];
+  hubEvents: string | null;
 }
 
 async function runAsyncRunnerScenario(opts: {
@@ -56,6 +57,7 @@ async function runAsyncRunnerScenario(opts: {
   childExitCode?: number;
   withPidashWs?: boolean;
   spawnCounterFile?: string;
+  env?: Record<string, string>;
 }): Promise<RunnerOutcome> {
   const root = makeTempDir(`async-runner-${opts.id}-`);
   tempDirs.push(root);
@@ -118,6 +120,7 @@ async function runAsyncRunnerScenario(opts: {
       env: {
         ...process.env,
         PI_WS_PORT: String(wsPort),
+        ...opts.env,
       },
     });
     child.stderr.on("data", (d) => { stderr += d.toString(); });
@@ -138,6 +141,7 @@ async function runAsyncRunnerScenario(opts: {
     status: JSON.parse(readFileSync(join(workerDir, "status.json"), "utf8")),
     result: JSON.parse(readFileSync(resultPath, "utf8")),
     wsMessages,
+    hubEvents: existsSync(join(workerDir, "hub-events.jsonl")) ? readFileSync(join(workerDir, "hub-events.jsonl"), "utf8") : null,
   };
 }
 
@@ -554,6 +558,16 @@ describe("async-runner sessionId and PI_WS_HOST resolution (#1893)", () => {
   it("resolveAsyncRunnerSessionId falls back to config.sessionId when no live session ID exists", () => {
     const sid = resolveAsyncRunnerSessionId({ sessionId: "1234:/repo", piSessionId: null }, {});
     assert.equal(sid, "1234:/repo");
+  });
+
+  it("leaves its events to the Pi that started it when the hub runs on another machine", async () => {
+    const event = JSON.stringify({ type: "tool_execution_start", toolName: "read" });
+    const remote = await runAsyncRunnerScenario({
+      id: "remote-hub", withPidashWs: true, lines: [event], env: { PI_WS_REMOTE_URL: "ws://192.0.2.10:19192" },
+    });
+    assert.equal(remote.hubEvents, `${event}\n`);
+    assert.deepEqual(remote.wsMessages, []);
+    assert.equal((await runAsyncRunnerScenario({ id: "local-hub", lines: [event] })).hubEvents, null);
   });
 
   it("resolvePiWsClientUrl honors PI_WS_HOST when PI_WS_URL is unset", () => {

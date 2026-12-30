@@ -12,6 +12,7 @@ import * as os from "node:os";
 import * as path from "node:path";
 import { DEFAULT_BIND_ADDRESS, formatHostForUrl, resolveLocalProbeHost } from "./lan-host.js";
 import { createLogger } from "./logger.js";
+import { getRemoteHubConfig } from "../orchestrator/project-settings.js";
 import {
   DEFAULT_PI_WS_PORT,
   WS_HUB_PROTOCOL_VERSION,
@@ -174,7 +175,8 @@ function readWsHubLockfile(lockfilePath: string): { pid: number; port: number; b
 
 /**
  * Resolve the reachable `pi-ws-server` target from env vars (`PI_WS_URL`, `PI_WS_HOST` +
- * `PI_WS_PORT`, `PI_WS_LOCKFILE`) or the host lockfile (`~/.pi/pi-ws-server.lock`).
+ * `PI_WS_PORT`), the remote hub of the settings (`pi_ws_remote_url`), then the lockfile of the hub on
+ * this machine (`PI_WS_LOCKFILE`, `~/.pi/pi-ws-server.lock`).
  *
  * Under `NODE_TEST_CONTEXT`, refuses to dial the ambient host lockfile unless an explicit
  * override (`PI_WS_URL`, `PI_WS_HOST`, `PI_WS_LOCKFILE`, or `opts.wsHubUrl`) is supplied.
@@ -190,8 +192,10 @@ export function resolveWsHubConnection(opts?: {
   const env = opts?.env ?? process.env;
   if (env.PI_WS_DISABLE === "1" || env.PI_WS_DISABLE === "true") return null;
 
-  const token = (opts?.wsHubToken ?? env.PI_WS_TOKEN ?? "").trim() || undefined;
-  const rawUrl = (opts?.wsHubUrl ?? env.PI_WS_URL ?? "").trim();
+  const givenUrl = (opts?.wsHubUrl ?? env.PI_WS_URL ?? "").trim();
+  const remoteHub = givenUrl || env.PI_WS_HOST?.trim() || opts?.lockfilePath?.trim() ? null : getRemoteHubConfig();
+  const token = (opts?.wsHubToken ?? (remoteHub?.token || env.PI_WS_TOKEN) ?? "").trim() || undefined;
+  const rawUrl = givenUrl || remoteHub?.url || "";
   if (rawUrl) {
     try {
       const parsed = new URL(rawUrl);

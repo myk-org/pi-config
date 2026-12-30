@@ -708,7 +708,7 @@ function httpReq(
 }
 
 describe("remote-machines security & lifecycle regressions (#1895)", () => {
-  it("rejects hashed machine tokens and minted remote-peer tokens on HTTP routes and redacts identityFile for non-loopback clients", async () => {
+  it("rejects hashed machine tokens and minted remote-peer tokens on admin routes and redacts identityFile for non-loopback clients", async () => {
     const rec = makeMachine({ alias: "gpu-box", host: "127.0.0.1", identityFile: "/home/me/.ssh/secret_key" });
     const machines = [rec.machine];
     const server = await startServer({
@@ -732,7 +732,7 @@ describe("remote-machines security & lifecycle regressions (#1895)", () => {
         body: { instanceId: "x", shutdownToken: "y" },
       });
       assert.ok(rMachines.status === 401 || rMachines.status === 403);
-      assert.ok(rSessions.status === 401 || rSessions.status === 403);
+      assert.equal(rSessions.status, 200, "a connected machine is trusted to read sessions");
       assert.ok(rStatus.status === 401 || rStatus.status === 403);
       assert.ok(rShutdown.status === 401 || rShutdown.status === 403);
     }
@@ -1385,7 +1385,7 @@ describe("static pi_ws_hub_token & automatic SSH remote provisioning (#1895)", (
     assert.equal(sess.machine, "my-gpu-box-01");
   });
 
-  it("rejects pi_ws_hub_token on HTTP routes (/api/machines, /api/sessions, /api/coms/shutdown, /api/reload) and /ws/client", async () => {
+  it("lets pi_ws_hub_token read sessions, peers and agents, and rejects it on admin routes and /ws/client", async () => {
     const hubToken = "pihub_strict_peer_only_secret_token";
     const server = await startServer({
       isLocalClient: () => false,
@@ -1397,8 +1397,19 @@ describe("static pi_ws_hub_token & automatic SSH remote provisioning (#1895)", (
     const machinesRes = await httpRequest(server.port, "GET", "/api/machines", authHeaders);
     assert.ok(machinesRes.status === 401 || machinesRes.status === 403);
 
-    const sessionsRes = await httpRequest(server.port, "GET", "/api/sessions", authHeaders);
-    assert.ok(sessionsRes.status === 401 || sessionsRes.status === 403);
+    const conn = await connectWsPath(server.port, "/ws/peer", hubToken);
+    assert.ok(conn.ok);
+    const welcomed = new Promise((resolve) => conn.ws.once("message", resolve));
+    conn.ws.send(JSON.stringify({ type: "hello", protocolVersion: 1, sessionId: "reader", project: "demo", cwd: "/home/dev/demo", hostname: "build-host" }));
+    await welcomed;
+    for (const [route, list] of [["/api/sessions", "sessions"], ["/api/peers", "peers"]]) {
+      const res = await httpRequest(server.port, "GET", route, authHeaders);
+      const rows = JSON.parse(res.body)[list];
+      assert.deepEqual(rows.map((row: any) => row.cwd), ["/home/dev/demo"], `${route} has the full path`);
+      assert.equal((await httpRequest(server.port, "GET", route, { Authorization: "Bearer wrong" })).status, 401);
+    }
+    assert.equal((await httpRequest(server.port, "GET", "/api/agents", authHeaders)).status, 200);
+    assert.ok([401, 403].includes((await httpRequest(server.port, "GET", "/api/crons", authHeaders)).status));
 
     const shutdownRes = await httpRequest(
       server.port,

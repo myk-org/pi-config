@@ -46,6 +46,7 @@ import {
   WS_HUB_LOGINS_PATH,
   WS_HUB_MEMORY_PATH,
   isPeerAuthorizedComsHttpRoute,
+  isPeerReadableHttpRoute,
 } from "../extensions/shared/ws-hub-protocol.ts";
 import { WsHubTokenStore, extractBearerToken, type WsHubTokenMetadata } from "./ws-hub/auth.ts";
 import {
@@ -333,7 +334,8 @@ export function isAllowedHostHeader(
       pathname === "/api/coms/capacity" ||
       pathname === "/api/machines" ||
       pathname === "/api/machines/sync-image" ||
-      pathname === "/api/usage")
+      pathname === "/api/usage" ||
+      isPeerReadableHttpRoute("GET", pathname))
   ) {
     return true;
   }
@@ -819,19 +821,21 @@ export async function startPiWsServer(opts: StartPiWsServerOptions = {}): Promis
     }
 
     if (method === "GET" && (url.pathname === "/api/sessions" || url.pathname === "/api/peers")) {
-      const auth = await authorizeRequest(req);
+      const auth = await authorizeRequest(req, undefined, true);
       if (!auth.ok) {
         sendJson(res, auth.status, { error: auth.error });
         return;
       }
       const project = url.searchParams.get("project") ?? undefined;
+      // Without the full paths, worktree cleanup on that machine would not see that a peer works in a folder.
+      const remoteCaller = auth.remoteCaller && auth.token?.remote !== true;
       if (url.pathname === "/api/sessions") {
         sendJson(res, 200, {
-          sessions: sessionsHandler.getSessions({ remoteCaller: auth.remoteCaller, project }),
+          sessions: sessionsHandler.getSessions({ remoteCaller, project }),
         });
       } else {
         sendJson(res, 200, {
-          peers: sessionsHandler.getPeers({ remoteCaller: auth.remoteCaller, project }),
+          peers: sessionsHandler.getPeers({ remoteCaller, project }),
         });
       }
       return;
@@ -845,7 +849,7 @@ export async function startPiWsServer(opts: StartPiWsServerOptions = {}): Promis
       return;
     }
     const handled = await hub.handleHttpRoute(url, req, res, {
-      remoteCaller: auth.remoteCaller,
+      remoteCaller: auth.remoteCaller && !(auth.token?.remote === true && isPeerReadableHttpRoute(method, url.pathname)),
       isLoopback: auth.isLoopback,
       token: auth.token,
     });

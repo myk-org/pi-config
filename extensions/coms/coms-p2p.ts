@@ -39,7 +39,7 @@ import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import * as crypto from "node:crypto";
-import { getRemoteHubConfig, getSetting } from "../orchestrator/project-settings.js";
+import { getSetting } from "../orchestrator/project-settings.js";
 import { resolvePiAgentDir } from "../shared/pi-agent-dir.js";
 import { createLogger } from "../shared/logger.js";
 import { detailRow, stateMark, stateWord } from "../shared/tui-frame.js";
@@ -4068,14 +4068,7 @@ export function createComsPeerRuntime(
 		} else {
 			const explicitUrl = startOptions?.wsHubUrl ?? options.wsHubUrl;
 			const explicitToken = startOptions?.wsHubToken ?? options.wsHubToken;
-			const remoteCfg =
-				!explicitUrl && !process.env.PI_WS_URL?.trim() && !process.env.PI_WS_HOST?.trim()
-					? getRemoteHubConfig(cwd)
-					: null;
-			const wsTarget = resolveWsHubConnection({
-				wsHubUrl: explicitUrl ?? remoteCfg?.url,
-				wsHubToken: explicitToken ?? (remoteCfg?.token || undefined),
-			});
+			const wsTarget = resolveWsHubConnection({ wsHubUrl: explicitUrl, wsHubToken: explicitToken });
 			let wsTargetHealthy = false;
 			if (wsTarget) {
 				wsTargetHealthy = await probeWsHubHealth(wsTarget.httpBaseUrl);
