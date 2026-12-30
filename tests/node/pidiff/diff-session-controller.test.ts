@@ -248,7 +248,10 @@ describe("createDiffSessionController — review comments & persistence", () => 
 
     allowSend = true;
     ctrl.switchSession(makeSession());
+    ctrl.editComment(0);
+    ctrl.setEditingCommentDraft("changed, not saved");
     assert.equal(ctrl.publishReview(), true);
+    assert.equal((sent.at(-1) as any).comments[0].body, "changed, not saved");
     assert.equal(ctrl.getState().comments.length, 0);
     assert.equal(storage.getItem("pidiff-comments"), null);
     ctrl.dispose();

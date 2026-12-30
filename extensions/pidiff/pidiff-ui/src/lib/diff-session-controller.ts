@@ -1022,6 +1022,8 @@ export function createDiffSessionController(
   function publishReview(): boolean {
     // Without a watched session, the server has nobody to send the comments to.
     if (state.comments.length === 0 || !sessionBound) return false;
+    // An edit that is still open is sent as it is on the screen.
+    if (state.editingCommentIndex !== null) saveEditedComment(state.editingCommentIndex, state.editingCommentDraft);
     const sent = Boolean(send({ type: "publish-review", comments: state.comments }));
     if (!sent) {
       log.warn("publish-review dropped while disconnected", { count: state.comments.length });
