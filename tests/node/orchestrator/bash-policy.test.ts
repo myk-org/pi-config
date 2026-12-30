@@ -475,6 +475,57 @@ describe("evaluateBashPolicy quoting, dangerous commands & workflow guards", () 
     }
   });
 
+  describe("judges the file a command writes, not the rest of the command (#2375)", () => {
+    const S = "pi-config-settings.json";
+    const isRefused = async (command: string) => {
+      const decision = await evaluateBashPolicy({ command, cwd: "/virtual/project", ui: null });
+      return decision.action === "block" && /pi-config-settings blocked/.test(decision.reason);
+    };
+
+    it("allows a file that cannot be the settings file", async (t) => {
+      stubFileSystem(t);
+      for (const command of [
+        `cat > .pi/tmp/a.py <<'EOF'\nos.link(a, b)\nEOF\nL=.pi/tmp/commit.log; git commit -F - > "$L" <<'EOF'\nfix: mv a link(b)\nEOF`,
+        'for pr in 1 2; do gh api x > .pi/tmp/qodo-$pr.json; done',
+        'run() { NAME=$1; shift; make "$@" > .pi/tmp/run-$NAME.log; }; run a',
+        'F=$(mktemp .pi/tmp/release-XXXXXX.md) && cat > "$F" <<\'EOF\'\n- a symlink or link(x)\nEOF\ngh release create v1 -F "$F"',
+        'D=$(cat .pi/tmp/current); make > "$D/result.json"',
+        "T=.pi/tmp/tool-1/scripts/run.py\nPORT=$(uv run $T --port); cp a docs/; make > /srv/log/run-$PORT.log",
+        "cd sub && P=.pi/tmp/x.txt && : > $P\ncat >> $P <<EOF\na; b | source > $P\nEOF",
+        "P=.pi; x+=(\"$a\"); T=$(mktemp .pi/tmp/x-XXXX); trap 'rm -f \"$T\"' EXIT; make > $T",
+        'cd a && Q=/srv/tool; for i in 1 2; do $Q read x > .pi/tmp/q-$i.json; done',
+      ]) {
+        assert.equal(await isRefused(command), false, command);
+      }
+    });
+
+    it("still blocks a value that can be the settings file", async (t) => {
+      stubFileSystem(t, { "/virtual/project/.pi/tmp/log-a": `/virtual/project/.pi/${S}` });
+      for (const command of [
+        "A=pi-config; B=settings.json; echo x > .pi/$A-$B",
+        `for f in a ${S}; do echo x > .pi/$f; done`,
+        "for f in a pi-config-settings; do echo x > .pi/$f.json; done",
+        `D=$(mktemp -d .pi/tmp/x-XXXX); X=../..; echo x > $D/$X/${S}`,
+        `P=.pi; T=.pi/tmp/a; T+=/../../${S}; echo x > $T`,
+        `P=.pi; mkdir .pi/tmp/x-a; F=/../../${S}; echo x > .pi/tmp/x-a$F`,
+        "P=.pi; D=x-a; mkdir .pi/tmp/$D; F=$(cat n); echo x > .pi/tmp/x-$F.json",
+        "P=.pi; echo x > .pi/PI-CONFIG-SETTINGS.JSON",
+        `P=.pi; echo x > .pi/{a,${S}}`,
+        "T=.pi/tmp/a; f(){ T=.pi/$B; }; f; echo x > $T",
+        "T=.pi/tmp/a; trap 'T=.pi/$B' DEBUG; echo x > $T",
+        `P=.pi; mktemp(){ echo .pi/${S}; }; T=$(mktemp .pi/tmp/x-XXXX); echo x > $T`,
+        `P=.pi; echo x > .pi/\${X:-${S}}`,
+        "T=.pi/tmp/a; $R T < n; echo x > $T",
+        "for i in a b; do P=.pi; echo x > .pi/tmp/log-$i; done",
+        "echo 'T=.pi/$A; echo x > $T' > s; bash s",
+        "echo 'T=.pi/$A; echo x > $T' | bash",
+        "cat <<EOF > s\nT=.pi/$A; echo x > .pi/$A\nEOF\nbash s",
+      ]) {
+        assert.equal(await isRefused(command), true, command);
+      }
+    });
+  });
+
   it("still blocks a write to a hard link after such a variable (#2346)", async (t) => {
     stubFileSystem(t);
     let nlink = 1;

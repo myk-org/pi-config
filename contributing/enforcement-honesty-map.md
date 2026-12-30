@@ -142,6 +142,12 @@ Declares what is actually code-enforced versus prompt-only. A tier is about
   filesystem mutations targeting `pi-config-settings.json(c)` outside the single authority. Honest limit: as noted
   below, opaque local host processes running as the same OS user without Podman containment are not kernel-isolated
   from raw filesystem access to files owned by that UID.
+- Settings file and shell writes in `bash` (`settings-target.ts`, called from `evaluateBashStageA`): a write by `>`,
+  `tee` or `sponge` is judged by the file it goes to. The guard works out every value that the written word can have, and
+  blocks the write when one of them can be `pi-config-settings.json(c)` or a link to it. Other words in the command, such
+  as `mv` in a commit message, do not count. A word that is not known stays blocked: for example a name set by `eval`, or
+  `.pi/tmp/$X` with an unknown `$X`. Honest limits: with an unknown folder (`$D/result.json`) only the file name is
+  checked, so a link that was already in that folder is not seen; `>& file` and a bare `` > `cmd` `` are not followed.
 - Settings file and Python/Node code in `bash` (`interpreter-writes.ts`, called from `evaluateBashStageA`): code given to
   Python, Node, `tsx`, Deno or Bun, inline or as a heredoc, is blocked when it writes `pi-config-settings.json` or starts
   a program that does. It follows variables, parameters, joined strings, `sys.argv` and environment variables. Reading

@@ -68,6 +68,7 @@ pi-config/
 │   │   ├── mandatory-skills.ts      # Opt-in mandatory skill gate (`require-before-work` frontmatter modes `true`/`work` broad gate and `pr` PR/issue-publishing gate, positive work-starting tools + issue/PR/branch/commit/push bash triggers, `PI_SUBAGENT_CHILD`/`PI_COMS_SUPERVISED_PEER` skip, full instruction line coverage via canonical `realpath`, deploy-reload read-state preservation, exemptions, cached discovery, and session/compaction resets; #2058, #2068)
 │   │   ├── bash-policy.ts           # Deep bash enforcement policy — unified shell lexing/scanning, DANGEROUS_RULES, Stage-A deterministic mechanics (`evaluateBashStageA`) and Stage-B static checks (`evaluateBashStageBStatic`, `handleDecisionFlaggedDangerousBash`)
 │   │   ├── parent-paths.ts          # Clears a flagged bash command with `..` when every path surely stays inside the project (#2368)
+│   │   ├── settings-target.ts       # Decides whether a file that a bash command writes to can be the settings file (#2375)
 │   │   ├── interpreter-writes.ts    # Finds writes to the settings file in Python and Node code that a bash command runs (#2365)
 │   │   ├── bash-decision-stage.ts   # 2-stage bash security coordinator (Stage A deterministic context + escaping-symlink map; Stage B 1-call bundled 5-question decision model with automatic static fallback & attribution) (#1856, #1927)
 │   │   ├── plain-read-command.ts    # Literal reads inside the project, which need no decision model

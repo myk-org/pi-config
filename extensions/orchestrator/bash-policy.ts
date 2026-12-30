@@ -30,6 +30,7 @@ import {
 import { resolveTierModels } from "./model-tiers.js";
 import { type CodeLanguage, codeWritesTarget } from "./interpreter-writes.js";
 import { runsOwnSkillScript } from "./own-skill-script.js";
+import { type SettingsTargetJudge, settingsTargetJudge, writtenWords } from "./settings-target.js";
 import {
   type AllowlistSettingKey,
   authorizeInteractiveConfirmAllowlistMutation,
@@ -1907,7 +1908,7 @@ export function unquotedSegments(
 const HIDDEN_VAR_MUTATION_RE =
   /(?<![\w./-])(?:eval|source|read|mapfile|readarray|getopts|let|unset|declare|typeset|local|export|readonly|select(?!\()|coproc|IFS)(?![\w-])|(?:^|[;&|({\n])[ \t]*\.\s|(?:^|[;&|{\n]|(?<![\w-])case(?![\w-])[^]*?\)|(?<!\$\()\(|\b(?:do|then|else|elif|if|while|until|exec|command|builtin|env)\s)[ \t]*[$`]/;
 /** Shell words after which another shell command can follow, or that change this shell themselves. Any other command only gets arguments. */
-const SHELL_STATE_WORDS = new Set(
+export const SHELL_STATE_WORDS = new Set(
   (
     ". : alias bg bind break builtin caller case command compgen complete compopt continue coproc declare do done elif else enable " +
     "esac eval exec exit export fg fi for function getopts hash if in let local logout mapfile popd printf pushd read readarray " +
@@ -1932,7 +1933,7 @@ export function isShellVarSetOnce(command: string, name: string): boolean {
   return isNamedOnce(plain, name);
 }
 
-const withoutQuoteMarks = (text: string): string => text.replace(/\\\r?\n|["'\\]/g, "");
+export const withoutQuoteMarks = (text: string): string => text.replace(/\\\r?\n|["'\\]/g, "");
 
 function isNamedOnce(plain: string, name: string): boolean {
   // `-d` is an ordinary flag, but `-vd` / `-ad` attach a variable name to an option.
@@ -1941,8 +1942,8 @@ function isNamedOnce(plain: string, name: string): boolean {
 }
 
 /** `browser eval x` runs no `eval`: takes such words out where they are arguments of a program. */
-function withoutArgumentWords(plain: string): string {
-  return plain.replace(/(^|[;&|(){}\n`])([ \t]*)([\w./:@%+-]+)([ \t][^;&|(){}\n`]*)/g, (all, separator, space, word, args) =>
+export function withoutArgumentWords(plain: string): string {
+  return plain.replace(/(^|[;&|(){}\n`])([ \t]*)([\w./:@%+~-]+)([ \t][^;&|(){}\n`]*)/g, (all, separator, space, word, args) =>
     SHELL_STATE_WORDS.has(word)
       ? all
       : separator +
@@ -1973,14 +1974,14 @@ function isAfterClosedBlocks(prefix: string): boolean {
 }
 
 /** Writes out `$B/tool` and `$S open` after a plain `B=/usr/bin` or `S="browser --quiet"`, so that the command is visible. */
-function withCommandVarValues(script: string): string {
+export function withCommandVarValues(script: string): string {
   if (!/\$/.test(script)) return script;
   // Heredocs stay: `script` can be without their texts already, and a second removal would take the commands after them.
   let text = script;
   const plain = withoutQuoteMarks(text);
   // From the last one to the first, so that the earlier positions stay right.
   for (const seg of unquotedSegments(text).reverse()) {
-    const m = /^\s*([A-Za-z_]\w*)=(?:"([\w ./:@%+,=-]+)"|'([\w ./:@%+,=-]+)'|([\w./:@%+,=-]+))\s*$/.exec(seg.text);
+    const m = /^\s*([A-Za-z_]\w*)=(?:"([\w ./:@%+,=-]+)"|'([\w ./:@%+,=-]+)'|([\w./:@%+,=~-]+))\s*$/.exec(seg.text);
     if (!m || seg.depth > 0 || seg.conditional || seg.backgrounded || BASH_MANAGED_VAR_RE.test(m[1]!)) continue;
     if (!isNamedOnce(plain, m[1]!) || !isAfterClosedBlocks(text.slice(0, seg.start))) continue;
     const end = seg.start + seg.text.length;
@@ -1994,7 +1995,7 @@ function withCommandVarValues(script: string): string {
 function mayCreateLink(command: string): boolean {
   const plain = command.replace(/\\\r?\n|["'\\]/g, "");
   return (
-    /(?<![\w.-])(?:ln|mv|rsync|tar|cpio|unzip)(?![\w-])|symlink|\blink(?:Sync|at)?\s*\(/i.test(plain) ||
+    /(?<![\w.-])(?:ln|mv|rsync|tar|cpio|unzip)(?![\w-])|symlink(?!-)|\blink(?:Sync|at)?\s*\(/i.test(plain) ||
     /(?:^|[;&|(){}\n]|\b(?:sudo|env|command|exec|do|then|else|xargs)\s)\s*(?:\S*\/)?link\s/.test(plain) ||
     /(?<![\w.-])cp\b[^;&|\n]*\s(?:-[a-zA-Z]*[sldaR][a-zA-Z]*|--(?:symbolic-)?link|--archive)(?![\w-])/.test(plain)
   );
@@ -2004,7 +2005,7 @@ function mayCreateLink(command: string): boolean {
  * Code in a string or in a file just written can make a link, or set a variable again, unseen. A script file that the
  * command does not name elsewhere, a readable `sh -c '…'` and `xargs` with a program that only reads are no such code.
  */
-function runsShellCode(command: string): boolean {
+export function runsShellCode(command: string): boolean {
   const { stripped, unclosed } = stripHeredocBodiesPreservingOpeners(command);
   if (unclosed) return true;
   const visible = withCommandVarValues(stripped).replace(
@@ -2073,67 +2074,40 @@ function takesHeredocsAsData(script: string): boolean {
   return true;
 }
 
-/**
- * True when `path` is no link on disk, seen from each folder in which the command may run. `script` is the part of
- * the command that is searched for `cd`, and `proven` has the variables with a known value and where each one is set.
- */
-function isNotLinked(
-  path: string,
-  cwd: string,
-  command: string,
-  script = command,
-  proven: ReadonlyMap<string, { value: string; at: number }> = new Map(),
-): boolean {
-  const folders = [cwd];
-  if (!path.startsWith("/")) {
-    if (/(?<![\w./-])(?:pushd|popd)(?![\w-])|--chdir|\benv\b[^;&|\n]*\s-\w*C|chdir/.test(command)) return false;
-    for (const { 1: arg, index } of script.matchAll(/(?<![\w./-])cd(?![\w=:./-])[ \t]*([^;&|)\n]*)/g)) {
-      const folder = arg!
-        .trim()
-        .replace(/^(["'])(.*)\1$/, "$2")
-        .replace(/^\$(?:(\w+)|\{(\w+)\})(?=\/|$)/, (use, a, b) => {
-          const known = proven.get(a ?? b);
-          return known && known.at < index ? known.value : use;
-        })
-        // `$PWD` was one of the folders so far, and each of them is tried.
-        .replace(/^\$(?:PWD|\{PWD\})\//, "./");
-      if (!/^[\w@%+=:,./-]+$/.test(folder) || folder === "-") return false;
-      // Each `cd` may fail, so it counts from every folder before it.
-      folders.push(...new Set(folders.map((from) => resolve(from, folder))));
-      if (folders.length > 64) return false;
-    }
+/** `script` from `start` to `end`, or to the end of the word when a `$(…)` in it goes on behind `end`. */
+function withClosedSubstitution(script: string, start: number, end: number): string {
+  for (let at = script.indexOf("$(", start); at !== -1 && at < end; at = script.indexOf("$(", at + 2)) {
+    const close = findBalancedCommandSubstEnd(script, at);
+    if (close >= end) return script.slice(start, close + 1) + /^[^\s;&|()<>]*/.exec(script.slice(close + 1))![0];
   }
-  if (path.startsWith("../")) {
-    // The system goes up from the real folder, not from the name of a link to it.
-    for (const folder of [...folders]) {
-      const real = realpathNearestExisting(folder);
-      if (real === null) return false;
-      folders.push(real);
-    }
-  }
-  return folders.every((folder) => {
-    // `$$` is a process id that is not known yet: nothing that fits may exist already.
-    const pidPart = path.split("/").findIndex((part) => part.includes("$$"));
-    if (pidPart !== -1) {
-      const parts = path.split("/");
-      const fits = new RegExp(`^${parts[pidPart]!.split("$$").map(escapeRegExp).join("\\d+")}$`);
-      try {
-        const parent = resolve(folder, parts.slice(0, pidPart).join("/") || (path.startsWith("/") ? "/" : "."));
-        if (readdirSync(parent).some((name) => fits.test(name))) return false;
-      } catch (err) {
-        if ((err as NodeJS.ErrnoException).code !== "ENOENT") return false;
-      }
-    }
-    const file = resolve(folder, path);
-    try {
-      const stat = lstatSync(file);
-      if (stat.isSymbolicLink() || stat.nlink > 1) return false;
-    } catch (err) {
-      if ((err as NodeJS.ErrnoException).code !== "ENOENT") return false;
-    }
-    const real = realpathNearestExisting(file);
-    return real !== null && !/\.pi\/pi-config-settings/i.test(real) && !getProtectedSettingsTargets(folder).has(real);
-  });
+  return script.slice(start, end);
+}
+
+/** Programs that take their text as data. */
+const TEXT_PROGRAMS = /^\s*(?:gh|glab|echo|printf|cat|tee|e?grep|fgrep|rg|jq|git\s+(?:commit|tag|notes|log|grep|diff|show))(?=\s)/;
+const RUNS_CODE = /(?<![\w.-])(?:python[\d.]*|uv|node|tsx|npx|deno|bun|perl|ruby|php|make)(?![\w-])/;
+
+/** True when a program in `command` can make a link. Text that nothing runs does not count. */
+export function makesLinks(command: string): boolean {
+  const namesSettings = /pi-config-settings/i.test(command);
+  if (!namesSettings && !mayCreateLink(command)) return false;
+  const { stripped, heredocs, unclosed } = stripHeredocBodiesPreservingOpeners(command);
+  if (unclosed) return true;
+  const segments = unquotedSegments(stripped).map(({ text }) => text);
+  const visible = segments.map((text) => (TEXT_PROGRAMS.test(text) && !/\$\(|`/.test(text) ? maskQuotedRegions(text) : text)).join("\n");
+  const runsCode = runsShellCode(command) || RUNS_CODE.test(withoutQuoteMarks(visible));
+  // Code that has the name of the settings file can link to it in a way that is not recognized.
+  if (runsCode) return namesSettings || mayCreateLink(command);
+  // `./a` runs what `cat > a` wrote.
+  const programs = new Set(segments.map((text) => basename(tokenize(text)[0] ?? "")));
+  return (
+    mayCreateLink(visible) ||
+    heredocs.some(
+      ({ body, openerLine }) =>
+        mayCreateLink(body) && (!TEXT_PROGRAMS.test(openerLine.split(/[;&|]/).find((part) => part.includes("<<")) ?? "") ||
+          writtenWords(openerLine, /\btee\b/.test(openerLine)).some((word) => programs.has(basename(withoutQuoteMarks(word))))),
+    )
+  );
 }
 
 /** Match `NAME=$(mktemp [-dq] <literal template>)` at `start`: group 1 is the name, 4 the template. */
@@ -10392,7 +10366,7 @@ let cachedProtectedSettings: {
   targets: Set<string>;
 } | null = null;
 
-function getProtectedSettingsTargets(cwd: string): Set<string> {
+export function getProtectedSettingsTargets(cwd: string): Set<string> {
   const projectBase = dirname(getSettingsPath(cwd));
   const globalPath = getGlobalSettingsPath();
   const globalBase = dirname(globalPath);
@@ -14960,6 +14934,7 @@ export async function evaluateBashStageA(input: BashPolicyInput): Promise<BashSt
       rawScript: string,
       parentVars: Map<string, string>,
       depth = 0,
+      hasCertainText = true,
     ): "hmac" | "settings" | "state_db" | null => {
       const script = preprocessAnsiCQuotes(rawScript);
       const defragFull = collapseFragments(script);
@@ -15008,18 +14983,6 @@ export async function evaluateBashStageA(input: BashPolicyInput): Promise<BashSt
         // unless every `.pi`-bearing token in `val` is a concrete literal file under `.pi/agent/npm/`.
         const piTokens = val.match(/[^\s"'`;|&)]*\.pi[^\s"'`;|&)]*/gi) ?? [];
         return piTokens.length === 0 || !piTokens.every(isSafeReadOnlyPiToolPath);
-      };
-      const isSafeNonSettingsPiTmpLogTarget = (target: string): boolean => {
-        if (/\.\.|[*?[{`]|pi-config-settings/i.test(target)) return false;
-        const m = /^(?:(?:~|\$HOME|\$\{HOME\}|\$PWD|\$\{PWD\}|\.)\/|\/[^\s$*?[{}]*\/)?\.pi\/tmp\/([^/\s]+)$/i.exec(
-          target,
-        );
-        if (!m) return false;
-        const filename = m[1]!;
-        if (!filename.includes("$")) return true;
-        return /^[A-Za-z0-9_-](?:[A-Za-z0-9_.-]|\$(?:\{[A-Za-z_][A-Za-z0-9_]*\}|[A-Za-z_][A-Za-z0-9_]*))*\.(?:log|txt|out|err|pid|tmp)$/i.test(
-          filename,
-        );
       };
       const hasUnclosedCmdSubst = (val: string): boolean => {
         if (!val.includes("$(")) return false;
@@ -15131,23 +15094,16 @@ export async function evaluateBashStageA(input: BashPolicyInput): Promise<BashSt
       };
 
       const vars = new Map(parentVars);
-      // The subset of `vars` whose value is proven: one plain top-level assignment of a static path.
-      const provenVars = new Map<string, string>();
-      const provenAt = new Map<string, { value: string; at: number }>();
+      let judge: SettingsTargetJudge | undefined;
+      const getJudge = () => (judge ??= settingsTargetJudge(rawScript, input.cwd, depth > 0));
       const isStaticPath = (val: string): boolean =>
         /^[A-Za-z0-9_.\/~@%+,=:-]+$/.test(val) && !/(?:^|\/)\.\.(?:\/|$)/.test(val);
-      const withoutPwd = (path: string): string => path.replace(/^(?:\$PWD|\$\{PWD\})(?=\/)/, "");
-      const withHome = (path: string): string => path.replace(/^(?:\$HOME|\$\{HOME\})(?=\/)/, () => homedir());
-      const setsHome = /(?<![\w$/.-]|\$\{)HOME(?!\w)/.test(command.replace(/["'\\]/g, ""));
-      // `$$` is the process id, so always digits.
-      const withPid = (path: string): string => path.replace(/\$\$/g, "0");
       let sawPiPathVar = [...parentVars.values()].some((v) => /\.pi\b/i.test(v));
       let sawPiFragmentVar = [...parentVars.values()].some(isPiSettingsFragmentVal);
       let sawStateDbFragmentVar = [...parentVars.values()].some((v) =>
         /\.pi\/(?:data|run)|state\.db|restricted_folder_approvals|tool_host_approvals/i.test(v),
       );
       const plainText = withoutQuotedHeredocs.replace(/\\\r?\n|["'\\]/g, "");
-      const mktempIsRedefined = /\bmktemp\s*\(|\bfunction\s+mktemp\b|\b(?:alias|hash|enable|PATH)\b/.test(plainText);
       const walksUp = /(?<![\w.])\.\.(?![\w.])/.test(plainText);
       let pipeBuffer: string[] = [];
       const priorFileWriteTexts: string[] = [];
@@ -15163,11 +15119,7 @@ export async function evaluateBashStageA(input: BashPolicyInput): Promise<BashSt
           .filter((h) => h.openerOffset >= seg.start && h.openerOffset < segEnd)
           .map((h) => h.body);
 
-        const tempFile = mktempAssignment(withoutQuotedHeredocs, seg.start);
-        // The settings check may use the template as the value for every use of the variable: an empty one
-        // can't lead into `.pi/`.
-        const tempPath = mktempIsRedefined ? null : matchMktempAssignment(withoutQuotedHeredocs, seg.start);
-        const rawTokens = tempPath ? [`${tempPath[1]}=${tempPath[4]}`] : tokenize(seg.text);
+        const rawTokens = tokenize(seg.text);
         if (rawTokens.length === 0) {
           if (
             hmacKeyRe.test(collapseFragments(seg.text)) ||
@@ -15206,27 +15158,9 @@ export async function evaluateBashStageA(input: BashPolicyInput): Promise<BashSt
           }
         }
 
-        const isPlainTopLevelAssignment =
-          tempFile !== null ||
-          // The segment ends inside the `$(` of the assignment, one level down.
-          (seg.depth === (tempPath ? 1 : 0) &&
-            !seg.conditional &&
-            !seg.backgrounded &&
-            rawTokens.every((tok) => /^[A-Za-z_][A-Za-z0-9_]*=/.test(tok)) &&
-            isAfterClosedBlocks(prefixBeforeSeg));
         // `T=.pi/tmp/x` can't be the settings file. `$T/..` and `${T%…}` as a target stay refused below.
-        const isProvenTempPath = (name: string, rhs: string): boolean => {
-          const val = expandShellVars(rhs, provenVars).replace(/^(?:\$PWD|\$\{PWD\}|\$\(pwd\))(?=\/)/, "");
-          return (
-            isPlainTopLevelAssignment &&
-            !walksUp &&
-            isStaticPath(val) &&
-            /^(?:[^:=,]*\/)?\.pi\/tmp\/[^:=,]+$/.test(val) &&
-            !/pi-config-settings|settings\.json/i.test(val) &&
-            val.match(/\.pi\b/gi)?.length === 1 &&
-            isShellVarSetOnce(withoutQuotedHeredocs, name)
-          );
-        };
+        const isTempPath = (rhs: string): boolean =>
+          !walksUp && /^(?:[^:=,]*\/)?\.pi\/tmp\/[^:=,]+$/.test(getJudge().onlyValue(rhs) ?? "");
         for (const tok of rawTokens) {
           if (tok === "export" || tok === "local" || tok === "readonly" || tok === "declare" || tok === "typeset") {
             continue;
@@ -15254,28 +15188,12 @@ export async function evaluateBashStageA(input: BashPolicyInput): Promise<BashSt
           if (hmacKeyRe.test(val)) return "hmac";
           if (/\.pi\b/i.test(val)) sawPiPathVar = true;
           if (
-            (isPiSettingsFragmentVal(val) && !isProvenTempPath(am[1]!, rawRhs)) ||
+            (isPiSettingsFragmentVal(val) && !isTempPath(`$${am[1]!}`)) ||
             (sawPiPathVar && paramTransformRe.test(rawRhs))
           ) {
             sawPiFragmentVar = true;
           }
           if (/\.pi\/(?:data|run)|state\.db|restricted_folder_approvals|tool_host_approvals/i.test(val)) sawStateDbFragmentVar = true;
-        }
-
-        // A quoted heredoc body is data: it can't set a variable of this shell without `source` or
-        // `eval` outside of it.
-        if (isPlainTopLevelAssignment) {
-          for (const tok of rawTokens) {
-            const eq = tok.indexOf("=");
-            const name = tok.slice(0, eq);
-            const val = expandShellVars(tok.slice(eq + 1), provenVars);
-            // `isNotLinked` follows `../` at the start of a target from each folder.
-            const path = withPid(withHome(withoutPwd(val))).replace(/^(?:\.\.\/)+/, "");
-            if (isStaticPath(path) && isShellVarSetOnce(withoutQuotedHeredocs, name)) {
-              provenVars.set(name, val);
-              provenAt.set(name, { value: val, at: seg.start });
-            }
-          }
         }
 
         const expandedSeg = expandShellVars(seg.text, vars);
@@ -15385,91 +15303,7 @@ export async function evaluateBashStageA(input: BashPolicyInput): Promise<BashSt
           effectiveCmdIdx,
           cmdWord,
         );
-        // Same targets, in the same order, written literally and with only proven variables expanded.
-        const targetsWith = (known: Map<string, string>): string[] => {
-          const text = expandShellVars(seg.text, known);
-          return extractWriteTargets(text, tokenize(text), effectiveCmdIdx, cmdWord);
-        };
-        const literalTargets = writeTargets.length > 0 ? targetsWith(new Map()) : [];
-        const provenTargets = provenVars.size > 0 ? targetsWith(provenVars) : [];
-        const isProvenNonSettingsTarget = (i: number): boolean => {
-          const target = provenTargets[i];
-          return (
-            target !== undefined &&
-            target === writeTargets[i] &&
-            Boolean(literalTargets[i]?.includes("$")) &&
-            isStaticPath(target) &&
-            !/\.pi\/.*(?:pi-config|settings\.json)/i.test(target)
-          );
-        };
-        // A known file in a `.pi/` folder with another name is not the settings file, unless it is a link to it.
-        const isOtherPiFile = (i: number): boolean => {
-          const target = literalTargets[i]?.includes("$") ? provenTargets[i] : literalTargets[i];
-          if (depth > 0 || target === undefined || target !== writeTargets[i]) return false;
-          if (setsHome && /^\$\{?HOME/.test(target)) return false;
-          const path = withHome(withoutPwd(target));
-          return (
-            isStaticPath(withPid(path).replace(/^(?:\.\.\/)+/, "")) &&
-            /^(?:[^~]*\/)?\.pi\/[^/]/.test(path) &&
-            path.match(/\.pi\b/gi)?.length === 1 &&
-            !/\.pi\/.*pi-config/i.test(path) &&
-            // A command that names the settings file may link to it in a way that is not recognized.
-            !/pi-config-settings/i.test(collapseFragments(command)) &&
-            !/settings\.json/i.test(path) &&
-            !mayCreateLink(command) &&
-            !runsShellCode(command) &&
-            // `$PWD` was read before or after a `cd`: check it like a relative path, from every folder.
-            isNotLinked(
-              /^\$(?:PWD|\{PWD\})\//.test(target) ? path.slice(1) : path,
-              input.cwd,
-              command,
-              withoutQuotedHeredocs,
-              provenAt,
-            )
-          );
-        };
-        // A path written out in full can't depend on a variable, but a link can still lead it to the
-        // settings file: one on disk, or one made by an earlier program in the command. Only a `cd` at
-        // the start is followed; it may fail, so the target is checked from both folders.
-        const isLiteralNonSettingsTarget = (i: number): boolean => {
-          const target = literalTargets[i];
-          if (
-            depth > 0 ||
-            target === undefined ||
-            target !== writeTargets[i] ||
-            !isStaticPath(target) ||
-            target.startsWith("~") ||
-            /pi-config|settings\.json/i.test(target)
-          ) {
-            return false;
-          }
-          // Only a folder name without special characters is followed; any other `cd` is refused below.
-          const leadingCd =
-            /^\s*cd\s+(?:(["'])(\.?\/[\w@%+=:,./-]*)\1|((?:~|\.)?\/[\w@%+=:,./-]*))\s*(?:&&|;|\n)/.exec(command);
-          const cdFolder = leadingCd?.[2] ?? leadingCd?.[3];
-          if (
-            /\b(?:cd|pushd|popd|ln|cp|mv|rsync|tar|cpio|unzip)\b|link|\b(?:python|node|deno|bun|perl|ruby|php)/i.test(
-              command.slice(leadingCd?.[0].length ?? 0).replace(/\\\r?\n|["'\\]/g, ""),
-            )
-          ) {
-            return false;
-          }
-          const folders = [input.cwd];
-          if (cdFolder) folders.push(resolve(input.cwd, cdFolder.replace(/^~/, homedir())));
-          return folders.every((folder) => {
-            const path = resolve(folder, target);
-            // A file with a second name may be the settings of any project, or a link to one that does not exist yet.
-            try {
-              const stat = lstatSync(path);
-              if (stat.isSymbolicLink() || stat.nlink > 1) return false;
-            } catch (err) {
-              if ((err as NodeJS.ErrnoException).code !== "ENOENT") return false;
-            }
-            const real = realpathNearestExisting(path);
-            return real !== null && folders.every((base) => !getProtectedSettingsTargets(base).has(real));
-          });
-        };
-        for (const [targetIdx, clean] of writeTargets.entries()) {
+        for (const clean of writeTargets) {
           if (
             /\.pi\/(?:data|run)\/[^\s"'`;|&)]*[$*?[{`]/i.test(clean) ||
             (sawStateDbFragmentVar && /(?:\.pi\/|\$)/i.test(clean))
@@ -15477,25 +15311,22 @@ export async function evaluateBashStageA(input: BashPolicyInput): Promise<BashSt
             enfLog.debug("protected_state_db_dynamic_redirect_blocked", "target", clean);
             return "state_db";
           }
+        }
+        if (
+          writeTargets.some(
+            (target) =>
+              /\.pi\/[^\s"'`;|&)]*(?:\.\.|[$*?[{`])/i.test(target) ||
+              (sawPiPathVar && paramTransformRe.test(target)) ||
+              (sawPiFragmentVar && /\.pi\/|\$/i.test(target)),
+          )
+        ) {
+          const words = writtenWords(withClosedSubstitution(withoutQuotedHeredocs, seg.start, segEnd), cmdWord === "tee" || cmdWord === "sponge");
           if (
-            /\.pi\/[^\s"'`;|&)]*\.\./i.test(clean) ||
-            (/\.pi\/[^\s"'`;|&)]*[$*?[{`]/i.test(withPid(clean)) && !isSafeNonSettingsPiTmpLogTarget(clean))
+            !hasCertainText ||
+            words.length < writeTargets.length ||
+            words.some((word) => /\.pi\/|[$`*?[{]/i.test(word) && getJudge().canBeSettings(word))
           ) {
-            enfLog.debug("protected_settings_dynamic_pi_redirect_blocked", "target", clean);
-            return "settings";
-          }
-          if (sawPiPathVar && paramTransformRe.test(clean)) {
-            enfLog.debug("protected_settings_param_transform_redirect_blocked", "target", clean);
-            return "settings";
-          }
-          if (
-            sawPiFragmentVar &&
-            /(?:\.pi\/|\$)/i.test(clean) &&
-            !isProvenNonSettingsTarget(targetIdx) &&
-            !isLiteralNonSettingsTarget(targetIdx) &&
-            !isOtherPiFile(targetIdx)
-          ) {
-            enfLog.debug("protected_settings_fragment_var_redirect_blocked", "target", clean);
+            enfLog.debug("protected_settings_redirect_blocked", "targets", words.length);
             return "settings";
           }
         }
@@ -15503,9 +15334,17 @@ export async function evaluateBashStageA(input: BashPolicyInput): Promise<BashSt
         // Track actual data emitted into the current pipeline or written to disk via active shell
         // redirections (never from quoted `<new>` placeholders).
         const earlierWriteCount = priorFileWriteTexts.length;
+        // A shell that gets the output of `echo '…'` runs what is in the quotes.
+        const printed =
+          cmdWord === "echo" || cmdWord === "printf"
+            ? [rawTokens.slice(1).join(" ").replace(/\\n/g, "\n")]
+            : [];
         if (segWritesFile) {
-          priorFileWriteTexts.push(seg.text, ...segHeredocBodies, ...(pipedFromPrev ? pipeBuffer : []));
-          for (const target of writeTargets) priorFileWriteNames.add(isStaticPath(withPid(target)) ? basename(target) : "$");
+          // The words of `cat > f` and `: > f` are not in the file, only what follows in a heredoc.
+          const [opener] = seg.text.split("\n", 1);
+          const hidesOpener = (cmdWord === "cat" || cmdWord === ":") && !/[(`]/.test(opener!);
+          priorFileWriteTexts.push(hidesOpener ? seg.text.slice(opener!.length) : seg.text, ...segHeredocBodies, ...printed, ...(pipedFromPrev ? pipeBuffer : []));
+          for (const target of writeTargets) priorFileWriteNames.add(isStaticPath(target.replace(/\$\$/g, "0")) ? basename(target) : "$");
         }
 
         if (expandedTokens.length === 0) {
@@ -15600,8 +15439,12 @@ export async function evaluateBashStageA(input: BashPolicyInput): Promise<BashSt
               }
             }
           }
+          // `inner` has the last value of each variable filled in, which counts only when it is the only one.
+          const isCertain = [...seg.text.matchAll(/\$\{?([A-Za-z_]\w*)/g)].every(
+            ([, name]) => !vars.has(name!) || getJudge().onlyValue(`$${name}`) === vars.get(name!),
+          );
           for (const inner of nested) {
-            const innerHit = checkProtectedSecurityStorage(inner, vars, depth + 1);
+            const innerHit = checkProtectedSecurityStorage(inner, vars, depth + 1, hasCertainText && isCertain);
             if (innerHit) return innerHit;
           }
           // Process substitution (`<(...)`): always inspect what the subshell itself runs, and
@@ -15661,7 +15504,7 @@ export async function evaluateBashStageA(input: BashPolicyInput): Promise<BashSt
               isStaticPath(scriptFile) &&
               !priorFileWriteNames.has("$") &&
               !priorFileWriteNames.has(basename(scriptFile)) &&
-              isNotLinked(scriptFile, input.cwd, command, withoutQuotedHeredocs, provenAt) &&
+              !getJudge().canBeSettings(scriptFile) &&
               !/(?<![\w.-])(?:cp|mv|install|dd|rsync|tar|cpio|unzip|patch|ln|link)(?![\w-])/.test(plainText);
             for (const [writeIdx, written] of priorFileWriteTexts.entries()) {
               if (hasRawDynamicPiAgentAccess(written) || hasInlineRuntimeDynamicPiAgentAccess(written)) {
@@ -15685,7 +15528,7 @@ export async function evaluateBashStageA(input: BashPolicyInput): Promise<BashSt
           }
         }
 
-        pipeBuffer.push(seg.text, ...segHeredocBodies);
+        pipeBuffer.push(seg.text, ...segHeredocBodies, ...printed);
       }
       return null;
     };
