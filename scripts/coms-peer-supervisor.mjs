@@ -1272,11 +1272,13 @@ async function startPodmanPeer() {
       }),
     revokeToken: revokeHostPiWsPeerToken,
     isShuttingDown: () => stopping || exited,
-    onTokenMinted: (_target, minted) => {
+    onTokenMinted: (target, minted) => {
       containerEnv.PI_WS_TOKEN = minted.token;
+      if (target.remote) containerEnv.PI_WS_REMOTE_TOKEN = minted.token;
     },
     onTokenCleared: () => {
       delete containerEnv.PI_WS_TOKEN;
+      delete containerEnv.PI_WS_REMOTE_TOKEN;
     },
     logger: log,
     containerName,
@@ -1633,7 +1635,13 @@ async function startPodmanPeer() {
       parentSessionId: parentSessionId || undefined,
       pidashPort,
       ...(activeTarget && activeToken
-        ? { wsHubPort: activeTarget.port, wsHubHost: DEFAULT_PI_WS_HOST, wsHubTokenEnv: true }
+        ? {
+            wsHubPort: activeTarget.port,
+            wsHubHost: activeTarget.remote ? activeTarget.probeHost : DEFAULT_PI_WS_HOST,
+            wsHubSecure: activeTarget.secure === true,
+            wsHubRemote: activeTarget.remote === true,
+            wsHubTokenEnv: true,
+          }
         : {}),
       env: containerEnv,
       codexLogin: codexLogin !== undefined,

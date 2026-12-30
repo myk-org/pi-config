@@ -15,7 +15,7 @@ import { Type } from "typebox";
 import { assertMinPiVersionOnLoad } from "../shared/pi-version.js";
 import { applyExtensionDefaults } from "./themeMap.js";
 import {
-	buildBundledContent, buildComsPeersPayload, ulid, hexFg, isValidHex, fallbackColor, nowIso, abbreviateModel, readFrontmatterFromArgv, readTaskSummary, buildInboundContent, renderQueuePart, formatComsResponseType, formatComsResponseBody, formatComsResponseContent, stripComsResponsePrefix, formatComsInboundType, sanitizeComsName, createComsInboundTasks, isWsHubUnavailableError, WsHubHttpAuthError, shouldAnnouncePeerLeft, type TasksSummary, insertInboundByPriority, shouldAcceptSteer, summarizeBroadcast, selectSenderBundle, isPeerTaskCreator, isPeerCardActive, countUnfinishedComsOriginTasks, type BroadcastTargetResult, resolvePromptOrigin, receivedPromptOrigin, type PromptOrigin, loadPitasks, summarizeTaskList, getComsOriginTask, getComsOriginTasks,
+	buildBundledContent, buildComsPeersPayload, hubHint, ulid, hexFg, isValidHex, fallbackColor, nowIso, abbreviateModel, readFrontmatterFromArgv, readTaskSummary, buildInboundContent, renderQueuePart, formatComsResponseType, formatComsResponseBody, formatComsResponseContent, stripComsResponsePrefix, formatComsInboundType, sanitizeComsName, createComsInboundTasks, isWsHubUnavailableError, WsHubHttpAuthError, shouldAnnouncePeerLeft, type TasksSummary, insertInboundByPriority, shouldAcceptSteer, summarizeBroadcast, selectSenderBundle, isPeerTaskCreator, isPeerCardActive, countUnfinishedComsOriginTasks, type BroadcastTargetResult, resolvePromptOrigin, receivedPromptOrigin, type PromptOrigin, loadPitasks, summarizeTaskList, getComsOriginTask, getComsOriginTasks,
 	COMS_INBOUND_CUSTOM_TYPE, COMS_RESPONSE_CUSTOM_TYPE, COMS_PEER_JOINED_CUSTOM_TYPE, COMS_PEER_LEFT_CUSTOM_TYPE, COMS_PEER_STALLED_CUSTOM_TYPE,
 	type ComsInboundDetails, type ComsResponseDetails, type ComsPeerEventDetails, type ComsPeerCard,
 } from "./coms-shared.js";
@@ -4623,7 +4623,7 @@ export function createComsPeerRuntime(
 		}
 
 		if (!wsHubActive) {
-			const msg = "pi-ws-server is not running — run /pi-ws start";
+			const msg = `pi-ws-server is not running — ${hubHint()}`;
 			log.error("coms_ws_hub_unavailable", { project, name, url: wsHubUrlLabel });
 			ctx.ui?.notify?.(`📡 coms: ${msg}`, "error");
 			throw new Error(msg);
@@ -5261,7 +5261,7 @@ Do not respond to this message.`;
 		return hit?.entry ?? null;
 	}
 
-	const WS_HUB_NOT_RUNNING_ERROR = "pi-ws-server is not running — run /pi-ws start";
+	const WS_HUB_NOT_RUNNING_ERROR = `pi-ws-server is not running — ${hubHint()}`;
 
 	function assertWsHubConnected(): void {
 		syncSharedWsHubClient();
@@ -5349,7 +5349,7 @@ Do not respond to this message.`;
 			reason === "connection_closed" ||
 			reason === "ws_hub_unavailable"
 		) {
-			return "pi-ws-server is not running — run /pi-ws start";
+			return `pi-ws-server is not running — ${hubHint()}`;
 		}
 		if (reason === "missing_pi_session_id") {
 			return `peer "${target.name}" has no pi_session_id registered on pi-ws-server`;
@@ -5559,7 +5559,7 @@ Do not respond to this message.`;
 		}
 		syncSharedWsHubClient();
 		if (!wsHubActive || !wsHubClient?.isConnected()) {
-			return { error: "pi-ws-server is not connected — run /pi-ws start." };
+			return { error: `pi-ws-server is not connected — ${hubHint()}.` };
 		}
 		const hubPeers = await listWsHubPeers(project);
 		const matches = hubPeers

@@ -2,7 +2,7 @@
  * Regression tests for #2073:
  * 1. Remote machine (`pirm_...`) and static hub (`pi_ws_hub_token`) authorization on
  *    peer-facing COMS HTTP routes (`/api/coms/peers` + `/api/coms/autostart/*`) while
- *    keeping admin/client routes strictly blocked.
+ *    keeping client routes strictly blocked.
  * 2. Honest HTTP 401/403 bearer-rejection surfacing in `coms_peers` instead of lying
  *    that `pi-ws-server` is not running.
  * 3. `coms_auto_start` startup race wait, delayed `ws-hub` connect retry, `/pi-ws restart`
@@ -19,6 +19,7 @@ import { registerComs, type RegisteredComs } from "../../../extensions/coms/coms
 import { clearSettingsCache } from "../../../extensions/orchestrator/project-settings.js";
 import {
   mintRemoteMachineToken,
+  resolveHubProbeUrlForRemote,
   type RemoteMachineRecord,
 } from "../../../extensions/shared/remote-machines.js";
 import {
@@ -29,6 +30,11 @@ import {
 import { createWsHubClient, type WsHubClient } from "../../../extensions/shared/ws-hub-client.js";
 import { registerWsHub } from "../../../extensions/ws-hub/index.js";
 import { startPiWsServer, type PiWsServerHandle } from "../../../scripts/pi-ws-server.js";
+import {
+  mintHostPiWsPeerToken,
+  resolveHostPiWsTarget,
+  revokeHostPiWsPeerToken,
+} from "../../../scripts/podman-peer-image.mjs";
 import { withIsolatedComsEnv } from "../helpers/isolated-env.js";
 import { useSupportedPiVersion } from "../helpers/pi-version-env.js";
 import { makeTempDir } from "../helpers/temp-dirs.js";
@@ -620,32 +626,12 @@ describe("pi-ws-server remote COMS HTTP route authorization (#2073)", { concurre
     );
   });
 
-  it("blocks pirm_ remote-machine token on /api/tokens", async () => {
-    const rec = makeMachine({ alias: "build-host", host: "127.0.0.1", enabled: true });
-    const server = await startRemoteAuthServer({ machines: [rec.machine] });
-
-    const res = await httpRequest(server.port, "GET", "/api/tokens", {
-      headers: { Authorization: `Bearer ${rec.plaintextToken}` },
-    });
-    assert.equal(res.status, 403);
-  });
-
   it("blocks pirm_ remote-machine token on /ws/client", async () => {
     const rec = makeMachine({ alias: "build-host", host: "127.0.0.1", enabled: true });
     const server = await startRemoteAuthServer({ machines: [rec.machine] });
 
     const res = await tryWsUpgrade(server.port, "/ws/client", rec.plaintextToken);
     assert.deepEqual(res, { ok: false, status: 401 });
-  });
-
-  it("blocks static pi_ws_hub_token on /api/tokens", async () => {
-    const hubToken = "pihub_static_block_tokens_2073"; // pragma: allowlist secret
-    const server = await startRemoteAuthServer({ machines: [], hubToken });
-
-    const res = await httpRequest(server.port, "GET", "/api/tokens", {
-      headers: { Authorization: `Bearer ${hubToken}` },
-    });
-    assert.equal(res.status, 403);
   });
 
   it("blocks static pi_ws_hub_token on /ws/client", async () => {
@@ -656,15 +642,102 @@ describe("pi-ws-server remote COMS HTTP route authorization (#2073)", { concurre
     assert.deepEqual(res, { ok: false, status: 401 });
   });
 
-  it("blocks pirm_ remote-machine token on /api/coms/shutdown", async () => {
-    const rec = makeMachine({ alias: "build-host", host: "127.0.0.1", enabled: true });
-    const server = await startRemoteAuthServer({ machines: [rec.machine] });
+});
 
-    const res = await httpRequest(server.port, "POST", "/api/coms/shutdown", {
-      headers: { Authorization: `Bearer ${rec.plaintextToken}` },
-      body: { target: "worker" },
-    });
-    assert.equal(res.status, 401);
+describe("a connected machine works like the machine of the hub (#2378)", { concurrency: false }, () => {
+  const HUB_TOKEN = "pihub_static_2378"; // pragma: allowlist secret
+  /** No process of this machine has it. */
+  const FOREIGN_PID = 2 ** 30;
+
+  async function startHubWithBothTokens() {
+    const rec = makeMachine({ alias: "build-host", host: "127.0.0.1", enabled: true });
+    const server = await startRemoteAuthServer({ machines: [rec.machine], hubToken: HUB_TOKEN });
+    const call = (method: "GET" | "POST" | "DELETE", route: string, token: string, body?: Record<string, unknown>) =>
+      httpRequest(server.port, method, route, { headers: { Authorization: `Bearer ${token}` }, ...(body ? { body } : {}) });
+    return { server, call, machineToken: rec.plaintextToken };
+  }
+
+  it("creates, lists and revokes the tokens of its peers, and nothing more", async () => {
+    const { server, call, machineToken } = await startHubWithBothTokens();
+    for (const token of [HUB_TOKEN, machineToken]) {
+      const minted = await call("POST", "/api/tokens", token, { role: "peer", machine: "box-1" });
+      assert.equal(minted.status, 201);
+      assert.equal((await call("GET", "/api/tokens", token)).status, 200);
+      assert.equal((await call("POST", "/api/tokens", token, { role: "client" })).status, 403);
+      const client = server.tokenStore.mint({ role: "client", label: "ui" });
+      assert.equal((await call("DELETE", `/api/tokens/${client.tokenId}`, token)).status, 403);
+      assert.equal((await call("DELETE", `/api/tokens/${minted.body.tokenId}`, token)).status, 200);
+    }
+    assert.equal((await httpRequest(server.port, "GET", "/api/tokens")).status, 403);
+  });
+
+  it("gives the token of a peer none of these rights, also when its name copies one of a machine", async () => {
+    const { server, call } = await startHubWithBothTokens();
+    for (const remote of [undefined, true]) {
+      const peer = server.tokenStore.mint({ role: "peer", machine: "build-host", label: "machine:build-host", remote });
+      for (const [method, route] of [["GET", "/api/tokens"], ["POST", "/api/tokens"], ["POST", "/api/reload"], ["POST", "/api/coms/shutdown"], ["POST", "/api/coms/slots/reserve"], ["POST", "/api/coms/supervision"]] as const) {
+        const res = await call(method, route, peer.token, method === "POST" ? { role: "peer", name: "x" } : undefined);
+        assert.ok(res.status === 401 || res.status === 403, `${method} ${route} (remote: ${remote}): ${res.status}`);
+      }
+    }
+  });
+
+  it("keeps a reservation although its process does not run on the machine of the hub", async () => {
+    const { call } = await startHubWithBothTokens();
+    const reserve = (name: string) => call("POST", "/api/coms/slots/reserve", HUB_TOKEN, { name, project: "demo", ownerPid: FOREIGN_PID });
+    const first = await reserve("one");
+    assert.equal(first.body.allowed, true);
+    assert.equal((await reserve("two")).body.activeCount, first.body.activeCount + 1);
+  });
+
+  it("lets its sessions reserve slots and reload, but not its supervised peers", async () => {
+    const { server, machineToken } = await startHubWithBothTokens();
+    for (const [name, token] of [["static", HUB_TOKEN], ["machine", machineToken]] as const) {
+      const main = await openPeerSession(server.port, token, `main-${name}`);
+      main.client.handleRpc("session", "reload", async () => ({ ok: true, reloaded: true, mode: "reload" }));
+      const slot = await main.client.rpc<{ allowed: boolean }>("coms", "slot.reserve", { name: `peer-${name}`, project: "demo", ownerPid: FOREIGN_PID });
+      assert.equal(slot.allowed, true);
+      const res = await main.client.rpc<{ results: Array<{ reloaded: boolean }> }>("session", "reload", { sessionId: `main-${name}` });
+      assert.equal(res.results[0].reloaded, true);
+
+      const worker = await openPeerSession(server.port, token, `worker-${name}`, { supervised: true });
+      await assert.rejects(worker.client.rpc("coms", "slot.reserve", { name: "x", project: "demo" }), /restricted to local interactive sessions/);
+      await assert.rejects(worker.client.rpc("session", "reload", { sessionId: `main-${name}` }), /not authorized to reload/);
+      await assert.rejects(worker.client.rpc("machines", "probe", { alias: "build-host" }), /not authorized|Only trusted/);
+    }
+  });
+
+  it("starts local peers through the remote hub with the token of the settings, and never through a local hub", async () => {
+    const { server, call } = await startHubWithBothTokens();
+    const home = makeTempDir("pi-remote-hub-home-");
+    cleanupFns.push(() => fs.rmSync(home, { recursive: true, force: true }));
+    const globalSettingsPath = path.join(home, "settings.json");
+    const lockfilePath = path.join(home, "pi-ws-server.lock");
+    fs.writeFileSync(lockfilePath, JSON.stringify({ pid: process.pid, port: server.port, bind: "127.0.0.1" }));
+    const resolveTarget = (settings: Record<string, unknown>) => {
+      fs.writeFileSync(globalSettingsPath, JSON.stringify(settings));
+      return resolveHostPiWsTarget({ env: {}, homeDir: home, lockfilePath, globalSettingsPath });
+    };
+
+    const target = await resolveTarget({ pi_ws_remote_url: `ws://127.0.0.1:${server.port}`, pi_ws_remote_token: HUB_TOKEN });
+    assert.equal(target?.remote, true);
+    const minted = await mintHostPiWsPeerToken(target, { machine: "box-1" });
+    assert.ok(minted?.token);
+    assert.equal(await revokeHostPiWsPeerToken(target, minted.tokenId), true);
+    assert.deepEqual((await call("GET", "/api/tokens", HUB_TOKEN)).body.tokens, []);
+
+    assert.equal((await resolveTarget({}))?.remote, undefined, "without a remote hub the local one is used");
+    await server.stop();
+    assert.equal(await resolveTarget({ pi_ws_remote_url: `ws://127.0.0.1:${server.port}` }), null);
+  });
+
+  it("tells pool machines the address of the remote hub", () => {
+    const resolve = (remoteUrl: string) => resolveHubProbeUrlForRemote({ bind: "127.0.0.1", port: 1, remoteUrl });
+    const hub = resolve("wss://hub.example.com");
+    assert.equal(hub.ok && hub.wsPeerUrl, "wss://hub.example.com:443/ws/peer");
+    const plain = resolve("ws://[2001:db8::1]:19192/ws/peer");
+    assert.equal(plain.ok && plain.probeUrl, "http://[2001:db8::1]:19192/api/health");
+    assert.equal(resolve("ws://127.0.0.1:19192").ok, false, "a tunnel on this machine is of no use to others");
   });
 });
 

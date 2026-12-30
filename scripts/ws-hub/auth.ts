@@ -44,6 +44,14 @@ export interface WsHubTokenMetadata {
   expiresAt?: string;
 }
 
+/**
+ * True for a machine that connected with the hub token or with its own machine token. Such a machine is trusted.
+ * A token made for one peer is not: the hub gives those random ids, so it cannot pass for one of these.
+ */
+export function isConnectedMachineToken(token: WsHubTokenMetadata | null | undefined): boolean {
+  return token?.tokenId === "static-hub-token" || token?.tokenId.startsWith("machine:") === true;
+}
+
 export interface WsHubMintedToken extends WsHubTokenMetadata {
   token: string;
 }

@@ -708,7 +708,7 @@ function httpReq(
 }
 
 describe("remote-machines security & lifecycle regressions (#1895)", () => {
-  it("rejects hashed machine tokens and minted remote-peer tokens on admin routes and redacts identityFile for non-loopback clients", async () => {
+  it("keeps a machine token off client routes, a minted remote-peer token also off machine routes, and redacts identityFile for non-loopback clients", async () => {
     const rec = makeMachine({ alias: "gpu-box", host: "127.0.0.1", identityFile: "/home/me/.ssh/secret_key" });
     const machines = [rec.machine];
     const server = await startServer({
@@ -732,9 +732,10 @@ describe("remote-machines security & lifecycle regressions (#1895)", () => {
         body: { instanceId: "x", shutdownToken: "y" },
       });
       assert.ok(rMachines.status === 401 || rMachines.status === 403);
-      assert.equal(rSessions.status, 200, "a connected machine is trusted to read sessions");
+      const isMachine = token === rec.plaintextToken;
+      assert.equal(rSessions.status, isMachine ? 200 : 403, "a connected machine is trusted, a peer is not");
       assert.ok(rStatus.status === 401 || rStatus.status === 403);
-      assert.ok(rShutdown.status === 401 || rShutdown.status === 403);
+      assert.equal(rShutdown.status, isMachine ? 404 : 403);
     }
 
     // Non-loopback client token can read /api/machines, but identityFile is redacted.
@@ -1385,7 +1386,7 @@ describe("static pi_ws_hub_token & automatic SSH remote provisioning (#1895)", (
     assert.equal(sess.machine, "my-gpu-box-01");
   });
 
-  it("lets pi_ws_hub_token read sessions, peers and agents, and rejects it on admin routes and /ws/client", async () => {
+  it("lets pi_ws_hub_token read sessions, peers and agents, stop peers and reload, and rejects it on client routes and /ws/client", async () => {
     const hubToken = "pihub_strict_peer_only_secret_token";
     const server = await startServer({
       isLocalClient: () => false,
@@ -1418,7 +1419,7 @@ describe("static pi_ws_hub_token & automatic SSH remote provisioning (#1895)", (
       { ...authHeaders, "Content-Type": "application/json" },
       JSON.stringify({ target: "worker" }),
     );
-    assert.ok(shutdownRes.status === 401 || shutdownRes.status === 403);
+    assert.equal(shutdownRes.status, 404, "no peer with that name");
 
     const reloadRes = await httpRequest(
       server.port,
@@ -1427,7 +1428,7 @@ describe("static pi_ws_hub_token & automatic SSH remote provisioning (#1895)", (
       { ...authHeaders, "Content-Type": "application/json" },
       JSON.stringify({}),
     );
-    assert.ok(reloadRes.status === 401 || reloadRes.status === 403);
+    assert.equal(reloadRes.status, 400, "no target given");
 
     const wsClientRes = await connectWsPath(server.port, "/ws/client", hubToken);
     assert.equal(wsClientRes.ok, false);

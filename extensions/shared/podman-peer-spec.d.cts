@@ -133,6 +133,9 @@ export interface PodmanRunArgsOptions {
   wsHubPort?: number;
   wsHubEnabled?: boolean;
   wsHubTokenEnv?: boolean;
+  wsHubSecure?: boolean;
+  /** The hub runs on another machine than the peer. */
+  wsHubRemote?: boolean;
   envFile?: string | null;
   env?: NodeJS.ProcessEnv | Record<string, string | undefined>;
 }

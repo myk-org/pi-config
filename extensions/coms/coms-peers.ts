@@ -25,6 +25,7 @@ import { WS_HUB_PEER_RELOAD_EXIT_CODE } from "../shared/ws-hub-protocol.js";
 import {
   DEFAULT_REMOTE_HUB_LEASE_MS,
   formatUnsupportedRemoteBackendError,
+  parseHubUrl,
   resolveHubProbeUrlForRemote,
   shellQuotePosix,
   updateRemoteMachineImageStatus,
@@ -1898,7 +1899,7 @@ function resolveGithubTokenFromHost(env: NodeJS.ProcessEnv = process.env): strin
 /** Mint a revocable remote-machine-scoped peer token on the local `pi-ws-server` (`POST /api/tokens`). */
 export function mintHubRemotePeerToken(
   httpBaseUrl: string,
-  opts: { machine: string; label: string; timeoutMs?: number },
+  opts: { machine: string; label: string; timeoutMs?: number; hubToken?: string },
 ): Promise<{ tokenId: string; token: string } | null> {
   return new Promise((resolve) => {
     let parsed: URL;
@@ -1936,6 +1937,7 @@ export function mintHubRemotePeerToken(
         headers: {
           "Content-Type": "application/json",
           "Content-Length": Buffer.byteLength(body, "utf8"),
+          ...(opts.hubToken ? { Authorization: `Bearer ${opts.hubToken}` } : {}),
         },
         agent: false,
       },
@@ -1974,6 +1976,7 @@ export function revokeHubRemotePeerToken(
   httpBaseUrl: string,
   tokenId: string,
   timeoutMs = 3_000,
+  hubToken?: string,
 ): Promise<boolean> {
   return new Promise((resolve) => {
     if (!tokenId) {
@@ -2006,6 +2009,7 @@ export function revokeHubRemotePeerToken(
         path: parsed.pathname,
         method: "DELETE",
         timeout: timeoutMs,
+        ...(hubToken ? { headers: { Authorization: `Bearer ${hubToken}` } } : {}),
         agent: false,
       },
       (res) => {
@@ -2508,6 +2512,10 @@ export interface SpawnRemotePeerArgs {
   hubBind: string;
   hubPort: number;
   localHubHttpBaseUrl: string;
+  /** `pi_ws_remote_url`, when the hub runs on another machine. */
+  hubUrl?: string;
+  /** Token of this machine at the hub. */
+  hubToken?: string;
   agentDir: string;
   hubLeaseMs?: number;
   podmanImage?: string;
@@ -2873,7 +2881,8 @@ async function spawnRemotePeerViaRex(
 
   // Resolve hub connectivity: direct LAN URL if non-loopback and reachable, otherwise Rex `forward share`
   // reverse tunnel fronted by a per-peer token-authenticating local proxy (`createScopedRexHubProxy`).
-  const directHub = resolveHubProbeUrlForRemote({ bind: args.hubBind, port: args.hubPort });
+  const directHub = resolveHubProbeUrlForRemote({ bind: args.hubBind, port: args.hubPort, remoteUrl: args.hubUrl });
+  const remoteHub = args.hubUrl ? parseHubUrl(args.hubUrl) : null;
   const preflightUrl = directHub.ok ? directHub.probeUrl : `http://127.0.0.1:${args.hubPort}/api/health`;
   const probeFn =
     args.deps?.probeRemoteMachine ??
@@ -2982,6 +2991,7 @@ async function spawnRemotePeerViaRex(
   const minted = await mintFn(args.localHubHttpBaseUrl, {
     machine: machine.alias,
     label: `remote-rex:${machine.alias}:${cname}@${project}`,
+    ...(args.hubToken ? { hubToken: args.hubToken } : {}),
   });
   if (!minted) {
     return {
@@ -3011,10 +3021,10 @@ async function spawnRemotePeerViaRex(
       const startForward = args.deps?.startRexForward ?? startRexForwardShare;
       forwardHandle = await startForward(
         machine,
-        args.hubPort,
+        remoteHub?.port ?? args.hubPort,
         {
           bindAddress: "*",
-          localHubHost: resolveLocalProbeHost(args.hubBind),
+          localHubHost: remoteHub?.host ?? resolveLocalProbeHost(args.hubBind),
           allowedBearerToken: minted.token,
         },
         rexDeps,
@@ -3024,7 +3034,7 @@ async function spawnRemotePeerViaRex(
       effectiveWsPeerUrl = forwardHandle.containerWsPeerUrl;
     } catch (err: unknown) {
       try {
-        await revokeFn(args.localHubHttpBaseUrl, minted.tokenId);
+        await revokeFn(args.localHubHttpBaseUrl, minted.tokenId, undefined, args.hubToken);
       } catch {
         /* best-effort */
       }
@@ -3379,7 +3389,7 @@ async function spawnRemotePeerViaRex(
     };
   } catch (err: unknown) {
     try {
-      await revokeFn(args.localHubHttpBaseUrl, minted.tokenId);
+      await revokeFn(args.localHubHttpBaseUrl, minted.tokenId, undefined, args.hubToken);
     } catch {
       /* best-effort */
     }
@@ -3597,7 +3607,7 @@ export async function killRemoteSupervisedPeer(
 
   if (entry.wsTokenId && opts.localHubHttpBaseUrl) {
     try {
-      const revoked = await (opts.revokeTokenFn ?? revokeHubRemotePeerToken)(opts.localHubHttpBaseUrl, entry.wsTokenId);
+      const revoked = await (opts.revokeTokenFn ?? revokeHubRemotePeerToken)(opts.localHubHttpBaseUrl, entry.wsTokenId, undefined, opts.wsHubToken ?? undefined);
       if (revoked) stopped = true;
     } catch {
       /* best-effort */

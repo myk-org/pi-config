@@ -27,7 +27,7 @@ import {
   type WsHubSessionPatch,
   type WsHubSessionRecord,
 } from "../../extensions/shared/ws-hub-protocol.ts";
-import type { WsHubTokenMetadata } from "./auth.ts";
+import { isConnectedMachineToken, type WsHubTokenMetadata } from "./auth.ts";
 
 const log = createLogger("pi-ws-hub");
 
@@ -37,6 +37,9 @@ const DEFAULT_RPC_TIMEOUT_MS = 15_000;
 const MAX_RPC_TIMEOUT_MS = 60_000;
 const MAX_CONFIRM_RPC_TIMEOUT_MS = 360_000;
 const WS_OPEN = 1;
+const SESSION_RELOAD = /^(?:session\.)?reload$/;
+/** Peer coordination that is open to sessions on the machine of the hub only. Autostart has its own rule. */
+const COMS_COORDINATION = /^(?:coms\.)?(?:peers|list|list_peers|(?:slot|waiter|supervision)\.\w+)$/;
 
 export interface WsHubSocketLike {
   readyState: number;
@@ -123,6 +126,8 @@ export interface WsHubEventContext {
 export interface WsHubHttpContext {
   remoteCaller: boolean;
   isLoopback?: boolean;
+  /** The request comes from a connected machine and counts as local, but its process ids are not of this machine. */
+  otherMachine?: boolean;
   token?: WsHubTokenMetadata | null;
 }
 
@@ -716,14 +721,19 @@ export function createWsHub(opts: WsHubOptions = {}): WsHub {
     }
 
     if (handler?.onRpc) {
+      // A Pi session of a connected machine manages peers, machines and reloads like a session on this machine.
+      const asLocal =
+        isConnectedMachineToken(meta.token) &&
+        callerSessionId !== undefined &&
+        peers.get(callerSessionId)?.session?.supervised === false &&
+        (req.domain === "machines" || (req.domain === "session" && SESSION_RELOAD.test(req.method)) || (req.domain === "coms" && COMS_COORDINATION.test(req.method)));
       const ctx: WsHubRpcContext = {
         callerRole,
         callerSessionId,
         callerConnId,
-        remoteCaller: meta.remoteCaller,
-        isLoopback: meta.isLoopback,
-        token: meta.token,
-        remoteMachine: meta.remoteMachine ?? null,
+        ...(asLocal
+          ? { remoteCaller: false, isLoopback: true, token: null, remoteMachine: null }
+          : { remoteCaller: meta.remoteCaller, isLoopback: meta.isLoopback, token: meta.token, remoteMachine: meta.remoteMachine ?? null }),
         broadcastEvent,
         callPeerRpc,
         forwardToPeer: (targetSessionId, fwdReq) =>

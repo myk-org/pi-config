@@ -458,15 +458,14 @@ export const WS_HUB_MEMORY_PATH = "/api/coms/memory";
 /** Renewed logins for a remote peer. */
 export const WS_HUB_LOGINS_PATH = "/api/coms/logins";
 
-/** What a connected machine may read with its token, with full paths: it is trusted. */
-export function isPeerReadableHttpRoute(method: string, pathname: string): boolean {
-  return method === "GET" && (pathname === "/api/sessions" || pathname === "/api/peers" || pathname === "/api/agents");
+/** Routes that a connected machine uses like a program on the machine of the hub: read the state, start and stop peers, reload. */
+export function isConnectedMachineHttpPath(pathname: string): boolean {
+  return /^\/api\/(?:sessions|peers|agents|reload|tokens(?:\/.*)?|coms\/(?:peers|capacity|shutdown|(?:slots|waiters|supervision)(?:\/.*)?))$/.test(pathname);
 }
 
 /** The HTTP routes that a remote peer may call with its token, directly or through a Rex tunnel. */
 export function isPeerAuthorizedComsHttpRoute(method: string, pathname: string): boolean {
   return (
-    isPeerReadableHttpRoute(method, pathname) ||
     (method === "GET" && pathname === "/api/coms/peers") ||
     (method === "POST" &&
       (pathname === WS_HUB_MEMORY_PATH ||

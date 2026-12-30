@@ -1453,7 +1453,8 @@ export function createComsHandler(opts: ComsHandlerOptions): ComsDomainHandler {
   function resolveActivePeerMachine(peer: Pick<ActiveSupervisedPeer, "machine" | "remote">): string {
     if (peer.remote === true && typeof peer.machine === "string" && peer.machine.trim()) {
       const m = peer.machine.trim();
-      return m.toLowerCase() === "local" ? "local" : m;
+      // A connected machine outside of the pool starts its peers itself, as "local" ones.
+      return m.toLowerCase() === "local" || !readPoolConfig().machines.some(({ alias }) => alias === m) ? "local" : m;
     }
     return "local";
   }
@@ -2575,6 +2576,10 @@ export function createComsHandler(opts: ComsHandlerOptions): ComsDomainHandler {
         return false;
       };
 
+      /** A process id of another machine says nothing here: the reservation then ends with its own time limit. */
+      const withoutForeignPid = (body: Record<string, unknown>): Record<string, unknown> =>
+        ctx.otherMachine ? { ...body, ownerPid: undefined } : body;
+
       if (method === "GET" && url.pathname === "/api/coms/peers") {
         const project = url.searchParams.get("project") ?? undefined;
         sendJson(res, 200, buildCoordinationSnapshot({ project, remoteCaller: ctx.remoteCaller }));
@@ -2602,7 +2607,7 @@ export function createComsHandler(opts: ComsHandlerOptions): ComsDomainHandler {
           return true;
         }
         try {
-          const result = reserveSpawnSlot(bodyRes.data, null);
+          const result = reserveSpawnSlot(withoutForeignPid(bodyRes.data), null);
           sendJson(res, 200, result);
         } catch (err: any) {
           sendJson(res, 400, { ok: false, error: err?.message ?? String(err), code: err?.code ?? "invalid_params" });
@@ -2633,7 +2638,7 @@ export function createComsHandler(opts: ComsHandlerOptions): ComsDomainHandler {
           return true;
         }
         try {
-          sendJson(res, 200, registerSpawnWaiter(bodyRes.data, null));
+          sendJson(res, 200, registerSpawnWaiter(withoutForeignPid(bodyRes.data), null));
         } catch (err: any) {
           sendJson(res, 400, { ok: false, error: err?.message ?? String(err), code: err?.code ?? "invalid_params" });
         }

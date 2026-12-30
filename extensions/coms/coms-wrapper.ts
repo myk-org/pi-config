@@ -14,7 +14,7 @@ import * as os from "node:os";
 import * as path from "node:path";
 import { promisify } from "node:util";
 import { isLoopbackBindAddress } from "../shared/lan-host.js";
-import { buildPidashComsPeersPayload, parseFlags, persistState, syncComsActiveTools } from "./coms-shared.js";
+import { buildPidashComsPeersPayload, hubHint, parseFlags, persistState, syncComsActiveTools } from "./coms-shared.js";
 import {
     createComsPeerRuntime,
     type ComsActivationOrigin,
@@ -1390,6 +1390,7 @@ function wsHubHttpJson(
     baseUrl: string,
     method: "GET" | "DELETE",
     pathname: string,
+    token?: string,
     timeoutMs = 800,
 ): Promise<{ status: number; body: any } | null> {
     let parsed: URL;
@@ -1413,6 +1414,7 @@ function wsHubHttpJson(
                 path: `${parsed.pathname}${parsed.search}`,
                 method,
                 timeout: timeoutMs,
+                ...(token ? { headers: { Authorization: `Bearer ${token}` } } : {}),
                 agent: false,
             },
             (res) => {
@@ -1441,8 +1443,8 @@ function wsHubHttpJson(
 
 /**
  * Best-effort revocation of persisted `pi-ws-server` peer bearer tokens belonging to killed peers.
- * Because `/api/tokens` is strictly loopback-only on `pi-ws-server`, resolves loopback candidate
- * URLs (`127.0.0.1:<port>` / `[::1]:<port>`) when `wsHubUrl` uses a non-loopback address (#1921).
+ * `/api/tokens` answers on loopback or to the token of a connected machine: a hub on this machine is asked on
+ * `127.0.0.1:<port>` / `[::1]:<port>` also when `wsHubUrl` uses another address (#1921), a remote hub directly.
  */
 export async function revokePeerWsTokens(
     entries: readonly Pick<KillPlanEntry, "name" | "project" | "container">[],
@@ -1456,14 +1458,14 @@ export async function revokePeerWsTokens(
     if (!target) return 0;
 
     const proto = target.httpBaseUrl.startsWith("https://") ? "https" : "http";
-    const candidateBaseUrls = isLoopbackBindAddress(target.host)
+    const candidateBaseUrls = isLoopbackBindAddress(target.host) || getRemoteHubConfig()
         ? [target.httpBaseUrl]
         : [`${proto}://127.0.0.1:${target.port}`, `${proto}://[::1]:${target.port}`];
 
     let activeBaseUrl: string | null = null;
     let listRes: { status: number; body: any } | null = null;
     for (const baseUrl of candidateBaseUrls) {
-        const res = await wsHubHttpJson(baseUrl, "GET", "/api/tokens");
+        const res = await wsHubHttpJson(baseUrl, "GET", "/api/tokens", target.token);
         if (res?.status === 200) {
             activeBaseUrl = baseUrl;
             listRes = res;
@@ -1504,6 +1506,7 @@ export async function revokePeerWsTokens(
             activeBaseUrl,
             "DELETE",
             `/api/tokens/${encodeURIComponent(tok.tokenId)}`,
+            target.token,
         );
         if (delRes?.status === 200) {
             revoked++;
@@ -3383,14 +3386,14 @@ export function registerComs(pi: ExtensionAPI, options: RegisterComsOptions = {}
         const resolveLocalHubWsUrl = (): string | null => {
             const hubBind = String(getSetting(cwd, "pi_ws_bind") || "127.0.0.1");
             const hubPort = Number(getSetting(cwd, "pi_ws_port")) || 19192;
-            const target = resolveHubProbeUrlForRemote({ bind: hubBind, port: hubPort });
+            const target = resolveHubProbeUrlForRemote({ bind: hubBind, port: hubPort, remoteUrl: getRemoteHubConfig(cwd)?.url });
             return target.ok ? target.wsUrl : null;
         };
 
         const provisionLocally = async (machine: RemoteMachineRecord): Promise<ProvisionRemoteHubConfigResult> => {
             const hubBind = String(getSetting(cwd, "pi_ws_bind") || "127.0.0.1");
             const hubPort = Number(getSetting(cwd, "pi_ws_port")) || 19192;
-            const target = resolveHubProbeUrlForRemote({ bind: hubBind, port: hubPort });
+            const target = resolveHubProbeUrlForRemote({ bind: hubBind, port: hubPort, remoteUrl: getRemoteHubConfig(cwd)?.url });
             if (!target.ok) return { ok: false, error: target.error };
             const hubToken = ensurePiWsHubToken(cwd);
             return await provisionRemoteHubConfigViaRex(machine, target.wsUrl, hubToken, { logger: log });
@@ -4077,7 +4080,7 @@ export function registerComs(pi: ExtensionAPI, options: RegisterComsOptions = {}
                 const machine = readConfiguredRemoteMachines(cwd).find((m) => m.alias === alias);
                 const hubBind = String(getSetting(cwd, "pi_ws_bind") || "127.0.0.1");
                 const hubPort = Number(getSetting(cwd, "pi_ws_port")) || 19192;
-                const probeTarget = resolveHubProbeUrlForRemote({ bind: hubBind, port: hubPort });
+                const probeTarget = resolveHubProbeUrlForRemote({ bind: hubBind, port: hubPort, remoteUrl: getRemoteHubConfig(cwd)?.url });
                 const hubProbeUrl = probeTarget.ok ? probeTarget.probeUrl : `http://${hubBind}:${hubPort}/api/health`;
                 if (!machine) {
                     return {
@@ -4839,7 +4842,10 @@ export function registerComs(pi: ExtensionAPI, options: RegisterComsOptions = {}
                           message: string;
                       }
                 >("coms", "slot.reserve", params, { timeoutMs: 3_000 });
-            } catch { /* fall through to HTTP */ }
+            } catch (err) {
+                // Next try: HTTP.
+                log.warn("coms_spawn_slot_rpc_failed", { error: err instanceof Error ? err.message : String(err) });
+            }
         }
         return await reserveWsHubSpawnSlot(params, {
             wsHubUrl: options.wsHubUrl,
@@ -4951,6 +4957,7 @@ export function registerComs(pi: ExtensionAPI, options: RegisterComsOptions = {}
                 wsHubToken: options.wsHubToken,
             });
             const localHubHttpBaseUrl = hubConn?.httpBaseUrl ?? `http://127.0.0.1:${hubPort}`;
+            const remoteHubUrl = getRemoteHubConfig(resolvedCwd)?.url;
             const liveRows = liveRowsOverride ?? (await fetchHubRows("*")) ?? cachedHubRows;
             let remoteRes: Awaited<ReturnType<typeof spawnRemotePeerFn>>;
             try {
@@ -4967,6 +4974,8 @@ export function registerComs(pi: ExtensionAPI, options: RegisterComsOptions = {}
                     hubBind,
                     hubPort,
                     localHubHttpBaseUrl,
+                    ...(remoteHubUrl ? { hubUrl: remoteHubUrl } : {}),
+                    ...(hubConn?.token ? { hubToken: hubConn.token } : {}),
                     agentDir: resolvePiAgentDir(),
                     podmanBaseImage: String(readSettingFn(resolvedCwd, "coms_peer_sandbox_base_image") || "").trim() || undefined,
                     podmanCpus: Number(readSettingFn(resolvedCwd, "coms_peer_sandbox_cpus")) || 4,
@@ -5034,7 +5043,7 @@ export function registerComs(pi: ExtensionAPI, options: RegisterComsOptions = {}
                 return {
                     ok: false,
                     pid: null,
-                    message: `Cannot spawn peer "${trimmedName || "peer"}": pi-ws-server is unreachable (run /pi-ws start) — cannot verify remote machine "${targetMachine.alias}" maxPeers cap.`,
+                    message: `Cannot spawn peer "${trimmedName || "peer"}": pi-ws-server is unreachable (${hubHint()}) — cannot verify remote machine "${targetMachine.alias}" maxPeers cap.`,
                 };
             }
             if (!slotRes.allowed) {
@@ -5097,7 +5106,7 @@ export function registerComs(pi: ExtensionAPI, options: RegisterComsOptions = {}
                     return {
                         ok: false,
                         pid: null,
-                        message: `Cannot spawn peer "${trimmedName || "peer"}": pi-ws-server is unreachable (run /pi-ws start) — cannot verify peer pool capacity.`,
+                        message: `Cannot spawn peer "${trimmedName || "peer"}": pi-ws-server is unreachable (${hubHint()}) — cannot verify peer pool capacity.`,
                     };
                 }
                 if (slotRes.poolCapacity) cachedPoolCapacity = slotRes.poolCapacity;
@@ -5190,7 +5199,7 @@ export function registerComs(pi: ExtensionAPI, options: RegisterComsOptions = {}
                 return {
                     ok: false,
                     pid: null,
-                    message: `Cannot spawn peer "${trimmedName || "peer"}": pi-ws-server is unreachable (run /pi-ws start) — cannot verify coms_max_concurrent_peers cap.`,
+                    message: `Cannot spawn peer "${trimmedName || "peer"}": pi-ws-server is unreachable (${hubHint()}) — cannot verify coms_max_concurrent_peers cap.`,
                 };
             }
             if (slotRes.poolCapacity) cachedPoolCapacity = slotRes.poolCapacity;
@@ -5575,7 +5584,7 @@ export function registerComs(pi: ExtensionAPI, options: RegisterComsOptions = {}
                 log.debug("coms_peers_scope", { project: effectiveProject ?? null, everyProject: scope.everyProject, include_explicit: includeExplicit });
                 const hubRows = await fetchHubRows(effectiveProject, { throwOnAuthError: true });
                 if (hubRows === null) {
-                    throw new Error("pi-ws-server is not running — run /pi-ws start");
+                    throw new Error(`pi-ws-server is not running — ${hubHint()}`);
                 }
                 const { rows, text } = queryLivePeers(
                     { project: effectiveProject, name: params?.name, includeExplicit },

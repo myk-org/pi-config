@@ -46,9 +46,9 @@ import {
   WS_HUB_LOGINS_PATH,
   WS_HUB_MEMORY_PATH,
   isPeerAuthorizedComsHttpRoute,
-  isPeerReadableHttpRoute,
+  isConnectedMachineHttpPath,
 } from "../extensions/shared/ws-hub-protocol.ts";
-import { WsHubTokenStore, extractBearerToken, type WsHubTokenMetadata } from "./ws-hub/auth.ts";
+import { WsHubTokenStore, extractBearerToken, isConnectedMachineToken, type WsHubTokenMetadata } from "./ws-hub/auth.ts";
 import {
   createComsHandler,
   createConfirmHandler,
@@ -335,7 +335,7 @@ export function isAllowedHostHeader(
       pathname === "/api/machines" ||
       pathname === "/api/machines/sync-image" ||
       pathname === "/api/usage" ||
-      isPeerReadableHttpRoute("GET", pathname))
+      (isConnectedMachineHttpPath(pathname) && !isContainerHostHeader(hostHeader)))
   ) {
     return true;
   }
@@ -625,6 +625,25 @@ export async function startPiWsServer(opts: StartPiWsServerOptions = {}): Promis
     return await authorizeRequestSyncOrAsync(req, requiredRole, allowRemotePeerHttpAuth);
   }
 
+  /** Authorization of an HTTP route. `otherMachine`: a connected machine, which counts as local on its routes. */
+  async function authorizeHttpRoute(
+    req: IncomingMessage,
+    method: string,
+    pathname: string,
+  ): Promise<AuthorizeResult & { otherMachine?: boolean }> {
+    const forPeers = isPeerAuthorizedComsHttpRoute(method, pathname);
+    const forMachines = isConnectedMachineHttpPath(pathname);
+    const auth = await authorizeRequest(req, undefined, forPeers || forMachines);
+    if (!auth.ok || !forMachines) return auth;
+    if (isConnectedMachineToken(auth.token)) {
+      return { ok: true, remoteCaller: false, isLoopback: true, token: null, remoteMachine: null, otherMachine: true };
+    }
+    if (auth.token?.remote === true && !forPeers) {
+      return { ok: false, status: 403, error: "The token of a peer is not authorized for this route" };
+    }
+    return auth;
+  }
+
   const server = http.createServer(async (req, res) => {
     let url: URL;
     try {
@@ -687,11 +706,15 @@ export async function startPiWsServer(opts: StartPiWsServerOptions = {}): Promis
       return;
     }
 
-    // Token management endpoints are strictly loopback-only.
+    // Token management: loopback, or a connected machine for the tokens of the peers it starts.
     if (url.pathname === "/api/tokens" || url.pathname.startsWith("/api/tokens/")) {
-      if (!checkLocal(req, bind)) {
-        sendJson(res, 403, { error: "Token management is restricted to loopback clients" });
-        return;
+      const local = checkLocal(req, bind);
+      if (!local) {
+        const auth = await authorizeHttpRoute(req, method, url.pathname);
+        if (!auth.ok || !auth.otherMachine) {
+          sendJson(res, 403, { error: "Token management is restricted to loopback clients and connected machines" });
+          return;
+        }
       }
 
       if (url.pathname === "/api/tokens" && method === "GET") {
@@ -709,6 +732,10 @@ export async function startPiWsServer(opts: StartPiWsServerOptions = {}): Promis
         const role = body.role;
         if (role !== "peer" && role !== "client") {
           sendJson(res, 400, { error: "role must be \"peer\" or \"client\"" });
+          return;
+        }
+        if (!local && role !== "peer") {
+          sendJson(res, 403, { error: "Another machine can only create peer tokens" });
           return;
         }
         if (body.sessionId !== undefined && !isValidSessionId(body.sessionId)) {
@@ -761,6 +788,10 @@ export async function startPiWsServer(opts: StartPiWsServerOptions = {}): Promis
           sendJson(res, 400, { error: "Invalid tokenId" });
           return;
         }
+        if (!local && tokenStore.list().some((token) => token.tokenId === tokenId && token.role !== "peer")) {
+          sendJson(res, 403, { error: "Another machine can only revoke peer tokens" });
+          return;
+        }
         const revoked = tokenStore.revoke(tokenId);
         if (!revoked) {
           sendJson(res, 404, { error: "Token not found" });
@@ -785,7 +816,7 @@ export async function startPiWsServer(opts: StartPiWsServerOptions = {}): Promis
         sendJson(res, 403, { error: "Forbidden Origin header" });
         return;
       }
-      const auth = await authorizeRequest(req);
+      const auth = await authorizeHttpRoute(req, method, url.pathname);
       if (!auth.ok) {
         sendJson(res, auth.status, { error: auth.error });
         return;
@@ -821,36 +852,34 @@ export async function startPiWsServer(opts: StartPiWsServerOptions = {}): Promis
     }
 
     if (method === "GET" && (url.pathname === "/api/sessions" || url.pathname === "/api/peers")) {
-      const auth = await authorizeRequest(req, undefined, true);
+      const auth = await authorizeHttpRoute(req, method, url.pathname);
       if (!auth.ok) {
         sendJson(res, auth.status, { error: auth.error });
         return;
       }
       const project = url.searchParams.get("project") ?? undefined;
-      // Without the full paths, worktree cleanup on that machine would not see that a peer works in a folder.
-      const remoteCaller = auth.remoteCaller && auth.token?.remote !== true;
       if (url.pathname === "/api/sessions") {
         sendJson(res, 200, {
-          sessions: sessionsHandler.getSessions({ remoteCaller, project }),
+          sessions: sessionsHandler.getSessions({ remoteCaller: auth.remoteCaller, project }),
         });
       } else {
         sendJson(res, 200, {
-          peers: sessionsHandler.getPeers({ remoteCaller, project }),
+          peers: sessionsHandler.getPeers({ remoteCaller: auth.remoteCaller, project }),
         });
       }
       return;
     }
 
     // Delegate remaining routes to registered domain handlers after auth.
-    const allowRemotePeerHttpAuth = isPeerAuthorizedComsHttpRoute(method, url.pathname);
-    const auth = await authorizeRequest(req, undefined, allowRemotePeerHttpAuth);
+    const auth = await authorizeHttpRoute(req, method, url.pathname);
     if (!auth.ok) {
       sendJson(res, auth.status, { error: auth.error });
       return;
     }
     const handled = await hub.handleHttpRoute(url, req, res, {
-      remoteCaller: auth.remoteCaller && !(auth.token?.remote === true && isPeerReadableHttpRoute(method, url.pathname)),
+      remoteCaller: auth.remoteCaller,
       isLoopback: auth.isLoopback,
+      otherMachine: auth.otherMachine,
       token: auth.token,
     });
     if (!handled && !res.writableEnded) {
