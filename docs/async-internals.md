@@ -100,7 +100,8 @@ parent registers the spawn with `pi-ws-server` (`confirm.*` RPC over `ws://`/`ws
 
 - **Token lifecycle & scoping:** Verified in constant time via `crypto.timingSafeEqual`, revoked unconditionally in
   sync `finally` and every async completion/failure/phantom/timeout/kill/shutdown path (via `confirm.revoke_token`
-  RPCs to `pi-ws-server`), scrubbed from inherited `process.env` by `buildSubagentChildSpec()` so nested children never
+  RPCs to `pi-ws-server`), the only credential the child has: it also opens the child's `/ws/client` connection, on
+  this machine and on a remote hub, and that connection accepts `confirm.request` only and gets no events. It is scrubbed from inherited `process.env` by `buildSubagentChildSpec()` so nested children never
   receive credentials. Bridge setup/issue errors degrade gracefully to headless fail-closed spawns without
   aborting subagent creation.
 - **Parent-side serialization & live checks:** Concurrent subagent prompts serialize through a FIFO queue with at

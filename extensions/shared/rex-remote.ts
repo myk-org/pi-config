@@ -227,7 +227,7 @@ export interface RexDeps {
   rexBin?: string;
   runRex?: RexRunner;
   timeoutMs?: number;
-  /** Ends a running `rex wait` early. The remote script is then stopped and its block closed. */
+  /** Ends a running `rex wait` or `rex cp` early. A remote script is then stopped and its block closed. */
   signal?: AbortSignal;
   logger?: RemoteMachinesLogger;
   env?: NodeJS.ProcessEnv;
@@ -3348,6 +3348,7 @@ export async function rexCopyToRemote(
     runRex(bin, args, {
       timeoutMs: opts.timeoutMs ?? deps.timeoutMs ?? 60_000,
       env,
+      ...(deps.signal ? { signal: deps.signal } : {}),
     }),
   );
   if (res.exitCode !== 0 || res.notFound) {

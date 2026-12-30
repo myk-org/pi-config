@@ -2918,6 +2918,8 @@ def _collect_coms_peers_from_pi_ws(
                 peer["remote"] = True
             if machine:
                 peer["machine"] = machine
+            if origin := str(raw.get("originMachine") or "").strip():
+                peer["origin_machine"] = origin
             peers.append(peer)
 
     if not api_reachable:
@@ -2939,6 +2941,9 @@ def collect_coms_peers(repo_path: Path) -> list[dict[str, Any]]:
                 "check pi_ws_remote_url" if _remote_hub() is not None else "run /pi-ws start",
             )
         return []
+    if _remote_hub() is None:
+        # Another machine started these. Its repo can have the same path as this one.
+        return [p for p in ws_peers if not p.get("origin_machine")]
     return ws_peers
 
 
@@ -2951,7 +2956,7 @@ def collect_remote_coms_peers(remote: RemoteRepo) -> list[dict[str, Any]]:
         slugs[path.replace("/", "__")] = None
     peers = _collect_coms_peers_from_pi_ws([s for s in slugs if s]) or []
     # The same path can exist on this machine too.
-    return [p for p in peers if p.get("machine") == remote.machine]
+    return [p for p in peers if (p.get("origin_machine") or p.get("machine")) == remote.machine]
 
 
 def _fetch_pidash_worktrees(repo_path: str) -> dict[str, Any] | None:

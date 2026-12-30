@@ -731,6 +731,26 @@ export async function runPodmanReloadCycle({
   };
 }
 
+/** So many 5 s checks may find the process of a container gone before a silent `podman wait` is given up. */
+const WAIT_ANSWER_POLLS = 6;
+
+/**
+ * Whether a peer whose process is gone has ended. `podman wait` answers only after the cleanup of the container,
+ * and only it knows the exit code of a reload.
+ */
+export function isPeerGone(waiter, deadPolls) {
+  const waiting = waiter?.pid && waiter.exitCode === null && waiter.signalCode === null;
+  return !waiting || deadPolls > WAIT_ANSWER_POLLS;
+}
+
+/**
+ * True for the session that this peer made itself. Pi saves it with the first answer, so `--session` fails for
+ * a peer that has none yet. `--session-id` opens it, or starts one with the same ID.
+ */
+export function isOwnSession({ isReload, resumeSession, givenSession }) {
+  return isReload && resumeSession !== givenSession;
+}
+
 function isDirectExecution() {
   if (!process.argv[1]) return false;
   const selfPath = fileURLToPath(import.meta.url);
@@ -1272,11 +1292,13 @@ async function startPodmanPeer() {
       }),
     revokeToken: revokeHostPiWsPeerToken,
     isShuttingDown: () => stopping || exited,
-    onTokenMinted: (_target, minted) => {
+    onTokenMinted: (target, minted) => {
       containerEnv.PI_WS_TOKEN = minted.token;
+      if (target.remote) containerEnv.PI_WS_REMOTE_TOKEN = minted.token;
     },
     onTokenCleared: () => {
       delete containerEnv.PI_WS_TOKEN;
+      delete containerEnv.PI_WS_REMOTE_TOKEN;
     },
     logger: log,
     containerName,
@@ -1625,7 +1647,7 @@ async function startPodmanPeer() {
       cname,
       project,
       purpose,
-      ...(resumeSession ? { session: resumeSession } : {}),
+      ...(resumeSession ? { [isOwnSession({ isReload, resumeSession, givenSession: session }) ? "sessionId" : "session"]: resumeSession } : {}),
       ...(isReload && !resumeSession ? { continueSession: true } : {}),
       ...(isReload ? { reloaded: true } : {}),
       ...(peerProvider ? { provider: peerProvider } : {}),
@@ -1633,7 +1655,13 @@ async function startPodmanPeer() {
       parentSessionId: parentSessionId || undefined,
       pidashPort,
       ...(activeTarget && activeToken
-        ? { wsHubPort: activeTarget.port, wsHubHost: DEFAULT_PI_WS_HOST, wsHubTokenEnv: true }
+        ? {
+            wsHubPort: activeTarget.port,
+            wsHubHost: activeTarget.remote ? activeTarget.probeHost : DEFAULT_PI_WS_HOST,
+            wsHubSecure: activeTarget.secure === true,
+            wsHubRemote: activeTarget.remote === true,
+            wsHubTokenEnv: true,
+          }
         : {}),
       env: containerEnv,
       codexLogin: codexLogin !== undefined,
@@ -1792,10 +1820,10 @@ async function startPodmanPeer() {
     if (stopping || exited || reloading || containerId !== currentCid) return cid;
 
     if (pollTimer) clearInterval(pollTimer);
+    let deadPolls = 0;
     pollTimer = setInterval(() => {
-      if (!stopping && !reloading && hostPid && !isPidAlive(hostPid)) {
-        finalize(null, null);
-      }
+      if (stopping || reloading || !hostPid || isPidAlive(hostPid)) return;
+      if (isPeerGone(waiter, ++deadPolls)) finalize(null, null);
     }, 5000);
     pollTimer.unref?.();
 
@@ -1855,7 +1883,7 @@ function startNativePeer() {
 
   const buildNativeArgs = ({ isReload, resumeSession }) => {
     const nextArgs = ["--mode", "rpc", "--coms", "--cname", cname, "--project", project];
-    if (resumeSession) nextArgs.push("--session", resumeSession);
+    if (resumeSession) nextArgs.push(isOwnSession({ isReload, resumeSession, givenSession: session }) ? "--session-id" : "--session", resumeSession);
     else if (isReload) nextArgs.push("--continue");
     if (peerProvider) nextArgs.push("--provider", peerProvider);
     if (peerModel) nextArgs.push("--model", peerModel);

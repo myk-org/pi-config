@@ -29,13 +29,13 @@ import { commandOutputPath, runShellCommand } from "./background-command.js";
 import { archiveReviewerOutput } from "./reviewer-output-archive.js";
 import { createSecretVault } from "./secret-obfuscation.js";
 import { createModelUsageAccumulator } from "./usage-recording.js";
+import { hubEventLine, openHubEventsFile, workersConnectToHub } from "./worker-jobs-report.js";
 
 const log = createLogger("async_agents");
 
 export function resolvePiWsClientUrl(cwd: string, env: NodeJS.ProcessEnv = process.env): string {
   const explicitUrl = env.PI_WS_URL?.trim();
-  // Remote peers get the `/ws/peer` address, but a worker never says hello there, so the hub
-  // drops every event it streams. Workers register on `/ws/client`.
+  // A worker registers on `/ws/client`: it never says hello on `/ws/peer`, so the hub drops its events there.
   if (explicitUrl) return explicitUrl.replace(/\/ws\/peer\/?(?=$|[?#])/, "/ws/client");
   const envHost = env.PI_WS_HOST?.trim() || "";
   const envPort = Number(env.PI_WS_PORT);
@@ -165,11 +165,27 @@ async function run(config: RunConfig): Promise<void> {
 
   const outputStream = fs.createWriteStream(outputPath, { flags: "w", mode: 0o600 });
 
-  // Connect to pi-ws-server /ws/client to stream async worker events
-  const piWsUrl = resolvePiWsClientUrl(config.cwd);
+  // Stream async worker events to pi-ws-server /ws/client, or through the Pi that started this worker
+  const reportsThroughPi = !workersConnectToHub(config.cwd);
+  let hubEvents: ReturnType<typeof openHubEventsFile> | null = null;
+  // Only the live view needs this file, so the job goes on without it
+  const tryHubEvents = (action: () => void): void => {
+    try {
+      action();
+    } catch (e: any) {
+      hubEvents = null;
+      log.warn("async_hub_events_write_failed", { id: config.id, error: e?.message ?? String(e) });
+    }
+  };
+  if (reportsThroughPi) tryHubEvents(() => { hubEvents = openHubEventsFile(config.workerDir); });
   const runtimeSessionId = resolveAsyncRunnerSessionId(config);
   let wsHubConn: any = null;
   const sendRuntimeAsyncEvent = (event: "async.register" | "async.event" | "async.complete", payload: Record<string, unknown>): void => {
+    if (reportsThroughPi) {
+      const line = event === "async.event" ? hubEventLine(payload.event) : null;
+      if (line) tryHubEvents(() => hubEvents?.write(line));
+      return;
+    }
     if (wsHubConn?.readyState !== 1) return;
     try {
       wsHubConn.send(JSON.stringify({
@@ -184,7 +200,8 @@ async function run(config: RunConfig): Promise<void> {
       log.debug("async_ws_send_failed", { event, id: config.id, error: e?.message ?? String(e) });
     }
   };
-  try {
+  if (!reportsThroughPi) try {
+    const piWsUrl = resolvePiWsClientUrl(config.cwd);
     const _require = createRequire(import.meta.url);
     const WebSocket = _require("ws");
     const token = process.env.PI_WS_TOKEN?.trim();

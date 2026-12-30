@@ -51,7 +51,6 @@ import {
 } from "./git-helpers.js";
 
 const enfLog = createLogger("enforcement");
-enfLog.debug("bash-policy module loaded");
 
 // ── Shell Lexing, Heredoc Scanning & Git Command Classification ─────────────
 

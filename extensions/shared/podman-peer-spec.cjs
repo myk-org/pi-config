@@ -1078,14 +1078,18 @@ function buildPodmanRunArgs(opts) {
     "-e", `PI_PEER_PROJECT=${opts.project ?? ""}`,
   ];
   if (hasWsHub) {
+    const urlHost = wsHubHost.includes(":") ? `[${wsHubHost}]` : wsHubHost;
+    const wsHubUrl = `${opts.wsHubSecure ? "wss" : "ws"}://${urlHost}:${opts.wsHubPort}/ws/peer`;
     envFlags.push(
       "-e", `PI_WS_HOST=${wsHubHost}`,
       "-e", `PI_WS_PORT=${opts.wsHubPort}`,
-      "-e", `PI_WS_URL=ws://${wsHubHost}:${opts.wsHubPort}/ws/peer`,
+      "-e", `PI_WS_URL=${wsHubUrl}`,
     );
     if (opts.wsHubTokenEnv === true || (env && typeof env.PI_WS_TOKEN === "string" && env.PI_WS_TOKEN.length > 0)) {
       envFlags.push("-e", "PI_WS_TOKEN");
     }
+    // The mounted settings name the hub with the token of the host: the peer has to use its own one.
+    if (opts.wsHubRemote) envFlags.push("-e", `PI_WS_REMOTE_URL=${wsHubUrl}`, "-e", "PI_WS_REMOTE_TOKEN");
   }
   const inheritedBoundaryMode = String(opts.env?.PI_CWD_BOUNDARY_MODE ?? process.env.PI_CWD_BOUNDARY_MODE ?? "").trim().toLowerCase();
   if (inheritedBoundaryMode === "ask" || inheritedBoundaryMode === "deny") {
@@ -1111,6 +1115,8 @@ function buildPodmanRunArgs(opts) {
   }
   if (opts.session) {
     envFlags.push("-e", `PI_PEER_SESSION=${opts.session}`);
+  } else if (opts.sessionId) {
+    envFlags.push("-e", `PI_PEER_SESSION_ID=${opts.sessionId}`);
   } else if (opts.continueSession === true) {
     envFlags.push("-e", "PI_PEER_CONTINUE=1");
   }

@@ -294,6 +294,12 @@ describe("pi-ws-server", () => {
     assert.equal((await httpJson(server.port, "GET", "/api/sessions", { headers: containerHost })).status, 403);
   });
 
+  it("answers a health check by DNS name, only when it listens on the network", () => {
+    assert.equal(isAllowedHostHeader("hub.example.com:1", "0.0.0.0", "/api/health"), true);
+    assert.equal(isAllowedHostHeader("hub.example.com:1", "127.0.0.1", "/api/health"), false);
+    assert.equal(isAllowedHostHeader("hub.example.com:1", "0.0.0.0", "/api/sessions"), false);
+  });
+
   it("lets a Podman peer save its session over HTTP only with a bearer token", () => {
     const path = "/api/coms/supervision/session";
     for (const bind of ["127.0.0.1", "0.0.0.0"]) {

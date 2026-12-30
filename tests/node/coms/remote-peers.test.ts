@@ -3,12 +3,13 @@
  * Podman-only fail-closed enforcement, SSH port default 22 UX, SSH identityFile quoting,
  * and /coms-machines single-key removal.
  */
+import * as os from "node:os";
 import assert from "node:assert/strict";
 import { execFileSync, spawn, spawnSync } from "node:child_process";
 import * as fs from "node:fs";
 import * as http from "node:http";
 import * as path from "node:path";
-import { describe, it } from "node:test";
+import { describe, it, mock } from "node:test";
 import type { ExtensionUIContext } from "@earendil-works/pi-coding-agent";
 import {
   buildAddMachineFormFields,
@@ -52,6 +53,7 @@ import { createRexIdentityFileEnv, type RexRunner } from "../../../extensions/sh
 import { WS_HUB_PEER_RELOAD_EXIT_CODE } from "../../../extensions/shared/ws-hub-protocol.js";
 import { fakeCommandCtx, type FakeCustomFactory, type FakeOverlayComponent } from "../helpers/fake-extension-ctx.js";
 import { fakeKeybindings, fakeTheme, fakeTui } from "../helpers/fake-tui.js";
+import { stubHttpRequests } from "../helpers/hub-without-port.js";
 import { makeTempDir } from "../helpers/temp-dirs.js";
 
 function makeMachine(overrides: Partial<RemoteMachineRecord> = {}): RemoteMachineRecord {
@@ -183,18 +185,11 @@ async function withStubHttpServer(
   handler: http.RequestListener,
   run: (baseUrl: string) => Promise<void>,
 ): Promise<void> {
-  const server = http.createServer(handler);
-  await new Promise<void>((resolve, reject) => {
-    server.once("error", reject);
-    server.listen(0, "127.0.0.1", () => resolve());
-  });
-  const addr = server.address();
-  assert.ok(addr && typeof addr === "object");
-  const baseUrl = `http://127.0.0.1:${addr.port}`;
+  const restore = stubHttpRequests(mock, handler as (req: any, res: any) => void);
   try {
-    await run(baseUrl);
+    await run("http://192.0.2.1:19192");
   } finally {
-    await new Promise<void>((resolve) => server.close(() => resolve()));
+    restore();
   }
 }
 
@@ -329,6 +324,7 @@ describe("mintHubRemotePeerToken & revokeHubRemotePeerToken", () => {
         assert.equal(seenUrl, "/api/tokens");
         assert.deepEqual(seenBody, {
           role: "peer",
+          hostname: os.hostname(),
           machine: "gpu-box",
           remote: true,
           label: "remote:gpu-box:worker@demo",

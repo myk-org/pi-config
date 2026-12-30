@@ -138,6 +138,10 @@ export const SHARED_TO_HIGHER_ALLOWLIST = new Map([
     "The user service runs with the global settings and must compare them with what a session wants to start.",
   ],
   [
+    "extensions/shared/ws-hub-client.ts -> extensions/orchestrator/project-settings",
+    "Every caller must find the same hub, so the remote hub of the settings is read where the hub is looked up.",
+  ],
+  [
     "extensions/shared/widget-visibility.ts -> extensions/orchestrator/project-settings",
     "Reads widget shortcut settings via getSetting().",
   ],

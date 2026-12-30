@@ -25,6 +25,7 @@ import { WS_HUB_PEER_RELOAD_EXIT_CODE } from "../shared/ws-hub-protocol.js";
 import {
   DEFAULT_REMOTE_HUB_LEASE_MS,
   formatUnsupportedRemoteBackendError,
+  parseHubUrl,
   resolveHubProbeUrlForRemote,
   shellQuotePosix,
   updateRemoteMachineImageStatus,
@@ -1898,7 +1899,7 @@ function resolveGithubTokenFromHost(env: NodeJS.ProcessEnv = process.env): strin
 /** Mint a revocable remote-machine-scoped peer token on the local `pi-ws-server` (`POST /api/tokens`). */
 export function mintHubRemotePeerToken(
   httpBaseUrl: string,
-  opts: { machine: string; label: string; timeoutMs?: number },
+  opts: { machine: string; label: string; timeoutMs?: number; hubToken?: string },
 ): Promise<{ tokenId: string; token: string } | null> {
   return new Promise((resolve) => {
     let parsed: URL;
@@ -1916,6 +1917,7 @@ export function mintHubRemotePeerToken(
     const transport = isHttps ? https : http;
     const body = JSON.stringify({
       role: "peer",
+      hostname: os.hostname(),
       machine: opts.machine,
       remote: true,
       label: opts.label,
@@ -1936,6 +1938,7 @@ export function mintHubRemotePeerToken(
         headers: {
           "Content-Type": "application/json",
           "Content-Length": Buffer.byteLength(body, "utf8"),
+          ...(opts.hubToken ? { Authorization: `Bearer ${opts.hubToken}` } : {}),
         },
         agent: false,
       },
@@ -1974,6 +1977,7 @@ export function revokeHubRemotePeerToken(
   httpBaseUrl: string,
   tokenId: string,
   timeoutMs = 3_000,
+  hubToken?: string,
 ): Promise<boolean> {
   return new Promise((resolve) => {
     if (!tokenId) {
@@ -2006,6 +2010,7 @@ export function revokeHubRemotePeerToken(
         path: parsed.pathname,
         method: "DELETE",
         timeout: timeoutMs,
+        ...(hubToken ? { headers: { Authorization: `Bearer ${hubToken}` } } : {}),
         agent: false,
       },
       (res) => {
@@ -2508,6 +2513,10 @@ export interface SpawnRemotePeerArgs {
   hubBind: string;
   hubPort: number;
   localHubHttpBaseUrl: string;
+  /** `pi_ws_remote_url`, when the hub runs on another machine. */
+  hubUrl?: string;
+  /** Token of this machine at the hub. */
+  hubToken?: string;
   agentDir: string;
   hubLeaseMs?: number;
   podmanImage?: string;
@@ -2582,8 +2591,11 @@ export async function inspectRemotePeerViaRex(
   return { capture, process: proc };
 }
 
+/** The folders of the user can be large, and this machine or the network busy. */
+const HOST_MOUNTS_TIMEOUT_MS = 10 * 60_000;
+
 /** Write what a local peer would mount into `outDir`. The work is done by the script that local peers use. */
-async function packHostForRemotePeer(outDir: string, agentDir: string, cwd: string, env: NodeJS.ProcessEnv): Promise<HostMount[]> {
+async function packHostForRemotePeer(outDir: string, agentDir: string, cwd: string, env: NodeJS.ProcessEnv, signal?: AbortSignal): Promise<HostMount[]> {
   const packageRoot = resolvePackageRoot();
   const { stdout } = await execFileAsync(
     process.execPath,
@@ -2592,7 +2604,7 @@ async function packHostForRemotePeer(outDir: string, agentDir: string, cwd: stri
       "--out", outDir, "--agent-dir", agentDir, "--package-root", packageRoot, "--workspace", "/workspace",
       "--cwd", cwd,
     ],
-    { env, encoding: "utf8", timeout: 60_000, maxBuffer: 16 * 1024 * 1024 },
+    { env, encoding: "utf8", timeout: HOST_MOUNTS_TIMEOUT_MS, maxBuffer: 16 * 1024 * 1024, signal },
   );
   const mounts = JSON.parse(stdout) as HostMount[];
   for (const mount of mounts) {
@@ -2612,7 +2624,7 @@ async function packHostForRemotePeer(outDir: string, agentDir: string, cwd: stri
  * Bring the user's own Pi folder, keys and logins to the remote machine, for its mounts.
  * They lie in the folder of this peer, which is removed when the peer ends.
  */
-async function syncHostMountsViaRex(
+export async function syncHostMountsViaRex(
   machine: Pick<RemoteMachineRecord, "user" | "host" | "port" | "identityFile">,
   remoteBase: string,
   agentDir: string,
@@ -2622,31 +2634,33 @@ async function syncHostMountsViaRex(
   const stageDir = fs.mkdtempSync(path.join(os.tmpdir(), "pi-rex-host-"));
   const base = shellQuotePosix(remoteBase);
   const remoteArchive = `${remoteBase}/host.tar.gz`;
-  const mustRun = async (script: string, label: string): Promise<void> => {
-    const res = await rexExecScript(machine, script, { label, captureOutput: false }, rexDeps);
+  const mustRun = async (script: string, label: string, timeoutMs?: number): Promise<void> => {
+    const res = await rexExecScript(machine, script, { label, captureOutput: false, timeoutMs }, rexDeps);
     if (!res.ok) throw new Error(res.error);
   };
   try {
     const outDir = path.join(stageDir, "host");
     fs.mkdirSync(outDir, { mode: 0o700 });
-    const mounts = await (opts.packHost ?? packHostForRemotePeer)(outDir, agentDir, opts.cwd, opts.env);
+    const mounts = await (opts.packHost ?? packHostForRemotePeer)(outDir, agentDir, opts.cwd, opts.env, rexDeps.signal);
     const archive = path.join(stageDir, "host.tar.gz");
-    await execFileAsync("tar", ["-czf", archive, "-C", outDir, "."], { timeout: 60_000 });
+    await execFileAsync("tar", ["-czf", archive, "-C", outDir, "."], { timeout: HOST_MOUNTS_TIMEOUT_MS, signal: rexDeps.signal });
     fs.chmodSync(archive, 0o600);
 
     await mustRun(
       `umask 077 && mkdir -p ${base} && chmod 700 ${base} && rm -rf -- ${shellQuotePosix(`${remoteBase}/mounts`)} ${shellQuotePosix(`${remoteBase}/project`)} ${shellQuotePosix(`${remoteBase}/repo.bundle`)} ${shellQuotePosix(`${remoteBase}/agent/ws-hub-endpoint.json`)}`,
       "prepare-host-mounts",
     );
-    const cpRes = await rexCopyToRemote(machine, [archive], remoteArchive, { timeoutMs: 120_000 }, rexDeps);
+    const cpRes = await rexCopyToRemote(machine, [archive], remoteArchive, { timeoutMs: HOST_MOUNTS_TIMEOUT_MS }, rexDeps);
     if (!cpRes.ok) throw new Error(cpRes.error);
     await mustRun(
       `tar -xzpf ${shellQuotePosix(remoteArchive)} -C ${base}; rc=$?; rm -f -- ${shellQuotePosix(remoteArchive)}; chmod 700 ${base}; exit $rc`,
       "unpack-host-mounts",
+      HOST_MOUNTS_TIMEOUT_MS,
     );
     return mounts.map((mount) => ({ ...mount, hostPath: `${remoteBase}/${mount.hostPath}` }));
   } finally {
-    fs.rmSync(stageDir, { recursive: true, force: true });
+    // After a cancel, the stopped program may write for one more moment.
+    fs.rmSync(stageDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
   }
 }
 
@@ -2798,6 +2812,16 @@ async function syncPodmanParityArtifactsViaRex(
   }
 }
 
+/** Saves and retires the record of a remote peer. A hub on another machine accepts both only with its token. */
+export function remotePeerRecords(args: Pick<SpawnRemotePeerArgs, "localHubHttpBaseUrl" | "hubToken" | "deps">) {
+  const hub = { wsHubUrl: args.localHubHttpBaseUrl, wsHubToken: args.hubToken };
+  return {
+    save: args.deps?.upsertSupervision ?? (async (record: SupervisionRecord) => Boolean(await upsertWsHubSupervisionRecord(record, hub))),
+    stop: (peer: Parameters<typeof markWsHubSupervisionStopped>[0]) =>
+      (args.deps?.markSupervisionStopped ?? markWsHubSupervisionStopped)(peer, hub),
+  };
+}
+
 /**
  * Spawn a supervised COMS peer on a remote machine strictly via the Rex server backend (#1928).
  * NEVER silently falls back to SSH on any error or missing binary.
@@ -2873,7 +2897,8 @@ async function spawnRemotePeerViaRex(
 
   // Resolve hub connectivity: direct LAN URL if non-loopback and reachable, otherwise Rex `forward share`
   // reverse tunnel fronted by a per-peer token-authenticating local proxy (`createScopedRexHubProxy`).
-  const directHub = resolveHubProbeUrlForRemote({ bind: args.hubBind, port: args.hubPort });
+  const directHub = resolveHubProbeUrlForRemote({ bind: args.hubBind, port: args.hubPort, remoteUrl: args.hubUrl });
+  const remoteHub = args.hubUrl ? parseHubUrl(args.hubUrl) : null;
   const preflightUrl = directHub.ok ? directHub.probeUrl : `http://127.0.0.1:${args.hubPort}/api/health`;
   const probeFn =
     args.deps?.probeRemoteMachine ??
@@ -2982,6 +3007,7 @@ async function spawnRemotePeerViaRex(
   const minted = await mintFn(args.localHubHttpBaseUrl, {
     machine: machine.alias,
     label: `remote-rex:${machine.alias}:${cname}@${project}`,
+    ...(args.hubToken ? { hubToken: args.hubToken } : {}),
   });
   if (!minted) {
     return {
@@ -3011,10 +3037,10 @@ async function spawnRemotePeerViaRex(
       const startForward = args.deps?.startRexForward ?? startRexForwardShare;
       forwardHandle = await startForward(
         machine,
-        args.hubPort,
+        remoteHub?.port ?? args.hubPort,
         {
           bindAddress: "*",
-          localHubHost: resolveLocalProbeHost(args.hubBind),
+          localHubHost: remoteHub?.host ?? resolveLocalProbeHost(args.hubBind),
           allowedBearerToken: minted.token,
         },
         rexDeps,
@@ -3024,7 +3050,7 @@ async function spawnRemotePeerViaRex(
       effectiveWsPeerUrl = forwardHandle.containerWsPeerUrl;
     } catch (err: unknown) {
       try {
-        await revokeFn(args.localHubHttpBaseUrl, minted.tokenId);
+        await revokeFn(args.localHubHttpBaseUrl, minted.tokenId, undefined, args.hubToken);
       } catch {
         /* best-effort */
       }
@@ -3102,7 +3128,7 @@ async function spawnRemotePeerViaRex(
       absRemoteBase,
       args.agentDir,
       { cwd: args.cwd, env: hostEnv, packHost: args.deps?.packHost },
-      rexDeps,
+      cancellableRexDeps,
     );
     throwIfCancelled();
 
@@ -3332,20 +3358,13 @@ async function spawnRemotePeerViaRex(
       ...(args.parentSessionId ? { parentSessionId: args.parentSessionId } : {}),
       startedAt: new Date().toISOString(),
     };
-    const upsertSupervision =
-      args.deps?.upsertSupervision ??
-      (async (record: SupervisionRecord) =>
-        Boolean(await upsertWsHubSupervisionRecord(record, { wsHubUrl: args.localHubHttpBaseUrl })));
-    const persisted = await upsertSupervision(supervisionRecord);
+    const records = remotePeerRecords(args);
+    const persisted = await records.save(supervisionRecord);
     if (!persisted) {
       throw new Error("Failed to persist remote peer supervision record to pi-ws-server");
     }
     // By block id, so the record of a peer that took over this name stays as it is.
-    retireSupervision = () =>
-      (args.deps?.markSupervisionStopped ?? markWsHubSupervisionStopped)(
-        { name: cname, project, expectedRexBlockId: runRes.blockId },
-        { wsHubUrl: args.localHubHttpBaseUrl },
-      );
+    retireSupervision = () => records.stop({ name: cname, project, expectedRexBlockId: runRes.blockId });
     throwIfCancelled();
 
     remotePeerLog.info("remote_peer_spawned_rex", {
@@ -3379,7 +3398,7 @@ async function spawnRemotePeerViaRex(
     };
   } catch (err: unknown) {
     try {
-      await revokeFn(args.localHubHttpBaseUrl, minted.tokenId);
+      await revokeFn(args.localHubHttpBaseUrl, minted.tokenId, undefined, args.hubToken);
     } catch {
       /* best-effort */
     }
@@ -3597,7 +3616,7 @@ export async function killRemoteSupervisedPeer(
 
   if (entry.wsTokenId && opts.localHubHttpBaseUrl) {
     try {
-      const revoked = await (opts.revokeTokenFn ?? revokeHubRemotePeerToken)(opts.localHubHttpBaseUrl, entry.wsTokenId);
+      const revoked = await (opts.revokeTokenFn ?? revokeHubRemotePeerToken)(opts.localHubHttpBaseUrl, entry.wsTokenId, undefined, opts.wsHubToken ?? undefined);
       if (revoked) stopped = true;
     } catch {
       /* best-effort */

@@ -123,6 +123,8 @@ export interface PodmanRunArgsOptions {
   project?: string;
   purpose?: string | null;
   session?: string | null;
+  /** Session of a reloaded peer: opened, or created with this ID when Pi never saved it. */
+  sessionId?: string;
   continueSession?: boolean;
   provider?: string | null;
   model?: string | null;
@@ -133,6 +135,9 @@ export interface PodmanRunArgsOptions {
   wsHubPort?: number;
   wsHubEnabled?: boolean;
   wsHubTokenEnv?: boolean;
+  wsHubSecure?: boolean;
+  /** The hub runs on another machine than the peer. */
+  wsHubRemote?: boolean;
   envFile?: string | null;
   env?: NodeJS.ProcessEnv | Record<string, string | undefined>;
 }

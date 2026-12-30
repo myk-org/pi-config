@@ -5,6 +5,7 @@
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import * as fs from "node:fs";
 import * as crypto from "node:crypto";
+import { getRemoteHubConfig } from "../orchestrator/project-settings.js";
 import { createLogger } from "../shared/logger.js";
 import { WsHubRpcError, type WsHubClient } from "../shared/ws-hub-client.js";
 import { isPeerBusy, type PeerSandboxResources } from "./coms-registry-core.js";
@@ -14,6 +15,11 @@ import { sanitizePeerText, stripOriginMarker } from "./peer-text.js";
 const log = createLogger("coms");
 /** #1084: the tell helpers' own trail — parse/build/resolve outcomes, never message text. */
 const tellLog = createLogger("coms-tell");
+
+/** What to do when the hub does not answer. */
+export function hubHint(): string {
+	return getRemoteHubConfig() ? "check pi_ws_remote_url, pi_ws_remote_token and the hub there" : "run /pi-ws start";
+}
 
 /**
  * Parse --key value pairs from command arguments into a Map.
@@ -805,14 +811,14 @@ export async function createComsInboundTasks(
 			count: defs.length,
 			reason: "ws_hub_not_connected",
 		});
-		throw new Error("pi-ws-server is not running — run /pi-ws start");
+		throw new Error(`pi-ws-server is not running — ${hubHint()}`);
 	}
 	if (!trimmedTarget) {
 		log.warn("create_coms_inbound_tasks_unavailable", {
 			count: defs.length,
 			reason: "missing_target_session_id",
 		});
-		throw new Error("Target peer has no pi_session_id registered on pi-ws-server — run /pi-ws start");
+		throw new Error(`Target peer has no pi_session_id registered on pi-ws-server — ${hubHint()}`);
 	}
 
 	try {
@@ -834,7 +840,7 @@ export async function createComsInboundTasks(
 		});
 		if (isWsHubUnavailableError(error)) {
 			throw new Error(
-				`pi-ws-server is not running or peer "${trimmedTarget}" is unreachable (${code}) — run /pi-ws start`,
+				`pi-ws-server is not running or peer "${trimmedTarget}" is unreachable (${code}) — ${hubHint()}`,
 				{ cause: error },
 			);
 		}

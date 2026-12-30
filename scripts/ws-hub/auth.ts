@@ -30,6 +30,7 @@ export interface WsHubTokenMintOptions {
   sessionId?: string;
   machine?: string;
   remote?: boolean;
+  originMachine?: string;
   ttlMs?: number;
 }
 
@@ -40,8 +41,23 @@ export interface WsHubTokenMetadata {
   sessionId?: string;
   machine?: string;
   remote?: boolean;
+  /** The connected machine that started this peer. Set by the hub, never by the caller. */
+  originMachine?: string;
   createdAt: string;
   expiresAt?: string;
+}
+
+/**
+ * True for a machine that connected with the hub token or with its own machine token. Such a machine is trusted.
+ * A token made for one peer is not: the hub gives those random ids, so it cannot pass for one of these.
+ */
+export function isConnectedMachineToken(token: WsHubTokenMetadata | null | undefined): boolean {
+  return token?.tokenId === "static-hub-token" || token?.tokenId.startsWith("machine:") === true;
+}
+
+/** A peer that a connected machine started. It gets the same redacted data as other remote peers. */
+export function isPeerOfOtherMachine(token: WsHubTokenMetadata | null | undefined): boolean {
+  return Boolean(token?.originMachine);
 }
 
 export interface WsHubMintedToken extends WsHubTokenMetadata {
@@ -62,6 +78,7 @@ interface PersistedTokenEntry {
   label?: string;
   machine?: string;
   remote?: boolean;
+  originMachine?: string;
   createdAt: string;
   expiresAt: string | null;
 }
@@ -167,6 +184,7 @@ export class WsHubTokenStore {
         ...(typeof entry.sessionId === "string" && entry.sessionId ? { sessionId: entry.sessionId } : {}),
         ...(typeof entry.machine === "string" && entry.machine ? { machine: entry.machine } : {}),
         ...(entry.remote === true ? { remote: true } : {}),
+        ...(typeof entry.originMachine === "string" && entry.originMachine ? { originMachine: entry.originMachine } : {}),
         createdAt: entry.createdAt,
         ...(expiresAt ? { expiresAt } : {}),
       };
@@ -200,6 +218,7 @@ export class WsHubTokenStore {
         ...(record.meta.label ? { label: record.meta.label } : {}),
         ...(record.meta.machine ? { machine: record.meta.machine } : {}),
         ...(record.meta.remote === true ? { remote: true } : {}),
+        ...(record.meta.originMachine ? { originMachine: record.meta.originMachine } : {}),
         createdAt: record.meta.createdAt,
         expiresAt: record.meta.expiresAt ?? null,
       });
@@ -246,6 +265,7 @@ export class WsHubTokenStore {
       ...(opts.sessionId ? { sessionId: opts.sessionId } : {}),
       ...(opts.machine ? { machine: opts.machine } : {}),
       ...(opts.remote === true ? { remote: true } : {}),
+      ...(opts.originMachine ? { originMachine: opts.originMachine } : {}),
       createdAt,
       ...(expiresAt ? { expiresAt } : {}),
     };

@@ -45,12 +45,13 @@ const flush = () => new Promise((resolve) => setTimeout(resolve, 20));
 async function open(repos: Json[], answers: Record<string, Json | (() => Promise<Json>)>, query = "") {
   const html = TEMPLATE.replace("__DATA__", JSON.stringify(status("example-org/first"))).replace(/__[A-Z_]+__/g, "");
   const calls: string[] = [];
+  const onEvent: Record<string, () => void> = {};
   const { window } = new JSDOM(html, {
     url: `http://127.0.0.1:47145/${query}`,
     runScripts: "dangerously",
     beforeParse(w: any) {
       w.EventSource = class {
-        addEventListener() {}
+        addEventListener(name: string, handler: () => void) { onEvent[name] = handler; }
         close() {}
       };
       w.setInterval = () => 0;
@@ -76,6 +77,8 @@ async function open(repos: Json[], answers: Record<string, Json | (() => Promise
       window.document.querySelector(selector).click();
       await flush();
     },
+    event: async (name: string) => { onEvent[name]!(); await flush(); },
+    press: (key: string) => window.document.activeElement.dispatchEvent(new window.KeyboardEvent("keydown", { key, bubbles: true })),
     close: () => window.close(),
   };
 }
@@ -174,6 +177,23 @@ describe("Status Page with repos of other machines", () => {
     t.after(connected.close);
     t.after(disconnected.close);
     assert.equal(connected.query("[data-repo-remove]"), null);
+    assert.ok(connected.query(".repo-remove-space"), "the number stays aligned with rows that have a remove button");
     assert.ok(disconnected.query("[data-repo-remove]"));
+  });
+
+  it("keeps the numbers aligned when a repo connects again while it asks to be removed", async (t) => {
+    const repos = [remoteRepo("disconnected")];
+    const page = await open(repos, {});
+    t.after(page.close);
+    const actions = () => [...page.query(".repo-item").children].slice(1).map((el: any) => el.className);
+    await page.click("[data-repo-remove]");
+    assert.deepEqual(actions(), ["repo-remove-confirm"]);
+    page.press("Escape");
+    assert.deepEqual(actions(), ["repo-remove-btn"]);
+    await page.click("[data-repo-remove]");
+    repos[0] = remoteRepo("connected");
+    await page.event("repos");
+    page.press("Escape");
+    assert.deepEqual(actions(), ["repo-remove-space"]);
   });
 });

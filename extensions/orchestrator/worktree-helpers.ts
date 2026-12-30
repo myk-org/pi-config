@@ -11,6 +11,7 @@ import * as path from "node:path";
 import { hyperlink } from "@earendil-works/pi-tui";
 import { sanitizePeerText } from "../coms/peer-text.js";
 import { createLogger } from "../shared/logger.js";
+import { publishedWsHubClient } from "../shared/session-bridge.js";
 import { resolveWsHubConnection } from "../shared/ws-hub-client.js";
 import {
   countLinkedWorktrees,
@@ -254,6 +255,20 @@ function fetchWsHubPeersRaw(
 }
 
 /**
+ * Drops the sessions whose folder is certainly on another machine: the same path there is not a folder of this one.
+ * Only a session that runs directly on a machine tells that. In doubt a record stays, so that no worktree in use is removed.
+ */
+export function withoutOtherMachines(records: readonly unknown[], ownSessionId: string | null | undefined): unknown[] {
+  const rows = records as Array<Record<string, unknown> | null>;
+  const direct = (row: Record<string, unknown> | null | undefined) => row?.backend === "native" && row.supervised !== true;
+  const own = rows.find((row) => ownSessionId && row?.sessionId === ownSessionId);
+  if (!own || !direct(own)) return [...rows];
+  return rows.filter(
+    (row) => !(row?.remote === true && direct(row) && (own.remote !== true || row.machine !== own.machine)),
+  );
+}
+
+/**
  * Query live peers from `pi-ws-server` (`GET /api/peers` via `resolveWsHubConnection()`).
  * Zero legacy disk scanning; returns `{ peers: [], verified: false }` whenever the hub
  * is unconfigured, unreachable, returns a non-200 status, or returns a malformed payload
@@ -301,7 +316,7 @@ export async function inspectLiveComsPeers(
   }
 
   const peers: WorktreePeerInfo[] = [];
-  for (const item of rawPeers) {
+  for (const item of withoutOtherMachines(rawPeers, publishedWsHubClient()?.getSessionId())) {
     if (!item || typeof item !== "object") continue;
     const entry = item as Record<string, unknown>;
     const rawName =

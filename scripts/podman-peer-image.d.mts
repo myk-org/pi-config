@@ -317,6 +317,7 @@ export declare function prepareSandboxAgentDir(opts: {
   remote?: boolean;
   logger?: ReturnType<typeof createPodmanLogger>;
 }): SandboxAgentDirResult;
+export declare function isLeftOutOfPack(dir: string, isHomeItem: boolean, isMountRoot?: boolean): boolean;
 export declare function packHostMounts(
   opts: Omit<Parameters<typeof prepareSandboxAgentDir>[0], "sandboxDir" | "remote"> & { outDir: string },
 ): HostMount[];
@@ -374,6 +375,27 @@ export declare function resolveImageForSpawnAsync(opts?: Record<string, any>): P
 export declare function runPeerImageBuildWorker(opts: Record<string, any>): { ok: boolean; skipped: boolean; targetTag: string; logPath: string; error?: string };
 export declare function isCliEntrypoint(argv1: string | undefined, moduleUrl?: string): boolean;
 export declare function isLoopbackBindAddress(bind: unknown): boolean;
+export interface HostPiWsTarget {
+  port: number;
+  bind: string;
+  probeHost: string;
+  /** Set for the hub on another machine only. */
+  token?: string;
+  secure?: boolean;
+  remote?: boolean;
+}
+export declare function settingsWithoutHubTokens(filePath: string, outDir: string): string | null;
+export declare function resolveHostPiWsTarget(opts?: {
+  env?: Record<string, string | undefined>;
+  homeDir?: string;
+  lockfilePath?: string;
+  globalSettingsPath?: string;
+  timeoutMs?: number;
+}): Promise<HostPiWsTarget | null>;
+export declare function mintHostPiWsPeerToken(
+  target: HostPiWsTarget | null | undefined,
+  meta?: { label?: string; sessionId?: string; machine?: string },
+): Promise<{ token: string; tokenId: string } | null>;
 export declare function validatePodmanWsHubBind(
   wsHubTarget: { bind: string; port: number } | null | undefined,
 ): { ok: true } | { ok: false; bind: string; error: string };

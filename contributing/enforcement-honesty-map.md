@@ -133,10 +133,11 @@ Declares what is actually code-enforced versus prompt-only. A tier is about
   `settings_set` approval choice) and fail closed (`forbidden`) in headless subagent/supervised-peer sessions.
   Settings-mutating `pi-ws-server` RPCs (`machines.{add,remove,set_enabled,rotate_token,sync}`, `runtime.command`
   `settings-set`) verify a short-lived, action-bound, role-bound, single-use HMAC-SHA256 `_settingsAuth` proof derived
-  from `~/.pi/agent/.approval-hmac-key` (`0o600`, never in `process.env`, minted only from a verified proof), and
+  from `~/.pi/agent/.approval-hmac-key` (`0o600`, never in `process.env`, minted only from a verified proof; a session of a connected
+  machine signs with the secret of its hub connection, #2378), and
   `pidash-server` requires both a validated same-origin `Origin` header and a RAM-only `HttpOnly; SameSite=Strict`
   `pidash_ui_session` cookie on `/ws/browser` before relaying `settings-set` — rejecting unauthenticated loopback
-  `/ws/client`, `/ws/peer`, and `/ws/browser` sockets (e.g. `node -e`), remote callers, supervised peers, and
+  `/ws/client`, `/ws/peer`, and `/ws/browser` sockets (e.g. `node -e`), other remote callers, supervised peers, and
   subagents with `forbidden`. `scripts/check-architecture.mjs` (`single-settings-authority`) mechanically forbids
   direct, aliased, destructured, or dynamically loaded calls to low-level settings writers and direct or computed-path
   filesystem mutations targeting `pi-config-settings.json(c)` outside the single authority. Honest limit: as noted
