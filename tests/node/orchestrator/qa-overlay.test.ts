@@ -499,17 +499,20 @@ describe("extractQaHistory", () => {
     assert.equal(newerFollows.buriedLatest, null);
     assert.equal(newerFollows.backgroundTurnsAfterLatest, 0);
 
-    const newerUnanswered = extractQaHistory([
+    // The newer question takes the background reply as its answer (#2383); the older pair does not get it.
+    const newerSilent = extractQaHistory([
       userEntry("u1", "Old question"),
       assistantEntry("a1", [{ type: "text", text: "Old answer" }]),
-      userEntry("u2", "Newer unanswered question"),
+      userEntry("u2", "Newer question without a reply in its own turn"),
       customEntry("c1", "async-agent-result", "## Async Agent Result: job"),
       assistantEntry("a2", [{ type: "text", text: "Async job completed." }]),
     ]);
-    assert.equal(newerUnanswered.pairs.length, 1);
-    assert.equal(newerUnanswered.pairs[0].answerEntryId, "a1");
-    assert.equal(newerUnanswered.buriedLatest, null);
-    assert.equal(newerUnanswered.backgroundTurnsAfterLatest, 0);
+    assert.deepEqual(newerSilent.pairs.map((p) => [p.answerEntryId, p.laterReplies]), [
+      ["a2", undefined],
+      ["a1", undefined],
+    ]);
+    assert.equal(newerSilent.buriedLatest, null);
+    assert.equal(newerSilent.backgroundTurnsAfterLatest, 0);
   });
 
   it("excludes cron-dispatched slash commands recorded via cron-user-message", () => {
@@ -578,6 +581,72 @@ describe("later replies of background turns (#2383)", () => {
 
     const list = new QaListOverlay(fakeTui(), fakeTheme(), pairs, { index: 0, id: pairs[0].id }, () => {});
     assert.match(list.render(120).map(stripTerminalSequences).join("\n"), /\+2 later/);
+  });
+
+  it("uses the first later reply as the answer when the turn of the question ended without text", () => {
+    const silent = [
+      userEntry("u1", "Which port does the hub use?"),
+      assistantEntry("t1", [{ type: "toolCall", id: "tc1", name: "read", arguments: {} }]),
+      customEntry("c1", "async-agent-result", "## Async Agent Result: x"),
+    ];
+    assert.deepEqual(extractQaHistory(silent).pairs, []);
+
+    const answered = [...silent, assistantEntry("a1", text("The default port."), "2026-11-27T10:05:00.000Z")];
+    const history = extractQaHistory(answered);
+    const [pair] = history.pairs;
+    assert.equal(pair.answer, "The default port.");
+    assert.equal(pair.timestamp, "2026-11-27T10:05:00.000Z");
+    assert.equal(pair.jumpTargetEntryId, "a1");
+    assert.equal(pair.laterReplies, undefined);
+    assert.equal(history.buriedLatest, null);
+
+    const buried = extractQaHistory([
+      ...answered,
+      customEntry("c2", "async-agent-result", "## Async Agent Result: y"),
+      assistantEntry("a2", text("Tests passed.")),
+    ]);
+    assert.equal(buried.buriedLatest?.answerEntryId, "a1");
+    assert.equal(buried.backgroundTurnsAfterLatest, 1);
+    assert.deepEqual(buried.pairs[0].laterReplies?.map((r) => r.entryId), ["a2"]);
+  });
+
+  it("leaves out cancelled and failed responses", () => {
+    const stopped = (id: string, stopReason: string): QaSessionEntryInput =>
+      ({ type: "message", id, message: { role: "assistant", content: text("Partial"), stopReason } }) as QaSessionEntryInput;
+    const { pairs } = extractQaHistory([
+      ...question,
+      customEntry("c1", "async-agent-result", "## Async Agent Result: x"),
+      stopped("a2", "aborted"),
+      customEntry("c2", "async-agent-result", "## Async Agent Result: y"),
+      stopped("a3", "error"),
+      customEntry("c3", "async-agent-result", "## Async Agent Result: z"),
+      stopped("a4", "stop"),
+    ]);
+    assert.deepEqual(pairs[0].laterReplies?.map((r) => r.entryId), ["a4"]);
+  });
+
+  it("does not count a recovery message inside a background turn as another turn", () => {
+    const history = extractQaHistory([
+      ...question,
+      customEntry("c1", "async-agent-result", "## Async Agent Result: x"),
+      assistantEntry("a2", text("Malformed")),
+      customEntry("c2", "malformed-response-recovery", "Try again"),
+      assistantEntry("a3", text("Recovered")),
+    ]);
+    assert.equal(history.backgroundTurnsAfterLatest, 1);
+    assert.deepEqual(history.pairs[0].laterReplies?.map((r) => r.entryId), ["a3"]);
+  });
+
+  it("gives replies that are only code different quote labels", () => {
+    const code = text("```\nmake\n```");
+    const { pairs } = extractQaHistory([
+      ...question,
+      customEntry("c1", "async-agent-result", "## Async Agent Result: x"),
+      assistantEntry("a2", code),
+      customEntry("c2", "async-agent-result", "## Async Agent Result: y"),
+      assistantEntry("a3", code),
+    ]);
+    assert.deepEqual(pairs[0].sections.map((s) => s.label), ["later reply 1", "later reply 2"]);
   });
 
   it("leaves digits for later replies when the answer has many sections", () => {

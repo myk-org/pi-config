@@ -285,18 +285,19 @@ export function extractAnswerSections(markdown: string): QaSection[] {
 function extractPairSections(answer: string, replies: readonly QaLaterReply[]): QaSection[] {
   const reserved = Math.min(replies.length, MAX_RESERVED_REPLY_SECTIONS);
   const sections = extractAnswerSections(answer).slice(0, MAX_QUOTABLE_SECTIONS - reserved);
-  replies.forEach((reply, replyIndex) => {
+  for (const [replyIndex, reply] of replies.entries()) {
     const room = MAX_QUOTABLE_SECTIONS - sections.length;
+    if (room === 0) break;
     const repliesAfter = replies.length - 1 - replyIndex;
-    const label = extractAnswerTitle(reply.text);
+    const label = extractAnswerTitle(reply.text, `later reply ${replyIndex + 1}`);
     const own: QaSection[] = [
       { index: 0, kind: "reply", label, lineIndex: -1 },
       ...extractAnswerSections(reply.text).filter((s) => s.label !== label),
     ];
-    for (const section of own.slice(0, Math.min(room, Math.max(1, room - repliesAfter)))) {
+    for (const section of own.slice(0, Math.max(1, room - repliesAfter))) {
       sections.push({ ...section, index: sections.length + 1, replyIndex });
     }
-  });
+  }
   return sections;
 }
 
@@ -516,6 +517,17 @@ function cloneWalkState(state: QaWalkState): QaWalkState {
 
 function finalizePendingTurn(state: QaWalkState, hooks: QaWalkHooks): void {
   const pending = state.pending;
+  if (pending && !pending.answer) {
+    // The turn of the question ended without text: the first later reply is the best answer there is.
+    const first = pending.laterReplies.shift();
+    if (first) {
+      pending.answer = first.text;
+      pending.answerEntryId = first.entryId;
+      pending.answerTimestamp = first.timestamp;
+      pending.safeJumpEntryId = first.entryId;
+      pending.openToolCallIds.clear();
+    }
+  }
   if (!pending || !pending.answer || !pending.answerEntryId) {
     state.pending = null;
     return;
@@ -554,8 +566,7 @@ function finalizePendingTurn(state: QaWalkState, hooks: QaWalkHooks): void {
 
 /** The pending pair stays open, so that it can collect the replies of background turns. */
 function enterBackgroundTurnState(state: QaWalkState): void {
-  if (state.pending?.answer) state.pending.backgroundTurnReplied = false;
-  else state.pending = null;
+  if (state.pending) state.pending.backgroundTurnReplied = false;
   state.owner = "background";
   if (state.latestHumanHasAnswer) {
     state.backgroundTurnsAfterLatest += 1;
@@ -572,6 +583,7 @@ function handleCustomEntryKind(
   const kind = classifyCustomMessage(customType, display, details);
   const isIdleRecoveryAfterAnswer =
     kind === "mid-turn" &&
+    state.owner === "human" &&
     RECOVERY_CUSTOM_TYPES.has((customType || "").trim()) &&
     state.pending?.hasFinalTextAnswer === true;
   if (kind === "background" || isIdleRecoveryAfterAnswer) {
@@ -693,8 +705,10 @@ function stepQaEntry(
         state.latestHumanHasAnswer = true;
       }
     } else if (state.owner === "background") {
-      // Text next to tool calls is progress, not a reply.
-      if (state.pending && text && !hasToolCall) {
+      // Text next to tool calls is progress, and text of a cancelled or failed response is incomplete: no replies.
+      const { stopReason } = msg as { stopReason?: unknown };
+      const isReply = text && !hasToolCall && stopReason !== "aborted" && stopReason !== "error";
+      if (state.pending && isReply) {
         if (state.pending.backgroundTurnReplied) state.pending.laterReplies.pop();
         state.pending.laterReplies.push({
           entryId,
@@ -702,6 +716,11 @@ function stepQaEntry(
           ...(entryTimestamp ? { timestamp: entryTimestamp } : {}),
         });
         state.pending.backgroundTurnReplied = true;
+        if (!state.latestHumanHasAnswer) {
+          // This reply becomes the answer, so its own turn does not bury it.
+          state.latestHumanHasAnswer = true;
+          state.backgroundTurnCountedForTrigger = true;
+        }
       }
       if (state.latestHumanHasAnswer && !state.backgroundTurnCountedForTrigger) {
         state.backgroundTurnsAfterLatest += 1;
