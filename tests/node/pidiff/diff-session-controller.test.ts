@@ -303,6 +303,27 @@ describe("useDiffSessionController — React reconnect & SecurityError resilienc
 });
 
 describe("createDiffSessionController — URL deep-link, Podman sandboxes & unavailable-file editing (#1501, #1542)", () => {
+  it("opens no session by itself with ?view=sessions, until one is chosen", () => {
+    const first = makeSession({ sessionId: "one", cwd: "/repo/one" });
+    const second = makeSession({ sessionId: "two", cwd: "/repo/two" });
+    const sent: object[] = [];
+    const ctrl = createDiffSessionController({
+      send: (m) => { sent.push(m); return true; },
+      storage: createMemoryStorage({ "pidiff-session": JSON.stringify(first) }),
+      locationSearch: "?view=sessions",
+    });
+    assert.equal(ctrl.getState().activeSession, null);
+    ctrl.handleMessage({ type: "sessions-list", sessions: [first] });
+    ctrl.handleMessage({ type: "session_added", session: second });
+    assert.equal(ctrl.getState().activeSession, null);
+    assert.equal(ctrl.getState().sessions.length, 2);
+    assert.deepEqual(sent, []);
+
+    ctrl.switchSession(second);
+    ctrl.handleMessage({ type: "sessions-list", sessions: [first, second] });
+    assert.equal(ctrl.getState().activeSession?.sessionId, "two");
+  });
+
   it("parses deep-link params, selects by session/worktree/branch over localStorage, ignores stale diff_update, and honors late peer vs manual switch", () => {
     assert.equal(parseDeepLinkParams("?other=1"), null);
     assert.deepEqual(parseDeepLinkParams("?session=42%3A%2Frepo%2Fwt-a&worktree=%2Frepo%2Fwt-a&branch=feat%2Fa"), { session: "42:/repo/wt-a", worktree: "/repo/wt-a", branch: "feat/a" });

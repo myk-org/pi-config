@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useState } from "react";
 import { ChevronDown, ChevronRight, Hash, RefreshCw } from "lucide-react";
 import { cn } from "@/lib/utils";
-import { CopyButton } from "@/components/CopyButton";
+import { CopyButton } from "@ui/copy-button";
 import { createLogger } from "@/lib/create-logger";
 
 const log = createLogger("DiscordStatusSection");

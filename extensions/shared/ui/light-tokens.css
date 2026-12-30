@@ -1,0 +1,29 @@
+/* Light palette of PiDash and PiDiff. theme-tokens.css overrides it in dark mode. */
+:root {
+    --background: #fdfdfd;
+    --foreground: #1a1d21;
+    --card: #ffffff;
+    --card-foreground: #1a1d21;
+    --popover: #ffffff;
+    --popover-foreground: #1a1d21;
+    --primary: #1a1d21;
+    --primary-foreground: #ffffff;
+    --secondary: #eceef1;
+    --secondary-foreground: #1a1d21;
+    --muted: #eceef1;
+    --muted-foreground: #59616b;
+    --accent: #e6e9ed;
+    --accent-foreground: #1a1d21;
+    --destructive: #cf222e;
+    --border: #d9dde2;
+    --input: #d9dde2;
+    --ring: #2563eb;
+    --sidebar: #f5f6f7;
+    --sidebar-foreground: #1a1d21;
+    --sidebar-primary: #1a1d21;
+    --sidebar-primary-foreground: #ffffff;
+    --sidebar-accent: #e6e9ed;
+    --sidebar-accent-foreground: #1a1d21;
+    --sidebar-border: #e0e3e7;
+    --sidebar-ring: #2563eb;
+}

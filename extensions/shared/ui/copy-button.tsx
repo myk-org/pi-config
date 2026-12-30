@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState } from "react";
 import { Check, Copy } from "lucide-react";
 import { cn } from "@/lib/utils";
-import { copyTextInBrowser } from "@/lib/worktrees-panel-helpers";
+import { copyTextInBrowser } from "./copy-text";
 
 interface CopyButtonProps {
   text: string;

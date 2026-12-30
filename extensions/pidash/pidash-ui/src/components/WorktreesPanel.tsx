@@ -17,12 +17,12 @@ import { cn } from "@/lib/utils";
 import { createLogger } from "@/lib/create-logger";
 import {
   computeOpTimeoutMs,
-  copyTextInBrowser,
   getRemovableWorktrees,
   isSafePrUrl,
   pruneSelectedWorktreePaths,
   shouldAcceptWorktreesList,
 } from "@/lib/worktrees-panel-helpers";
+import { copyTextInBrowser } from "@ui/copy-text";
 import type { WorktreeDetailPayload, WorktreeItem, WorktreeOpResult } from "@/types";
 
 const log = createLogger("WorktreesPanel");

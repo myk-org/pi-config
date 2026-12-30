@@ -11,7 +11,7 @@ import type {
   RexDiscoverySummary,
   RexUserAction,
 } from "@/types";
-import { CopyButton } from "@/components/CopyButton";
+import { CopyButton } from "@ui/copy-button";
 
 interface Props {
   notify: (msg: string, level?: string) => void;

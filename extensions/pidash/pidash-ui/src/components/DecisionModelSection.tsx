@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { ChevronDown, ChevronRight, Cpu, RefreshCw } from "lucide-react";
 import { cn } from "@/lib/utils";
-import { CopyButton } from "@/components/CopyButton";
+import { CopyButton } from "@ui/copy-button";
 import { createLogger } from "@/lib/create-logger";
 
 const log = createLogger("DecisionModelSection");

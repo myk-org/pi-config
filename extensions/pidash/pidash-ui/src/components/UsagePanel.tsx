@@ -2,7 +2,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Calendar, ChevronDown, ChevronLeft, ChevronRight, ExternalLink, RefreshCw } from "lucide-react";
 import { cn } from "@/lib/utils";
 import { createLogger } from "@/lib/create-logger";
-import { CopyButton } from "./CopyButton";
+import { CopyButton } from "@ui/copy-button";
 import {
   buildCalendarMonthCells,
   buildStatuspageUsageUrl,

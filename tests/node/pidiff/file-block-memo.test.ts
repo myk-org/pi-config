@@ -40,10 +40,13 @@ if (!globalThis.WebSocket) {
 
 const {
   FileBlock,
+  HighlighterOptions,
   groupCommentsByFile,
   groupOpenFormsByFile,
   prepareDiffFiles,
+  prepareFileDiffs,
 } = await import("../../../extensions/pidiff/pidiff-ui/src/App.tsx");
+const { DEFAULT_VIEW } = await import("../../../extensions/pidiff/pidiff-ui/src/components/ViewMenu.tsx");
 
 describe("prepareDiffFiles", () => {
   it("sorts directories before root files and precomputes cacheKey on FileContents", () => {
@@ -89,13 +92,14 @@ describe("FileBlock memoization", () => {
       { name: "a.ts", status: "modified", oldContents: "1", newContents: "2", area: "unstaged" },
       { name: "b.ts", status: "modified", oldContents: "3", newContents: "4", area: "unstaged" },
     ]);
+    const diffs = prepareFileDiffs(prepared);
     const renders = new Map<string, number>([["a.ts", 0], ["b.ts", 0]]);
     const emptyComments: never[] = [];
     const emptyForms: never[] = [];
     const noop = () => {};
-    const prevHook = (globalThis as any).__onMultiFileDiffRender;
-    (globalThis as any).__onMultiFileDiffRender = (props: { oldFile?: { name?: string } }) => {
-      const name = props?.oldFile?.name;
+    const prevHook = (globalThis as any).__onFileDiffRender;
+    (globalThis as any).__onFileDiffRender = (props: { fileDiff?: { name?: string } }) => {
+      const name = props?.fileDiff?.name;
       if (name) renders.set(name, (renders.get(name) ?? 0) + 1);
     };
 
@@ -112,18 +116,11 @@ describe("FileBlock memoization", () => {
         ...prepared.map((f) =>
           createElement(FileBlock, {
             key: f.key,
-            oldFile: f.oldFile,
-            newFile: f.newFile,
+            fileDiff: diffs.get(f.key)!.fileDiff,
+            counts: diffs.get(f.key)!.counts,
             path: f.path,
-            diffStyle: "split",
-            diffIndicators: "bars",
-            lineDiffType: "word-alt",
-            disableBackground: false,
-            overflow: "scroll",
-            disableLineNumbers: false,
-            hunkSeparators: "line-info",
-            fontSize: 13,
-            theme: "pierre-dark",
+            view: DEFAULT_VIEW,
+            pageTheme: "dark",
             area: f.area,
             comments: f.path === "a.ts" ? commentsA : emptyComments,
             openForms: emptyForms,
@@ -157,7 +154,27 @@ describe("FileBlock memoization", () => {
       assert.equal(renders.get("a.ts"), 2);
       assert.equal(renders.get("b.ts"), 1, "unchanged FileBlock skipped via React.memo");
     } finally {
-      (globalThis as any).__onMultiFileDiffRender = prevHook;
+      (globalThis as any).__onFileDiffRender = prevHook;
+      await act(async () => { root.unmount(); });
+    }
+  });
+});
+
+describe("HighlighterOptions", () => {
+  it("sets the code theme and the changed words on the shared highlighter", async () => {
+    const set: unknown[] = [];
+    const pool = { setRenderOptions: async (options: unknown) => { set.push(options); } };
+    (globalThis as any).__pidiffWorkerPool = pool;
+    const root = createRoot(installReactDomShim());
+    try {
+      await act(async () => { root.render(createElement(HighlighterOptions, { theme: "auto", lineDiffType: "word-alt" })); });
+      await act(async () => { root.render(createElement(HighlighterOptions, { theme: "dracula", lineDiffType: "none" })); });
+      assert.deepEqual(set, [
+        { theme: { dark: "pierre-dark", light: "pierre-light" }, lineDiffType: "word-alt" },
+        { theme: "dracula", lineDiffType: "none" },
+      ]);
+    } finally {
+      delete (globalThis as any).__pidiffWorkerPool;
       await act(async () => { root.unmount(); });
     }
   });

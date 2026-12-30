@@ -1,18 +1,22 @@
-import { useMemo } from "react";
-import { GitBranch, Plus } from "lucide-react";
-import { Button } from "@ui/button";
+import { useEffect, useMemo, useState } from "react";
+import { FileDiff, GitBranch, Plus } from "lucide-react";
+import { Button, buttonVariants } from "@ui/button";
 import { AskPromptCard } from "@/components/MessageList";
 import { DecisionModelSection } from "@/components/DecisionModelSection";
 import { DiscordStatusSection } from "@/components/DiscordStatusSection";
 import { HubStatus } from "@/components/HubStatus";
-import { ProjectTile, projectName } from "@/components/ProjectTile";
+import { buildPidiffUrl } from "@/components/InfoBar";
+import { ProjectTile, projectName } from "@ui/project-tile";
 import { SkillsSection } from "@/components/SkillsSection";
 import { usePendingPrompts } from "@/hooks/usePendingPrompts";
 import { isSessionWaitingForInput, sessionRowDisplayLabel, type SidebarSessionPartitions } from "@/lib/pidash-ux-helpers";
+import { createLogger } from "@/lib/create-logger";
 import { cn } from "@/lib/utils";
 import type { MessageRole, SessionInfo } from "@/types";
 import { promptMessage } from "../../../../shared/pidash-transcript-reducer.ts";
 import { formatSessionCostUsd } from "../../../../shared/session-usage.ts";
+
+const log = createLogger("Overview");
 
 interface Props {
   /** All sessions that are not archived, grouped by state. */
@@ -73,6 +77,27 @@ function SessionRow({ s, nested, onOpen }: { s: SessionInfo; nested: boolean; on
   );
 }
 
+/** Opens PiDiff with the list of all sessions. Not shown while PiDiff is off or out of reach. */
+function PidiffLink({ connected }: { connected: boolean }) {
+  const [url, setUrl] = useState<string | null>(null);
+  useEffect(() => {
+    let live = true;
+    fetch("/api/daemons", { cache: "no-store" })
+      .then((res) => (res.ok ? res.json() : null))
+      .then((data) => {
+        if (live) setUrl(buildPidiffUrl(null, data?.pidiff?.running ? data.pidiff.port : null, undefined, data?.pidiff?.bind, data?.lanHost));
+      })
+      .catch((err) => log.warn("failed to ask for the PiDiff address", { err: String(err) }));
+    return () => { live = false; };
+  }, [connected]);
+  if (!url) return null;
+  return (
+    <a href={url} target="_blank" rel="noreferrer" title="Open PiDiff with all sessions" className={buttonVariants({ size: "sm", variant: "outline" })}>
+      <FileDiff className="mr-1 size-4" aria-hidden="true" />PiDiff
+    </a>
+  );
+}
+
 /** All sessions by state, the questions that wait for an answer, and the state of the system. */
 export function Overview({
   byState, activeCwd, statsRevision, extraAttentionIds, connected, hasSession, hotkeysPaused,
@@ -103,11 +128,14 @@ export function Overview({
               {!hasSession && " Select a session to open it."}
             </p>
           </div>
-          {onNewSession && (
-            <Button size="sm" className="bg-blue-600 text-white hover:bg-blue-700" onClick={onNewSession}>
-              <Plus className="mr-1 size-4" aria-hidden="true" />New session
-            </Button>
-          )}
+          <div className="flex items-center gap-2">
+            <PidiffLink connected={connected} />
+            {onNewSession && (
+              <Button size="sm" className="bg-blue-600 text-white hover:bg-blue-700" onClick={onNewSession}>
+                <Plus className="mr-1 size-4" aria-hidden="true" />New session
+              </Button>
+            )}
+          </div>
         </div>
 
         {waiting.length > 0 && (

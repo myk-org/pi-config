@@ -1,7 +1,9 @@
 @import "tailwindcss";
+@source "../../../shared/ui";
 @import "tw-animate-css";
 @import "shadcn/tailwind.css";
 @import "@fontsource-variable/geist";
+@import "../../../shared/ui/light-tokens.css";
 @import "../../../shared/ui/theme-tokens.css";
 
 @custom-variant dark (&:is(.dark *));
@@ -9,6 +11,9 @@
 @theme inline {
     --font-heading: var(--font-sans);
     --font-sans: 'Geist Variable', sans-serif;
+    --font-mono: 'JetBrains Mono', 'SF Mono', 'Fira Code', 'Cascadia Code', ui-monospace, monospace;
+    --color-sidebar: var(--sidebar);
+    --color-sidebar-border: var(--sidebar-border);
     --color-ring: var(--ring);
     --color-input: var(--input);
     --color-border: var(--border);
@@ -50,12 +55,17 @@
   }
 }
 
+/* iOS zooms into fields with a smaller font. */
+@media (max-width: 767px) {
+  input, select, textarea { font-size: 16px !important; }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *, ::before, ::after { animation-duration: 0s !important; animation-iteration-count: 1 !important; transition-duration: 0s !important; }
+}
+
 /* Scrollbar */
-::-webkit-scrollbar { width: 6px; height: 6px; }
-::-webkit-scrollbar-track { background: transparent; }
-::-webkit-scrollbar-thumb { background: var(--pi-scrollbar-thumb); border-radius: 3px; }
-::-webkit-scrollbar-thumb:hover { background: var(--pi-scrollbar-thumb-hover); }
-* { scrollbar-width: thin; scrollbar-color: var(--pi-scrollbar-thumb) transparent; }
+* { scrollbar-width: thin; scrollbar-color: color-mix(in srgb, var(--muted-foreground) 45%, transparent) transparent; }
 
 html, body, #root { height: 100dvh; height: 100vh; }
 @supports (height: 100dvh) { html, body, #root { height: 100dvh; } }

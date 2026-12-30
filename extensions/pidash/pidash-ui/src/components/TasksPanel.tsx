@@ -2,7 +2,7 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import { ChevronDown, ChevronRight } from "lucide-react";
 import { cn } from "@/lib/utils";
 import { createLogger } from "@/lib/create-logger";
-import { CopyButton } from "@/components/CopyButton";
+import { CopyButton } from "@ui/copy-button";
 import type { TaskItem } from "@/types";
 
 const log = createLogger("TasksPanel");

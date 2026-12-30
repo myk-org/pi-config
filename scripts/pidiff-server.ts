@@ -36,7 +36,7 @@ import {
   type WsHubSessionRecord,
 } from "../extensions/shared/ws-hub-protocol.ts";
 import { pidiffStoppedPath, writePidiffLock } from "../extensions/pidiff/lockfile.ts";
-import { getSetting } from "../extensions/orchestrator/project-settings.ts";
+import { getSetting, resolvePidashBind } from "../extensions/orchestrator/project-settings.ts";
 import { checkHealth } from "../extensions/shared/daemon-health.ts";
 import { normalizeRemoteMachinesList } from "../extensions/shared/remote-machines.ts";
 import { buildRexAttachPlan } from "../extensions/shared/rex-remote.ts";
@@ -896,6 +896,10 @@ export async function startPidiffServer(opts: StartPidiffServerOptions = {}): Pr
           browsers: browserClients.size,
           wsHubConnected: wsClient.isConnected(),
           uptime: process.uptime(),
+          // For the link back to PiDash.
+          pidash: getSetting(os.homedir(), "pidash_enable")
+            ? { port: Number(getSetting(os.homedir(), "pidash_port")), bind: resolvePidashBind(os.homedir()) }
+            : null,
         }),
       );
       return;

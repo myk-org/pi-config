@@ -1,5 +1,5 @@
 /**
- * Pierre MultiFileDiff cache keys must include contents, not just path.
+ * Pierre cache keys must include contents, not just path.
  * Run with: npx tsx --test tests/node/pidiff/file-cache-key.test.ts
  */
 import { describe, it } from "node:test";

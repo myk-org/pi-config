@@ -186,6 +186,11 @@ export function parseDeepLinkParams(search?: string): DeepLinkParams | null {
   }
 }
 
+/** `?view=sessions` (from the PiDash overview) shows all sessions and opens none. */
+export function wantsSessionList(search?: string): boolean {
+  return new URLSearchParams(search ?? "").get("view") === "sessions";
+}
+
 /**
  * Resolve a deep-link request against available pidiff sessions.
  * Priority: exact `sessionId` → session `cwd` matching `worktree` → session containing
@@ -335,6 +340,8 @@ export function createDiffSessionController(
   const { send, storage, timeoutMs = DEFAULT_REQUEST_TIMEOUT_MS } = options;
   const initialStale = Boolean(options.initialStale);
   let pendingDeepLink = parseDeepLinkParams(options.locationSearch);
+  /** Until the user picks a session. */
+  let listOnly = !pendingDeepLink && wantsSessionList(options.locationSearch);
 
   const listeners = new Set<() => void>();
   let sessionBound = false;
@@ -345,7 +352,7 @@ export function createDiffSessionController(
   let loadingTimer: ReturnType<typeof setTimeout> | null = null;
   let refreshTimer: ReturnType<typeof setTimeout> | null = null;
 
-  const initialSession = pendingDeepLink ? null : readStoredSession(storage);
+  const initialSession = pendingDeepLink || listOnly ? null : readStoredSession(storage);
   const initialComments = readStoredComments(storage);
 
   let state: DiffSessionState = {
@@ -455,6 +462,7 @@ export function createDiffSessionController(
     const resetWorktree = opts?.resetWorktree ?? false;
     const clearStaleWorktrees = opts?.clearStaleWorktrees ?? false;
     sessionBound = true;
+    listOnly = false;
     endedSession = null;
     commitsRequested = false;
     clearRefreshTimer();
@@ -664,7 +672,7 @@ export function createDiffSessionController(
             return;
           }
         }
-        if (!sessionBound && sessions.length > 0) {
+        if (!sessionBound && !listOnly && sessions.length > 0) {
           // If a pending deep link names an existing session whose worktree is not yet listed,
           // prefer that session over saved/first so sandbox probing targets the right repository.
           const deepLinkSession = pendingDeepLink?.session
@@ -712,7 +720,7 @@ export function createDiffSessionController(
             return;
           }
         }
-        if (!sessionBound && (!endedSession || successorOfEnded([ev.session]))) {
+        if (!sessionBound && !listOnly && (!endedSession || successorOfEnded([ev.session]))) {
           log.info("auto-selected added session", { sessionId: ev.session.sessionId });
           bindSession(ev.session, { resetWorktree: true, sessions: nextSessions });
           maybeProbePendingDeepLinkWorktree(ev.session);

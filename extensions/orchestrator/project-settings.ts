@@ -2507,7 +2507,7 @@ export function getPiWsHubToken(cwd: string = process.cwd()): string {
  * `resolveSetting` reports an explicitly stored default as source "D", and the server treats the presence of a key as
  * a decision, so this looks into the global file itself.
  */
-function resolveBindNextToHub(cwd: string, ownKey: "pidiff_bind" | "statuspage_bind"): { bind: string; fromHub: boolean } {
+function resolveBindNextToHub(cwd: string, ownKey: "pidash_bind" | "pidiff_bind" | "statuspage_bind"): { bind: string; fromHub: boolean } {
   const globalSettings = readSettingsFile(getGlobalSettingsPath());
   for (const [key, fromHub] of [["pi_ws_bind", true], [ownKey, false]] as const) {
     const env = resolveSetting(cwd, key);
@@ -2525,6 +2525,7 @@ export function resolveStatuspageBind(cwd: string): { bind: string; remoteReadOn
   return { bind, remoteReadOnly: fromHub };
 }
 
+export const resolvePidashBind = (cwd: string): string => resolveBindNextToHub(cwd, "pidash_bind").bind;
 export const resolvePidiffBind = (cwd: string): string => resolveBindNextToHub(cwd, "pidiff_bind").bind;
 
 let inMemoryFallbackHubToken: string | null = null;
