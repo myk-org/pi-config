@@ -1067,6 +1067,7 @@ A link or `..` that leads out of these folders is checked like any other path. T
 - `for d in x y; do ls ~/.pi/logs/$d; done` is checked once for each listed value.
 - Text that `echo` or `printf` only prints is not a path, unless another command then runs or reads it.
 - With the decision model on, a flagged command passes when its `$(...)` output is only printed (`R=$(cmd); echo "$R"`) and the command inside stays in the project. Output used as a path or a command stays blocked.
+- A flagged command with `../` passes when every path in it stays in the project, links and `cd` included. This covers simple commands only: `cat`, `echo`, `grep`, `head`, `ls`, `mkdir`, `pwd`, `rg`, `tail`, `touch` and `wc`, joined with `;`, `&&` or `|`. Search patterns and printed text are checked like paths, so `grep /text ../a.txt` stays blocked, as does everything else with `../` once the model flags it.
 - `ssh host '...'` runs on the other machine, so a `cd` in it is not a local one. Local redirects and `$(...)` are still checked.
 - Arguments of a function that only puts them in a `curl` or `wget` URL are not paths.
 

@@ -3062,6 +3062,19 @@ describe("a flagged command with $(...) that stays inside the project (#2348)", 
     }
   });
 
+  it("follows links and `..` to the real place (#2368)", async (t) => {
+    stubFileSystem(t, { [`${root}/sub/link2`]: "/virtual/other/deep", [`${root}/in`]: `${root}/x/y`, [`${root}/out `]: "/virtual/other/x" });
+    assert.equal(await flagged("cat sub/../a.txt"), "allow");
+    assert.equal(await flagged("cat in/../a.txt"), "allow");
+    assert.equal(await flagged("cat sub/link2/../a.txt"), "block");
+    assert.equal(await flagged("cat in/../../../a.txt"), "block");
+    assert.equal(await flagged("cat sub/../../a.txt"), "block");
+    assert.equal(await flagged("cat 'out ' sub/../a.txt"), "block");
+    assert.equal(await flagged("cat 'sub/../out '"), "block");
+    assert.equal(await flagged("cat 'out /b/..'"), "block");
+    assert.equal(await flagged("cd sub; cat ../a.txt"), "block", "the folder does not exist");
+  });
+
   it("still blocks output that can become a path or a command, and outside paths inside $(...)", async (t) => {
     stubFileSystem(t, { [`${root}/link`]: "/virtual/other", [`${root}/sub/link2`]: "/virtual/other" });
     for (const command of [

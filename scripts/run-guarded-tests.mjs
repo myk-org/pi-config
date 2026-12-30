@@ -438,6 +438,10 @@ export function usesNodeImportTsx(cmd, args) {
 /** pidiff-ui is an npm workspace: the root install covers it, and its own would add a second React. */
 const PIDASH_UI_DIR = "extensions/pidash/pidash-ui";
 
+/** The full suite takes a few minutes. Without a limit, one stuck step blocks a commit forever (#2368). */
+const RUN_LIMIT_MS = 20 * 60 * 1000;
+const RUN_LIMIT = Object.freeze({ timeout: RUN_LIMIT_MS, killSignal: "SIGKILL" });
+
 /** All an install needs from the caller; everything else may hold secrets. */
 const INSTALL_ENV_KEYS = [
   "PATH", "LANG", "LC_ALL", "NODE_EXTRA_CA_CERTS",
@@ -459,6 +463,7 @@ function installMissingUiDependencies(cwd, args, spawn, env, isolation) {
     cwd,
     env: { ...buildGuardedEnv({ ...allowed, HOME: isolation.homeDir }, isolation), NPM_CONFIG_OFFLINE: "false" },
     stdio: "inherit",
+    ...RUN_LIMIT,
   });
   return result.status === 0;
 }
@@ -479,18 +484,32 @@ export function supportsPrivateNetwork(platform = process.platform, spawn = spaw
 /** Say which protections this machine cannot give, so nobody relies on them. */
 function reportReducedIsolation(stderr) {
   const missing = ["no private network: tests could reach real ports (needs Linux with unshare, ip, setpriv and user namespaces)"];
-  if (!fs.existsSync("/proc/self/environ")) missing.push("no /proc: a process left behind by a test is not detected");
+  if (process.platform !== "darwin" && !fs.existsSync("/proc/self/environ")) missing.push("no /proc: a process left behind by a test is not detected");
   log.warn("guarded_tests_reduced_isolation", { platform: process.platform, missing });
   for (const line of missing) stderr.write(`run-guarded-tests: warning: ${line}\n`);
 }
 
-/** Find live processes whose environment points into `isoRoot`: only a test can have started them. */
-export function findLeftoverProcesses(isoRoot, procDir = "/proc") {
+/** Null when the processes cannot be listed. macOS has no /proc, but `ps -E` prints the environment of the user's own processes after the command. */
+export function findLeftoverProcessesWithPs(isoRoot, spawn = spawnSync) {
+  const result = spawn("ps", ["-axww", "-E", "-o", "pid=", "-o", "command="], {
+    encoding: "utf8", maxBuffer: 64 * 1024 * 1024, timeout: 10_000,
+  });
+  if (result.status !== 0) return null;
+  return result.stdout.split("\n").flatMap((line) => {
+    const match = /^\s*(\d+)\s+(.*)$/.exec(line);
+    if (!match || Number(match[1]) === process.pid || !match[2].includes(`=${isoRoot}${path.sep}`)) return [];
+    return [{ pid: Number(match[1]), command: match[2].split(/ (?=[A-Za-z_]\w*=)/)[0] }];
+  });
+}
+
+/** Find live processes whose environment points into `isoRoot`: only a test can have started them. Null when unknown. */
+export function findLeftoverProcesses(isoRoot, procDir = "/proc", platform = process.platform) {
+  if (platform === "darwin") return findLeftoverProcessesWithPs(isoRoot);
   let pids;
   try {
     pids = fs.readdirSync(procDir).filter((name) => /^\d+$/.test(name) && Number(name) !== process.pid);
   } catch {
-    return []; // No /proc on this platform.
+    return null; // No /proc on this platform.
   }
   const found = [];
   for (const pid of pids) {
@@ -510,11 +529,11 @@ export function findLeftoverProcesses(isoRoot, procDir = "/proc") {
 function stopLeftoverProcesses(isoRoot, { graceMs = 2000, find = findLeftoverProcesses, kill = process.kill } = {}) {
   const deadline = Date.now() + graceMs;
   let left = find(isoRoot);
-  while (left.length > 0 && Date.now() < deadline) {
+  while (left?.length > 0 && Date.now() < deadline) {
     Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 100);
     left = find(isoRoot);
   }
-  for (const { pid } of left) {
+  for (const { pid } of left ?? []) {
     try {
       kill(pid, "SIGKILL");
     } catch {
@@ -558,7 +577,7 @@ export function runGuardedTests(argv, options = {}) {
   const beforeDaemons = snapshotDaemonLockfiles(daemonLockPaths, isPidAliveFn);
   const beforeReloadFlags = snapshotReloadFlags(reloadFlagPaths);
 
-  const isolation = createIsolationWorkspace();
+  const isolation = options.isolation ?? createIsolationWorkspace();
   for (const key of ["TMPDIR", "TEMP", "TMP"]) {
     const val = env[key];
     if (typeof val === "string" && isOversizedTmpDir(val)) {
@@ -585,7 +604,7 @@ export function runGuardedTests(argv, options = {}) {
   try {
     if (!installMissingUiDependencies(cwd, args, spawn, env, isolation)) {
       log.error("guarded_tests_ui_dependencies_failed", { cwd });
-      stderr.write("run-guarded-tests: could not install the PiDash UI dependencies\n");
+      stderr.write("run-guarded-tests: could not install the PiDash UI dependencies (npm failed, or took over 20 minutes)\n");
       return 1;
     }
     const childEnv = buildGuardedEnv(env, isolation);
@@ -593,7 +612,7 @@ export function runGuardedTests(argv, options = {}) {
     const privateNetwork = options.privateNetwork ?? (spawn === spawnSync && supportsPrivateNetwork());
     if (!privateNetwork && spawn === spawnSync && options.privateNetwork === undefined) reportReducedIsolation(stderr);
     const [runCmd, runArgs] = privateNetwork ? ["unshare", [...PRIVATE_NETWORK_PREFIX, cmd, ...args]] : [cmd, args];
-    result = spawn(runCmd, runArgs, { cwd, env: childEnv, stdio: options.stdio ?? "inherit" });
+    result = spawn(runCmd, runArgs, { cwd, env: childEnv, stdio: options.stdio ?? "inherit", ...RUN_LIMIT });
     leftovers = stopLeftoverProcesses(isolation.isoRoot, options.leftovers);
   } finally {
     if (autoAfkFile) {
@@ -615,6 +634,17 @@ export function runGuardedTests(argv, options = {}) {
   const reloadFlagChanges = diffReloadFlags(beforeReloadFlags, afterReloadFlags);
 
   let tripwireTripped = false;
+
+  if (result.error?.code === "ETIMEDOUT") {
+    tripwireTripped = true;
+    log.error("guarded_tests_time_limit", { cmd, limitMs: RUN_LIMIT_MS });
+    stderr.write(
+      `ERROR: the tests did not finish within ${RUN_LIMIT_MS / 60_000} minutes, so the run was stopped. ` +
+        (leftovers
+          ? "The processes listed below, if any, were still running: a test file among them is stuck.\n"
+          : "Processes they started may still be running: this machine cannot list them.\n"),
+    );
+  }
 
   if (settingsChanges.length > 0) {
     tripwireTripped = true;
@@ -645,12 +675,14 @@ export function runGuardedTests(argv, options = {}) {
     }
   }
 
-  if (leftovers.length > 0) {
+  if (leftovers?.length > 0) {
     tripwireTripped = true;
     log.error("guarded_tests_leftover_processes", { leftovers });
     stderr.write("ERROR: unit tests left process(es) running (now stopped)!\n");
     for (const { pid, command } of leftovers) {
-      stderr.write(`  ${pid}: ${command.slice(0, 300)}\n`);
+      // Node passes many options to a test process, and the name of the test file comes last.
+      const shown = command.length > 300 ? `${command.slice(0, 60)} ... ${command.slice(-240)}` : command;
+      stderr.write(`  ${pid}: ${shown}\n`);
     }
   }
 

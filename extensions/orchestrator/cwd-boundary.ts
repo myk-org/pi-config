@@ -16,6 +16,7 @@
 import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import {
+  accessSync,
   closeSync,
   constants as fsConstants,
   existsSync,
@@ -49,6 +50,7 @@ import {
   tokenize,
   unquotedSegments,
 } from "./bash-policy.js";
+import { parentPathsStayInside } from "./parent-paths.js";
 import {
   expandWildcards,
   hasLinkOut,
@@ -5875,7 +5877,7 @@ function takeOutOfDoubleQuotes(text: string, names: ReadonlySet<string>, inner: 
 /**
  * Deterministic Stage-A verification that every explicit path/token in `command`
  * stays strictly inside `workspace_cwd` (or Stage-A allowlists / read-only installed
- * skills) with zero `..`, zero unallowlisted outside absolute/`~` paths (including
+ * skills) with zero `..` (except what `parentPathsStayInside` clears), zero unallowlisted outside absolute/`~` paths (including
  * option-attached paths like `-C/etc` or `--dir=/etc`), zero inline/obfuscated exec
  * (`python3 -c`, `node -e`, `bash -c`, `awk`, `sed`, `eval`, `base64`, `xxd`, `rev`),
  * zero unresolved `$VAR` expansions, and zero disallowed escaping symlinks.
@@ -5898,6 +5900,32 @@ function isCommandStrictlyInsideWorkspaceOrExempt(
   homeDir: string,
 ): boolean {
   if (rawScan.unresolved.length > 0) return false;
+  if (
+    DOTDOT_TRAVERSAL_RE.test(command) &&
+    parentPathsStayInside(command, {
+      cwd,
+      env,
+      isRealFolder: (path) => {
+        try {
+          // A link would make `..` mean two things: `cd` goes back the way it came, programs go to the real parent.
+          accessSync(path, fsConstants.X_OK);
+          return realpathSync(path) === path && statSync(path).isDirectory();
+        } catch {
+          return false;
+        }
+      },
+      isInside: (path, from) => {
+        if (SAFE_DEV_NULL_PATHS.has(path)) return true;
+        // The resolvers trim names and expand `~`, but a quoted name reaches the program as it is.
+        if (path.startsWith("~") || normalizeToolPath(path) !== path) return false;
+        const real = resolvePathThroughSymlinks(path, from, homeDir);
+        if (normalizeToolPath(real) !== real) return false;
+        return isPathInsideFolder(resolveCanonicalPath(real, from, homeDir), boundaryRoot);
+      },
+    })
+  ) {
+    return true;
+  }
   const printed = takeOutPrintedSubstitutions(inlineLeadingAssignments(command), env);
   if (!printed) return false;
   for (const inner of printed.inner) {
