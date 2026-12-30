@@ -13,6 +13,7 @@ import {
   installService,
   isServiceInstalled,
   isServiceSupported,
+  removeOldServices,
   removeServiceEnv,
   removeService,
   saveServiceEnv,
@@ -33,6 +34,7 @@ const installed = (): boolean => isServiceInstalled() || hasOldServices();
 
 async function statusText(): Promise<string> {
   const state = await serviceState();
+  if (!state && hasOldServices()) return "The services of an older pi-config are on. /pi-service on replaces them with the one of the hub.";
   if (!state) return "The service is off: the hub starts with Pi, and PiDash, PiDiff and the Status Page start with the hub. Turn it on with /pi-service on.";
   const reason = state === "running" ? "" : serviceTarget().enabled ? " (/pi-service on starts it)" : " (this machine uses the hub of another machine, pi_ws_remote_url)";
   const missing = variablesTheServiceLacks();
@@ -113,6 +115,7 @@ export function registerPiService(pi: ExtensionAPI, executorOf: (name: string) =
         if (action === "env") stopThroughService();
         const taken = await handOver(ctx, action !== "off");
         stopOld?.();
+        if (action === "on" && taken) removeOldServices();
         if (action === "off") removeServiceEnv();
         log.info("service_changed", { action, taken });
         if (!taken) notes.push(`The service could not take over the hub. ${ctx.hasUI ? "Another open Pi with an older version may have started one first: run /reload there, then /pi-service on again" : "If Pi started it before, use /pi-service on inside Pi"}. The log is ~/.pi/logs/pi-ws-server/daemon.log.`);

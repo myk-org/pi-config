@@ -753,7 +753,7 @@ describe("createDaemonClient lifecycle (#1358)", () => {
   it("formats /<name> status URL using concrete LAN bind IP via getBind", async () => {
     const h = makeClient({
       port: 19500,
-      getBind: () => "192.168.42.10",
+      getBind: () => "192.0.2.10",
       probeHealth: async () => true,
     });
     const { ctx, notifications } = createFakeCtx();
@@ -761,7 +761,7 @@ describe("createDaemonClient lifecycle (#1358)", () => {
     await h.commands.get("testd").handler("status", ctx);
     assert.equal(
       notifications[0].msg,
-      "Server: running\nPort: 19500\nExtension: disconnected\nURL: http://192.168.42.10:19500",
+      "Server: running\nPort: 19500\nExtension: disconnected\nURL: http://192.0.2.10:19500",
     );
   });
 
@@ -785,14 +785,14 @@ describe("createDaemonClient lifecycle (#1358)", () => {
     const h = makeClient({
       port: 19501,
       getHost: () => "127.0.0.1",
-      getDisplayUrl: (port) => `http://192.168.99.5:${port}`,
+      getDisplayUrl: (port) => `http://192.0.2.10:${port}`,
     });
     const { ctx, notifications } = createFakeCtx();
 
     await h.commands.get("testd").handler("start", ctx);
     assert.deepEqual(notifications.map((n) => n.msg), [
       "Starting testd server...",
-      "testd is running at http://192.168.99.5:19501",
+      "testd is running at http://192.0.2.10:19501",
     ]);
     assert.equal(h.sockets[0]?.url, "ws://127.0.0.1:19501/ws/pi");
   });
@@ -1010,6 +1010,7 @@ describe("restartOutdatedHub", () => {
         if (!move) throw new Error("systemd does not answer.");
         return [];
       },
+      removeOld: () => { actions.push("remove"); },
     });
     return { actions, notices };
   }
@@ -1037,10 +1038,16 @@ describe("restartOutdatedHub", () => {
 
   it("replaces the four old services, and starts the hub even when it is not outdated", async () => {
     const { actions, notices } = await check({ version: "8.18.0", move: true });
-    assert.deepEqual(actions, ["install", "restart"]);
+    assert.deepEqual(actions, ["install", "restart", "remove"]);
     assert.match(notices.join(), /four pi-config services became one/);
-    assert.deepEqual((await check({ status: { running: false }, move: true })).actions, ["install", "restart"], "its old service may have been stopped");
-    assert.deepEqual((await check({ status: { remote: true }, move: true })).actions, ["install"], "nothing starts here with a remote hub");
+    assert.deepEqual((await check({ status: { running: false }, move: true })).actions, ["install", "restart", "remove"], "its old service may have been stopped");
+    assert.deepEqual((await check({ status: { remote: true }, move: true })).actions, ["install", "remove"], "nothing starts here with a remote hub");
+  });
+
+  it("keeps the old services when the new hub does not start", async () => {
+    const { actions, notices } = await check({ version: "8.17.1", restarts: false, move: true });
+    assert.deepEqual(actions, ["install", "restart"]);
+    assert.match(notices.join(), /did not restart.*services of the older version stay/);
   });
 
   it("gives the reason when the old services cannot be replaced, and still updates the hub", async () => {

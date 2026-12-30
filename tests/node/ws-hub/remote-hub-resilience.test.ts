@@ -1147,7 +1147,8 @@ describe("Hub restart re-adoption & offline reply recovery (#1976)", () => {
     );
 
     const port = await findFreePort();
-    const lockfilePath = path.join(piDir, "pi-ws-server.lock");
+    // Not the lock file of the main hub: that one starts PiDash, PiDiff and the Status Page.
+    const lockfilePath = path.join(piDir, "test-hub.lock");
     const serverScript = path.resolve(import.meta.dirname, "../../../scripts/pi-ws-server.ts");
     const childEnv = isolatedChildEnv(homeDir, {
       PI_WS_PORT: String(port),

@@ -27,7 +27,7 @@ import { findJitiPath } from "./find-jiti.js";
 import { resolvePackageRoot } from "./package-root.js";
 import { DEFAULT_BIND_ADDRESS, formatHostForUrl, resolveReachableUrl } from "./lan-host.js";
 import { hasInteractiveTui, isHeadlessChildSession, isLiveExtensionCtx } from "./live-ctx.js";
-import { hasOldServices, installService, startThroughService } from "./user-service.js";
+import { hasOldServices, installService, removeOldServices, startThroughService } from "./user-service.js";
 import { JITI_ENV, type WebServerAction } from "./web-servers.js";
 
 const log = createLogger("daemon-manager");
@@ -462,12 +462,13 @@ export function registerDaemonCommand(
 /**
  * Restarts the hub of this machine, and its servers with it, when it still runs the code from before an update.
  * A hub that is newer than this session is left alone, so two sessions never replace each other's hub.
- * The four services of an older version become the one of the hub first.
+ * The four services of an older version become the one of the hub. They go last: when the hub does not start, their
+ * servers run on, and the next Pi tries again.
  */
 export async function restartOutdatedHub(
   ctx: any,
   execute: DaemonActionExecutor | undefined,
-  { own = RUNNING_VERSION, readVersion = readServerVersion, lock = lockOutdatedCheck, hasOld = hasOldServices, install = installService } = {},
+  { own = RUNNING_VERSION, readVersion = readServerVersion, lock = lockOutdatedCheck, hasOld = hasOldServices, install = installService, removeOld = removeOldServices } = {},
 ): Promise<void> {
   // One session at a time, so that none restarts a hub another session has just replaced.
   const release = lock();
@@ -483,7 +484,6 @@ export async function restartOutdatedHub(
       try {
         install();
         moved = true;
-        log.info("old_services_replaced");
       } catch (error) {
         log.error("old_services_replace_failed", { error: String(error) });
         say(`The services of the older pi-config could not be replaced by the new one: ${error instanceof Error ? error.message : String(error)} Try /pi-service on.`, "error");
@@ -491,7 +491,10 @@ export async function restartOutdatedHub(
     }
     const { running, port, remote } = await execute("status", ctx);
     if (remote) {
-      if (moved) say(MOVED_TEXT, "info");
+      if (moved) {
+        removeOld();
+        say(MOVED_TEXT, "info");
+      }
       return;
     }
     const version = running && port ? await readVersion(port) : undefined;
@@ -499,12 +502,14 @@ export async function restartOutdatedHub(
     // The session can end while the hub answers. After the move the hub has to start the servers of the old services.
     if ((!moved && !outdated) || !isLiveExtensionCtx(ctx)) return;
     result = await execute("restart", ctx, { notifyProgress: false });
-    if (result.ok) log.info("outdated_hub_restarted", { from: version, to: own });
-    else log.error("outdated_hub_restart_failed", { from: version, to: own, text: result.text });
+    if (result.ok) {
+      log.info("outdated_hub_restarted", { from: version, to: own });
+      if (moved) removeOld();
+    } else log.error("outdated_hub_restart_failed", { from: version, to: own, text: result.text });
   } finally {
     release();
   }
-  if (!result.ok) say(`pi-config was updated to ${own}, but the hub did not restart. Try /pi-ws restart.`, "error");
+  if (!result.ok) say(`pi-config was updated to ${own}, but the hub did not restart. Try /pi-ws restart.${moved ? " The services of the older version stay until it runs." : ""}`, "error");
   else say(moved ? MOVED_TEXT : `pi-config was updated to ${own}, so the hub, PiDash, PiDiff and the Status Page were restarted.`, "info");
 }
 

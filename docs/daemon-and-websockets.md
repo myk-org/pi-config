@@ -82,7 +82,7 @@ The hub, and with it PiDash (with the Discord bot), pidiff, and the Status Page,
 `/pi-service on` hands the hub to the service manager of your user account (`systemd --user` on Linux, `launchd` on macOS). It needs no root and is off by default; the installer asks new users.
 
 - **`/pi-service on`** creates one service, `pi-config-hub`. The hub runs the other servers and starts a crashed one again.
-- **After an update from a version with four services,** the first Pi you start replaces them with this one and says so. You need no command. If it does not work, a message gives the reason, and `/pi-service on` tries again.
+- **After an update from a version with four services,** the first Pi you start replaces them with this one and says so. You need no command. The old services stay until the new hub runs. If it does not work, a message gives the reason, and the next Pi or `/pi-service on` tries again.
 - **`/pi-service off`** removes the service. The servers start with Pi again.
 - **`/pi-service status`** shows what runs, as does the hub status in the PiDash sidebar and `service` in `GET /api/daemons`. It also names variables of your shell that the service lacks or has with another value.
 - **`/pi-service env`** gives the service these variables, such as `GITHUB_TOKEN` or `DISCORD_*`, and restarts the servers. `/pi-service on` asks about them too. Run it again after you changed a token. They are stored as plain text in `~/.pi/service.env`, readable only by you; you can also edit that file (`NAME='value'`, one per line), for example to remove a variable. `/pi-service off` deletes it. Ports and the address come only from the settings.

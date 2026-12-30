@@ -212,9 +212,11 @@ export function stopThroughService(pid?: number | null, run: Run = defaultRun): 
   else if (!succeeds(run, "systemctl", ["--user", "stop", unitName("hub")])) log.warn("service_stop_failed");
 }
 
-/** Writes and enables the service of the hub, and removes the ones of an older version. The caller restarts the hub. Returns what the user has to know. */
+/**
+ * Writes and enables the service of the hub. The caller restarts the hub, and calls `removeOldServices` once it runs.
+ * Returns what the user has to know.
+ */
 export function installService(run: Run = defaultRun): string[] {
-  // Everything that can fail comes before the old services go.
   if (!isServiceSupported()) throw new Error("This system has neither systemd nor launchd.");
   if (!MAC && !succeeds(run, "systemctl", ["--user", "show-environment"])) {
     throw new Error("The systemd user manager does not answer (`systemctl --user status`). Log in directly or with ssh, not with su or sudo.");
@@ -224,7 +226,6 @@ export function installService(run: Run = defaultRun): string[] {
     run("systemctl", ["--user", "enable", unitPath()]);
     run("systemctl", ["--user", "daemon-reload"]);
   }
-  removeUnits(oldUnits(), run)();
   if (MAC) return ["The hub starts when you log in."];
   const lingers = (): boolean => {
     try {
@@ -236,6 +237,9 @@ export function installService(run: Run = defaultRun): string[] {
   if (lingers() || (succeeds(run, "loginctl", ["enable-linger"]) && lingers())) return ["The hub starts with this machine, before you log in."];
   return [`The hub starts when you log in. To start it with the machine, run this once: sudo loginctl enable-linger ${os.userInfo().username}`];
 }
+
+/** Removes the services of an older version. Without a hub that runs their servers, they have to stay. */
+export const removeOldServices = (run: Run = defaultRun): void => removeUnits(oldUnits(), run)();
 
 /** Removes the service, also the ones of an older version. The hub runs on until the caller has replaced it and calls the returned function. */
 export const removeService = (run: Run = defaultRun): (() => void) => removeUnits([...(isServiceInstalled() ? (["hub"] as const) : []), ...oldUnits()], run);

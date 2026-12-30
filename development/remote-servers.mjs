@@ -165,7 +165,8 @@ async function restart(targets, root) {
   } catch {
     // A stopped service that systemd has not loaded has nothing to reset.
   }
-  systemctl("start", ...names);
+  // An old service whose server belongs to the hub now would start a second one.
+  systemctl("start", ...targets.filter(({ service }) => service).map(({ name }) => unitName(name)));
   let problems = [];
   for (const end = Date.now() + START_LIMIT_MS; Date.now() < end; await sleep(1000)) {
     problems = [];

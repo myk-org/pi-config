@@ -5,13 +5,11 @@
 
 import { type ChildProcess, execFileSync, spawn } from "node:child_process";
 import * as fs from "node:fs";
-import * as http from "node:http";
 import * as os from "node:os";
 import * as path from "node:path";
 import { getSetting } from "../../extensions/orchestrator/project-settings.ts";
 import { isPidAlive } from "../../extensions/shared/file-lock.ts";
 import { findJitiPath } from "../../extensions/shared/find-jiti.ts";
-import { formatHostForUrl, resolveLocalProbeHost } from "../../extensions/shared/lan-host.ts";
 import { createLogger } from "../../extensions/shared/logger.ts";
 import { resolvePackageRoot } from "../../extensions/shared/package-root.ts";
 import { JITI_ENV, WEB_SERVERS, type WebServerAction, type WebServerName, type WebServerStates } from "../../extensions/shared/web-servers.ts";
@@ -24,7 +22,6 @@ const MAX_RESTART_MS = 60_000;
 const STABLE_MS = 60_000;
 const STOP_WAIT_MS = 4_000;
 const STOP_POLL_MS = 100;
-const PROBE_TIMEOUT_MS = 1_500;
 const MAX_LOG_BYTES = 5 * 1024 * 1024;
 
 const SCRIPTS: Record<WebServerName, string> = {
@@ -44,7 +41,7 @@ export interface WebServersDeps {
   portOf: (name: WebServerName) => number;
   spawnServer: (name: WebServerName, port: number, hub: HubAddress) => Child;
   /** Ends servers of this user that were started without this hub. */
-  stopLeftovers: (name: WebServerName, port: number, hub: HubAddress) => Promise<void>;
+  stopLeftovers: (name: WebServerName, port: number) => Promise<void>;
   /** `/pidash stop` lasts until the next start by the user, also over a restart of the hub. */
   isTurnedOff: (name: WebServerName) => boolean;
   setTurnedOff: (name: WebServerName, off: boolean) => void;
@@ -106,7 +103,7 @@ export function createWebServers(hub: HubAddress, deps: WebServersDeps = realDep
     entry.port = deps.portOf(name);
     entry.startedAt = deps.now();
     try {
-      await deps.stopLeftovers(name, entry.port, hub);
+      await deps.stopLeftovers(name, entry.port);
       if (closing) return;
       const child = deps.spawnServer(name, entry.port, hub);
       entry.child = child;
@@ -198,8 +195,8 @@ function realDeps(): WebServersDeps {
       fs.mkdirSync(path.dirname(marker(name)), { recursive: true });
       fs.writeFileSync(marker(name), "");
     },
-    async stopLeftovers(name, port, hub) {
-      const pids = new Set([readLockPid(name), await pidOnPort(port, hub.bind)]);
+    async stopLeftovers(name, port) {
+      const pids = new Set([readLockPid(name), ...pidsOnPort(port)]);
       for (const pid of pids) if (pid > 0 && isOwnServer(pid, SCRIPTS[name])) await stopPid(name, pid);
     },
     spawnServer(name, port, hub) {
@@ -226,37 +223,51 @@ function realDeps(): WebServersDeps {
   };
 }
 
-/** The process that answers as one of the three servers on this port, else 0. */
-function pidOnPort(port: number, bind: string): Promise<number> {
-  return new Promise((resolve) => {
-    const req = http.get(`http://${formatHostForUrl(resolveLocalProbeHost(bind))}:${port}/api/health`, { timeout: PROBE_TIMEOUT_MS, agent: false }, (res) => {
-      let body = "";
-      res.setEncoding("utf8");
-      res.on("data", (chunk) => {
-        if (body.length < 16_384) body += chunk;
-      });
-      res.on("error", () => resolve(0));
-      res.on("end", () => {
-        try {
-          resolve(Number(JSON.parse(body)?.pid) || 0);
-        } catch {
-          resolve(0);
-        }
-      });
+/** The processes that listen on a port. PiDash up to 8.23 has no lock file and does not report its process number. */
+function pidsOnPort(port: number): number[] {
+  try {
+    if (process.platform !== "linux") {
+      return execFileSync("lsof", ["-nP", "-t", `-iTCP:${port}`, "-sTCP:LISTEN"], { encoding: "utf8", timeout: STOP_WAIT_MS }).split("\n").map(Number);
+    }
+    const tables = ["/proc/net/tcp", "/proc/net/tcp6"].filter((file) => fs.existsSync(file)).map((file) => fs.readFileSync(file, "utf8"));
+    const sockets = listeningSockets(tables.join("\n"), port);
+    if (sockets.size === 0) return [];
+    return fs.readdirSync("/proc").filter((entry) => /^\d+$/.test(entry) && holdsSocket(entry, sockets)).map(Number);
+  } catch {
+    // Without lsof, or when nothing listens there.
+    return [];
+  }
+}
+
+/** The sockets in `/proc/net/tcp` that listen on a port. */
+export function listeningSockets(table: string, port: number): Set<string> {
+  const suffix = `:${port.toString(16).toUpperCase().padStart(4, "0")}`;
+  const rows = table.split("\n").map((line) => line.trim().split(/\s+/));
+  return new Set(rows.filter((row) => row[1]?.endsWith(suffix) && row[3] === "0A").map((row) => `socket:[${row[9]}]`));
+}
+
+function holdsSocket(pid: string, sockets: Set<string>): boolean {
+  try {
+    return fs.readdirSync(`/proc/${pid}/fd`).some((fd) => {
+      try {
+        return sockets.has(fs.readlinkSync(`/proc/${pid}/fd/${fd}`));
+      } catch {
+        return false;
+      }
     });
-    req.on("error", () => resolve(0));
-    req.on("timeout", () => {
-      req.destroy();
-      resolve(0);
-    });
-  });
+  } catch {
+    // Of another user, or gone.
+    return false;
+  }
 }
 
 /** An old process number can belong to another program, and a server with another home folder is not ours. */
 function isOwnServer(pid: number, script: string): boolean {
   try {
     if (process.platform !== "linux") {
-      return execFileSync("ps", ["-o", "command=", "-p", String(pid)], { encoding: "utf8", timeout: STOP_WAIT_MS }).includes(script);
+      // -E adds the variables after the command.
+      const text = execFileSync("ps", ["-E", "-ww", "-o", "command=", "-p", String(pid)], { encoding: "utf8", timeout: STOP_WAIT_MS });
+      return text.includes(script) && `${text.trim()} `.includes(` HOME=${process.env.HOME} `);
     }
     if (!fs.readFileSync(`/proc/${pid}/cmdline`, "utf8").includes(script)) return false;
     return fs.readFileSync(`/proc/${pid}/environ`, "utf8").split("\0").includes(`HOME=${process.env.HOME}`);

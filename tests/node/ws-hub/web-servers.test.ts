@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import { EventEmitter } from "node:events";
 import { describe, it } from "node:test";
 import { askHubForServer, type WebServerName, type WebServerStates } from "../../../extensions/shared/web-servers.ts";
-import { createWebServers, type WebServersDeps } from "../../../scripts/ws-hub/web-servers.ts";
+import { createWebServers, listeningSockets, type WebServersDeps } from "../../../scripts/ws-hub/web-servers.ts";
 import { settle, startHubWithoutPort } from "../helpers/hub-without-port.js";
 
 const HUB = { port: 19192, bind: "0.0.0.0" };
@@ -104,6 +104,18 @@ describe("the servers of the hub", () => {
     assert.deepEqual(started.slice(3), ["pidash 0.0.0.0:19491", "pidash 0.0.0.0:19491"]);
     assert.equal(running.size, 3);
   });
+});
+
+it("finds who listens on a port, not who only talks to it", () => {
+  const table = [
+    "  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode",
+    "   0: 0100007F:4AF6 00000000:0000 0A 00000000:00000000 00:00000000 00000000  1000        0 501 1",
+    "   1: 0100007F:4AF6 0100007F:C350 01 00000000:00000000 00:00000000 00000000  1000        0 502 1",
+    "   2: 0100007F:C350 0100007F:4AF6 01 00000000:00000000 00:00000000 00000000  1000        0 503 1",
+    "   0: 00000000000000000000000000000000:4AF6 00000000000000000000000000000000:0000 0A 00000000:00000000 00:00000000 00000000  1000        0 504 1",
+  ].join("\n");
+  assert.deepEqual([...listeningSockets(table, 19190)], ["socket:[501]", "socket:[504]"]);
+  assert.equal(listeningSockets(table, 19290).size, 0);
 });
 
 describe("a session asks the hub", () => {
