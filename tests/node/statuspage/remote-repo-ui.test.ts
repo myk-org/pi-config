@@ -174,6 +174,7 @@ describe("Status Page with repos of other machines", () => {
     t.after(connected.close);
     t.after(disconnected.close);
     assert.equal(connected.query("[data-repo-remove]"), null);
+    assert.ok(connected.query(".repo-remove-space"), "the number stays aligned with rows that have a remove button");
     assert.ok(disconnected.query("[data-repo-remove]"));
   });
 });

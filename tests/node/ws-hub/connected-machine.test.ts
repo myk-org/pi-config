@@ -13,6 +13,7 @@ import {
   buildSettingsRpcTargetBinding,
   mintSettingsRpcAuth,
 } from "../../../extensions/orchestrator/settings-authority.js";
+import { remotePeerRecords } from "../../../extensions/coms/coms-peers.ts";
 import { mintRemoteMachineToken, resolveHubProbeUrlForRemote, type RemoteMachineRecord } from "../../../extensions/shared/remote-machines.ts";
 import { isOwnSession, isPeerGone } from "../../../scripts/coms-peer-supervisor.mjs";
 import { mintHostPiWsPeerToken, resolveHostPiWsTarget, revokeHostPiWsPeerToken, settingsWithoutHubTokens } from "../../../scripts/podman-peer-image.mjs";
@@ -202,6 +203,20 @@ describe("the rights of a connected machine", () => {
 });
 
 describe("peers of a connected machine", () => {
+  it("on a pool machine are saved and retired on the remote hub with the token of the machine", async (t) => {
+    const hubToken = "pihub_static_2378"; // pragma: allowlist secret
+    const { call, handler } = await startHubWithoutPort(t, { hubToken });
+    stubHttpRequests(t.mock, handler);
+    const localHubHttpBaseUrl = `http://192.0.2.1:${HUB_PORT}`;
+    const record = { cname: "worker", project: "demo", cwd: "/w", remote: true, machine: "gpu-box", rexBlockId: "block-1" } as any;
+    const { save, stop } = remotePeerRecords({ localHubHttpBaseUrl, hubToken });
+    assert.equal(await save(record), true);
+    assert.equal(await stop({ name: "worker", project: "demo", expectedRexBlockId: "block-1" }), true);
+    const { records } = (await call("GET", "/api/coms/supervision", hubToken)).body;
+    assert.deepEqual(records.map((r: any) => [r.cname, r.machine, Boolean(r.stoppedAt)]), [["worker", "gpu-box", true]]);
+    assert.equal(await remotePeerRecords({ localHubHttpBaseUrl }).save(record), false, "the hub refuses it without a token");
+  });
+
   it("get the settings without the hub tokens, which may do everything on the hub", (t) => {
     const settings = (hub: string, remote: string) => [
       "{", '  // "mine', '  "dco": true, /* "pi_ws_hub_token": "note" */', `  "pi_ws_hub_token": "${hub}",`,

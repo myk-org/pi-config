@@ -2807,6 +2807,16 @@ async function syncPodmanParityArtifactsViaRex(
   }
 }
 
+/** Saves and retires the record of a remote peer. A hub on another machine accepts both only with its token. */
+export function remotePeerRecords(args: Pick<SpawnRemotePeerArgs, "localHubHttpBaseUrl" | "hubToken" | "deps">) {
+  const hub = { wsHubUrl: args.localHubHttpBaseUrl, wsHubToken: args.hubToken };
+  return {
+    save: args.deps?.upsertSupervision ?? (async (record: SupervisionRecord) => Boolean(await upsertWsHubSupervisionRecord(record, hub))),
+    stop: (peer: Parameters<typeof markWsHubSupervisionStopped>[0]) =>
+      (args.deps?.markSupervisionStopped ?? markWsHubSupervisionStopped)(peer, hub),
+  };
+}
+
 /**
  * Spawn a supervised COMS peer on a remote machine strictly via the Rex server backend (#1928).
  * NEVER silently falls back to SSH on any error or missing binary.
@@ -3343,20 +3353,13 @@ async function spawnRemotePeerViaRex(
       ...(args.parentSessionId ? { parentSessionId: args.parentSessionId } : {}),
       startedAt: new Date().toISOString(),
     };
-    const upsertSupervision =
-      args.deps?.upsertSupervision ??
-      (async (record: SupervisionRecord) =>
-        Boolean(await upsertWsHubSupervisionRecord(record, { wsHubUrl: args.localHubHttpBaseUrl })));
-    const persisted = await upsertSupervision(supervisionRecord);
+    const records = remotePeerRecords(args);
+    const persisted = await records.save(supervisionRecord);
     if (!persisted) {
       throw new Error("Failed to persist remote peer supervision record to pi-ws-server");
     }
     // By block id, so the record of a peer that took over this name stays as it is.
-    retireSupervision = () =>
-      (args.deps?.markSupervisionStopped ?? markWsHubSupervisionStopped)(
-        { name: cname, project, expectedRexBlockId: runRes.blockId },
-        { wsHubUrl: args.localHubHttpBaseUrl },
-      );
+    retireSupervision = () => records.stop({ name: cname, project, expectedRexBlockId: runRes.blockId });
     throwIfCancelled();
 
     remotePeerLog.info("remote_peer_spawned_rex", {
