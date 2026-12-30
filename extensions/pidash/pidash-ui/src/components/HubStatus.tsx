@@ -28,14 +28,10 @@ interface DaemonPiWsInfo {
   service?: string;
 }
 
-const SERVICE_TITLES = { hub: "hub", pidash: "PiDash", pidiff: "PiDiff", statuspage: "Status Page" } as const;
-
 /** One line about `/pi-service`: undefined when the server is too old to say. */
 function serviceLine(service: unknown): string | undefined {
   if (service === undefined) return undefined;
-  if (!service || typeof service !== "object") return "off (servers start with Pi)";
-  const states = service as Record<string, unknown>;
-  return Object.entries(SERVICE_TITLES).map(([name, title]) => `${title} ${states[name] === "running" ? "running" : "stopped"}`).join(" · ");
+  return service === "running" || service === "stopped" ? service : "off (the hub starts with Pi)";
 }
 
 /** State of pi-ws-server: a badge that opens the details, or a collapsible card. */
@@ -152,7 +148,7 @@ export function HubStatus({ connected, card = false }: { connected: boolean; car
         <div>protocol: <span className="text-foreground">v{daemonPiWs.protocolVersion}</span></div>
       )}
       {daemonPiWs.service && (
-        <div data-testid="pidash-service" title="/pi-service on|off keeps the servers running without an open Pi">
+        <div data-testid="pidash-service" title="/pi-service on|off keeps the hub running without an open Pi">
           service: <span className="text-foreground">{daemonPiWs.service}</span>
         </div>
       )}

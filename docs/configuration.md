@@ -14,8 +14,8 @@ Both settings files use the same name, `pi-config-settings.json` — plain JSON.
 
 ```json
 {
-  "pidash_enable": true,
-  "pidash_port": 19190
+  "dco": true,
+  "coms_max_concurrent_peers": 4
 }
 ```
 
@@ -651,51 +651,11 @@ A job never changes models after it produced output or ran a tool, so no work is
 
 ## Dashboard & UI Keys
 
-### `pidash_enable`
-
-| Parameter | Type | Default | Environment variable | Description | Effect |
-|---|---|---|---|---|---|
-| `pidash_enable` | boolean | `true` | `PI_PIDASH_ENABLE` | Enables the global dashboard extension. | Controls `/pidash` availability and daemon connection behavior. |
-
-> **Note:** Environment values `false`, `0`, `no`, and `off` disable pidash.
-
-> **Note:** With a remote hub (`pi_ws_remote_url`), this setting has no effect: no local PiDash server ever starts, and the session always appears in the hub's PiDash. `/pidash` commands stay available and give the remote-hub response instead of "pidash is disabled".
-
-```json
-{
-  "pidash_enable": false
-}
-```
-
-```bash
-export PI_PIDASH_ENABLE=false
-```
-
-### `pidiff_enable`
-
-| Parameter | Type | Default | Environment variable | Description | Effect |
-|---|---|---|---|---|---|
-| `pidiff_enable` | boolean | `true` | `PI_PIDIFF_ENABLE` | Enables the diff viewer. | Controls `/pidiff`, the `pi-diff` link, and the start of the server. |
-
-> **Note:** Environment values `false`, `0`, `no`, and `off` disable pidiff.
-
-> **Note:** With a remote hub (`pi_ws_remote_url`), pidiff runs on the machine of the hub and can always show the diffs of this session, whatever this setting says here. The `pi-diff` link opens it there.
-
-```json
-{
-  "pidiff_enable": false
-}
-```
-
-```bash
-export PI_PIDIFF_ENABLE=off
-```
-
 ### `pidash_port`
 
 | Parameter | Type | Default | Environment variable | Description | Effect |
 |---|---|---|---|---|---|
-| `pidash_port` | integer | `19190` | `PI_PIDASH_PORT` | HTTP and WebSocket port for pidash. | Sets the port used when spawning or reconnecting to the pidash daemon. |
+| `pidash_port` | integer | `19190` | `PI_PIDASH_PORT` | HTTP and WebSocket port for pidash. | The hub starts PiDash on this port. Global-only: there is one PiDash for all projects. |
 
 > **Warning:** Only integer values in the range `1`-`65535` are accepted. Invalid values fall back to the next resolution layer or the default.
 
@@ -705,44 +665,24 @@ export PI_PIDIFF_ENABLE=off
 }
 ```
 
-```bash
-export PI_PIDASH_PORT=19191
-```
-
 See [Using the Web Dashboard](using-the-web-dashboard.html) for details.
-
-### `pidash_bind`, `pidiff_bind`, and `statuspage_bind`
-
-| Parameter | Type | Default | Environment variable | Scope | Description |
-|---|---|---|---|---|---|
-| `pidash_bind` | string | `"127.0.0.1"` | `PI_PIDASH_BIND` | Global-only | Listen address for `pidash-server.ts` (IPv4, IPv6, or wildcard such as `127.0.0.1`, `0.0.0.0`, `::1`, `::`, or a specific interface IP). |
-| `pidiff_bind` | string | `"127.0.0.1"` | `PI_PIDIFF_BIND` | Global-only | Listen address for `pidiff-server.ts`. Used only when neither `PI_WS_BIND` nor the global `pi_ws_bind` is set; those come first. Everyone who reaches it can read the diffs of all projects and send review comments to their sessions. |
-| `statuspage_bind` | string | `"127.0.0.1"` | `PI_STATUSPAGE_BIND` | Global-only | Listen address for `statuspage_server.py` (`--bind` / `PI_STATUSPAGE_BIND`). Used only when neither `PI_WS_BIND` nor the global `pi_ws_bind` is set; those come first. Applies uniformly across all `GET`/`POST`/`DELETE` routes with anti-DNS-rebinding `Host` and same-origin `Origin` checks. |
-
-> **Warning:** Only valid IPv4/IPv6/wildcard addresses (no whitespace or control characters) are accepted. All three keys are `global_only` (stored in `~/.pi/pi-config-settings.json`, ignored in project scope) and default to `"127.0.0.1"`. Changes to `pidash_bind`, `pidiff_bind`, `statuspage_bind`, `pidash_port`, `pidiff_port`, `statuspage_port`, or enable flags via `/pi-config-settings` or `settings_set` auto-apply live immediately (restarting the affected daemon on the new bind/port and refreshing the footer QR tooltip without requiring `/reload`; skipped inside headless/subagent/supervised child sessions). When bound non-loopback, browser UI and read-only clients are accepted without hardcoded IP-range scoping, and hovering `pi-dash`, `pi-diff`, or `status` in the TUI footer renders a scannable QR code pointing to the reachable URL.
-
-```json
-{
-  "pidash_bind": "0.0.0.0",
-  "pidiff_bind": "127.0.0.1",
-  "statuspage_bind": "127.0.0.1"
-}
-```
 
 ### `pi_ws_port`, `pi_ws_bind`, `pi_ws_hub_token`, `pi_ws_remote_url`, `pi_ws_remote_token`, `remote_machines_enabled`, `remote_machines`, and `remote_peer_hub_lease_seconds`
 
 | Parameter | Type | Default | Environment variable | Scope | Description |
 |---|---|---|---|---|---|
 | `pi_ws_port` | integer | `19192` | `PI_WS_PORT` | Project | HTTP and WebSocket port for the `pi-ws-server` control-plane hub daemon. |
-| `pi_ws_bind` | string | `"127.0.0.1"` | `PI_WS_BIND` | Global-only | Listen address for `pi-ws-server.ts` (IPv4, IPv6, or wildcard such as `127.0.0.1`, `0.0.0.0`, `::1`, `::`, or a specific interface IP). Rex supports scoped-auth `rex forward share` reverse tunneling even when loopback. |
+| `pi_ws_bind` | string | `"127.0.0.1"` | `PI_WS_BIND` | Global-only | The one listen address, for the hub, PiDash, PiDiff and the Status Page (IPv4, IPv6, or wildcard such as `127.0.0.1`, `0.0.0.0`, `::1`, `::`, or a specific interface IP). Any other address than loopback is only for a [network you trust](daemon-and-websockets.html#only-on-a-network-you-trust). Rex supports scoped-auth `rex forward share` reverse tunneling even when loopback. |
 | `pi_ws_hub_token` | string | `""` (auto-generated once) | `PI_WS_HUB_TOKEN` | Global-only | Reusable static hub bearer token accepted by `pi-ws-server` `/ws/peer` ONLY (never HTTP routes or `/ws/client`) for zero-registration remote Pi connections. Auto-generated once on first `pi-ws-server` startup or machine setup and persisted to `~/.pi/pi-config-settings.json` (`0o600`), or user-settable to any custom non-whitespace string. Viewable & copyable locally in `/pi-config-settings`, `/coms-machines`, and loopback PiDash; redacted/omitted on non-loopback HTTP requests and LLM tools including `/pi-ws status` / `daemon_manage`, which only report whether the token is configured. |
-| `pi_ws_remote_url` | string | `""` | `PI_WS_REMOTE_URL` | Global-only | Remote `pi-ws-server` WebSocket hub URL (`ws://` or `wss://`, no embedded credentials). Auto-provisioned by `/coms-machines` via Rex or set manually. When set, Pi connects directly as a `/ws/peer` in remote-hub mode and skips spawning all local daemons. |
+| `pi_ws_remote_url` | string | `""` | `PI_WS_REMOTE_URL` | Global-only | Remote `pi-ws-server` WebSocket hub URL (`ws://` or `wss://`, no embedded credentials). Auto-provisioned by `/coms-machines` via Rex or set manually. When set, Pi uses that hub and runs no hub, PiDash, PiDiff or Status Page here, also not when the token is missing or wrong; a hub that still runs here stops. Remove the address to use a hub on this machine again. |
 | `pi_ws_remote_token` | string (secret) | `""` | `PI_WS_REMOTE_TOKEN` | Global-only | Bearer token used to authenticate to `pi_ws_remote_url` (set to the hub's `pi_ws_hub_token` or a per-machine token). Auto-provisioned by `/coms-machines` via Rex. Masked in logs, `settings_get`, and `GET /api/settings`. |
 | `remote_machines_enabled` | boolean | `false` | `PI_REMOTE_MACHINES_ENABLED` | Global-only | Master enable toggle for the Rex-powered remote machine pool — gates Rex peer spawning (`coms_peer_spawn(..., machine)`), `/coms-machines`, remote machine pool RPCs on `pi-ws-server`, and remote `/ws/peer` machine / static hub-token authentication. Requires `rex server` on both the local hub and remote machines (`rex server` brings the `rex` CLI itself). When `false` (default), all of these fail closed with an actionable enable hint. |
 | `remote_machines` | array of machine records | `[]` | — | Global-only | Explicit remote machine pool managed strictly via **Rex** and **rootless Podman** (`/coms-machines`, PiDash **Remote Machines**, `coms_peer_spawn(..., machine)`). Remote machines are 100% Rex-only and 100% Podman-only (`backend: "podman"` only — unsandboxed native remote peers are rejected fail-closed; remote hosts require only `rex server` + `podman`, zero host Node/Pi/Git/npm dependencies). Opening `/coms-machines`, Settings → **Hub & Remote Machines**, or PiDash **Remote Machines** automatically discovers and imports remote-only Rex hosts (`rex hosts list --json` / `hosts.list` fallback, excluding local/loopback/unix-socket/this-machine entries) as `enabled: false` (`maxPeers: 2`) without duplicating them back into Rex or deleting user-owned Rex hosts on remove; adding a duplicate via `machines.add` fails closed when the machine already exists in Rex. Stores `alias`, `host`, `port`, `user`, `backend` (`"podman"`), `maxPeers`, `enabled`, optional `identityFile` / `verifySourceIp` / Rex import metadata (`rexId`, `rexHostId`, `rexImported`), and `tokenHash` (`sha256:<64-hex>` only — raw tokens are rejected; `tokenHash` is masked in `/api/settings` and omitted from `GET /api/machines`). |
 | `remote_peer_hub_lease_seconds` | integer `>= 0` | `0` | `PI_REMOTE_PEER_HUB_LEASE_SECONDS` | Global-only | Seconds an idle remote Podman peer tolerates an unreachable `pi-ws-server` hub before self-terminating. `0` (default) disables the hub-disconnect kill watchdog so remote peers survive hub-host sleep, suspend, or reboot indefinitely, buffer completed replies locally, and re-adopt automatically on reconnect until explicitly stopped via `coms_peer_kill`. Any positive integer arms the idle-orphan watchdog with that timeout (busy peers are never killed mid-task). On loopback-bound hubs, `pi-ws-server` automatically recreates scoped `rex forward share` tunnels on restart and refreshes `$PI_CODING_AGENT_DIR/ws-hub-endpoint.json` so surviving remote peers reconnect automatically. |
 
-> **Note:** Only valid IPv4/IPv6/wildcard addresses (no whitespace or control characters) are accepted for `pi_ws_bind`, which is `global_only` (stored in `~/.pi/pi-config-settings.json`, ignored in project scope). Changing either key via `/pi-config-settings` or `settings_set` auto-restarts the `pi-ws-server` daemon on the new port/bind in interactive sessions. See [Daemon and WebSockets](daemon-and-websockets.html) for the hub's endpoints and token auth.
+> **Note:** Only valid IPv4/IPv6/wildcard addresses (no whitespace or control characters) are accepted for `pi_ws_bind`, which is `global_only` (stored in `~/.pi/pi-config-settings.json`, ignored in project scope). Changing either key via `/pi-config-settings` or `settings_set` restarts the hub, and with it PiDash, PiDiff and the Status Page, without `/reload`. A changed `pidash_port`, `pidiff_port` or `statuspage_port` restarts only that server. The QR codes in the footer follow the address. See [Daemon and WebSockets](daemon-and-websockets.html) for the hub's endpoints and token auth.
+
+> **Note:** `pidash_bind`, `pidiff_bind`, `statuspage_bind`, `pidash_enable`, `pidiff_enable`, `statuspage_enable` and their environment variables no longer exist. In an old settings file they have no effect. If you had opened only one of the servers to your network, set `pi_ws_bind`, which opens all four.
 
 > **Note:** All of these are in the **Hub & Remote Machines** section of `/pi-config-settings` and PiDash Settings. `remote_machines_enabled`, `remote_machines`, `remote_peer_hub_lease_seconds`, `pi_ws_hub_token`, `pi_ws_remote_url`, and `pi_ws_remote_token` are global-only.
 
@@ -752,6 +692,12 @@ See [Using the Web Dashboard](using-the-web-dashboard.html) for details.
   "pi_ws_bind": "127.0.0.1"
 }
 ```
+
+### `statuspage_port`
+
+| Parameter | Type | Default | Environment variable | Scope | Description |
+|---|---|---|---|---|---|
+| `statuspage_port` | integer | `47145` | `PI_STATUSPAGE_PORT` | Global-only | Port of the Status Page. |
 
 ### `statuspage_refresh_interval_minutes`
 

@@ -708,7 +708,7 @@ def _parse_tool_permissions(raw: Any) -> dict[str, Any] | None:
     return rules if rules else None
 
 
-_BIND_ADDRESS_KEYS = frozenset({"pidash_bind", "pidiff_bind", "statuspage_bind"})
+_BIND_ADDRESS_KEYS = frozenset({"pi_ws_bind"})
 
 
 def _parse_bind_address(raw: Any) -> str | None:

@@ -155,7 +155,7 @@ function attachFakePiSession(opts: { dir: string; wsPort: number; supervised?: b
     PI_WS_PORT: process.env.PI_WS_PORT,
   };
   const settingsPath = path.join(opts.dir, "settings.json");
-  fs.writeFileSync(settingsPath, JSON.stringify({ pidash_enable: true, pi_ws_port: opts.wsPort }));
+  fs.writeFileSync(settingsPath, JSON.stringify({ pi_ws_port: opts.wsPort }));
   setGlobalSettingsPath(settingsPath);
   clearSettingsCache();
   delete process.env.PI_SUBAGENT_CHILD;
@@ -913,7 +913,7 @@ describe("pi-ws-server runtime-handler <-> pidash-server real contract (#1893)",
     assert.equal(url, "ws://host.containers.internal:19444/ws/client");
   });
 
-  it("collectDaemons prefers explicit pi_ws_bind over legacy pidash_bind", async () => {
+  it("collectDaemons lists PiDash on pi_ws_bind; the removed pidash_bind has no effect", async () => {
     const dir = makeTmpDir("ws-bind-precedence-");
     const globalFile = path.join(dir, "global.json");
     fs.writeFileSync(globalFile, JSON.stringify({ pidash_bind: "127.0.0.1", pi_ws_bind: "0.0.0.0" }), "utf8");
@@ -936,125 +936,6 @@ describe("pi-ws-server runtime-handler <-> pidash-server real contract (#1893)",
       dir,
     );
     assert.equal(daemons.pidash.bind, "0.0.0.0");
-  });
-
-  it("collectDaemons falls back to legacy pidash_bind when pi_ws_bind is unset", async () => {
-    const dir = makeTmpDir("ws-bind-fallback-");
-    const globalFile = path.join(dir, "global.json");
-    fs.writeFileSync(globalFile, JSON.stringify({ pidash_bind: "0.0.0.0" }), "utf8");
-    setGlobalSettingsPath(globalFile);
-    clearSettingsCache();
-    cleanups.push(() => {
-      setGlobalSettingsPath(null);
-      clearSettingsCache();
-    });
-
-    const daemons = await collectDaemons(
-      {
-        getPort: () => 19190,
-        getPiClients: () => new Map(),
-        getBrowserCount: () => 0,
-        getAsyncAgents: () => [],
-        probeLocalHttp: async () => null,
-        homeDir: dir,
-      },
-      dir,
-    );
-    assert.equal(daemons.pidash.bind, "0.0.0.0");
-  });
-
-  /** Nothing listens here, so these tests open no server and never reach the user's PiDash. */
-  const CLOSED_PORT = 1;
-
-  it("registerPidash prefers explicit pi_ws_bind over legacy pidash_bind when spawning", async () => {
-    const dir = makeTmpDir("pidash-bind-precedence-");
-    const globalFile = path.join(dir, "global.json");
-    fs.writeFileSync(
-      globalFile,
-      JSON.stringify({ pidash_enable: true, pidash_bind: "127.0.0.1", pi_ws_bind: "0.0.0.0" }),
-      "utf8",
-    );
-    setGlobalSettingsPath(globalFile);
-    clearSettingsCache();
-    cleanups.push(() => {
-      setGlobalSettingsPath(null);
-      clearSettingsCache();
-    });
-
-    const spawns: Array<{ port: number; bind: string }> = [];
-    const { pi, handlers } = createBarePidashPi();
-    registerPidash(pi, {
-      port: CLOSED_PORT,
-      host: "127.0.0.1",
-      probeHealthDetailsFn: async () => ({ running: false, bind: null }),
-      spawnDaemonFn: (port, bind) => { spawns.push({ port, bind }); },
-      waitReadyFn: async () => false,
-      fetchGitStatus: async () => ({ branch: "main", dirty: false, changes: 0 }),
-      fetchWorktreeSummary: async () => ({ worktreeCount: 0, worktreeDirtyCount: 0, inLinkedWorktree: false }),
-    });
-    const ctx: any = {
-      cwd: dir,
-      mode: "tui",
-      hasUI: true,
-      sessionManager: { getSessionId: () => "bind-prec-sess", getSessionFile: () => "", getEntries: () => [], getLeafId: () => null, getEntryCount: () => 0 },
-      ui: { notify() {}, setStatus() {}, setWidget() {}, setTheme: () => ({ success: true }), setTitle() {} },
-    };
-    cleanups.push(() => {
-      for (const fn of handlers.get("session_shutdown") ?? []) { try { fn({}, ctx); } catch {} }
-    });
-    for (const fn of handlers.get("session_start") ?? []) {
-      await fn({ reason: "startup" }, ctx);
-    }
-    await waitUntil(() => spawns.length === 1, "pidash spawned with pi_ws_bind");
-    assert.deepEqual(spawns, [{ port: CLOSED_PORT, bind: "0.0.0.0" }]);
-  });
-
-  it("restarts pidash daemon when pi_ws_port changes in settings", async () => {
-    const dir = makeTmpDir("pidash-ws-port-restart-");
-    const globalFile = path.join(dir, "global.json");
-    fs.writeFileSync(globalFile, JSON.stringify({ pidash_enable: true, pi_ws_port: 19189 }), "utf8");
-    setGlobalSettingsPath(globalFile);
-    clearSettingsCache();
-    cleanups.push(() => {
-      setGlobalSettingsPath(null);
-      clearSettingsCache();
-    });
-
-    let stops = 0;
-    let spawns = 0;
-    const { pi, events, handlers } = createBarePidashPi();
-    registerPidash(pi, {
-      port: CLOSED_PORT,
-      host: "127.0.0.1",
-      settingsDebounceMs: 10,
-      restartWaitMs: 10,
-      probeHealthDetailsFn: async () => ({ running: true, bind: "127.0.0.1" }),
-      stopDaemonFn: () => { stops++; },
-      spawnDaemonFn: () => { spawns++; },
-      waitReadyFn: async () => false,
-      fetchGitStatus: async () => ({ branch: "main", dirty: false, changes: 0 }),
-      fetchWorktreeSummary: async () => ({ worktreeCount: 0, worktreeDirtyCount: 0, inLinkedWorktree: false }),
-    });
-    const ctx: any = {
-      cwd: dir,
-      mode: "tui",
-      hasUI: true,
-      sessionManager: { getSessionId: () => "ws-port-restart-sess", getSessionFile: () => "", getEntries: () => [], getLeafId: () => null, getEntryCount: () => 0 },
-      ui: { notify() {}, setStatus() {}, setWidget() {}, setTheme: () => ({ success: true }), setTitle() {} },
-    };
-    cleanups.push(() => {
-      for (const fn of handlers.get("session_shutdown") ?? []) { try { fn({}, ctx); } catch {} }
-    });
-    for (const fn of handlers.get("session_start") ?? []) {
-      await fn({ reason: "startup" }, ctx);
-    }
-
-    fs.writeFileSync(globalFile, JSON.stringify({ pidash_enable: true, pi_ws_port: 19222 }), "utf8");
-    events.emit("pi-config:settings-changed", { key: "pi_ws_port", cwd: dir });
-
-    await waitUntil(() => stops >= 1 && spawns >= 1, "pidash restarted on pi_ws_port change");
-    assert.ok(stops >= 1);
-    assert.ok(spawns >= 1);
   });
 
   function makeMockComsPeer(sessionId: string, name: string, project = "test-proj", purpose = "mock peer") {

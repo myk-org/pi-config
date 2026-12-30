@@ -101,9 +101,8 @@ describe("extension settings", () => {
 	let tmp: string;
 	let globalTmp: string;
 	const prev = {
-		PI_PIDASH_ENABLE: process.env.PI_PIDASH_ENABLE,
-		PI_PIDIFF_ENABLE: process.env.PI_PIDIFF_ENABLE,
 		PI_PIDASH_PORT: process.env.PI_PIDASH_PORT,
+		PI_WS_PORT: process.env.PI_WS_PORT,
 		PI_INTERNAL_OPERATIONS_PROVIDER: process.env.PI_INTERNAL_OPERATIONS_PROVIDER,
 		PI_INTERNAL_OPERATIONS_MODEL: process.env.PI_INTERNAL_OPERATIONS_MODEL,
 		PI_REVIEW_LOOP_MAX_CYCLES: process.env.PI_REVIEW_LOOP_MAX_CYCLES,
@@ -115,9 +114,8 @@ describe("extension settings", () => {
 		globalTmp = makeTempDir("pi-ext-global-");
 		// Isolate from real ~/.pi/pi-config-settings.json
 		setGlobalSettingsPath(join(globalTmp, "pi-config-settings.json"));
-		delete process.env.PI_PIDASH_ENABLE;
-		delete process.env.PI_PIDIFF_ENABLE;
 		delete process.env.PI_PIDASH_PORT;
+		delete process.env.PI_WS_PORT;
 		delete process.env.PI_INTERNAL_OPERATIONS_PROVIDER;
 		delete process.env.PI_INTERNAL_OPERATIONS_MODEL;
 		delete process.env.PI_REVIEW_LOOP_MAX_CYCLES;
@@ -145,34 +143,15 @@ describe("extension settings", () => {
 		clearSettingsCache();
 	}
 
-	it("pidash_enable defaults true", () => {
-		assert.equal(getSetting(tmp, "pidash_enable"), true);
-	});
-
-	it("pidash_enable from settings file", () => {
-		writeSettings({ pidash_enable: false });
-		assert.equal(getSetting(tmp, "pidash_enable"), false);
-	});
-
-	it("pidash_enable from env when no settings file", () => {
-		process.env.PI_PIDASH_ENABLE = "false";
-		clearSettingsCache();
-		assert.equal(getSetting(tmp, "pidash_enable"), false);
-	});
-
-	it("pidiff_enable defaults true", () => {
-		assert.equal(getSetting(tmp, "pidiff_enable"), true);
-	});
-
 	it("pidash_port defaults 19190", () => {
 		assert.equal(getSetting(tmp, "pidash_port"), 19190);
 	});
 
-	it("pidash_port from settings wins over env", () => {
-		writeSettings({ pidash_port: 9999 });
-		process.env.PI_PIDASH_PORT = "8888";
+	it("pi_ws_port from project settings wins over env", () => {
+		writeSettings({ pi_ws_port: 9999 });
+		process.env.PI_WS_PORT = "8888";
 		clearSettingsCache();
-		assert.equal(getSetting(tmp, "pidash_port"), 9999);
+		assert.equal(getSetting(tmp, "pi_ws_port"), 9999);
 	});
 
 	it("pidash_port from env when project omits it", () => {
@@ -222,9 +201,9 @@ describe("extension settings", () => {
 	});
 
 	it("project settings win over global settings", () => {
-		writeGlobalSettings({ pidash_port: 7777, internal_operations_model: "global-model" });
-		writeSettings({ pidash_port: 5555 });
-		assert.equal(getSetting(tmp, "pidash_port"), 5555);
+		writeGlobalSettings({ pi_ws_port: 7777, internal_operations_model: "global-model" });
+		writeSettings({ pi_ws_port: 5555 });
+		assert.equal(getSetting(tmp, "pi_ws_port"), 5555);
 		assert.equal(getSetting(tmp, "internal_operations_model"), "global-model");
 	});
 
@@ -496,24 +475,24 @@ describe("Settings file discovery", () => {
 	it("reuses cached project/global layers without re-reading disk (#1207)", () => {
 		const globalJson = join(globalTmp, "pi-config-settings.json");
 		setGlobalSettingsPath(globalJson);
-		writeFileSync(globalJson, JSON.stringify({ pidash_port: 7777, internal_operations_model: "global-model" }));
+		writeFileSync(globalJson, JSON.stringify({ pi_ws_port: 7777, internal_operations_model: "global-model" }));
 		mkdirSync(join(tmp, ".pi"), { recursive: true });
 		const projectJson = join(tmp, ".pi", "pi-config-settings.json");
-		writeFileSync(projectJson, JSON.stringify({ pidash_port: 8888 }));
+		writeFileSync(projectJson, JSON.stringify({ pi_ws_port: 8888 }));
 		clearSettingsCache();
 
-		assert.equal(getSetting(tmp, "pidash_port"), 8888);
+		assert.equal(getSetting(tmp, "pi_ws_port"), 8888);
 		assert.equal(getSetting(tmp, "internal_operations_model"), "global-model");
 
 		// Mutate disk inside the 30s cache window — cached layers must serve the cached values
-		writeFileSync(projectJson, JSON.stringify({ pidash_port: 9999 }));
+		writeFileSync(projectJson, JSON.stringify({ pi_ws_port: 9999 }));
 		writeFileSync(globalJson, JSON.stringify({ internal_operations_model: "updated-model" }));
-		assert.equal(getSetting(tmp, "pidash_port"), 8888);
+		assert.equal(getSetting(tmp, "pi_ws_port"), 8888);
 		assert.equal(getSetting(tmp, "internal_operations_model"), "global-model");
 
 		// Explicit cache clear picks up the updated files immediately
 		clearSettingsCache();
-		assert.equal(getSetting(tmp, "pidash_port"), 9999);
+		assert.equal(getSetting(tmp, "pi_ws_port"), 9999);
 		assert.equal(getSetting(tmp, "internal_operations_model"), "updated-model");
 	});
 });
@@ -762,7 +741,7 @@ describe("settings precedence P > E > G > D (#1647)", () => {
 		mkdirSync(join(tmp, ".pi"), { recursive: true });
 		setGlobalSettingsPath(join(globalTmp, "pi-config-settings.json"));
 		clearSettingsCache();
-		for (const k of ["PI_DCO", "PI_PIDASH_PORT", "PI_PIDASH_BIND", "PI_COMS_PEER_SANDBOX"]) {
+		for (const k of ["PI_DCO", "PI_PIDASH_PORT", "PI_WS_PORT", "PI_WS_BIND", "PI_COMS_PEER_SANDBOX"]) {
 			setEnv(k, undefined);
 		}
 	});
@@ -780,62 +759,62 @@ describe("settings precedence P > E > G > D (#1647)", () => {
 	});
 
 	it("project overrides env for regular keys", () => {
-		writeFileSync(join(tmp, ".pi", "pi-config-settings.json"), JSON.stringify({ pidash_port: 19001 }));
-		writeFileSync(join(globalTmp, "pi-config-settings.json"), JSON.stringify({ pidash_port: 19003 }));
-		setEnv("PI_PIDASH_PORT", "19002");
+		writeFileSync(join(tmp, ".pi", "pi-config-settings.json"), JSON.stringify({ pi_ws_port: 19001 }));
+		writeFileSync(join(globalTmp, "pi-config-settings.json"), JSON.stringify({ pi_ws_port: 19003 }));
+		setEnv("PI_WS_PORT", "19002");
 		clearSettingsCache();
 
-		const resolved = resolveSetting(tmp, "pidash_port");
+		const resolved = resolveSetting(tmp, "pi_ws_port");
 		assert.equal(resolved?.value, 19001);
 		assert.equal(resolved?.source, "P");
 	});
 
 	it("env overrides global for regular keys", () => {
-		writeFileSync(join(globalTmp, "pi-config-settings.json"), JSON.stringify({ pidash_port: 19003 }));
-		setEnv("PI_PIDASH_PORT", "19002");
+		writeFileSync(join(globalTmp, "pi-config-settings.json"), JSON.stringify({ pi_ws_port: 19003 }));
+		setEnv("PI_WS_PORT", "19002");
 		clearSettingsCache();
 
-		const resolved = resolveSetting(tmp, "pidash_port");
+		const resolved = resolveSetting(tmp, "pi_ws_port");
 		assert.equal(resolved?.value, 19002);
 		assert.equal(resolved?.source, "E");
 	});
 
 	it("global overrides default when project and env are unset", () => {
-		writeFileSync(join(globalTmp, "pi-config-settings.json"), JSON.stringify({ pidash_port: 19003 }));
+		writeFileSync(join(globalTmp, "pi-config-settings.json"), JSON.stringify({ pi_ws_port: 19003 }));
 		clearSettingsCache();
 
-		const resolved = resolveSetting(tmp, "pidash_port");
+		const resolved = resolveSetting(tmp, "pi_ws_port");
 		assert.equal(resolved?.value, 19003);
 		assert.equal(resolved?.source, "G");
 	});
 
 	it("invalid env falls through to global value", () => {
-		writeFileSync(join(globalTmp, "pi-config-settings.json"), JSON.stringify({ pidash_port: 19003 }));
-		setEnv("PI_PIDASH_PORT", "not-a-port");
+		writeFileSync(join(globalTmp, "pi-config-settings.json"), JSON.stringify({ pi_ws_port: 19003 }));
+		setEnv("PI_WS_PORT", "not-a-port");
 		clearSettingsCache();
 
-		const resolved = resolveSetting(tmp, "pidash_port");
+		const resolved = resolveSetting(tmp, "pi_ws_port");
 		assert.equal(resolved?.value, 19003);
 		assert.equal(resolved?.source, "G");
 	});
 
 	it("global_only key resolves env over global while skipping project", () => {
-		writeFileSync(join(tmp, ".pi", "pi-config-settings.json"), JSON.stringify({ pidash_bind: "0.0.0.0" }));
-		writeFileSync(join(globalTmp, "pi-config-settings.json"), JSON.stringify({ pidash_bind: "100.64.1.2" }));
-		setEnv("PI_PIDASH_BIND", "127.0.0.2");
+		writeFileSync(join(tmp, ".pi", "pi-config-settings.json"), JSON.stringify({ pi_ws_bind: "0.0.0.0" }));
+		writeFileSync(join(globalTmp, "pi-config-settings.json"), JSON.stringify({ pi_ws_bind: "100.64.1.2" }));
+		setEnv("PI_WS_BIND", "127.0.0.2");
 		clearSettingsCache();
 
-		const resolved = resolveSetting(tmp, "pidash_bind");
+		const resolved = resolveSetting(tmp, "pi_ws_bind");
 		assert.equal(resolved?.value, "127.0.0.2");
 		assert.equal(resolved?.source, "E");
 	});
 
 	it("global_only key falls through to global when env is unset", () => {
-		writeFileSync(join(tmp, ".pi", "pi-config-settings.json"), JSON.stringify({ pidash_bind: "0.0.0.0" }));
-		writeFileSync(join(globalTmp, "pi-config-settings.json"), JSON.stringify({ pidash_bind: "100.64.1.2" }));
+		writeFileSync(join(tmp, ".pi", "pi-config-settings.json"), JSON.stringify({ pi_ws_bind: "0.0.0.0" }));
+		writeFileSync(join(globalTmp, "pi-config-settings.json"), JSON.stringify({ pi_ws_bind: "100.64.1.2" }));
 		clearSettingsCache();
 
-		const resolved = resolveSetting(tmp, "pidash_bind");
+		const resolved = resolveSetting(tmp, "pi_ws_bind");
 		assert.equal(resolved?.value, "100.64.1.2");
 		assert.equal(resolved?.source, "G");
 	});

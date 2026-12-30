@@ -243,7 +243,7 @@ describe("pidash statuspage parity", () => {
     );
   });
 
-  it("uses lanHost for Status Page URL when statuspage_bind is 0.0.0.0 on localhost browser", () => {
+  it("uses lanHost for Status Page URL when pi_ws_bind is 0.0.0.0 on localhost browser", () => {
     assert.equal(
       buildStatuspageUrl(
         { statuspagePort: 47145, statuspageSlug: "demo", cwd: "/tmp/demo" },
@@ -256,7 +256,7 @@ describe("pidash statuspage parity", () => {
     );
   });
 
-  it("preserves remote browserHostname for Status Page URL when statuspage_bind is 0.0.0.0", () => {
+  it("preserves remote browserHostname for Status Page URL when pi_ws_bind is 0.0.0.0", () => {
     assert.equal(
       buildStatuspageUrl(
         { statuspagePort: 47145, statuspageSlug: "demo", cwd: "/tmp/demo" },
@@ -269,7 +269,7 @@ describe("pidash statuspage parity", () => {
     );
   });
 
-  it("falls back to 127.0.0.1 for Status Page URL when statuspage_bind is 0.0.0.0 without lanHost", () => {
+  it("falls back to 127.0.0.1 for Status Page URL when pi_ws_bind is 0.0.0.0 without lanHost", () => {
     assert.equal(
       buildStatuspageUrl(
         { statuspagePort: 47145, statuspageSlug: "demo", cwd: "/tmp/demo" },
@@ -282,14 +282,14 @@ describe("pidash statuspage parity", () => {
     );
   });
 
-  it("uses lanHost for Status Page Usage URL when statuspage_bind is 0.0.0.0 on localhost browser", () => {
+  it("uses lanHost for Status Page Usage URL when pi_ws_bind is 0.0.0.0 on localhost browser", () => {
     assert.equal(
       buildStatuspageUsageUrl(47145, "localhost", { period: "7d" }, "0.0.0.0", "10.20.30.50"),
       "http://10.20.30.50:47145/?view=usage&period=7d",
     );
   });
 
-  it("falls back to 127.0.0.1 for Status Page Usage URL when statuspage_bind is 0.0.0.0 without lanHost", () => {
+  it("falls back to 127.0.0.1 for Status Page Usage URL when pi_ws_bind is 0.0.0.0 without lanHost", () => {
     assert.equal(
       buildStatuspageUsageUrl(47145, "localhost", { period: "7d" }, "0.0.0.0", null),
       "http://127.0.0.1:47145/?view=usage&period=7d",

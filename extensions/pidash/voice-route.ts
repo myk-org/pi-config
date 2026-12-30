@@ -6,7 +6,7 @@
  * `${VAR}` expansion (`loadMergedDiscordEnv`) with ZERO ambient OS key fallback.
  *
  * Security invariants:
- * - Honors PiDash's configured `pidash_bind` (`deps.getBind?.()`, default `127.0.0.1`):
+ * - Honors the hub's `pi_ws_bind` (`deps.getBind?.()`, default `127.0.0.1`):
  *   restricted to loopback clients when bound loopback; when bound non-loopback
  *   (`0.0.0.0`, `::`, or concrete LAN IP), allows clients on that bind while
  *   enforcing anti-DNS-rebinding `Host`, same-origin `Origin`, and non-`cross-site`
@@ -68,7 +68,7 @@ const TOKEN_HEX_RE = /^[0-9a-f]{64}$/;
 
 /**
  * Per-browser-WebSocket ephemeral token registry for `POST /api/voice/transcribe`.
- * Honors `pidash_bind` (`opts.getBind?.()`, default loopback): rejects non-loopback
+ * Honors `pi_ws_bind` (`opts.getBind?.()`, default loopback): rejects non-loopback
  * clients when bound loopback; on non-loopback binds, issues a 32-byte random token
  * bound to the WebSocket connection's normalized remote IP and revokes it on disconnect.
  */

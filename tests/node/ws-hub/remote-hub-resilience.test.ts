@@ -431,9 +431,9 @@ describe("WsHubClient bounded reconnect & remote-hub runtime attachment (#1976)"
     assert.equal(helloFrame.sessionId, "remote-backoff-peer");
   });
 
-  it("allows remote-hub daemon client to connect over shared WsHubClient without spawning local daemons", async () => {
+  it("allows remote-hub daemon client to connect over shared WsHubClient without starting a server", async () => {
     const tmp = makeTmpDir("pi-1976-remote-connect-");
-    let spawned = false;
+    const asked: string[] = [];
     let opened = false;
     const fakePi = {
       on() {},
@@ -443,12 +443,10 @@ describe("WsHubClient bounded reconnect & remote-hub runtime attachment (#1976)"
 
     const daemon = createDaemonClient(fakePi, {
       name: "pidash",
-      settingKey: "pidash_enable",
       statusKey: "9-pidash",
       port: 19192,
       isRemoteHubMode: () => true,
       allowRemoteHubConnect: true,
-      shouldAutoSpawn: () => false,
       findRunningPort: async () => 19192,
       createWebSocket: () => {
         const emitter = new EventEmitter();
@@ -466,12 +464,11 @@ describe("WsHubClient bounded reconnect & remote-hub runtime attachment (#1976)"
         queueMicrotask(() => emitter.emit("open"));
         return sock;
       },
-      spawn: () => {
-        spawned = true;
-        return 19190;
+      control: async (action) => {
+        asked.push(action);
+        return null;
       },
       getStartupTimeoutSeconds: () => 5,
-      stopDaemon: async () => {},
       onOpen: () => {
         opened = true;
       },
@@ -482,7 +479,7 @@ describe("WsHubClient bounded reconnect & remote-hub runtime attachment (#1976)"
     await daemon.connect({ cwd: tmp });
     await waitFor(() => opened, 1_000, 10);
     assert.equal(opened, true);
-    assert.equal(spawned, false);
+    assert.deepEqual(asked, []);
     daemon.disconnect();
   });
 });

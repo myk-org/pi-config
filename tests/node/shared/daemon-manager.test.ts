@@ -19,7 +19,7 @@ import {
   parseHealth,
   registerDaemonCommand,
   registerDaemonManageTool,
-  restartOutdatedDaemons,
+  restartOutdatedHub,
   spawnDaemon,
   waitForDaemon,
   type DaemonAction,
@@ -328,35 +328,14 @@ describe("getGitBranch (#1172)", () => {
 });
 
 describe("registerDaemonCommand (#1172)", () => {
-  it("registers completions for a disabled command", () => {
-    const { pi, commands } = createFakePi();
-    registerDaemonCommand(pi, "pidash", false, "pidash_enable");
-    const cmd = commands.get("pidash");
-    assert.equal(cmd.description, "Manage pidash server — /pidash start|stop|restart|status");
-    assert.deepEqual(
-      cmd.getArgumentCompletions("st").map((c: any) => c.value),
-      ["start", "stop", "status"],
-    );
-  });
-
-  it("notifies when invoking a disabled daemon command", async () => {
-    const { pi, commands } = createFakePi();
-    const { ctx, notifications } = createFakeCtx();
-
-    registerDaemonCommand(pi, "pidash", false, "pidash_enable");
-    await commands.get("pidash").handler("", ctx);
-    assert.deepEqual(
-      notifications.map((n) => n.msg),
-      ["pidash is disabled (pidash_enable=false in pi-config-settings.json or PI_PIDASH_ENABLE=false)."],
-    );
-  });
-
-  it("delegates to the provided handler when enabled", async () => {
+  it("registers completions and passes the arguments on", async () => {
     const { pi, commands } = createFakePi();
     const calls: string[] = [];
-
-    registerDaemonCommand(pi, "pidiff", true, "pidiff_enable", (args) => { calls.push(args); });
-    await commands.get("pidiff").handler("status", {});
+    registerDaemonCommand(pi, "pidiff", (args) => { calls.push(args); }, async () => ({ ok: true, text: "" }));
+    const cmd = commands.get("pidiff");
+    assert.equal(cmd.description, "Manage pidiff server — /pidiff start|stop|restart|status");
+    assert.deepEqual(cmd.getArgumentCompletions("st").map((c: any) => c.value), ["start", "stop", "status"]);
+    await cmd.handler("status", {});
     assert.deepEqual(calls, ["status"]);
   });
 });
@@ -376,32 +355,25 @@ describe("createDaemonClient lifecycle (#1358)", () => {
     const opened: Array<{ port: number; ctx: any; data: T | undefined }> = [];
     const messages: string[] = [];
     let disconnects = 0;
-    let stops = 0;
-    const spawns: Array<{ mode: string; preferredPort: number | null | undefined }> = [];
-    const resolvedPorts: number[] = [];
+    const asked: string[] = [];
 
     const client = createDaemonClient<T>(fakePi.pi, {
       name: "testd",
-      settingKey: "testd_enable",
       statusKey: "9-testd",
       log: testLog,
       port: 19500,
       onOpen: (_ws, ctx, port, data) => { opened.push({ port, ctx, data }); },
       onMessage: (data) => { messages.push(data.toString()); },
       onDisconnect: () => { disconnects++; },
-      stopDaemon: () => { stops++; },
-      spawn: (_ctx, { mode, preferredPort }) => {
-        spawns.push({ mode, preferredPort });
-        return preferredPort ?? 19501;
+      control: async (action, _ctx, { remember }) => {
+        asked.push(remember ? action : `${action} for a setting`);
+        return null;
       },
-      onPortResolved: (port) => { resolvedPorts.push(port); },
       getStartupTimeoutSeconds: () => 5,
       reconnectDelayMs: 30,
       heartbeatDeadReconnectDelayMs: 15,
       reconnectPollIntervalMs: 1000,
       heartbeatIntervalMs: 1000,
-      restartWaitMs: 0,
-      sleep: async () => {},
       probeHealth: async () => true,
       waitReady: async () => true,
       createWebSocket: (url) => {
@@ -419,9 +391,7 @@ describe("createDaemonClient lifecycle (#1358)", () => {
       opened,
       messages,
       getDisconnects: () => disconnects,
-      getStops: () => stops,
-      spawns,
-      resolvedPorts,
+      asked,
     };
   }
 
@@ -432,7 +402,6 @@ describe("createDaemonClient lifecycle (#1358)", () => {
     const { ctx } = createFakeCtx();
 
     await h.client.connect(ctx);
-    assert.equal(h.spawns.length, 0, "must not spawn when health probe is already ok");
     assert.equal(h.client.connecting, true);
     assert.equal(h.client.connected, false);
     assert.equal(h.sockets.length, 1);
@@ -442,142 +411,6 @@ describe("createDaemonClient lifecycle (#1358)", () => {
     assert.equal(h.client.connected, true);
     assert.equal(h.client.connecting, false);
     assert.deepEqual(h.opened.map(({ port, data }) => ({ port, data })), [{ port: 19500, data: { tag: "ready" } }]);
-  });
-
-  it("owns health-probe, spawn, waitReady lifecycle during connect", async () => {
-    let sawSpawningTrue = false;
-    const h = makeClient({
-      probeHealth: async () => false,
-      waitReady: async () => {
-        sawSpawningTrue = h.client.spawning;
-        return true;
-      },
-    });
-    const { ctx } = createFakeCtx();
-
-    await h.client.connect(ctx);
-    assert.equal(sawSpawningTrue, true);
-    assert.equal(h.client.spawning, false);
-    assert.deepEqual(h.spawns, [{ mode: "connect", preferredPort: undefined }]);
-    assert.deepEqual(h.resolvedPorts, [19501]);
-    assert.equal(h.sockets.length, 1);
-    assert.equal(h.sockets[0].url, "ws://127.0.0.1:19501/ws/pi");
-  });
-
-  it("releases cross-process spawn lock after spawn finishes", async () => {
-    let released = 0;
-    const h = makeClient({
-      probeHealth: async () => false,
-      acquireSpawnLock: async () => ({ acquired: true, release: () => { released++; } }),
-    });
-    const { ctx } = createFakeCtx();
-
-    await h.client.connect(ctx);
-    assert.equal(released, 1);
-    assert.equal(h.sockets.length, 1);
-  });
-
-  it("connects directly to port resolved by contended spawn lock without spawning", async () => {
-    const h = makeClient({
-      probeHealth: async () => false,
-      acquireSpawnLock: async () => ({ acquired: false, port: 19520 }),
-    });
-    const { ctx } = createFakeCtx();
-
-    await h.client.connect(ctx);
-    assert.equal(h.spawns.length, 0);
-    assert.deepEqual(h.resolvedPorts, [19520]);
-    assert.equal(h.sockets.length, 1);
-    assert.equal(h.sockets[0].url, "ws://127.0.0.1:19520/ws/pi");
-  });
-
-  it("retries connect when contended spawn lock returns retryAfterMs", async () => {
-    let lockCalls = 0;
-    const h = makeClient({
-      probeHealth: async () => false,
-      acquireSpawnLock: async () => {
-        lockCalls++;
-        return lockCalls === 1
-          ? { acquired: false, port: null, retryAfterMs: 15 }
-          : { acquired: false, port: 19522 };
-      },
-    });
-    const { ctx } = createFakeCtx();
-
-    await h.client.connect(ctx);
-    assert.equal(h.sockets.length, 0);
-    await new Promise((r) => setTimeout(r, 45));
-    assert.equal(h.sockets.length, 1);
-    assert.equal(h.sockets[0].url, "ws://127.0.0.1:19522/ws/pi");
-  });
-
-  it("still schedules retryAfterMs when the same ctx re-calls connect during contended spawn lock", async () => {
-    let lockCalls = 0;
-    let releaseFirstLock!: () => void;
-    const firstLockGate = new Promise<void>((r) => { releaseFirstLock = r; });
-
-    const h = makeClient({
-      probeHealth: async () => false,
-      reconnectPollIntervalMs: 60_000,
-      acquireSpawnLock: async () => {
-        lockCalls++;
-        if (lockCalls === 1) {
-          await firstLockGate;
-          return { acquired: false, port: null, retryAfterMs: 15 };
-        }
-        return { acquired: false, port: 19523 };
-      },
-    });
-    const { ctx } = createFakeCtx();
-
-    const first = h.client.connect(ctx);
-    // Same ctx triggers connect again while first lock check is pending
-    await h.client.connect(ctx);
-    releaseFirstLock();
-    await first;
-
-    await new Promise((r) => setTimeout(r, 45));
-    assert.equal(h.sockets.length, 1);
-    assert.equal(h.sockets[0].url, "ws://127.0.0.1:19523/ws/pi");
-  });
-
-  it("still schedules retryAfterMs when a queued newer ctx goes stale before contended lock resolves", async () => {
-    let lockCalls = 0;
-    let staleQueued = false;
-    let releaseFirstLock!: () => void;
-    const firstLockGate = new Promise<void>((r) => { releaseFirstLock = r; });
-
-    const { ctx } = createFakeCtx();
-    const queuedCtx = {
-      get mode(): string {
-        if (staleQueued) throw new Error("stale");
-        return "tui";
-      },
-      cwd: "/tmp/transient-project",
-    };
-
-    const h = makeClient({
-      probeHealth: async () => false,
-      reconnectPollIntervalMs: 60_000,
-      acquireSpawnLock: async () => {
-        lockCalls++;
-        if (lockCalls === 1) {
-          await firstLockGate;
-          return { acquired: false, port: null, retryAfterMs: 15 };
-        }
-        return { acquired: false, port: 19524 };
-      },
-    });
-
-    const first = h.client.connect(ctx);
-    await h.client.connect(queuedCtx);
-    staleQueued = true;
-    releaseFirstLock();
-    await first;
-
-    await new Promise((r) => setTimeout(r, 45));
-    assert.equal(h.sockets.length, 1);
-    assert.equal(h.sockets[0].url, "ws://127.0.0.1:19524/ws/pi");
   });
 
   it("immediately retries a newer live ctx when the earlier ctx goes stale mid-connect", async () => {
@@ -795,31 +628,6 @@ describe("createDaemonClient lifecycle (#1358)", () => {
     assert.equal(h.sockets.length, 1);
   });
 
-  it("skips auto-spawn when shouldAutoSpawn returns false while daemon is offline", async () => {
-    const h = makeClient({
-      probeHealth: async () => false,
-      shouldAutoSpawn: (c) => c?.mode === "tui",
-    });
-    const { ctx } = createFakeCtx({ mode: "rpc", hasUI: false });
-
-    await h.client.connect(ctx);
-    assert.equal(h.spawns.length, 0);
-    assert.equal(h.sockets.length, 0);
-    assert.equal(h.client.connecting, false);
-  });
-
-  it("attaches to running daemon even when shouldAutoSpawn returns false", async () => {
-    const h = makeClient({
-      probeHealth: async () => true,
-      shouldAutoSpawn: (c) => c?.mode === "tui",
-    });
-    const { ctx } = createFakeCtx({ mode: "rpc", hasUI: false });
-
-    await h.client.connect(ctx);
-    assert.equal(h.spawns.length, 0);
-    assert.equal(h.sockets.length, 1);
-  });
-
   it("clears stale lastCtx on periodic reconnect poll", async () => {
     const h = makeClient({ reconnectPollIntervalMs: 15 });
     const staleCtx = { get mode(): string { throw new Error("stale"); } };
@@ -856,7 +664,7 @@ describe("createDaemonClient lifecycle (#1358)", () => {
     assert.equal(h.sockets.length, 1, "must not reconnect after shutdown");
   });
 
-  it("handles /<name> stop without triggering a delayed reconnect", async () => {
+  it("handles /<name> stop and stays connected to the hub", async () => {
     const h = makeClient({ reconnectDelayMs: 15 });
     const { ctx, notifications, statuses } = createFakeCtx();
 
@@ -864,54 +672,52 @@ describe("createDaemonClient lifecycle (#1358)", () => {
     h.sockets[0].open();
     await h.commands.get("testd").handler("stop", ctx);
 
-    assert.equal(h.client.connected, false);
-    assert.equal(h.getStops(), 1);
+    assert.equal(h.client.connected, true);
+    assert.deepEqual(h.asked, ["stop"]);
     assert.deepEqual(statuses, [{ key: "9-testd", value: undefined }]);
-    assert.deepEqual(notifications.map((n) => n.msg), ["testd server stopped"]);
+    assert.deepEqual(notifications.map((n) => n.msg), ["testd server stopped. It stays off until /testd start"]);
 
     await new Promise((r) => setTimeout(r, 40));
-    assert.equal(h.sockets.length, 1, "intentional stop must not trigger close reconnect timer");
+    assert.equal(h.sockets.length, 1);
   });
 
-  it("no session starts a server again that the user stopped, until /<name> start", async () => {
-    let stopped = false;
-    const stoppedMarker = { isSet: () => stopped, set: (value: boolean) => { stopped = value; return true; } };
-    const [first, second] = [0, 1].map(() => makeClient({ stoppedMarker, findRunningPort: async () => null }));
-    const { ctx } = createFakeCtx();
-    await first.commands.get("testd").handler("stop", ctx);
-    await second.client.connect(ctx);
-    assert.equal(second.sockets.length, 0);
-    await second.client.executeAction("restart", ctx, { fromSettings: true });
-    assert.deepEqual(second.spawns, [], "a changed port does not start it either");
-    await first.commands.get("testd").handler("start", ctx);
-    await second.client.connect(ctx);
-    assert.equal(second.sockets.length, 1);
-  });
-
-  it("handles /<name> start when daemon is already running", async () => {
-    const h = makeClient({
-      findRunningPort: async () => 19510,
-    });
+  it("tells why the hub did not do it", async () => {
+    const h = makeClient({ control: async () => "the hub does not run" });
     const { ctx, notifications } = createFakeCtx();
-
-    await h.commands.get("testd").handler("start", ctx);
-    assert.equal(h.spawns.length, 0);
-    assert.deepEqual(h.resolvedPorts, [19510]);
-    assert.deepEqual(notifications.map((n) => n.msg), ["testd already running at http://127.0.0.1:19510"]);
+    await h.commands.get("testd").handler("restart", ctx);
+    assert.deepEqual(notifications.at(-1), { msg: "testd restart failed: the hub does not run", level: "warning" });
   });
 
-  it("handles /<name> start when spawning succeeds", async () => {
+  it("a changed setting does not count as the user's wish to start", async () => {
+    const h = makeClient();
+    await h.client.executeAction("restart", createFakeCtx().ctx, { fromSettings: true });
+    assert.deepEqual(h.asked, ["restart for a setting"]);
+  });
+
+  it("controls the server of a hub on another machine too", async () => {
+    const h = makeClient({ isRemoteHubMode: () => true });
+    const result = await h.client.executeAction("restart", createFakeCtx().ctx);
+    assert.deepEqual([result.ok, result.remote, h.asked], [true, true, ["restart"]]);
+    assert.match(result.text, /restarted on the machine of the hub/);
+  });
+
+  it("does not connect while the server is off", async () => {
+    const h = makeClient({ probeHealth: async () => false });
+    await h.client.connect(createFakeCtx().ctx);
+    assert.deepEqual([h.sockets.length, h.asked.length, h.client.connecting], [0, 0, false]);
+  });
+
+  it("handles /<name> start", async () => {
     const h = makeClient({
       probeHealth: async () => false,
     });
     const { ctx, notifications } = createFakeCtx();
 
     await h.commands.get("testd").handler("start", ctx);
-    assert.deepEqual(h.spawns, [{ mode: "start", preferredPort: null }]);
-    assert.deepEqual(h.resolvedPorts, [19501]);
+    assert.deepEqual(h.asked, ["start"]);
     assert.deepEqual(notifications.map((n) => n.msg), [
       "Starting testd server...",
-      "testd started at http://127.0.0.1:19501",
+      "testd is running at http://127.0.0.1:19500",
     ]);
   });
 
@@ -927,22 +733,6 @@ describe("createDaemonClient lifecycle (#1358)", () => {
     assert.deepEqual(notifications, [
       { msg: "Starting testd server...", level: "info" },
       { msg: "testd failed to start — check logs", level: "warning" },
-    ]);
-  });
-
-  it("handles /<name> restart passing prepareRestart port to spawn", async () => {
-    const h = makeClient({
-      prepareRestart: () => 19555,
-    });
-    const { ctx, notifications } = createFakeCtx();
-
-    await h.commands.get("testd").handler("restart", ctx);
-    assert.equal(h.getStops(), 1);
-    assert.deepEqual(h.spawns, [{ mode: "restart", preferredPort: 19555 }]);
-    assert.deepEqual(h.resolvedPorts, [19555]);
-    assert.deepEqual(notifications.map((n) => n.msg), [
-      "Restarting testd server...",
-      "testd restarted at http://127.0.0.1:19555",
     ]);
   });
 
@@ -996,14 +786,13 @@ describe("createDaemonClient lifecycle (#1358)", () => {
       port: 19501,
       getHost: () => "127.0.0.1",
       getDisplayUrl: (port) => `http://192.168.99.5:${port}`,
-      probeHealth: async () => false,
     });
     const { ctx, notifications } = createFakeCtx();
 
     await h.commands.get("testd").handler("start", ctx);
     assert.deepEqual(notifications.map((n) => n.msg), [
       "Starting testd server...",
-      "testd started at http://192.168.99.5:19501",
+      "testd is running at http://192.168.99.5:19501",
     ]);
     assert.equal(h.sockets[0]?.url, "ws://127.0.0.1:19501/ws/pi");
   });
@@ -1021,7 +810,7 @@ describe("createDaemonClient lifecycle (#1358)", () => {
     const { ctx, notifications } = createFakeCtx();
 
     await h.commands.get("testd").handler("stop", ctx);
-    assert.equal(h.getStops(), 0);
+    assert.deepEqual(h.asked, []);
     assert.deepEqual(notifications, []);
   });
 });
@@ -1070,32 +859,28 @@ describe("daemon_manage tool (#1384)", () => {
     pi: ExtensionAPI,
     overrides: Partial<DaemonClientAdapter> = {},
   ) {
-    let stops = 0;
-    const spawns: Array<{ mode: string; preferredPort?: number | null }> = [];
+    const asked: string[] = [];
     const client = createDaemonClient(pi, {
       name,
-      settingKey: `${name}_enable`,
       statusKey: `9-${name}`,
       log: testLog,
       port: 19600,
-      spawn: (_ctx, opts) => {
-        spawns.push({ mode: opts.mode, preferredPort: opts.preferredPort });
-        return opts.preferredPort ?? 19601;
+      control: async (action) => {
+        asked.push(action);
+        return null;
       },
       getStartupTimeoutSeconds: () => 5,
       onOpen: () => {},
       onMessage: () => {},
-      stopDaemon: () => { stops++; },
       createWebSocket: (url) => new FakeWebSocket(url),
       probeHealth: async () => false,
       waitReady: async () => true,
-      sleep: async () => {},
       reconnectDelayMs: 5_000,
       reconnectPollIntervalMs: 60_000,
       ...overrides,
     });
     daemonClients.push(client);
-    return { client, spawns, getStops: () => stops };
+    return { client, asked };
   }
 
   it("reports server status for a registered daemon", async () => {
@@ -1119,8 +904,8 @@ describe("daemon_manage tool (#1384)", () => {
     const { ctx } = createFakeCtx();
     const res = await tools.get("daemon_manage").execute("c2", { name: "pidash", action: "start" }, undefined, undefined, ctx);
     assert.equal(res.details.ok, true);
-    assert.equal(d.spawns.length, 1);
-    assert.match(res.content[0].text, /pidash started at http:\/\/127\.0\.0\.1:19601/);
+    assert.deepEqual(d.asked, ["start"]);
+    assert.match(res.content[0].text, /pidash is running at http:\/\/127\.0\.0\.1:19600/);
   });
 
   it("reports concrete LAN URL from daemon_manage start when getBind is configured", async () => {
@@ -1134,7 +919,7 @@ describe("daemon_manage tool (#1384)", () => {
     const { ctx } = createFakeCtx();
     const res = await tools.get("daemon_manage").execute("c2b", { name: "pidash", action: "start" }, undefined, undefined, ctx);
     assert.equal(res.details.ok, true);
-    assert.match(res.content[0].text, /pidash started at http:\/\/10\.20\.30\.20:19601/);
+    assert.match(res.content[0].text, /pidash is running at http:\/\/10\.20\.30\.20:19600/);
   });
 
   it("stops a daemon via daemon_manage", async () => {
@@ -1145,33 +930,8 @@ describe("daemon_manage tool (#1384)", () => {
     const { ctx } = createFakeCtx();
     const res = await tools.get("daemon_manage").execute("c3", { name: "pidiff", action: "stop" }, undefined, undefined, ctx);
     assert.equal(res.details.ok, true);
-    assert.equal(d.getStops(), 1);
+    assert.deepEqual(d.asked, ["stop"]);
     assert.match(res.content[0].text, /pidiff server stopped/);
-  });
-
-  it("restarts a daemon preserving prepareRestart port", async () => {
-    const { pi, tools } = makeToolPi();
-    const d = makeDaemonHarness("pidiff", pi, { prepareRestart: () => 19655 });
-    withSubagentChildEnv(undefined, () => { registerDaemonManageTool(pi); });
-
-    const { ctx } = createFakeCtx();
-    const res = await tools.get("daemon_manage").execute("c4", { name: "pidiff", action: "restart" }, undefined, undefined, ctx);
-    assert.equal(res.details.ok, true);
-    assert.equal(d.getStops(), 1);
-    assert.deepEqual(d.spawns, [{ mode: "restart", preferredPort: 19655 }]);
-    assert.match(res.content[0].text, /pidiff restarted at http:\/\/127\.0\.0\.1:19655/);
-  });
-
-  it("handles disabled daemons cleanly without throwing", async () => {
-    const { pi, tools } = makeToolPi();
-    registerDaemonCommand(pi, "pidash", false, "pidash_enable");
-    withSubagentChildEnv(undefined, () => { registerDaemonManageTool(pi); });
-
-    const { ctx } = createFakeCtx();
-    const res = await tools.get("daemon_manage").execute("c5", { name: "pidash", action: "status" }, undefined, undefined, ctx);
-    assert.equal(res.details.ok, false);
-    assert.equal(res.details.disabled, true);
-    assert.match(res.content[0].text, /pidash is disabled/);
   });
 
   it("discovers daemons registered on a separate extension api via shared events bus", async () => {
@@ -1211,7 +971,7 @@ describe("daemon_manage tool (#1384)", () => {
     const { ctx } = createFakeCtx();
     const res = await tools.get("daemon_manage").execute("c9", { name: "pidash", action: "stop" }, undefined, undefined, ctx);
     assert.equal(res.details.ok, false);
-    assert.equal(d.getStops(), 0);
+    assert.deepEqual(d.asked, []);
     assert.match(res.content[0].text, /unavailable/i);
   });
 
@@ -1222,55 +982,70 @@ describe("daemon_manage tool (#1384)", () => {
   });
 });
 
-/** All executors are fakes: no server, port or process. */
-describe("restartOutdatedDaemons", () => {
-  /** `versions`: what each server on its port reports; undefined when nothing answers there. */
-  async function check(versions: Record<string, string | null | undefined>, status: object = {}, { restarts = true, lock = () => () => {} }: { restarts?: boolean; lock?: () => (() => void) | null } = {}) {
-    const names = Object.keys(versions);
+/** The executor is a fake: no server, port, service or process. */
+describe("restartOutdatedHub", () => {
+  interface Machine {
+    /** What the hub reports; undefined when nothing answers. */
+    version?: string | null;
+    status?: object;
+    restarts?: boolean;
+    locked?: boolean;
+    /** The services of an older version are there; `false` when they cannot be replaced. */
+    move?: boolean;
+  }
+  async function check({ version, status = {}, restarts = true, locked = false, move }: Machine) {
     const actions: string[] = [];
     const notices: string[] = [];
-    const executorOf = (name: string) => names.includes(name)
-      ? async (action: DaemonAction) => {
-          if (action !== "status") actions.push(`${action} ${name}`);
-          return { ok: action === "status" || restarts, text: "", running: true, port: names.indexOf(name) + 1, ...status };
-        }
-      : undefined;
-    await restartOutdatedDaemons({ hasUI: true, ui: { notify: (text: string) => notices.push(text) } }, executorOf, {
+    const execute = async (action: DaemonAction) => {
+      if (action !== "status") actions.push(action);
+      return { ok: action === "status" || restarts, text: "", running: true, port: 1, ...status };
+    };
+    await restartOutdatedHub({ hasUI: true, ui: { notify: (text: string) => notices.push(text) } }, execute, {
       own: "8.18.0",
-      readVersion: async (port) => versions[names[port - 1]!],
-      lock,
+      readVersion: async () => version,
+      lock: () => (locked ? null : () => {}),
+      hasOld: () => move !== undefined,
+      install: () => {
+        actions.push("install");
+        if (!move) throw new Error("systemd does not answer.");
+        return [];
+      },
     });
     return { actions, notices };
   }
 
-  it("restarts only the servers with old code", async () => {
-    const { actions } = await check({ "pi-ws": null, pidash: "8.17.1", statuspage: "8.18.0", pidiff: "8.19.0" });
-    assert.deepEqual(actions, ["restart pi-ws", "restart pidash"]);
+  it("restarts only a hub with old code", async () => {
+    assert.deepEqual((await check({ version: "8.17.1" })).actions, ["restart"]);
+    assert.deepEqual((await check({ version: null })).actions, ["restart"], "too old to report its version");
+    for (const version of ["8.18.0", "8.19.0"]) assert.deepEqual(await check({ version }), { actions: [], notices: [] });
   });
 
-  it("says which servers were restarted", async () => {
-    const { notices } = await check({ pidash: "8.17.1" });
-    assert.deepEqual(notices, ["pi-config was updated to 8.18.0, so these servers were restarted: pidash."]);
+  it("says what happened", async () => {
+    assert.match((await check({ version: "8.17.1" })).notices.join(), /updated to 8\.18\.0.*were restarted/);
+    assert.match((await check({ version: "8.17.1", restarts: false })).notices.join(), /did not restart.*\/pi-ws restart/);
   });
 
-  it("does nothing on a port that does not answer on this machine", async () => {
-    assert.deepEqual(await check({ "pi-ws": undefined }), { actions: [], notices: [] });
-  });
-
-  it("says which server did not restart", async () => {
-    const { notices } = await check({ pidash: "8.17.1" }, {}, { restarts: false });
-    assert.match(notices.join(), /did not restart: pidash.*\/pidash restart/);
+  it("does nothing without an answer, with a stopped hub, or while another session does it", async () => {
+    assert.deepEqual(await check({ version: undefined }), { actions: [], notices: [] });
+    assert.deepEqual(await check({ version: null, status: { running: false } }), { actions: [], notices: [] });
+    assert.deepEqual(await check({ version: "8.17.1", locked: true, move: true }), { actions: [], notices: [] });
   });
 
   it("leaves a hub on another machine alone, even when this machine has a server on the same port", async () => {
-    assert.deepEqual(await check({ "pi-ws": "8.17.1" }, { remote: true }), { actions: [], notices: [] });
+    assert.deepEqual(await check({ version: "8.17.1", status: { remote: true } }), { actions: [], notices: [] });
   });
 
-  it("does nothing while another session replaces the servers", async () => {
-    assert.deepEqual((await check({ pidash: "8.17.1" }, {}, { lock: () => null })).actions, []);
+  it("replaces the four old services, and starts the hub even when it is not outdated", async () => {
+    const { actions, notices } = await check({ version: "8.18.0", move: true });
+    assert.deepEqual(actions, ["install", "restart"]);
+    assert.match(notices.join(), /four pi-config services became one/);
+    assert.deepEqual((await check({ status: { running: false }, move: true })).actions, ["install", "restart"], "its old service may have been stopped");
+    assert.deepEqual((await check({ status: { remote: true }, move: true })).actions, ["install"], "nothing starts here with a remote hub");
   });
 
-  it("does not start a stopped server", async () => {
-    assert.deepEqual((await check({ pidash: null }, { running: false })).actions, []);
+  it("gives the reason when the old services cannot be replaced, and still updates the hub", async () => {
+    const { actions, notices } = await check({ version: "8.17.1", move: false });
+    assert.deepEqual(actions, ["install", "restart"]);
+    assert.match(notices[0]!, /could not be replaced.*systemd does not answer.*\/pi-service on/);
   });
 });

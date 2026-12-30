@@ -214,7 +214,8 @@ pi-config/
 │   │   ├── resolve-binary.ts        # In-process PATH binary resolution
 │   │   ├── openai-compatible-discovery.ts # Discovery config, requests, header resolution, cache, diagnostics
 │   │   ├── daemon-manager.ts        # Deep shared daemon client & lifecycle manager (spawn, health, WebSocket, heartbeat, reconnect, shutdown, /start|stop|restart|status, daemon_manage tool) — shared by pidash, pidiff, and statuspage
-│   │   ├── user-service.ts          # Optional systemd/launchd user service: unit files, start/stop through it, status
+│   │   ├── user-service.ts          # Optional systemd/launchd user service of the hub: unit file, start/stop through it, move from the old four services, status
+│   │   ├── web-servers.ts           # Names, ports and logs of PiDash, PiDiff and the Status Page; asks the hub to start or stop one
 │   │   ├── ui-bridge.ts            # #968 bidirectional prompt bridging (select/confirm/input in TUI + browser, first answer wins; re-exports hasInteractiveTui)
 │   │   ├── pidash-transcript-reducer.ts # Pure browser-safe transcript reducer shared by pidash daemon and pidash-ui (#1398)
 │   │   ├── plan-provider.ts         # What claude-sdk and codex-acp share: model cache, registration, waiting for a sign-in
@@ -358,7 +359,7 @@ pi-config/
 │   │   ├── verify_statuspage.py     # Invariant verifier (generic + strict gated repos)
 │   │   └── e2e-checks.schema.json   # Local E2E check record schema
 │   ├── pi-ws-server.ts             # Zero-UI control-plane WebSocket & HTTP hub daemon (bearer-token auth, lockfile ~/.pi/pi-ws-server.lock) (#1889)
-│   ├── pi-service.ts               # What a service unit starts: reads the global settings and becomes that server
+│   ├── pi-service.ts               # What the service unit starts: reads the global settings and becomes the hub
 │   ├── ws-hub/                     # Pluggable pi-ws-server domain handlers (#1889, #1890, #1891, #1892, #1893, #1895)
 │   │   ├── auth.ts                 # Bearer token store (SHA-256 digests, constant-time verify, TTL mint/revoke)
 │   │   ├── plan-limits.ts          # Sole owner of the plan limits: newest value per plan and account, expiry, 5-minute usage requests (#2134)
@@ -369,6 +370,7 @@ pi-config/
 │   │   ├── runtime-handler.ts      # Live SessionViewState, streaming deltas, async subagent registry, cron snapshots, & browser→session RPCs (#1893)
 │   │   ├── sessions-handler.ts     # Live session & peer registry domain handler
 │   │   ├── tasks-handler.ts        # Cross-session `task.{create,list,get,update,delete}` RPC handler, `task.changed` events, and `GET /api/tasks` (#1890)
+│   │   ├── web-servers.ts          # Runs PiDash, PiDiff and the Status Page as children of the hub: start, restart after a crash, stop
 │   │   └── usage-handler.ts        # Sole usage.db writer: node:sqlite WAL, idempotent usage.record/usage.sync_batch, hub-stamped machine/remote, GET /api/usage (#2076)
 │   ├── serve-ui.ts                  # Shared static UI serving + auto-build for daemon servers
 │   ├── pr-retro-collect.mjs         # Deterministic $0 PR + session + check-config telemetry collector (issue #1343)

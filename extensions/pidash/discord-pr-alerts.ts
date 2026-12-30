@@ -22,7 +22,7 @@ import {
   resolveLocalProbeHost,
   resolveReachableUrl,
 } from "../shared/lan-host.ts";
-import { getSetting, resolveStatuspageBind } from "../orchestrator/project-settings.ts";
+import { getSetting, resolveHubBind } from "../orchestrator/project-settings.ts";
 import type { PersistedPrAlertRecord } from "../shared/chat/chat-state.ts";
 import { extractMentionUserIds } from "./discord-guild-channels.ts";
 
@@ -641,7 +641,7 @@ export function resolveStatusPageEndpoint(opts: {
   let configuredBind: string | null = opts.configuredBind !== undefined ? (opts.configuredBind?.trim() || null) : null;
   if (opts.configuredBind === undefined) {
     try {
-      configuredBind = resolveStatuspageBind(cwd);
+      configuredBind = resolveHubBind(cwd);
     } catch {
       /* ignore settings lookup errors */
     }
@@ -805,7 +805,7 @@ export async function fetchStatusPageSnapshots(opts: {
   let configuredBind: string | null = opts.configuredBind !== undefined ? (opts.configuredBind?.trim() || null) : null;
   if (opts.configuredBind === undefined) {
     try {
-      configuredBind = resolveStatuspageBind(opts.cwd ?? process.cwd());
+      configuredBind = resolveHubBind(opts.cwd ?? process.cwd());
     } catch {
       /* ignore settings lookup errors */
     }

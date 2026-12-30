@@ -451,7 +451,7 @@ describe("parentSessionId propagation & disconnect preservation (#1527)", () => 
       await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", () => resolve()));
       const addr = server.address();
       assert.ok(addr && typeof addr !== "string");
-      writeFileSync(path.join(dir, "settings.json"), JSON.stringify({ pidash_enable: true, pidash_port: addr.port }));
+      writeFileSync(path.join(dir, "settings.json"), JSON.stringify({ pidash_port: addr.port }));
       setGlobalSettingsPath(path.join(dir, "settings.json"));
       delete process.env.PI_SUBAGENT_CHILD;
       delete process.env.PI_PIDASH_HOST;

@@ -21,7 +21,7 @@ import {
   DEFAULT_BIND_ADDRESS,
   resolveReachableUrl,
 } from "../shared/lan-host.ts";
-import { SETTINGS_KEYS, getSetting, resolvePidiffBind, resolveSetting } from "../orchestrator/project-settings.ts";
+import { SETTINGS_KEYS, getSetting, resolveHubBind, resolveSetting } from "../orchestrator/project-settings.ts";
 import {
   buildDiffEmbed,
   buildErrorEmbed,
@@ -215,7 +215,7 @@ export function resolveDiscordDiffUrl(
   if (!session?.sessionId || !(session.branch || session.repo?.worktrees?.length)) return null;
   const query = new URLSearchParams({ session: session.sessionId, ...(session.cwd ? { worktree: session.cwd } : {}) });
   const cwd = process.cwd();
-  return resolveReachableUrl({ bind: resolvePidiffBind(cwd), port: Number(getSetting(cwd, "pidiff_port")), path: `/?${query}`, interfaces });
+  return resolveReachableUrl({ bind: resolveHubBind(cwd), port: Number(getSetting(cwd, "pidiff_port")), path: `/?${query}`, interfaces });
 }
 
 export interface DiscordBotHandle {
@@ -913,7 +913,7 @@ export function setupDiscordBot(opts: SetupDiscordBotOptions): DiscordBotHandle 
 
   function dashboardUrl(): string | null {
     const port = Number(discordEnv.PI_PIDASH_PORT) || 19190;
-    const bind = (opts as { bind?: string }).bind || discordEnv.PI_PIDASH_BIND || discordEnv.PI_WS_BIND || DEFAULT_BIND_ADDRESS;
+    const bind = (opts as { bind?: string }).bind || discordEnv.PI_WS_BIND || DEFAULT_BIND_ADDRESS;
     const resolved = resolveReachableUrl({ bind, port });
     // Never post a 127.0.0.1 loopback button to remote Discord users — omit the link when loopback-only.
     if (resolved.isLoopback) return null;

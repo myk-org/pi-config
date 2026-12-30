@@ -1,7 +1,7 @@
 /**
- * Optional user service (`systemd --user`, `launchd`) that keeps the hub, PiDash, PiDiff and the Status Page running
- * without an open Pi. The unit files are the only state: when a unit exists, starting and stopping that server
- * goes through it, so `/pi-ws restart`, `/pidash stop` and the restart after an update work as before.
+ * Optional user service (`systemd --user`, `launchd`) that keeps the hub running without an open Pi. The hub runs
+ * PiDash, PiDiff and the Status Page. The unit file is the only state: when it exists, starting and stopping the hub
+ * goes through it, so `/pi-ws restart` and the restart after an update work as before.
  */
 
 import { execFile, execFileSync } from "node:child_process";
@@ -17,15 +17,10 @@ import { resolvePackageRoot } from "./package-root.js";
 
 const log = createLogger("user-service");
 
-export type ServiceName = "hub" | "pidash" | "pidiff" | "statuspage";
-
-/** In start order. `daemon` is the name of its command. */
-export const SERVICES: ReadonlyArray<{ name: ServiceName; daemon: string; title: string; logFile: string }> = [
-  { name: "hub", daemon: "pi-ws", title: "Hub", logFile: path.join("logs", "pi-ws-server", "daemon.log") },
-  { name: "pidash", daemon: "pidash", title: "PiDash", logFile: "pidash-server.log" },
-  { name: "pidiff", daemon: "pidiff", title: "PiDiff", logFile: "pidiff-server.log" },
-  { name: "statuspage", daemon: "statuspage", title: "Status Page", logFile: "statuspage-server.log" },
-];
+/** Up to 8.23 every server had a service of its own. Only the one of the hub is still used. */
+type UnitName = "hub" | "pidash" | "pidiff" | "statuspage";
+const OLD_UNITS: readonly UnitName[] = ["pidash", "pidiff", "statuspage"];
+const HUB_LOG_FILE = path.join("logs", "pi-ws-server", "daemon.log");
 
 const COMMAND_TIMEOUT_MS = 20_000;
 const MAC = process.platform === "darwin";
@@ -38,16 +33,21 @@ const defaultRun: Run = (command, args) => {
   return execFileSync(command, args, { encoding: "utf8", timeout: COMMAND_TIMEOUT_MS, stdio: ["ignore", "pipe", "pipe"] });
 };
 
-const unitName = (name: ServiceName): string => (MAC ? `org.myk-org.pi-config.${name}` : `pi-config-${name}.service`);
+const unitName = (name: UnitName): string => (MAC ? `org.myk-org.pi-config.${name}` : `pi-config-${name}.service`);
 
 /** systemd links the units from here, so another home folder never sees them. */
-export function unitPath(name: ServiceName, home = os.homedir()): string {
+export function unitPath(name: UnitName = "hub", home = os.homedir()): string {
   return MAC
     ? path.join(home, "Library", "LaunchAgents", `${unitName(name)}.plist`)
     : path.join(home, ".pi", "run", "service", unitName(name));
 }
 
-export const isServiceInstalled = (name: ServiceName, home?: string): boolean => fs.existsSync(unitPath(name, home));
+export const isServiceInstalled = (home?: string): boolean => fs.existsSync(unitPath("hub", home));
+
+const oldUnits = (): UnitName[] => OLD_UNITS.filter((name) => fs.existsSync(unitPath(name)));
+
+/** True while a server still has the service of an older version. */
+export const hasOldServices = (): boolean => oldUnits().length > 0;
 
 export const isServiceSupported = (): boolean => MAC || (process.platform === "linux" && fs.existsSync("/run/systemd/system"));
 
@@ -58,17 +58,12 @@ export interface ServiceTarget {
 }
 
 /** What the service runs: the global settings only, because it has no project and no shell. */
-export function serviceTarget(name: ServiceName, settings: Record<string, unknown> = loadGlobalSettings() as Record<string, unknown>): ServiceTarget {
+export function serviceTarget(settings: Record<string, unknown> = loadGlobalSettings() as Record<string, unknown>): ServiceTarget {
   const value = (key: string): unknown => settings[key] ?? SETTINGS_KEYS[key].default;
-  const local = !String(settings.pi_ws_remote_url ?? "").trim();
-  const wsBind = parseBindAddress(value("pi_ws_bind")) ?? DEFAULT_BIND_ADDRESS;
-  if (name === "hub") return { enabled: local, port: Number(value("pi_ws_port")), bind: wsBind };
-  // The hub's address wins over the server's own, as in the extensions: for PiDiff and the Status Page when it is set at all.
-  const useHubBind = name === "pidash" ? wsBind !== DEFAULT_BIND_ADDRESS : settings.pi_ws_bind !== undefined;
   return {
-    enabled: local && value(`${name}_enable`) !== false,
-    port: Number(value(`${name}_port`)),
-    bind: useHubBind ? wsBind : (parseBindAddress(value(`${name}_bind`)) ?? DEFAULT_BIND_ADDRESS),
+    enabled: !String(settings.pi_ws_remote_url ?? "").trim(),
+    port: Number(value("pi_ws_port")),
+    bind: parseBindAddress(value("pi_ws_bind")) ?? DEFAULT_BIND_ADDRESS,
   };
 }
 
@@ -82,18 +77,18 @@ export interface UnitOptions {
 const systemdQuote = (text: string): string => `"${text.replace(/[\\"]/g, "\\$&").replace(/%/g, "%%")}"`;
 const xmlEscape = (text: string): string => text.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
 
-export function systemdUnit(name: ServiceName, { command, searchPath, logFile }: UnitOptions): string {
+export function systemdUnit({ command, searchPath, logFile }: UnitOptions): string {
   const output = `append:${logFile.replace(/%/g, "%%")}`;
   return `[Unit]
-Description=pi-config ${name}
-${name === "hub" ? "" : "After=pi-config-hub.service\n"}
+Description=pi-config hub, PiDash, PiDiff and Status Page
+
 [Service]
-ExecStart=${[...command, name].map((part) => systemdQuote(part.replace(/\$/g, "$$$$"))).join(" ")}
+ExecStart=${[...command, "hub"].map((part) => systemdQuote(part.replace(/\$/g, "$$$$"))).join(" ")}
 Environment=${systemdQuote(`PATH=${searchPath}`)}
 Restart=on-failure
 RestartSec=10
 TimeoutStopSec=10
-# Sessions started from PiDash or Discord go on when their server restarts.
+# The hub stops its servers itself. Sessions started from PiDash or Discord go on.
 KillMode=process
 StandardOutput=${output}
 StandardError=${output}
@@ -103,14 +98,14 @@ WantedBy=default.target
 `;
 }
 
-export function launchdPlist(name: ServiceName, { command, searchPath, logFile }: UnitOptions): string {
+export function launchdPlist({ command, searchPath, logFile }: UnitOptions): string {
   const text = (value: string): string => `<string>${xmlEscape(value)}</string>`;
   return `<?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
 <dict>
-  <key>Label</key>${text(unitName(name))}
-  <key>ProgramArguments</key><array>${[...command, name].map(text).join("")}</array>
+  <key>Label</key>${text(unitName("hub"))}
+  <key>ProgramArguments</key><array>${[...command, "hub"].map(text).join("")}</array>
   <key>EnvironmentVariables</key><dict><key>PATH</key>${text(searchPath)}</dict>
   <key>RunAtLoad</key><true/>
   <key>KeepAlive</key><dict><key>SuccessfulExit</key><false/></dict>
@@ -128,16 +123,16 @@ function serviceCommand(): string[] {
   return [process.execPath, jiti, path.join(resolvePackageRoot(import.meta.url), "scripts", "pi-service.ts")];
 }
 
-function writeUnit(name: ServiceName, searchPath: string): void {
-  const file = unitPath(name);
-  const logFile = path.join(os.homedir(), ".pi", SERVICES.find((service) => service.name === name)!.logFile);
+function writeUnit(searchPath: string): void {
+  const file = unitPath();
+  const logFile = path.join(os.homedir(), ".pi", HUB_LOG_FILE);
   fs.mkdirSync(path.dirname(file), { recursive: true });
   fs.mkdirSync(path.dirname(logFile), { recursive: true });
-  fs.writeFileSync(file, (MAC ? launchdPlist : systemdUnit)(name, { command: serviceCommand(), searchPath, logFile }));
+  fs.writeFileSync(file, (MAC ? launchdPlist : systemdUnit)({ command: serviceCommand(), searchPath, logFile }));
 }
 
 const macDomain = (): string => `gui/${process.getuid?.() ?? 0}`;
-const macTarget = (name: ServiceName): string => `${macDomain()}/${unitName(name)}`;
+const macTarget = (name: UnitName = "hub"): string => `${macDomain()}/${unitName(name)}`;
 
 function succeeds(run: Run, command: string, args: string[]): boolean {
   try {
@@ -148,27 +143,27 @@ function succeeds(run: Run, command: string, args: string[]): boolean {
   }
 }
 
-function start(name: ServiceName, run: Run): void {
-  if (!MAC) run("systemctl", ["--user", "start", unitName(name)]);
-  else if (succeeds(run, "launchctl", ["print", macTarget(name)])) run("launchctl", ["kickstart", macTarget(name)]);
-  else run("launchctl", ["bootstrap", macDomain(), unitPath(name)]);
+function start(run: Run): void {
+  if (!MAC) run("systemctl", ["--user", "start", unitName("hub")]);
+  else if (succeeds(run, "launchctl", ["print", macTarget()])) run("launchctl", ["kickstart", macTarget()]);
+  else run("launchctl", ["bootstrap", macDomain(), unitPath()]);
 }
 
 /**
- * Starts a server through its service. False when there is none, or when the caller wants another address than the
- * service uses (a project or shell setting); the caller then starts the server itself.
+ * Starts the hub through its service. False when there is none, or when the caller wants another address than the
+ * service uses (a project or shell setting); the caller then starts the hub itself.
  */
-export function startThroughService(name: ServiceName, wanted: { port: number; bind: string }, run: Run = defaultRun): boolean {
-  if (!isServiceInstalled(name)) return false;
-  const target = serviceTarget(name);
+export function startThroughService(wanted: { port: number; bind: string }, run: Run = defaultRun): boolean {
+  if (!isServiceInstalled()) return false;
+  const target = serviceTarget();
   if (!target.enabled || target.port !== wanted.port || target.bind !== wanted.bind) return false;
   try {
-    repairUnit(name, run);
-    start(name, run);
-    log.info("service_started", { name });
+    repairUnit(run);
+    start(run);
+    log.info("service_started");
     return true;
   } catch (error) {
-    log.error("service_start_failed", { name, error: String(error) });
+    log.error("service_start_failed", { error: String(error) });
     return false;
   }
 }
@@ -190,61 +185,47 @@ export function jitiOfUnit(unit: string, exists: (file: string) => boolean = fs.
 }
 
 /** Node, Pi or this package can move with an update; the unit then points to files that are gone. */
-function repairUnit(name: ServiceName, run: Run): void {
-  const unit = fs.readFileSync(unitPath(name), "utf8");
+function repairUnit(run: Run): void {
+  const unit = fs.readFileSync(unitPath(), "utf8");
   const files = commandOf(unit).slice(0, 3);
   if (files.length === 3 && files.every((file) => fs.existsSync(file))) return;
-  writeUnit(name, process.env.PATH ?? "");
-  if (MAC) succeeds(run, "launchctl", ["bootout", macTarget(name)]);
+  writeUnit(process.env.PATH ?? "");
+  if (MAC) succeeds(run, "launchctl", ["bootout", macTarget()]);
   else run("systemctl", ["--user", "daemon-reload"]);
-  log.info("service_unit_repaired", { name });
+  log.info("service_unit_repaired");
 }
 
-function servicePid(name: ServiceName, run: Run): number {
+function servicePid(run: Run): number {
   try {
     return MAC
-      ? Number(/\bpid = (\d+)/.exec(run("launchctl", ["print", macTarget(name)]))?.[1] ?? 0)
-      : Number(run("systemctl", ["--user", "show", "--property=MainPID", "--value", unitName(name)]));
+      ? Number(/\bpid = (\d+)/.exec(run("launchctl", ["print", macTarget()]))?.[1] ?? 0)
+      : Number(run("systemctl", ["--user", "show", "--property=MainPID", "--value", unitName("hub")]));
   } catch {
     return 0;
   }
 }
 
-/** Restarts a server that its service runs, for example after a deploy. Anything but "restarted" says why it did not. */
-export function restartThroughService(
-  name: ServiceName,
-  { run = defaultRun, readUnit = readUnitFile, exists = fs.existsSync, isEnabled = () => serviceTarget(name).enabled } = {},
-): "restarted" | "disabled" | "outdated" | "not-running" {
-  const unit = readUnit(name);
-  if (unit === null || !servicePid(name, run)) return "not-running";
-  // Checked before the stop, so that the server is not lost.
-  if (!commandOf(unit).slice(0, 3).every((file) => exists(file))) return "outdated";
-  const enabled = isEnabled();
-  if (MAC) run("launchctl", enabled ? ["kickstart", "-k", macTarget(name)] : ["bootout", macTarget(name)]);
-  else run("systemctl", ["--user", enabled ? "restart" : "stop", unitName(name)]);
-  log.info(enabled ? "service_restarted" : "service_disabled_by_settings", { name });
-  return enabled ? "restarted" : "disabled";
+/** Stops the hub that the service runs and waits for its end. With `pid` only when that is the hub of the service. */
+export function stopThroughService(pid?: number | null, run: Run = defaultRun): void {
+  if (!isServiceInstalled() || (pid && servicePid(run) !== pid)) return;
+  if (MAC) succeeds(run, "launchctl", ["bootout", macTarget()]);
+  else if (!succeeds(run, "systemctl", ["--user", "stop", unitName("hub")])) log.warn("service_stop_failed");
 }
 
-const readUnitFile = (name: ServiceName): string | null => (isServiceInstalled(name) ? fs.readFileSync(unitPath(name), "utf8") : null);
-
-/** Stops a server that its service runs and waits for its end. With `pid` only when that is the service's server. */
-export function stopThroughService(name: ServiceName, pid?: number | null, run: Run = defaultRun): void {
-  if (!isServiceInstalled(name) || (pid && servicePid(name, run) !== pid)) return;
-  if (MAC) succeeds(run, "launchctl", ["bootout", macTarget(name)]);
-  else if (!succeeds(run, "systemctl", ["--user", "stop", unitName(name)])) log.warn("service_stop_failed", { name });
-}
-
-/** Writes and enables the units. The caller restarts the servers. Returns what the user has to know. */
-export function installServices(run: Run = defaultRun): string[] {
+/** Writes and enables the service of the hub, and removes the ones of an older version. The caller restarts the hub. Returns what the user has to know. */
+export function installService(run: Run = defaultRun): string[] {
+  // Everything that can fail comes before the old services go.
   if (!isServiceSupported()) throw new Error("This system has neither systemd nor launchd.");
   if (!MAC && !succeeds(run, "systemctl", ["--user", "show-environment"])) {
     throw new Error("The systemd user manager does not answer (`systemctl --user status`). Log in directly or with ssh, not with su or sudo.");
   }
-  for (const { name } of SERVICES) writeUnit(name, process.env.PATH ?? "");
-  if (MAC) return ["The servers start when you log in."];
-  run("systemctl", ["--user", "enable", ...SERVICES.map(({ name }) => unitPath(name))]);
-  run("systemctl", ["--user", "daemon-reload"]);
+  writeUnit(process.env.PATH ?? "");
+  if (!MAC) {
+    run("systemctl", ["--user", "enable", unitPath()]);
+    run("systemctl", ["--user", "daemon-reload"]);
+  }
+  removeUnits(oldUnits(), run)();
+  if (MAC) return ["The hub starts when you log in."];
   const lingers = (): boolean => {
     try {
       return run("loginctl", ["show-user", os.userInfo().username, "--property=Linger"]).includes("yes");
@@ -252,17 +233,20 @@ export function installServices(run: Run = defaultRun): string[] {
       return false;
     }
   };
-  if (lingers() || (succeeds(run, "loginctl", ["enable-linger"]) && lingers())) return ["The servers start with this machine, before you log in."];
-  return [`The servers start when you log in. To start them with the machine, run this once: sudo loginctl enable-linger ${os.userInfo().username}`];
+  if (lingers() || (succeeds(run, "loginctl", ["enable-linger"]) && lingers())) return ["The hub starts with this machine, before you log in."];
+  return [`The hub starts when you log in. To start it with the machine, run this once: sudo loginctl enable-linger ${os.userInfo().username}`];
 }
 
-/** Removes the units. Their servers run on until the caller has replaced them and calls the returned function. */
-export function removeServices(run: Run = defaultRun): () => void {
-  const installed = SERVICES.map(({ name }) => name).filter((name) => isServiceInstalled(name));
-  if (!MAC && installed.length > 0) run("systemctl", ["--user", "disable", ...installed.map(unitName)]);
-  for (const name of installed) fs.rmSync(unitPath(name), { force: true });
+/** Removes the service, also the ones of an older version. The hub runs on until the caller has replaced it and calls the returned function. */
+export const removeService = (run: Run = defaultRun): (() => void) => removeUnits([...(isServiceInstalled() ? (["hub"] as const) : []), ...oldUnits()], run);
+
+function removeUnits(names: readonly UnitName[], run: Run): () => void {
+  if (names.length === 0) return () => {};
+  if (!MAC) run("systemctl", ["--user", "disable", ...names.map(unitName)]);
+  for (const name of names) fs.rmSync(unitPath(name), { force: true });
+  log.info("service_units_removed", { names });
   return () => {
-    for (const name of installed) {
+    for (const name of names) {
       if (MAC) succeeds(run, "launchctl", ["bootout", macTarget(name)]);
       else succeeds(run, "systemctl", ["--user", "stop", unitName(name)]);
     }
@@ -270,19 +254,16 @@ export function removeServices(run: Run = defaultRun): () => void {
   };
 }
 
-export type ServiceStates = Record<ServiceName, "running" | "stopped">;
-
-/** What the service manager says about each server, or null when the service is off. */
-export async function serviceStates(home?: string, run: (command: string, args: string[]) => Promise<string> = runForOutput): Promise<ServiceStates | null> {
-  if (!SERVICES.some(({ name }) => isServiceInstalled(name, home))) return null;
-  const names = SERVICES.map(({ name }) => name);
+/** What the service manager says about the hub, or null when the service is off. */
+export async function serviceState(home?: string, run: (command: string, args: string[]) => Promise<string> = runForOutput): Promise<"running" | "stopped" | null> {
+  if (!isServiceInstalled(home)) return null;
   const running = MAC
-    ? (await Promise.all(names.map((name) => run("launchctl", ["print", macTarget(name)])))).map((text) => /state = running/.test(text))
-    : (await run("systemctl", ["--user", "is-active", ...names.map(unitName)])).split("\n").map((line) => line === "active");
-  return Object.fromEntries(names.map((name, index) => [name, running[index] ? "running" : "stopped"])) as ServiceStates;
+    ? /state = running/.test(await run("launchctl", ["print", macTarget()]))
+    : (await run("systemctl", ["--user", "is-active", unitName("hub")])).trim() === "active";
+  return running ? "running" : "stopped";
 }
 
-/** The exit code only says that some server does not run; the output says which. */
+/** `is-active` of a stopped unit has an exit code of its own, so only the output counts. */
 function runForOutput(command: string, args: string[]): Promise<string> {
   if (process.env.NODE_TEST_CONTEXT !== undefined || process.env.PI_TEST_ISOLATED === "1") return Promise.resolve("");
   return new Promise((resolve) => {
@@ -292,7 +273,7 @@ function runForOutput(command: string, args: string[]): Promise<string> {
 
 const SERVER_ENV_RE = /^(GH_TOKEN|GITHUB_TOKEN|GH_HOST|GH_CONFIG_DIR|DISCORD_\w+|PIDASH_\w+|PI_(WS|PIDASH|PIDIFF|STATUSPAGE)_\w+|PI_REMOTE_MACHINES_ENABLED|HTTPS?_PROXY|NO_PROXY)$/i;
 /** The service takes these from the global settings and nowhere else. */
-const ADDRESS_ENV_RE = /_(PORT|BIND|LOCKFILE)$/;
+const ADDRESS_ENV_RE = /_(PORT|BIND|LOCKFILE|ENABLE)$/;
 
 /** Variables for the servers, readable only by the user. */
 export const serviceEnvPath = (): string => path.join(os.homedir(), ".pi", "service.env");

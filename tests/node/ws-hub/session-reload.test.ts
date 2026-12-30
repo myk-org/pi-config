@@ -1339,7 +1339,7 @@ if (count === 0) {
       {
         env: isolatedChildEnv(homeDir, {
           PI_PIDASH_PORT: String(pidashPort),
-          PI_PIDASH_BIND: "127.0.0.1",
+          PI_WS_BIND: "127.0.0.1",
           PI_WS_URL: `http://127.0.0.1:${hub.port}`,
         }),
         stdio: "ignore",

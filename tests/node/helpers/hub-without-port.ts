@@ -7,6 +7,7 @@ import { Duplex, Readable, Writable } from "node:stream";
 import { WebSocketServer } from "ws";
 import type { RemoteMachineRecord } from "../../../extensions/shared/remote-machines.ts";
 import { startPiWsServer, type PiWsServerHandle } from "../../../scripts/pi-ws-server.ts";
+import type { WebServers } from "../../../scripts/ws-hub/web-servers.ts";
 import { stubFileSystem } from "./stub-file-system.ts";
 
 export const HUB_PORT = 19192;
@@ -67,7 +68,7 @@ function withoutHubEnv(t: any): void {
   t.after(() => Object.assign(process.env, Object.fromEntries(own)));
 }
 
-export async function startHubWithoutPort(t: any, opts: { hubToken?: string; machines?: RemoteMachineRecord[]; files?: Record<string, string> } = {}) {
+export async function startHubWithoutPort(t: any, opts: { hubToken?: string; machines?: RemoteMachineRecord[]; files?: Record<string, string>; webServers?: WebServers } = {}) {
   let hub: PiWsServerHandle | undefined;
   withoutHubEnv(t);
   // Before the stubs: hooks run in this order, and the hub still logs when it stops.
@@ -84,6 +85,7 @@ export async function startHubWithoutPort(t: any, opts: { hubToken?: string; mac
   hub = await startPiWsServer({
     port: HUB_PORT, bind: "127.0.0.1", lockfilePath: null, usageDbPath: ":memory:", isLocalClient: () => false,
     hubToken: opts.hubToken ?? "pihub_unused",
+    ...(opts.webServers ? { createWebServers: () => opts.webServers! } : {}),
     machinesOptions: { isEnabled: () => true, rexHostRegistrySync: false, loadMachines: () => opts.machines ?? [], saveMachines: () => ({ ok: true }) },
   });
 

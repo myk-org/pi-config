@@ -403,7 +403,7 @@ describe("pidash.ts live sessionCostUsd emission (#1769)", () => {
       await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
       const address = server.address();
       assert.ok(address && typeof address !== "string");
-      writeFileSync(path.join(dir, "settings.json"), JSON.stringify({ pidash_enable: true, pidash_port: address.port }));
+      writeFileSync(path.join(dir, "settings.json"), JSON.stringify({ pidash_port: address.port }));
       setGlobalSettingsPath(path.join(dir, "settings.json"));
       delete process.env.PI_SUBAGENT_CHILD;
       registerPidash(pi, { port: address.port, host: "127.0.0.1" });

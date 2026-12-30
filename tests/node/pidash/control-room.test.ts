@@ -145,7 +145,7 @@ describe("Overview link to PiDiff (#2370)", () => {
 
 describe("HubStatus card (#2357)", () => {
   it("is collapsed until its header is clicked", async () => {
-    const service = { hub: "running", pidash: "running", pidiff: "stopped", statuspage: "running" };
+    const service = "running";
     globalThis.fetch = (async () => ({ ok: true, json: async () => ({ piWs: { running: true, port: 19192, bind: "192.0.2.10" }, service }) })) as any;
     const container = await render(HubStatus, { connected: true, card: true });
     assert.match(container.textContent, /pi-ws-server.*running/);
@@ -153,7 +153,7 @@ describe("HubStatus card (#2357)", () => {
 
     await act(async () => elements(container, "button")[0].dispatchEvent(new Event("click", { bubbles: true })));
     assert.match(container.textContent, /bind: 192\.0\.2\.10/);
-    assert.match(container.textContent, /hub running · PiDash running · PiDiff stopped · Status Page running/);
+    assert.match(container.textContent, /service: running/);
   });
 });
 

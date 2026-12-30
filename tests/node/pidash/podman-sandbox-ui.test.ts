@@ -467,10 +467,8 @@ describe("PiDash extension reconnect over pi-ws-server /ws/peer (#1893)", () => 
     process.env.PI_WS_PORT = String(hubPort);
     process.env.PI_COMS_CONTAINER_NAME = "pi-peer-demo-bridge-12345678";
 
-    let spawnCalls = 0;
     registerPidash(pi, {
       reconnectPollIntervalMs: 100,
-      spawnDaemonFn: () => { spawnCalls++; },
       fetchGitStatus: async () => ({ branch: "main", dirty: false, changes: 0 }),
       fetchWorktreeSummary: async () => ({ worktreeCount: 0, worktreeDirtyCount: 0, inLinkedWorktree: false }),
     });
@@ -488,7 +486,6 @@ describe("PiDash extension reconnect over pi-ws-server /ws/peer (#1893)", () => 
       emit: (name: string, ev: unknown) => {
         for (const h of handlers.get(name) ?? []) h(ev, ctx);
       },
-      getSpawnCalls: () => spawnCalls,
       restore: () => {
         for (const h of handlers.get("session_shutdown") ?? []) h({}, ctx);
         for (const [k, v] of Object.entries(prevEnv)) {
@@ -501,7 +498,7 @@ describe("PiDash extension reconnect over pi-ws-server /ws/peer (#1893)", () => 
     };
   }
 
-  it("routes registerPidash through pi-ws-server /ws/peer without auto-spawning pidash", async () => {
+  it("routes registerPidash through pi-ws-server /ws/peer", async () => {
     const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "pi-pidash-ws-ext-"));
     const target = await startMockWsPeerServer(0, "hub-1");
     const harness = createSupervisedPiHarness(tmpDir, target.port);
@@ -510,7 +507,6 @@ describe("PiDash extension reconnect over pi-ws-server /ws/peer (#1893)", () => 
       harness.emit("session_start", { reason: "startup" });
       const reg = await regPromise;
       assert.equal(reg.containerName, "pi-peer-demo-bridge-12345678");
-      assert.equal(harness.getSpawnCalls(), 0);
     } finally {
       harness.restore();
       await target.close().catch(() => {});
@@ -535,73 +531,10 @@ describe("PiDash extension reconnect over pi-ws-server /ws/peer (#1893)", () => 
       harness.emit("tool_result", {});
       const reg2 = await reg2Promise;
       assert.equal(reg2.containerName, "pi-peer-demo-bridge-12345678");
-      assert.equal(harness.getSpawnCalls(), 0);
     } finally {
       harness.restore();
       await target1.close().catch(() => {});
       await target2?.close().catch(() => {});
-      fs.rmSync(tmpDir, { recursive: true, force: true });
-    }
-  });
-
-  it("never auto-spawns a local pidash daemon in TUI mode when PI_COMS_CONTAINER_NAME is set", async () => {
-    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "pi-pidash-container-nospawn-"));
-    const prevEnv: Record<string, string | undefined> = {
-      PI_SUBAGENT_CHILD: process.env.PI_SUBAGENT_CHILD,
-      PI_COMS_SUPERVISED_PEER: process.env.PI_COMS_SUPERVISED_PEER,
-      PI_PIDASH_HOST: process.env.PI_PIDASH_HOST,
-      PI_PIDASH_PORT: process.env.PI_PIDASH_PORT,
-      PI_COMS_CONTAINER_NAME: process.env.PI_COMS_CONTAINER_NAME,
-    };
-    const handlers = new Map<string, Array<(event: unknown, ctx: unknown) => void>>();
-    const pi = {
-      events: new EventEmitter(),
-      on: (name: string, fn: (event: unknown, ctx: unknown) => void) => {
-        const list = handlers.get(name) ?? [];
-        list.push(fn);
-        handlers.set(name, list);
-      },
-      registerCommand: () => {},
-      getThinkingLevel: () => "medium",
-      getFlag: () => undefined,
-    } as unknown as ExtensionAPI;
-
-    let spawnCalls = 0;
-    try {
-      setGlobalSettingsPath(path.join(tmpDir, "global.json"));
-      clearSettingsCache();
-      delete process.env.PI_SUBAGENT_CHILD;
-      delete process.env.PI_COMS_SUPERVISED_PEER;
-      process.env.PI_PIDASH_HOST = "127.0.0.1";
-      process.env.PI_PIDASH_PORT = "19190";
-      process.env.PI_COMS_CONTAINER_NAME = "pi-peer-demo-worker-12345678";
-
-      registerPidash(pi, {
-        probeHealthFn: async () => false,
-        spawnDaemonFn: () => { spawnCalls++; },
-        fetchGitStatus: async () => ({ branch: "main", dirty: false, changes: 0 }),
-        fetchWorktreeSummary: async () => ({ worktreeCount: 0, worktreeDirtyCount: 0, inLinkedWorktree: false }),
-      });
-
-      const ctx = {
-        mode: "tui",
-        hasUI: true,
-        cwd: tmpDir,
-        model: null,
-        ui: { setStatus: () => {}, notify: () => {}, theme: { fg: (_c: string, s: string) => s } },
-        sessionManager: { getEntries: () => [], getSessionFile: () => "" },
-      };
-      for (const h of handlers.get("session_start") ?? []) h({ reason: "startup" }, ctx);
-      await new Promise((r) => setTimeout(r, 40));
-      assert.equal(spawnCalls, 0);
-      for (const h of handlers.get("session_shutdown") ?? []) h({}, ctx);
-    } finally {
-      for (const [k, v] of Object.entries(prevEnv)) {
-        if (v === undefined) delete process.env[k];
-        else process.env[k] = v;
-      }
-      setGlobalSettingsPath(null);
-      clearSettingsCache();
       fs.rmSync(tmpDir, { recursive: true, force: true });
     }
   });

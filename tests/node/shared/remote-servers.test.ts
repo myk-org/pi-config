@@ -25,7 +25,7 @@ test("the listener of a port is read from ss", () => {
 
 test("the command of a unit is read back as it was before systemd's escaping", () => {
   const command = ["/opt/no de/bin/node", '/home/dev/50%$x/"jiti".mjs', "/a/scripts/pi-service.ts", "hub"];
-  assert.deepEqual(commandOf(systemdUnit("hub", { command: command.slice(0, 3), searchPath: "", logFile: "/l" })), command);
+  assert.deepEqual(commandOf(systemdUnit({ command: command.slice(0, 3), searchPath: "", logFile: "/l" })), command);
   assert.match(startScript(), /s\/\\\$\\\$\/\\\\\$\/g; s\/`\/\\\\`\/g/, "for a shell, $ and ` stay plain characters");
 });
 

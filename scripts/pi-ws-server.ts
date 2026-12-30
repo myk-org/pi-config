@@ -78,6 +78,8 @@ import {
 } from "./ws-hub/sessions-handler.ts";
 import { createTasksHandler, type TasksDomainHandler } from "./ws-hub/tasks-handler.ts";
 import { createUsageHandler, type UsageDomainHandler } from "./ws-hub/usage-handler.ts";
+import { createWebServers, type WebServers } from "./ws-hub/web-servers.ts";
+import { WEB_SERVERS, WEB_SERVERS_PATH } from "../extensions/shared/web-servers.ts";
 import { readGlobalPiWsBind } from "./daemon-shared.ts";
 
 const log = createLogger("pi-ws-server");
@@ -134,6 +136,8 @@ export interface StartPiWsServerOptions {
   registerSignalHandlers?: boolean;
   /** Run the daily `~/.pi/logs` sweep (the real daemon only). */
   sweepLogs?: boolean;
+  /** Run PiDash, PiDiff and the Status Page (the real daemon only). */
+  createWebServers?: (hub: { port: number; bind: string }) => WebServers;
   isLocalClient?: (req: IncomingMessage, bind: string) => boolean;
   /** Optional explicit static hub token override (tests); defaults to global `pi_ws_hub_token`. */
   hubToken?: string;
@@ -662,6 +666,8 @@ export async function startPiWsServer(opts: StartPiWsServerOptions = {}): Promis
     return ofOtherMachine ? { ...auth, remoteCaller: true } : auth;
   }
 
+  let webServers: WebServers | null = null;
+
   const server = http.createServer(async (req, res) => {
     let url: URL;
     try {
@@ -827,6 +833,54 @@ export async function startPiWsServer(opts: StartPiWsServerOptions = {}): Promis
       }
 
       sendJson(res, 405, { error: "Method not allowed" });
+      return;
+    }
+
+    if (url.pathname === WEB_SERVERS_PATH) {
+      const origin = req.headers.origin;
+      if (origin && !isAllowedDaemonOrigin(origin, req.headers.host, bind)) {
+        sendJson(res, 403, { error: "Forbidden Origin header" });
+        return;
+      }
+      const auth = await authorizeHttpRoute(req, method, url.pathname);
+      if (!auth.ok || auth.token || !auth.isLoopback) {
+        sendJson(res, 403, { error: "Only sessions of this machine and of connected machines manage the servers" });
+        return;
+      }
+      if (!webServers) {
+        sendJson(res, 409, { error: "This hub does not run PiDash, PiDiff and the Status Page" });
+        return;
+      }
+      if (method === "GET") {
+        sendJson(res, 200, { servers: webServers.states() });
+        return;
+      }
+      if (method !== "POST") {
+        sendJson(res, 405, { error: "Method not allowed" });
+        return;
+      }
+      if (!/^application\/json(?:\s*;|$)/i.test(String(req.headers["content-type"] ?? "").trim())) {
+        sendJson(res, 415, { error: "Content-Type must be application/json" });
+        return;
+      }
+      const body = await readJsonBody(req);
+      if (!body.ok) {
+        sendJson(res, body.status, { error: body.error });
+        return;
+      }
+      const { name, action, remember } = body.data;
+      const server = WEB_SERVERS.find((entry) => entry.name === name);
+      if (!server || (action !== "start" && action !== "stop" && action !== "restart")) {
+        sendJson(res, 400, { error: "Unknown server or action" });
+        return;
+      }
+      try {
+        await webServers.run(server.name, action, { remember: remember !== false });
+        sendJson(res, 200, { servers: webServers.states() });
+      } catch (error) {
+        log.error("web_server_action_failed", { name, action, error: String(error) });
+        sendJson(res, 500, { error: error instanceof Error ? error.message : String(error) });
+      }
       return;
     }
 
@@ -1046,6 +1100,9 @@ export async function startPiWsServer(opts: StartPiWsServerOptions = {}): Promis
     serverId: hub.serverId,
     lockfilePath,
   });
+
+  webServers = opts.createWebServers?.({ port: actualPort, bind }) ?? null;
+  void webServers?.startAll();
 
   interface ActiveStartupForwardEntry {
     handle: RexForwardHandle;
@@ -1323,6 +1380,7 @@ export async function startPiWsServer(opts: StartPiWsServerOptions = {}): Promis
     stopped = true;
     clearInterval(logSweepTimer);
     log.info("ws_server_stopping", { port: actualPort, bind, pid: process.pid });
+    const webServersStopped = webServers?.stopAll();
     for (const alias of Array.from(forwardRetryTimersByMachine.keys())) {
       clearMachineRetryTimer(alias);
     }
@@ -1341,6 +1399,7 @@ export async function startPiWsServer(opts: StartPiWsServerOptions = {}): Promis
       });
     });
     clearTimeout(dropClients);
+    await webServersStopped;
     if (lockfilePath) {
       cleanupLockfile(lockfilePath, process.pid);
     }
@@ -1432,12 +1491,15 @@ function probeExistingPiWsHealth(port: number, bind: string): Promise<{ pid?: nu
 
 if (isDirectExecution()) {
   const cli = parseCliOptions(process.argv);
+  // A hub with a lock file of its own is a second one: PiDash, PiDiff and the Status Page belong to the first.
+  const isMainHub = path.resolve(cli.lockfilePath ?? defaultLockfilePath()) === path.join(os.homedir(), ".pi", "pi-ws-server.lock");
   void startPiWsServer({
     port: cli.port,
     bind: cli.bind,
     lockfilePath: cli.lockfilePath,
     registerSignalHandlers: true,
     sweepLogs: true,
+    ...(isMainHub ? { createWebServers: (hub) => createWebServers(hub) } : {}),
   }).catch(async (err: any) => {
     if (err?.code === "EADDRINUSE") {
       const targetPort = cli.port ?? DEFAULT_PI_WS_PORT;

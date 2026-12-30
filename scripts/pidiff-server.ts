@@ -35,9 +35,9 @@ import {
   type WsHubEventMessage,
   type WsHubSessionRecord,
 } from "../extensions/shared/ws-hub-protocol.ts";
-import { pidiffStoppedPath, writePidiffLock } from "../extensions/pidiff/lockfile.ts";
+import { writePidiffLock } from "../extensions/pidiff/lockfile.ts";
 import { getSetting } from "../extensions/orchestrator/project-settings.ts";
-import { checkHealth } from "../extensions/shared/daemon-health.ts";
+import { checkHealth, ensureUiBuilt } from "../extensions/shared/daemon-health.ts";
 import { normalizeRemoteMachinesList } from "../extensions/shared/remote-machines.ts";
 import { buildRexAttachPlan } from "../extensions/shared/rex-remote.ts";
 import {
@@ -282,7 +282,7 @@ export async function startPidiffServer(opts: StartPidiffServerOptions = {}): Pr
       : parseInt(process.env.PI_PIDIFF_PORT || "", 10) || DEFAULT_PORT;
   const rawBind =
     opts.bind ??
-    parseBindArgFromArgv(process.argv, process.env.PI_PIDIFF_BIND || process.env.PI_WS_BIND, DEFAULT_BIND_ADDRESS);
+    parseBindArgFromArgv(process.argv, process.env.PI_WS_BIND, DEFAULT_BIND_ADDRESS);
   const listenAddress = parseBindAddress(rawBind) ?? DEFAULT_BIND_ADDRESS;
   const uiDir =
     opts.uiDir ?? resolveUiDir(process.argv[1], import.meta.url, "..", "extensions", "pidiff", "pidiff-ui", "dist");
@@ -1285,20 +1285,16 @@ function isDirectExecution(): boolean {
 }
 
 if (isDirectExecution()) {
+  ensureUiBuilt(import.meta.url, "../extensions/pidiff/pidiff-ui", (message) => slog.info(message));
   void startPidiffServer({
     writeLock: true,
     registerSignalHandlers: true,
-  }).then(async (server) => {
-    // `/pidiff stop` came while this server started, so it could not find it yet.
-    if (!fs.existsSync(pidiffStoppedPath())) return;
-    await server.stop();
-    process.exit(0);
   }).catch(async (err: any) => {
     if (err?.code === "EADDRINUSE") {
       const port = parseInt(process.env.PI_PIDIFF_PORT || "", 10) || DEFAULT_PORT;
       const bind =
         parseBindAddress(
-          parseBindArgFromArgv(process.argv, process.env.PI_PIDIFF_BIND || process.env.PI_WS_BIND, DEFAULT_BIND_ADDRESS),
+          parseBindArgFromArgv(process.argv, process.env.PI_WS_BIND, DEFAULT_BIND_ADDRESS),
         ) ?? DEFAULT_BIND_ADDRESS;
       if (await checkHealth(port, resolveLocalProbeHost(bind))) {
         slog.info("pidiff_server_already_running", { port, bind });

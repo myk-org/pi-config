@@ -84,28 +84,22 @@ function makeFakeCtx(cwd: string, mode: "tui" | "rpc" = "tui") {
 
 describe("extensions/statuspage", () => {
   let tmpDir: string;
-  let origEnvEnable: string | undefined;
   let origEnvPort: string | undefined;
   let origEnvRemoteUrl: string | undefined;
   let origEnvWsBind: string | undefined;
-  let origEnvStatuspageBind: string | undefined;
   let origSubagent: string | undefined;
   let origSupervisedPeer: string | undefined;
 
   beforeEach(() => {
     tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "statuspage-ext-test-"));
-    origEnvEnable = process.env.PI_STATUSPAGE_ENABLE;
     origEnvPort = process.env.PI_STATUSPAGE_PORT;
     origEnvRemoteUrl = process.env.PI_WS_REMOTE_URL;
     origEnvWsBind = process.env.PI_WS_BIND;
-    origEnvStatuspageBind = process.env.PI_STATUSPAGE_BIND;
     origSubagent = process.env.PI_SUBAGENT_CHILD;
     origSupervisedPeer = process.env.PI_COMS_SUPERVISED_PEER;
-    delete process.env.PI_STATUSPAGE_ENABLE;
     delete process.env.PI_STATUSPAGE_PORT;
     delete process.env.PI_WS_REMOTE_URL;
     delete process.env.PI_WS_BIND;
-    delete process.env.PI_STATUSPAGE_BIND;
     delete process.env.PI_SUBAGENT_CHILD;
     delete process.env.PI_COMS_SUPERVISED_PEER;
     setGlobalSettingsPath(path.join(tmpDir, "global-settings.json"));
@@ -113,16 +107,12 @@ describe("extensions/statuspage", () => {
   });
 
   afterEach(() => {
-    if (origEnvEnable === undefined) delete process.env.PI_STATUSPAGE_ENABLE;
-    else process.env.PI_STATUSPAGE_ENABLE = origEnvEnable;
     if (origEnvPort === undefined) delete process.env.PI_STATUSPAGE_PORT;
     else process.env.PI_STATUSPAGE_PORT = origEnvPort;
     if (origEnvRemoteUrl === undefined) delete process.env.PI_WS_REMOTE_URL;
     else process.env.PI_WS_REMOTE_URL = origEnvRemoteUrl;
     if (origEnvWsBind === undefined) delete process.env.PI_WS_BIND;
     else process.env.PI_WS_BIND = origEnvWsBind;
-    if (origEnvStatuspageBind === undefined) delete process.env.PI_STATUSPAGE_BIND;
-    else process.env.PI_STATUSPAGE_BIND = origEnvStatuspageBind;
     if (origSubagent === undefined) delete process.env.PI_SUBAGENT_CHILD;
     else process.env.PI_SUBAGENT_CHILD = origSubagent;
     if (origSupervisedPeer === undefined) delete process.env.PI_COMS_SUPERVISED_PEER;
@@ -151,54 +141,20 @@ describe("extensions/statuspage", () => {
     assert.equal(readStatuspageLockfile(badPath), null);
   });
 
-  it("registers a disabled /statuspage command when statuspage_enable is false", async () => {
-    process.env.PI_STATUSPAGE_ENABLE = "false";
-    const { pi, commands } = makeFakePi();
-    registerStatuspage(pi, { lockfilePath: path.join(tmpDir, "sp.lock") });
-    const cmd = commands.get("statuspage");
-    assert.ok(cmd);
-
-    const { ctx, notifications } = makeFakeCtx(tmpDir);
-    await cmd.handler("", ctx);
-    assert.equal(notifications.length, 1);
-    assert.match(notifications[0].msg, /statuspage is disabled/);
-  });
-
-  it("survives a machine without python3", async (t) => {
-    const { pi, tools } = makeFakePi();
-    const child = Object.assign(new EventEmitter(), { pid: undefined, unref: () => {} });
-    const spawnMock = t.mock.method(childProcess, "spawn", () => child);
-    syncBuiltinESMExports();
-    try {
-      registerStatuspage(pi, {
-        lockfilePath: path.join(tmpDir, "sp.lock"),
-        probeHealthFn: async () => null,
-        waitReadyFn: async () => false,
-        resolveRepoRootFn: () => null,
-      });
-      registerDaemonManageTool(pi);
-      await tools.get("daemon_manage").execute("c1", { action: "start", name: "statuspage" }, undefined, undefined, makeFakeCtx(tmpDir).ctx);
-      assert.equal(spawnMock.mock.callCount(), 1);
-      assert.doesNotThrow(() => child.emit("error", new Error("spawn python3 ENOENT")));
-    } finally {
-      t.mock.restoreAll();
-      syncBuiltinESMExports();
-    }
-  });
-
   it("starts statuspage daemon via daemon_manage", async () => {
     const { pi, tools, emitted } = makeFakePi();
     const lockfilePath = path.join(tmpDir, "sp.lock");
     let running = false;
-    let spawnedPort = 0;
+    const asked: string[] = [];
 
     registerStatuspage(pi, {
       lockfilePath,
       probeHealthFn: async (port): Promise<StatuspageHealth | null> =>
         running ? { ok: true, status: "ok", port, pid: 12345, hub: true, repos: 1 } : null,
-      spawnServerFn: (port) => {
-        spawnedPort = port;
+      controlFn: async (action) => {
+        asked.push(action);
         running = true;
+        return null;
       },
       waitReadyFn: async () => true,
       registerRepoFn: async (port, _root, label) => ({
@@ -215,7 +171,7 @@ describe("extensions/statuspage", () => {
 
     assert.equal(res.details.ok, true);
     assert.equal(res.details.running, true);
-    assert.equal(spawnedPort, 47145);
+    assert.deepEqual(asked, ["start"]);
     assert.equal(res.content[0].text.includes("http://127.0.0.1:47145/?repo=acme-app"), true);
     assert.match(String(statuses.get("9b-statuspage") || ""), /status/);
     assert.ok(emitted.some((e) => e.name === "statuspage:info" && (e.data as any)?.port === 47145));
@@ -226,16 +182,16 @@ describe("extensions/statuspage", () => {
     const lockfilePath = path.join(tmpDir, "sp.lock");
     fs.writeFileSync(lockfilePath, JSON.stringify({ pid: 99999, port: 47145, hub: true }), "utf8");
     let running = true;
-    const stoppedPids: number[] = [];
+    const asked: string[] = [];
 
     registerStatuspage(pi, {
       lockfilePath,
       probeHealthFn: async (port): Promise<StatuspageHealth | null> =>
         running ? { ok: true, status: "ok", port, pid: 99999, hub: true, repos: 1 } : null,
-      stopPidFn: (pid) => {
-        stoppedPids.push(pid);
+      controlFn: async (action) => {
+        asked.push(action);
         running = false;
-        return true;
+        return null;
       },
       resolveRepoRootFn: () => "/workspace/acme-app",
     });
@@ -243,7 +199,7 @@ describe("extensions/statuspage", () => {
     const { ctx, statuses, notifications } = makeFakeCtx("/workspace/acme-app");
     await commands.get("statuspage").handler("stop", ctx);
 
-    assert.deepEqual(stoppedPids, [99999]);
+    assert.deepEqual(asked, ["stop"]);
     assert.equal(statuses.get("9b-statuspage"), undefined);
     assert.match(notifications[0].msg, /statuspage stopped/);
     assert.ok(emitted.some((e) => e.name === "statuspage:info" && e.data === null));
@@ -261,6 +217,7 @@ describe("extensions/statuspage", () => {
         hub: true,
         repos: 0,
       }),
+      controlFn: async () => null,
       registerRepoFn: async () => ({ ok: false }),
       resolveRepoRootFn: () => "/workspace/unregistered-repo",
     });
@@ -274,28 +231,6 @@ describe("extensions/statuspage", () => {
     assert.ok(emitted.some((e) => e.name === "statuspage:info" && (e.data as any)?.slug === null));
   });
 
-  it("does not signal a stale lockfile PID when daemon is not healthy", async () => {
-    const { pi, commands } = makeFakePi();
-    const lockfilePath = path.join(tmpDir, "stale.lock");
-    fs.writeFileSync(lockfilePath, JSON.stringify({ pid: 88888, port: 47145, hub: true }), "utf8");
-    const stoppedPids: number[] = [];
-
-    registerStatuspage(pi, {
-      lockfilePath,
-      probeHealthFn: async () => null,
-      stopPidFn: (pid) => {
-        stoppedPids.push(pid);
-        return true;
-      },
-    });
-
-    const { ctx } = makeFakeCtx(tmpDir);
-    await commands.get("statuspage").handler("stop", ctx);
-
-    assert.deepEqual(stoppedPids, []);
-    assert.equal(fs.existsSync(lockfilePath), false);
-  });
-
   it("clears the TUI status link when daemon readiness fails", async () => {
     const { pi, tools, emitted } = makeFakePi();
     let healthy = true;
@@ -303,8 +238,8 @@ describe("extensions/statuspage", () => {
     registerStatuspage(pi, {
       lockfilePath: path.join(tmpDir, "sp.lock"),
       probeHealthFn: async (port) => (healthy ? { ok: true, status: "ok", port, pid: 100, hub: true, repos: 1 } : null),
-      spawnServerFn: () => {},
-      waitReadyFn: async () => false,
+      controlFn: async () => null,
+      waitReadyFn: async () => healthy,
       registerRepoFn: async (port) => ({ ok: true, slug: "demo", url: `http://127.0.0.1:${port}/?repo=demo` }),
       resolveRepoRootFn: () => "/workspace/demo",
     });
@@ -380,7 +315,7 @@ describe("extensions/statuspage", () => {
     assert.equal(info?.slug, null);
   });
 
-  it("skips auto-registering and auto-spawning inside temp directories even with .git", async () => {
+  it("skips auto-registering inside temp directories even with .git", async () => {
     const tmpRepo = fs.mkdtempSync(path.join(os.tmpdir(), "statuspage-tmp-git-"));
     try {
       execFileSync("git", ["init", "-q"], { cwd: tmpRepo, env: isolatedGitEnv(), stdio: "ignore" });
@@ -389,12 +324,10 @@ describe("extensions/statuspage", () => {
 
       const { pi, handlers, emitted } = makeFakePi();
       const registered: string[] = [];
-      let spawned = false;
 
       registerStatuspage(pi, {
         lockfilePath: path.join(tmpDir, "sp.lock"),
-        probeHealthFn: async () => null,
-        spawnServerFn: () => { spawned = true; },
+        probeHealthFn: async (port) => ({ ok: true, status: "ok", port, pid: 100, hub: true, repos: 1 }),
         registerRepoFn: async (_port, root) => {
           registered.push(root);
           return { ok: true, slug: slugifyRepoLabel(path.basename(root)) };
@@ -403,7 +336,6 @@ describe("extensions/statuspage", () => {
 
       handlers.get("session_start")![0]({ reason: "startup" }, makeFakeCtx(tmpRepo).ctx);
       await new Promise((r) => setTimeout(r, 20));
-      assert.equal(spawned, false);
       assert.deepEqual(registered, []);
     } finally {
       fs.rmSync(tmpRepo, { recursive: true, force: true });
@@ -480,16 +412,15 @@ describe("extensions/statuspage", () => {
   it("keeps /statuspage usable in a non-git directory without registering that cwd", async () => {
     const { pi, commands } = makeFakePi();
     const registered: string[] = [];
-    const spawnedRoots: Array<string | null> = [];
     let running = false;
 
     registerStatuspage(pi, {
       lockfilePath: path.join(tmpDir, "sp.lock"),
       probeHealthFn: async (port) =>
         running ? { ok: true, status: "ok", port, pid: 100, hub: true, repos: 0 } : null,
-      spawnServerFn: (_port, repoRoot) => {
-        spawnedRoots.push(repoRoot);
+      controlFn: async () => {
         running = true;
+        return null;
       },
       waitReadyFn: async () => true,
       registerRepoFn: async (_port, root) => {
@@ -502,7 +433,6 @@ describe("extensions/statuspage", () => {
     const { ctx, notifications } = makeFakeCtx("/workspace/not-a-git-repo");
     await commands.get("statuspage").handler("", ctx);
 
-    assert.deepEqual(spawnedRoots, [null]);
     assert.deepEqual(registered, []);
     assert.ok(notifications.some((n) => n.msg.includes("http://127.0.0.1:47145") && !n.msg.includes("?repo=")));
   });
@@ -710,40 +640,6 @@ describe("extensions/statuspage", () => {
       fs.writeFileSync(globalFile, JSON.stringify({}), "utf8");
       clearSettingsCache();
       assert.equal(getSetting(projDir, "statuspage_refresh_interval_minutes"), 10);
-    } finally {
-      if (prevEnv === undefined) delete process.env.PI_STATUSPAGE_REFRESH_INTERVAL_MINUTES;
-      else process.env.PI_STATUSPAGE_REFRESH_INTERVAL_MINUTES = prevEnv;
-      clearSettingsCache();
-    }
-  });
-
-  it("forwards explicit PI_STATUSPAGE_REFRESH_INTERVAL_MINUTES env override on spawn, leaves global unset for hot-reload", async () => {
-    const prevEnv = process.env.PI_STATUSPAGE_REFRESH_INTERVAL_MINUTES;
-    try {
-      delete process.env.PI_STATUSPAGE_REFRESH_INTERVAL_MINUTES;
-      clearSettingsCache();
-      const spawnedIntervals: Array<number | null | undefined> = [];
-      const { pi, tools } = makeFakePi();
-      const { ctx } = makeFakeCtx(tmpDir);
-      registerDaemonManageTool(pi);
-      registerStatuspage(pi, {
-        lockfilePath: path.join(tmpDir, "sp-ar.lock"),
-        probeHealthFn: async () => null,
-        spawnServerFn: (_port, _repo, _lock, _bind, refreshOverride) => {
-          spawnedIntervals.push(refreshOverride);
-        },
-        waitReadyFn: async () => true,
-        registerRepoFn: async () => ({ ok: true, slug: "demo" }),
-        resolveRepoRootFn: () => null,
-      });
-
-      await tools.get("daemon_manage").execute("ar1", { name: "statuspage", action: "start" }, undefined, undefined, ctx);
-      assert.equal(spawnedIntervals[0], null);
-
-      process.env.PI_STATUSPAGE_REFRESH_INTERVAL_MINUTES = "3";
-      clearSettingsCache();
-      await tools.get("daemon_manage").execute("ar2", { name: "statuspage", action: "start" }, undefined, undefined, ctx);
-      assert.equal(spawnedIntervals[1], 3);
     } finally {
       if (prevEnv === undefined) delete process.env.PI_STATUSPAGE_REFRESH_INTERVAL_MINUTES;
       else process.env.PI_STATUSPAGE_REFRESH_INTERVAL_MINUTES = prevEnv;
@@ -1845,17 +1741,13 @@ describe("extensions/statuspage", () => {
       lockfilePath,
       watchDebounceMs: 10,
       livenessPollMs: 0,
-      sleepFn: async () => {},
       probeHealthFn: async (port): Promise<StatuspageHealth | null> =>
         runningPort === port
           ? { ok: true, status: "ok", port, bind: "127.0.0.1", pid: 50000 + port, hub: true, repos: 1 }
           : null,
-      spawnServerFn: (port) => {
-        runningPort = port;
-      },
-      stopPidFn: () => {
-        runningPort = null;
-        return true;
+      controlFn: async () => {
+        runningPort = Number(process.env.PI_STATUSPAGE_PORT);
+        return null;
       },
       waitReadyFn: async () => true,
       registerRepoFn: async (port, _root, label) => {
@@ -2033,148 +1925,6 @@ describe("extensions/statuspage", () => {
     }
   });
 
-  it("binds the statuspage daemon to pi_ws_bind when statuspage_bind is unset", async () => {
-    fs.writeFileSync(
-      path.join(tmpDir, "global-settings.json"),
-      JSON.stringify({ statuspage_enable: true, pi_ws_bind: "0.0.0.0" }),
-      "utf8",
-    );
-    clearSettingsCache();
-
-    const { pi, handlers } = makeFakePi();
-    let spawnedBind: string | undefined;
-    registerStatuspage(pi, {
-      lockfilePath: path.join(tmpDir, "bind-sp.lock"),
-      probeHealthFn: async () => null,
-      waitReadyFn: async () => false,
-      resolveRepoRootFn: (cwd) => cwd,
-      spawnServerFn: (_port, _root, _lock, bind) => {
-        spawnedBind = bind;
-      },
-    });
-
-    const { ctx } = makeFakeCtx("/workspace/acme-app");
-    handlers.get("session_start")![0]({ reason: "startup" }, ctx);
-    await new Promise((resolve) => setTimeout(resolve, 20));
-    assert.equal(spawnedBind, "0.0.0.0");
-  });
-
-  it("prefers pi_ws_bind over legacy statuspage_bind", async () => {
-    fs.writeFileSync(
-      path.join(tmpDir, "global-settings.json"),
-      JSON.stringify({ statuspage_enable: true, pi_ws_bind: "0.0.0.0", statuspage_bind: "127.0.0.2" }),
-      "utf8",
-    );
-    clearSettingsCache();
-
-    const { pi, handlers } = makeFakePi();
-    let spawnedBind: string | undefined;
-    registerStatuspage(pi, {
-      lockfilePath: path.join(tmpDir, "bind-sp.lock"),
-      probeHealthFn: async () => null,
-      waitReadyFn: async () => false,
-      resolveRepoRootFn: (cwd) => cwd,
-      spawnServerFn: (_port, _root, _lock, bind) => {
-        spawnedBind = bind;
-      },
-    });
-
-    const { ctx } = makeFakeCtx("/workspace/acme-app");
-    handlers.get("session_start")![0]({ reason: "startup" }, ctx);
-    await new Promise((resolve) => setTimeout(resolve, 20));
-    assert.equal(spawnedBind, "0.0.0.0");
-  });
-
-  it("falls back to legacy statuspage_bind when pi_ws_bind is absent", async () => {
-    fs.writeFileSync(
-      path.join(tmpDir, "global-settings.json"),
-      JSON.stringify({ statuspage_enable: true, statuspage_bind: "0.0.0.0" }),
-      "utf8",
-    );
-    clearSettingsCache();
-
-    const { pi, handlers } = makeFakePi();
-    let spawnedBind: string | undefined;
-    registerStatuspage(pi, {
-      lockfilePath: path.join(tmpDir, "bind-sp.lock"),
-      probeHealthFn: async () => null,
-      waitReadyFn: async () => false,
-      resolveRepoRootFn: (cwd) => cwd,
-      spawnServerFn: (_port, _root, _lock, bind) => {
-        spawnedBind = bind;
-      },
-    });
-
-    const { ctx } = makeFakeCtx("/workspace/acme-app");
-    handlers.get("session_start")![0]({ reason: "startup" }, ctx);
-    await new Promise((resolve) => setTimeout(resolve, 20));
-    assert.equal(spawnedBind, "0.0.0.0");
-  });
-
-  it("honors an explicit loopback pi_ws_bind over legacy statuspage_bind", async () => {
-    fs.writeFileSync(
-      path.join(tmpDir, "global-settings.json"),
-      JSON.stringify({ statuspage_enable: true, pi_ws_bind: "127.0.0.1", statuspage_bind: "0.0.0.0" }),
-      "utf8",
-    );
-    clearSettingsCache();
-
-    const { pi, handlers } = makeFakePi();
-    let spawnedBind: string | undefined;
-    registerStatuspage(pi, {
-      lockfilePath: path.join(tmpDir, "bind-sp.lock"),
-      probeHealthFn: async () => null,
-      waitReadyFn: async () => false,
-      resolveRepoRootFn: (cwd) => cwd,
-      spawnServerFn: (_port, _root, _lock, bind) => {
-        spawnedBind = bind;
-      },
-    });
-
-    const { ctx } = makeFakeCtx("/workspace/acme-app");
-    handlers.get("session_start")![0]({ reason: "startup" }, ctx);
-    await new Promise((resolve) => setTimeout(resolve, 20));
-    assert.equal(spawnedBind, "127.0.0.1");
-  });
-
-  it("rebinds a running loopback statuspage when pi_ws_bind is non-loopback", async () => {
-    fs.writeFileSync(
-      path.join(tmpDir, "global-settings.json"),
-      JSON.stringify({ statuspage_enable: true, pi_ws_bind: "0.0.0.0" }),
-      "utf8",
-    );
-    clearSettingsCache();
-
-    const { pi, handlers } = makeFakePi();
-    let stopped = false;
-    let stoppedPid: number | null = null;
-    let spawnedBind: string | undefined;
-    registerStatuspage(pi, {
-      lockfilePath: path.join(tmpDir, "bind-sp.lock"),
-      sleepFn: async () => {},
-      probeHealthFn: async (port): Promise<StatuspageHealth | null> =>
-        stopped
-          ? null
-          : { ok: true, status: "ok", port, bind: "127.0.0.1", pid: 4242, hub: true, repos: 0 },
-      stopPidFn: (pid) => {
-        stopped = true;
-        stoppedPid = pid;
-        return true;
-      },
-      waitReadyFn: async () => false,
-      resolveRepoRootFn: (cwd) => cwd,
-      spawnServerFn: (_port, _root, _lock, bind) => {
-        spawnedBind = bind;
-      },
-    });
-
-    const { ctx } = makeFakeCtx("/workspace/acme-app");
-    handlers.get("session_start")![0]({ reason: "startup" }, ctx);
-    await new Promise((resolve) => setTimeout(resolve, 30));
-    assert.equal(stoppedPid, 4242);
-    assert.equal(spawnedBind, "0.0.0.0");
-  });
-
   it("resolves the remote hub statuspage host from pi_ws_remote_url", () => {
     assert.deepEqual(resolveRemoteHubHttpTarget("ws://10.20.30.198:19190/ws/peer"), {
       host: "10.20.30.198",
@@ -2234,11 +1984,10 @@ describe("extensions/statuspage", () => {
     assert.equal(resolveRegisteredStatuspageSlug([{ slug: "example-repo", remote_session_ids: [] }], "s-1"), null);
   });
 
-  it("renders the remote hub statuspage link without spawning a local daemon", async () => {
+  it("renders the remote hub statuspage link and asks nothing of a local hub", async () => {
     fs.writeFileSync(
       path.join(tmpDir, "global-settings.json"),
       JSON.stringify({
-        statuspage_enable: true,
         statuspage_port: 47145,
         pi_ws_remote_url: "ws://10.20.30.198:19190/ws/peer",
       }),
@@ -2250,7 +1999,7 @@ describe("extensions/statuspage", () => {
     const probeCalls: Array<{ port: number; host?: string }> = [];
     const repoCalls: Array<{ port: number; host?: string }> = [];
     const discoveryCalls: Array<{ host: string; hubPort: number; secure: boolean }> = [];
-    let spawned = 0;
+    const asked: string[] = [];
     let registered = 0;
 
     registerStatuspage(pi, {
@@ -2269,8 +2018,9 @@ describe("extensions/statuspage", () => {
         return [{ slug: "custom-label", remote_session_ids: ["s-1"] }];
       },
       resolveRepoRootFn: () => "/home/dev/example-repo",
-      spawnServerFn: () => {
-        spawned++;
+      controlFn: async (action) => {
+        asked.push(action);
+        return null;
       },
       registerRepoFn: async () => {
         registered++;
@@ -2291,7 +2041,7 @@ describe("extensions/statuspage", () => {
       assert.deepEqual(discoveryCalls, [{ host: "10.20.30.198", hubPort: 19190, secure: false }]);
       assert.deepEqual(probeCalls, [{ port: 47999, host: "10.20.30.198" }]);
       assert.deepEqual(repoCalls, [{ port: 47999, host: "10.20.30.198" }]);
-      assert.equal(spawned, 0);
+      assert.deepEqual(asked, []);
       assert.equal(registered, 0);
       assert.ok(
         String(statuses.get("9b-statuspage") ?? "").includes(
@@ -2314,7 +2064,6 @@ describe("extensions/statuspage", () => {
     fs.writeFileSync(
       path.join(tmpDir, "global-settings.json"),
       JSON.stringify({
-        statuspage_enable: true,
         statuspage_port: 47145,
         pi_ws_remote_url: "ws://10.20.30.198:19190/ws/peer",
       }),
@@ -2359,7 +2108,6 @@ describe("extensions/statuspage", () => {
     fs.writeFileSync(
       path.join(tmpDir, "global-settings.json"),
       JSON.stringify({
-        statuspage_enable: true,
         statuspage_port: 47145,
         pi_ws_bind: "0.0.0.0",
         pi_ws_remote_url: "ws://10.20.30.198:19190/ws/peer",
@@ -2410,7 +2158,6 @@ describe("extensions/statuspage", () => {
     fs.writeFileSync(
       path.join(tmpDir, "global-settings.json"),
       JSON.stringify({
-        statuspage_enable: true,
         statuspage_port: 47145,
         pi_ws_remote_url: "ws://10.20.30.198:19190/ws/peer",
       }),

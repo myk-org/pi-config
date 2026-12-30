@@ -1734,7 +1734,7 @@ describe("PiDash /api/machines & browser action auth parity (#2007)", () => {
     assert.equal(remoteSnap.machines[0]?.rexId, undefined);
   });
 
-  it("authorizes import_rex, add, and discover_rex honoring pidash_bind without localhost-only restrictions", () => {
+  it("authorizes import_rex, add, and discover_rex honoring pi_ws_bind without localhost-only restrictions", () => {
     const allowedRemote = authorizeBrowserMachinesAction({
       rpcMethod: "import_rex",
       params: {},

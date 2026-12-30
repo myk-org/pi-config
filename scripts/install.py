@@ -2263,10 +2263,10 @@ def turn_on_service() -> None:
         output = f"{result.stdout}\n{result.stderr}"
     except (OSError, subprocess.TimeoutExpired) as exc:
         output = str(exc)
-    if "The service is on." in output and "Not taken over" not in output:
-        print(f"\r\033[2K  {GREEN}✓{RESET} The servers now run as a service (/pi-service status)")
+    if "The service is on. The hub is running." in output and "could not take over" not in output:
+        print(f"\r\033[2K  {GREEN}✓{RESET} The hub now runs as a service (/pi-service status)")
         return
-    print(f"\r\033[2K  {RED}✗{RESET} The service does not run all servers yet. Use /pi-service on in Pi")
+    print(f"\r\033[2K  {RED}✗{RESET} The service does not run the hub yet. Use /pi-service on in Pi")
     for line in _meaningful_error_lines(output):
         print(f"    {DIM}{line}{RESET}")
 

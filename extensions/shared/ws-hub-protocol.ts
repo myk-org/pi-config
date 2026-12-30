@@ -458,9 +458,9 @@ export const WS_HUB_MEMORY_PATH = "/api/coms/memory";
 /** Renewed logins for a remote peer. */
 export const WS_HUB_LOGINS_PATH = "/api/coms/logins";
 
-/** Routes that a connected machine uses like a program on the machine of the hub: read the state, start and stop peers, reload. */
+/** Routes that a connected machine uses like a program on the machine of the hub: read the state, start and stop peers and the web servers, reload. */
 export function isConnectedMachineHttpPath(pathname: string): boolean {
-  return /^\/api\/(?:sessions|peers|agents|reload|tokens(?:\/.*)?|coms\/(?:peers|capacity|shutdown|(?:slots|waiters|supervision)(?:\/.*)?))$/.test(pathname);
+  return /^\/api\/(?:sessions|peers|agents|reload|servers|tokens(?:\/.*)?|coms\/(?:peers|capacity|shutdown|(?:slots|waiters|supervision)(?:\/.*)?))$/.test(pathname);
 }
 
 /** The HTTP routes that a remote peer may call with its token, directly or through a Rex tunnel. */

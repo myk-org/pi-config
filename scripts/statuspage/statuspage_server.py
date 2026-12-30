@@ -2658,18 +2658,11 @@ def _read_global_bind_key(key: str, settings_dir: Path | None = None) -> tuple[b
 
 
 def _resolve_default_bind(settings_dir: Path | None = None) -> str:
-    """Resolve default bind: PI_WS_BIND > global pi_ws_bind > legacy PI_STATUSPAGE_BIND/statuspage_bind > 127.0.0.1."""
+    """Resolve default bind: PI_WS_BIND > global pi_ws_bind > 127.0.0.1."""
     raw_ws = os.environ.get("PI_WS_BIND")
     if raw_ws is not None and raw_ws.strip() != "":
         return raw_ws
-    ws_present, ws_val = _read_global_bind_key("pi_ws_bind", settings_dir)
-    if ws_present:
-        return ws_val or "127.0.0.1"
-    raw_legacy = os.environ.get("PI_STATUSPAGE_BIND")
-    if raw_legacy is not None and raw_legacy.strip() != "":
-        return raw_legacy
-    _, legacy_val = _read_global_bind_key("statuspage_bind", settings_dir)
-    return legacy_val or "127.0.0.1"
+    return _read_global_bind_key("pi_ws_bind", settings_dir)[1] or "127.0.0.1"
 
 
 def build_parser() -> argparse.ArgumentParser:

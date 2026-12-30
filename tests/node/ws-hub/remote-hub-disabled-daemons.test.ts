@@ -1,6 +1,6 @@
 /**
- * Remote-hub sessions with `pidash_enable` / `pidiff_enable` off (#2135): the settings only control
- * local daemons, so the session must still reach the hub's PiDash and PiDiff. No real socket, daemon or file: settings come from the environment.
+ * A session with a hub on another machine: whatever is changed or stopped, it stays connected to that hub, and
+ * nothing is started here. No real socket, daemon or file: settings come from the environment.
  */
 
 import assert from "node:assert/strict";
@@ -19,13 +19,12 @@ const ENV_KEYS = [
   "PI_WS_REMOTE_TOKEN",
   "PI_WS_URL",
   "PI_PIDASH_PORT",
-  "PI_PIDASH_ENABLE",
-  "PI_PIDIFF_ENABLE",
+  "PI_PIDIFF_PORT",
+  "PI_WS_BIND",
   "PI_SUBAGENT_CHILD",
   "PI_COMS_SUPERVISED_PEER",
   "PI_ONESHOT",
 ];
-const DISABLED = { PI_PIDASH_ENABLE: "false", PI_PIDIFF_ENABLE: "false" };
 const REMOTE = { PI_WS_REMOTE_URL: "wss://hub.example.test", PI_WS_REMOTE_TOKEN: "sample" };
 const cleanups: Array<() => unknown> = [];
 
@@ -106,7 +105,7 @@ function startSession(env: Record<string, string>) {
       getEntries: () => [],
     },
   };
-  const calls = { pidashSpawns: 0, pidashStops: 0, pidiffSpawns: 0, pidiffStops: 0 };
+  const calls: string[] = [];
   const sockets: FakeSocket[] = [];
 
   registerPidash(pi, {
@@ -117,19 +116,16 @@ function startSession(env: Record<string, string>) {
       setImmediate(() => socket.emit("open"));
       return socket;
     },
-    spawnDaemonFn: () => { calls.pidashSpawns++; },
-    stopDaemonFn: () => { calls.pidashStops++; },
+    controlFn: async (action) => { calls.push(`pidash ${action}`); return null; },
     probeHealthFn: async () => true,
     waitReadyFn: async () => true,
     fetchGitStatus: async () => ({ branch: "main", dirty: false, changes: 0 }),
     fetchWorktreeSummary: async () => ({ worktreeCount: 0, worktreeDirtyCount: 0, inLinkedWorktree: false }),
     settingsDebounceMs: 0,
-    restartWaitMs: 0,
     reconnectPollIntervalMs: 60_000,
   });
   registerPidiff(pi, {
-    spawnServerFn: () => { calls.pidiffSpawns++; },
-    stopServerFn: () => { calls.pidiffStops++; },
+    controlFn: async (action) => { calls.push(`pidiff ${action}`); return null; },
     stopOldServerFn: () => {},
     fetchHubPortFn: async () => null,
     probeHealthFn: async () => false,
@@ -151,9 +147,9 @@ function startSession(env: Record<string, string>) {
   return { emit, events, changeSetting, command, calls, sockets };
 }
 
-describe("a session with pidash_enable and pidiff_enable off (#2135)", () => {
+describe("a session with a remote hub (#2135)", () => {
   async function connected() {
-    const session = startSession({ ...DISABLED, ...REMOTE });
+    const session = startSession(REMOTE);
     await session.emit("session_start", { reason: "startup" });
     await settle();
     return session;
@@ -167,11 +163,12 @@ describe("a session with pidash_enable and pidiff_enable off (#2135)", () => {
     assert.ok(session.sockets[0]!.sent.some((frame) => frame.includes('"register"')));
   });
 
-  for (const [key, value] of [["pidash_enable", true], ["pidash_enable", false], ["pidash_port", 19491], ["pidiff_enable", false]] as const) {
+  for (const [key, value] of [["pidash_port", 19491], ["pidiff_port", 19492], ["pi_ws_bind", "0.0.0.0"]] as const) {
     it(`stays connected when ${key} changes to ${value}`, async () => {
       const session = await connected();
       await session.changeSetting(key, value);
       assertStillConnected(session);
+      assert.deepEqual(session.calls, [], "a setting of this machine does not restart the servers of the hub");
     });
   }
 
@@ -180,15 +177,9 @@ describe("a session with pidash_enable and pidiff_enable off (#2135)", () => {
       const session = await connected();
       await session.command("pidash", action);
       assertStillConnected(session);
+      assert.deepEqual(session.calls, [`pidash ${action}`]);
     });
   }
-
-  it("starts and stops no local daemon with a remote hub", async () => {
-    const session = await connected();
-    await session.changeSetting("pidash_enable", true);
-    await session.changeSetting("pidash_enable", false);
-    assert.deepEqual(session.calls, { pidashSpawns: 0, pidashStops: 0, pidiffSpawns: 0, pidiffStops: 0 });
-  });
 
   it("answers the remote hub's PiDiff requests", async () => {
     const session = await connected();
@@ -198,20 +189,5 @@ describe("a session with pidash_enable and pidiff_enable off (#2135)", () => {
     });
     session.events.emit("ws-hub:request-handlers");
     assert.ok(methods.includes("diff.changes"), methods.join());
-  });
-
-  it("sends nothing without a remote hub", async () => {
-    const session = startSession(DISABLED);
-    await session.emit("session_start", { reason: "startup" });
-    await session.emit("tool_result", { toolName: "read" });
-    await settle();
-    assert.equal(session.sockets.length, 0);
-  });
-
-  it("stops its local PiDash daemon when PiDash is turned off", async () => {
-    const session = startSession(DISABLED);
-    await session.emit("session_start", { reason: "startup" });
-    await session.changeSetting("pidash_enable", false);
-    assert.equal(session.calls.pidashStops, 1);
   });
 });

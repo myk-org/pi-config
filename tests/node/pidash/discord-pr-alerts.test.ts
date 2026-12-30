@@ -969,7 +969,7 @@ describe("loopback Status Page discovery & HTTP polling (#1827)", () => {
     assert.equal(endpoint.port, 49123);
   });
 
-  it("uses concrete local interface IP from lockfile when matching configured statuspage_bind", () => {
+  it("uses concrete local interface IP from lockfile when matching configured pi_ws_bind", () => {
     const homeDir = makeTempDir("sp-iface-");
     const piDir = path.join(homeDir, ".pi");
     fs.mkdirSync(piDir, { recursive: true });
@@ -1004,7 +1004,7 @@ describe("loopback Status Page discovery & HTTP polling (#1827)", () => {
     }
   });
 
-  it("rejects non-loopback local interface IP in lockfile when statuspage_bind is loopback", () => {
+  it("rejects non-loopback local interface IP in lockfile when pi_ws_bind is loopback", () => {
     const homeDir = makeTempDir("sp-unconfigured-iface-");
     const piDir = path.join(homeDir, ".pi");
     fs.mkdirSync(piDir, { recursive: true });
@@ -1026,7 +1026,7 @@ describe("loopback Status Page discovery & HTTP polling (#1827)", () => {
     assert.equal(endpoint.port, 49126);
   });
 
-  it("rejects remote IP matching statuspage_bind when absent from local network interfaces", () => {
+  it("rejects remote IP matching pi_ws_bind when absent from local network interfaces", () => {
     const homeDir = makeTempDir("sp-untrusted-");
     const piDir = path.join(homeDir, ".pi");
     fs.mkdirSync(piDir, { recursive: true });

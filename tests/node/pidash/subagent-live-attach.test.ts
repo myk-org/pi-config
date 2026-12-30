@@ -311,9 +311,9 @@ describe("pidash read-only subagent attach client (#1610)", () => {
     let unrefCount = 0;
     const fakeWs: any = Object.assign(new EventEmitter(), { _req: reqEmitter, readyState: 0, close: () => {}, terminate: () => {} });
     const client = createDaemonClient({ events: new EventEmitter(), on: () => {}, registerCommand: () => {} } as unknown as ExtensionAPI, {
-      name: "pidash-test-unref", settingKey: "pidash_enable", statusKey: "9-test", log: createLogger("pidash"), port: 19999, unrefSocket: true,
-      shouldAutoSpawn: () => false, probeHealth: async () => true, createWebSocket: () => fakeWs, spawn: () => 19999,
-      getStartupTimeoutSeconds: () => 1, onOpen: () => {}, onMessage: () => {}, stopDaemon: () => {},
+      name: "pidash-test-unref", statusKey: "9-test", log: createLogger("pidash"), port: 19999, unrefSocket: true,
+      probeHealth: async () => true, createWebSocket: () => fakeWs, control: async () => null,
+      getStartupTimeoutSeconds: () => 1, onOpen: () => {}, onMessage: () => {},
     });
     await client.connect({ mode: "json", hasUI: false, cwd: process.cwd() });
     reqEmitter.emit("socket", { unref: () => { unrefCount++; } });
@@ -344,7 +344,7 @@ describe("pidash read-only subagent attach client (#1610)", () => {
 
     try {
       const port = await listenHttp(server);
-      writeFileSync(path.join(dir, "settings.json"), JSON.stringify({ pidash_enable: true, pidash_port: port }));
+      writeFileSync(path.join(dir, "settings.json"), JSON.stringify({ pidash_port: port }));
       setGlobalSettingsPath(path.join(dir, "settings.json"));
       clearSettingsCache();
       process.argv = ["node", "pi", "--mode", "json", "-p", "-nc", "Task: review"];

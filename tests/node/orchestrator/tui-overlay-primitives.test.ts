@@ -344,7 +344,7 @@ describe("overlay footer multiline wiring", () => {
         categories: [
           {
             label: "Test",
-            keys: ["pidash_bind"],
+            keys: ["pi_ws_bind"],
           },
         ],
       },

@@ -3479,7 +3479,6 @@ def collect_daemons(repo_path: str) -> dict[str, Any] | None:
             probe_bind = (
                 lock_bind
                 or str(pidiff_info.get("bind") or "")
-                or (os.environ.get("PI_PIDIFF_BIND") or "").strip()
                 or (os.environ.get("PI_WS_BIND") or "").strip()
                 or _read_pi_ws_settings(repo_path)[1]
                 or "127.0.0.1"

@@ -66,7 +66,7 @@ deploys the four servers to the machine in that address:
 1. It stops here when the servers already run the same code, so a change that does not touch them does not restart them.
 2. It packs the checkout, copies the package over SSH and installs it in `~/.pi/stage-servers`. The installed release is
    not changed, so Pi sessions on that machine keep it.
-3. It restarts the four services from the test build and checks each one. When one does not answer, the servers go back
+3. It restarts the service of the hub (or the four services of an older release) from the test build and checks each server. When one does not answer, the servers go back
    to the installed release.
 
 The services use the test build until another release is installed on that machine.

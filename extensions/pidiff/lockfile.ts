@@ -7,7 +7,6 @@ import * as path from "node:path";
 import { isPidAlive } from "../shared/file-lock.js";
 import { parseBindAddress } from "../shared/lan-host.js";
 import { createLogger } from "../shared/logger.js";
-import { stopThroughService } from "../shared/user-service.js";
 
 const log = createLogger("pidiff");
 
@@ -23,9 +22,6 @@ export interface PidiffLock {
 }
 
 export const pidiffLockPath = (): string => path.join(os.homedir(), ".pi", "pidiff-server.lock");
-
-/** Exists after `/pidiff stop`, until the next start. */
-export const pidiffStoppedPath = (): string => path.join(os.homedir(), ".pi", "run", "pidiff.stopped");
 
 function readSmallFile(file: string): string | null {
   try {
@@ -83,13 +79,6 @@ async function stopProcess(pid: number): Promise<void> {
   }
   if (isPidAlive(pid)) signal("SIGKILL");
   log.info("pidiff_server_stopped", { pid });
-}
-
-/** Stops the server of this machine and waits for its end. */
-export async function stopPidiffServer(): Promise<void> {
-  const pid = readPidiffLock()?.pid;
-  stopThroughService("pidiff", pid);
-  if (pid && isPidiffServer(pid)) await stopProcess(pid);
 }
 
 /** Before 8.23 every project had a server of its own, recorded in `<project>/.pi/run`. Nothing else ends it now. */
