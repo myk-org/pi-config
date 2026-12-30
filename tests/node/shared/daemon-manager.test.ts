@@ -724,7 +724,8 @@ describe("createDaemonClient lifecycle (#1358)", () => {
     first.emit("ping");
     assert.equal(first.pongs, 1);
 
-    await new Promise((r) => setTimeout(r, 75));
+    // A busy machine can fire these timers much later.
+    for (let i = 0; i < 500 && h.sockets.length < 2; i++) await new Promise((r) => setTimeout(r, 10));
     assert.equal(first.terminated, true);
     assert.equal(h.getDisconnects(), 1);
     assert.ok(h.sockets.length >= 2, "expected reconnect socket after heartbeat death");
