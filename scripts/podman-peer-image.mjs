@@ -3874,6 +3874,7 @@ export async function mintHostPiWsPeerToken(target, meta = {}) {
     "/api/tokens",
     {
       role: "peer",
+      hostname: os.hostname(),
       ...(meta.label ? { label: meta.label } : {}),
       ...(meta.sessionId ? { sessionId: meta.sessionId } : {}),
       ...(meta.machine ? { machine: meta.machine } : {}),

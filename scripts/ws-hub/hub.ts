@@ -326,7 +326,7 @@ function canReplaceExistingPeer(
  * `remote_machines` entry. The hostname is only a claim, so a name that belongs to a configured
  * machine gets a suffix: the peer connects, but is never taken for that machine.
  */
-function unverifiedMachineLabel(
+export function unverifiedMachineLabel(
   claimedHostname: string | undefined,
   resolveMachine: WsHubOptions["resolveStaticHubMachine"],
 ): string {

@@ -1115,6 +1115,8 @@ function buildPodmanRunArgs(opts) {
   }
   if (opts.session) {
     envFlags.push("-e", `PI_PEER_SESSION=${opts.session}`);
+  } else if (opts.sessionId) {
+    envFlags.push("-e", `PI_PEER_SESSION_ID=${opts.sessionId}`);
   } else if (opts.continueSession === true) {
     envFlags.push("-e", "PI_PEER_CONTINUE=1");
   }

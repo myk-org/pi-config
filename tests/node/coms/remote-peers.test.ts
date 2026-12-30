@@ -3,6 +3,7 @@
  * Podman-only fail-closed enforcement, SSH port default 22 UX, SSH identityFile quoting,
  * and /coms-machines single-key removal.
  */
+import * as os from "node:os";
 import assert from "node:assert/strict";
 import { execFileSync, spawn, spawnSync } from "node:child_process";
 import * as fs from "node:fs";
@@ -329,6 +330,7 @@ describe("mintHubRemotePeerToken & revokeHubRemotePeerToken", () => {
         assert.equal(seenUrl, "/api/tokens");
         assert.deepEqual(seenBody, {
           role: "peer",
+          hostname: os.hostname(),
           machine: "gpu-box",
           remote: true,
           label: "remote:gpu-box:worker@demo",

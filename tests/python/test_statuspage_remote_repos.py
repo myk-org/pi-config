@@ -329,6 +329,19 @@ def test_peers_of_a_remote_repo_are_those_on_its_machine(monkeypatch: pytest.Mon
     assert [p["name"] for p in found] == ["there"]
 
 
+def test_podman_peer_belongs_to_the_machine_that_started_it(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    raw = {"supervised": True, "project": "demo", "machine": "pi-peer-demo-1"}
+    peers = [{**raw, "name": "theirs", "originMachine": "build-host"}, {**raw, "name": "ours"}]
+    monkeypatch.setattr(sp, "_fetch_pi_ws_json", lambda _path, **_kw: {"peers": peers})
+    found = sp.collect_remote_coms_peers(_remote(_worktree("/home/dev/example-repo")))
+    assert [p["name"] for p in found] == ["theirs"]
+
+    # The same path on the machine of the hub shows only its own peer; a client of a remote hub shows all.
+    for remote_hub, names in ((None, ["ours"]), (("hub.example.com", "token"), ["ours", "theirs"])):
+        monkeypatch.setattr(sp, "_remote_hub", lambda hub=remote_hub: hub)
+        assert [p["name"] for p in sp.collect_coms_peers(tmp_path)] == names
+
+
 def test_unreadable_repo_is_reported_once_until_it_is_readable_again(
     hub: Any, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
 ) -> None:

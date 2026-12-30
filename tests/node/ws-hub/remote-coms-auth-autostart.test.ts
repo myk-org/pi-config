@@ -649,8 +649,8 @@ describe("a connected machine works like the machine of the hub (#2378)", { conc
   /** No process of this machine has it. */
   const FOREIGN_PID = 2 ** 30;
 
-  async function startHubWithBothTokens() {
-    const rec = makeMachine({ alias: "build-host", host: "127.0.0.1", enabled: true });
+  async function startHubWithBothTokens(host = "127.0.0.1") {
+    const rec = makeMachine({ alias: "build-host", host, enabled: true });
     const server = await startRemoteAuthServer({ machines: [rec.machine], hubToken: HUB_TOKEN });
     const call = (method: "GET" | "POST" | "DELETE", route: string, token: string, body?: Record<string, unknown>) =>
       httpRequest(server.port, method, route, { headers: { Authorization: `Bearer ${token}` }, ...(body ? { body } : {}) });
@@ -669,6 +669,23 @@ describe("a connected machine works like the machine of the hub (#2378)", { conc
       assert.equal((await call("DELETE", `/api/tokens/${minted.body.tokenId}`, token)).status, 200);
     }
     assert.equal((await httpRequest(server.port, "GET", "/api/tokens")).status, 403);
+  });
+
+  it("notes which machine started a peer, whatever the peer says", async () => {
+    const origin = async ({ server, call }: Awaited<ReturnType<typeof startHubWithBothTokens>>, name: string, token: string) => {
+      const minted = await call("POST", "/api/tokens", token, { role: "peer", machine: `box-${name}`, hostname: "desk.example.com", originMachine: "liar" });
+      const peer = await openPeerSession(server.port, minted.body.token, name, { supervised: true });
+      await peer.client.rpc("coms", "register", { name, project: "demo", originMachine: "liar" });
+      const { peers } = (await call("GET", "/api/coms/peers", token)).body;
+      return peers.find((p: { name: string }) => p.name === name);
+    };
+    const known = await startHubWithBothTokens();
+    const own = await origin(known, "by-machine", known.machineToken);
+    assert.equal(own.originMachine, "build-host");
+    assert.equal(own.supervised, true);
+    assert.equal((await origin(known, "by-hub-token", HUB_TOKEN)).originMachine, "build-host");
+    const unknown = await startHubWithBothTokens("192.0.2.10");
+    assert.equal((await origin(unknown, "by-hostname", HUB_TOKEN)).originMachine, "desk.example.com");
   });
 
   it("gives the token of a peer none of these rights, also when its name copies one of a machine", async () => {

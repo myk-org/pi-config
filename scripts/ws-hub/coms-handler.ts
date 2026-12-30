@@ -159,6 +159,8 @@ export interface ComsHubPeerCard {
   host_pid?: number;
   instance_id?: string;
   machine: string;
+  /** The connected machine that started this peer, when that is not the machine of the hub. */
+  originMachine?: string;
   remote?: boolean;
   backend: "native" | "podman";
   supervised: boolean;
@@ -2983,6 +2985,7 @@ export function createComsHandler(opts: ComsHandlerOptions): ComsDomainHandler {
               ? { instance_id: params.instance_id }
               : {}),
             machine: inferredMachine,
+            ...(ctx.token?.originMachine ? { originMachine: ctx.token.originMachine } : {}),
             ...(inferredRemote ? { remote: true } : {}),
             backend: inferredBackend,
             supervised: effectiveSupervised,

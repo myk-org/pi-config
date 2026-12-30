@@ -123,6 +123,8 @@ export interface PodmanRunArgsOptions {
   project?: string;
   purpose?: string | null;
   session?: string | null;
+  /** Session of a reloaded peer: opened, or created with this ID when Pi never saved it. */
+  sessionId?: string;
   continueSession?: boolean;
   provider?: string | null;
   model?: string | null;

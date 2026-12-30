@@ -1917,6 +1917,7 @@ export function mintHubRemotePeerToken(
     const transport = isHttps ? https : http;
     const body = JSON.stringify({
       role: "peer",
+      hostname: os.hostname(),
       machine: opts.machine,
       remote: true,
       label: opts.label,

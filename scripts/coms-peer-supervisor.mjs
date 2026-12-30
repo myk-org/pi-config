@@ -1629,7 +1629,7 @@ async function startPodmanPeer() {
       cname,
       project,
       purpose,
-      ...(resumeSession ? { session: resumeSession } : {}),
+      ...(resumeSession ? { [isOwnSession(isReload, resumeSession) ? "sessionId" : "session"]: resumeSession } : {}),
       ...(isReload && !resumeSession ? { continueSession: true } : {}),
       ...(isReload ? { reloaded: true } : {}),
       ...(peerProvider ? { provider: peerProvider } : {}),
@@ -1851,6 +1851,14 @@ async function startPodmanPeer() {
   }
 }
 
+/**
+ * True for the session that this peer made itself. Pi saves it with the first answer, so `--session` fails for
+ * a peer that has none yet. `--session-id` opens it, or starts one with the same ID.
+ */
+function isOwnSession(isReload, resumeSession) {
+  return isReload && resumeSession !== session;
+}
+
 // ── Native host process mode (default) ────────────────────────────────
 
 function startNativePeer() {
@@ -1868,7 +1876,7 @@ function startNativePeer() {
 
   const buildNativeArgs = ({ isReload, resumeSession }) => {
     const nextArgs = ["--mode", "rpc", "--coms", "--cname", cname, "--project", project];
-    if (resumeSession) nextArgs.push("--session", resumeSession);
+    if (resumeSession) nextArgs.push(isOwnSession(isReload, resumeSession) ? "--session-id" : "--session", resumeSession);
     else if (isReload) nextArgs.push("--continue");
     if (peerProvider) nextArgs.push("--provider", peerProvider);
     if (peerModel) nextArgs.push("--model", peerModel);

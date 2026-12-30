@@ -226,6 +226,7 @@ const args = ["--mode", "rpc", "--coms", "--cname", cname, "--project", project]
 // Keep PI_PEER_PURPOSE in childEnv (read by coms-wrapper.ts) rather than --purpose on Pi CLI argv
 // so leading-dash purpose strings like "--model" never trip the upstream Pi CLI flag parser.
 if (process.env.PI_PEER_SESSION) args.push("--session", process.env.PI_PEER_SESSION);
+else if (process.env.PI_PEER_SESSION_ID) args.push("--session-id", process.env.PI_PEER_SESSION_ID);
 else if (process.env.PI_PEER_CONTINUE === "1") args.push("--continue");
 const isValidModelToken = (v) =>
   typeof v === "string" && v.length > 0 && v.length <= 256 && !/[\x00-\x1f\x7f\s]/.test(v) && !v.startsWith("-");

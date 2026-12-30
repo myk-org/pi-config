@@ -59,9 +59,11 @@ import { pollClaudeUsage, pollCodexUsage } from "./ws-hub/plan-limits.ts";
 import { createDiffHandler } from "./ws-hub/diff-handler.ts";
 import {
   createWsHub,
+  unverifiedMachineLabel,
   type WsHub,
   type WsHubAuthenticatedRemoteMachine,
   type WsHubDomainHandler,
+  type WsHubOptions,
 } from "./ws-hub/hub.ts";
 import {
   createMachinesHandler,
@@ -369,13 +371,14 @@ export async function startPiWsServer(opts: StartPiWsServerOptions = {}): Promis
 
   const tokenStore = new WsHubTokenStore({ storePath: tokenStorePath });
   let machinesHandlerRef: MachinesDomainHandler | null = null;
+  const resolveStaticHubMachine: NonNullable<WsHubOptions["resolveStaticHubMachine"]> = (info) => {
+    const m = machinesHandlerRef?.findMatchingMachine(info) ?? null;
+    return m ? { alias: m.alias, host: m.host, backend: m.backend } : null;
+  };
   const hub = createWsHub({
     serverId: opts.serverId,
     isRemoteMachinesEnabled: () => machinesHandlerRef?.isEnabled() ?? true,
-    resolveStaticHubMachine: (info) => {
-      const m = machinesHandlerRef?.findMatchingMachine(info) ?? null;
-      return m ? { alias: m.alias, host: m.host, backend: m.backend } : null;
-    },
+    resolveStaticHubMachine,
   });
   const sessionsHandler = createSessionsHandler({
     broadcastEvent: (ev) => hub.broadcastEvent(ev),
@@ -625,18 +628,29 @@ export async function startPiWsServer(opts: StartPiWsServerOptions = {}): Promis
     return await authorizeRequestSyncOrAsync(req, requiredRole, allowRemotePeerHttpAuth);
   }
 
-  /** Authorization of an HTTP route. `otherMachine`: a connected machine, which counts as local on its routes. */
+  /**
+   * Authorization of an HTTP route. `otherMachine`: a connected machine, which counts as local on its routes.
+   * `machineAlias` is its configured name, when its address or token matches one.
+   */
   async function authorizeHttpRoute(
     req: IncomingMessage,
     method: string,
     pathname: string,
-  ): Promise<AuthorizeResult & { otherMachine?: boolean }> {
+  ): Promise<AuthorizeResult & { otherMachine?: boolean; machineAlias?: string }> {
     const forPeers = isPeerAuthorizedComsHttpRoute(method, pathname);
     const forMachines = isConnectedMachineHttpPath(pathname);
     const auth = await authorizeRequest(req, undefined, forPeers || forMachines);
     if (!auth.ok || !forMachines) return auth;
     if (isConnectedMachineToken(auth.token)) {
-      return { ok: true, remoteCaller: false, isLoopback: true, token: null, remoteMachine: null, otherMachine: true };
+      return {
+        ok: true,
+        remoteCaller: false,
+        isLoopback: true,
+        token: null,
+        remoteMachine: null,
+        otherMachine: true,
+        machineAlias: auth.token?.machine,
+      };
     }
     if (auth.token?.remote === true && !forPeers) {
       return { ok: false, status: 403, error: "The token of a peer is not authorized for this route" };
@@ -709,12 +723,14 @@ export async function startPiWsServer(opts: StartPiWsServerOptions = {}): Promis
     // Token management: loopback, or a connected machine for the tokens of the peers it starts.
     if (url.pathname === "/api/tokens" || url.pathname.startsWith("/api/tokens/")) {
       const local = checkLocal(req, bind);
+      let machineAlias: string | undefined;
       if (!local) {
         const auth = await authorizeHttpRoute(req, method, url.pathname);
         if (!auth.ok || !auth.otherMachine) {
           sendJson(res, 403, { error: "Token management is restricted to loopback clients and connected machines" });
           return;
         }
+        machineAlias = auth.machineAlias;
       }
 
       if (url.pathname === "/api/tokens" && method === "GET") {
@@ -770,6 +786,11 @@ export async function startPiWsServer(opts: StartPiWsServerOptions = {}): Promis
           sessionId: body.sessionId as string | undefined,
           machine: body.machine as string | undefined,
           remote: body.remote === true ? true : undefined,
+          // The same name that the sessions of that machine have.
+          originMachine: local
+            ? undefined
+            : machineAlias ??
+              unverifiedMachineLabel(typeof body.hostname === "string" ? body.hostname : undefined, resolveStaticHubMachine),
           ttlMs: body.ttlMs as number | undefined,
         });
         sendJson(res, 201, minted);

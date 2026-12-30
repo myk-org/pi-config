@@ -31,6 +31,7 @@ import {
 } from "../../../scripts/podman-peer-image.mjs";
 import {
   fetchWsHubSupervisionRecords,
+  setWsHubSupervisionSession,
   isRegistryRowAlive,
   upsertWsHubSupervisionRecord,
   wsHubPeersToRegistryRows,
@@ -1341,7 +1342,7 @@ if [ "$1" = "run" ]; then
   count=$((count + 1))
   echo "$count" > "${runCountFile}"
   if [ "$count" -eq 2 ] && [ -d "${sandboxDir}/workspace" ]; then
-    echo "ok" > "${secondRunSawSandbox}"
+    echo "$*" > "${secondRunSawSandbox}"
   fi
   if [ "$count" -eq 1 ]; then echo "${"c".repeat(64)}"; else echo "${"d".repeat(64)}"; fi
   exit 0
@@ -1362,6 +1363,13 @@ exit 0
         [supervisorScript, "reload-keep-peer", "--project", "demo", "--cwd", repoDir, "--sandbox", "podman", "--image", "localhost/pi-peer:111122223333"],
         { env: isolatedChildEnv(tmpHome, { PI_COMS_DIR: comsDir, PI_WS_URL: wsHubUrl, PATH: `${binDir}:${process.env.PATH}` }), stdio: "ignore" },
       );
+      // The peer reports its session, which Pi has not saved yet.
+      let reported = false;
+      for (let i = 0; i < 60 && !reported; i++) {
+        reported = await setWsHubSupervisionSession({ name: "reload-keep-peer", project: "demo", piSessionId: "own-session" }, { wsHubUrl });
+        if (!reported) await new Promise((r) => setTimeout(r, 100));
+      }
+      assert.equal(reported, true);
       const exitCode = await new Promise<number | null>((resolve, reject) => {
         const t = setTimeout(() => { try { sup.kill("SIGKILL"); } catch { /* ignore */ } reject(new Error("timeout")); }, 30_000);
         sup.once("exit", (code) => { clearTimeout(t); resolve(code); });
@@ -1370,6 +1378,7 @@ exit 0
 
       assert.equal(exitCode, 0);
       assert.equal(fs.existsSync(secondRunSawSandbox), true, "sandbox workspace must survive PEER_RELOAD_EXIT_CODE reload cycle");
+      assert.match(fs.readFileSync(secondRunSawSandbox, "utf8"), /PI_PEER_SESSION_ID=own-session/);
     } finally {
       await wsServer.stop();
     }
