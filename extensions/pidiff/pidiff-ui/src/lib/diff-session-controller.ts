@@ -93,7 +93,7 @@ export interface DiffSessionController {
   addCommentForm: (file: string, side: "deletions" | "additions", lineNumber: number) => void;
   submitComment: (file: string, side: "deletions" | "additions", lineNumber: number, body: string) => void;
   cancelCommentForm: (file: string, side: "deletions" | "additions", lineNumber: number) => void;
-  editComment: (index: number, opts?: { inPlace?: boolean }) => void;
+  editComment: (index: number) => void;
   setEditingCommentDraft: (draft: string) => void;
   saveEditedComment: (index: number, body: string) => void;
   cancelEditComment: () => void;
@@ -277,7 +277,8 @@ function readStoredComments(storage: StorageLike | undefined): ReviewComment[] {
     const raw = storage.getItem(COMMENTS_STORAGE_KEY);
     if (!raw) return [];
     const parsed = JSON.parse(raw);
-    if (Array.isArray(parsed)) return parsed as ReviewComment[];
+    // Older versions kept resolved comments in the list.
+    if (Array.isArray(parsed)) return (parsed as ReviewComment[]).filter((c) => !c?.resolved);
   } catch (err) {
     log.warn("failed to read stored comments", { error: String(err) });
   }
@@ -967,31 +968,10 @@ export function createDiffSessionController(
     commitState({ comments: nextComments, openForms: nextForms });
   }
 
-  function editComment(index: number, opts?: { inPlace?: boolean }): void {
+  function editComment(index: number): void {
     const target = state.comments[index];
     if (!target) return;
-    // Choose in-place editing when explicitly triggered from an unavailable card, or from the
-    // sidebar when no available diff block exists for the file; never redirect an available block click.
-    const useInPlace =
-      opts?.inPlace !== undefined
-        ? opts.inPlace
-        : state.diffData.files.some((f) => f.name === target.file && f.contentUnavailable) &&
-          !state.diffData.files.some((f) => f.name === target.file && !f.contentUnavailable);
-    if (useInPlace) {
-      log.debug("editComment opened in-place editor for unavailable file", { file: target.file, line: target.line });
-      commitState({ editingCommentIndex: index, editingCommentDraft: target.body });
-      return;
-    }
-    const nextComments = state.comments.filter((_, i) => i !== index);
-    const side: "deletions" | "additions" = target.side === "old" ? "deletions" : "additions";
-    const alreadyOpen = state.openForms.some(
-      (f) => f.file === target.file && f.side === side && f.lineNumber === target.line,
-    );
-    const nextForms = alreadyOpen
-      ? state.openForms
-      : [...state.openForms, { file: target.file, side, lineNumber: target.line }];
-    writeStoredComments(storage, nextComments);
-    commitState({ comments: nextComments, openForms: nextForms, editingCommentIndex: null, editingCommentDraft: "" });
+    commitState({ editingCommentIndex: index, editingCommentDraft: target.body });
   }
 
   function setEditingCommentDraft(draft: string): void {
@@ -1024,16 +1004,6 @@ export function createDiffSessionController(
             ? state.editingCommentIndex - 1
             : state.editingCommentIndex;
     const nextDraft = nextEditing === null ? "" : state.editingCommentDraft;
-    writeStoredComments(storage, nextComments);
-    commitState({ comments: nextComments, editingCommentIndex: nextEditing, editingCommentDraft: nextDraft });
-  }
-
-  function resolveComment(index: number): void {
-    if (index < 0 || index >= state.comments.length) return;
-    const nextComments = state.comments.map((c, i) => (i === index ? { ...c, resolved: true } : c));
-    const cleared = state.editingCommentIndex === index;
-    const nextEditing = cleared ? null : state.editingCommentIndex;
-    const nextDraft = cleared ? "" : state.editingCommentDraft;
     writeStoredComments(storage, nextComments);
     commitState({ comments: nextComments, editingCommentIndex: nextEditing, editingCommentDraft: nextDraft });
   }
@@ -1095,7 +1065,8 @@ export function createDiffSessionController(
     saveEditedComment,
     cancelEditComment,
     deleteComment,
-    resolveComment,
+    // A resolved comment needs nothing from Pi, so it is not listed or sent.
+    resolveComment: deleteComment,
     replyToComment,
     publishReview,
     dispose,

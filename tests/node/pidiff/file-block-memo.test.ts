@@ -67,14 +67,14 @@ describe("prepareDiffFiles", () => {
 });
 
 describe("groupCommentsByFile and groupOpenFormsByFile", () => {
-  it("excludes resolved comments while preserving original globalIndex", () => {
+  it("groups by file and keeps the original globalIndex", () => {
     const comments = [
-      { file: "a.ts", line: 1, side: "new" as const, body: "c0", resolved: true },
+      { file: "a.ts", line: 1, side: "new" as const, body: "c0" },
       { file: "b.ts", line: 2, side: "new" as const, body: "c1" },
       { file: "a.ts", line: 3, side: "old" as const, body: "c2" },
     ];
     const byFile = groupCommentsByFile(comments);
-    assert.deepEqual(byFile.get("a.ts")?.map(x => x.globalIndex), [2]);
+    assert.deepEqual(byFile.get("a.ts")?.map(x => x.globalIndex), [0, 2]);
     assert.deepEqual(byFile.get("b.ts")?.map(x => x.globalIndex), [1]);
 
     const formsByFile = groupOpenFormsByFile([
@@ -124,12 +124,17 @@ describe("FileBlock memoization", () => {
             pageTheme: "dark",
             area: f.area,
             comments: f.path === "a.ts" ? commentsA : emptyComments,
+            editingCommentIndex: null,
+            editingCommentDraft: "",
             openForms: emptyForms,
             hasOpenForm: false,
             onAddCommentForm: noop,
             onSubmitComment: noop,
             onCancelCommentForm: noop,
             onEditComment: noop,
+            onChangeEditingDraft: noop,
+            onSaveEditedComment: noop,
+            onCancelEditComment: noop,
             onDeleteComment: noop,
             onResolveComment: noop,
             onReplyComment: noop,

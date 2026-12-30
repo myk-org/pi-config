@@ -139,7 +139,6 @@ export function groupCommentsByFile(comments: readonly ReviewComment[]): Map<str
   const byFile = new Map<string, IndexedFileComment[]>();
   for (let i = 0; i < comments.length; i++) {
     const c = comments[i];
-    if (c.resolved) continue;
     let list = byFile.get(c.file);
     if (!list) { list = []; byFile.set(c.file, list); }
     list.push({ comment: c, globalIndex: i });
@@ -377,14 +376,6 @@ export function App() {
   }, [diffs]);
   const commentsByFile = useMemo(() => groupCommentsByFile(comments), [comments]);
   const openFormsByFile = useMemo(() => groupOpenFormsByFile(openForms), [openForms]);
-  const handleAvailableEditComment = useCallback(
-    (index: number) => controller.editComment(index, { inPlace: false }),
-    [controller],
-  );
-  const handleUnavailableEditComment = useCallback(
-    (index: number) => controller.editComment(index, { inPlace: true }),
-    [controller],
-  );
   const activeSandbox = activeWorktree
     ? (activeWorktree.sandbox === "podman" ? activeWorktree : null)
     : (activeSession?.sandbox === "podman" ? activeSession : null);
@@ -636,14 +627,17 @@ export function App() {
           <main ref={scrollRef} className="min-w-0 flex-1 space-y-3.5 overflow-y-auto px-2 py-3 md:px-6">
             {preparedFiles.map(file => {
               const diff = diffs.get(file.key);
+              const fileComments = commentsByFile.get(file.path) ?? EMPTY_FILE_COMMENTS;
+              // Only the file with the edited comment gets the draft, so the others are not drawn again.
+              const editing = fileComments.some((c) => c.globalIndex === editingCommentIndex);
               return !diff ? (
                 <UnavailableFileCard
                   key={file.key}
                   file={file}
-                  comments={commentsByFile.get(file.path) ?? EMPTY_FILE_COMMENTS}
+                  comments={fileComments}
                   editingCommentIndex={editingCommentIndex}
                   editingCommentDraft={editingCommentDraft}
-                  onEditComment={handleUnavailableEditComment}
+                  onEditComment={controller.editComment}
                   onChangeEditingDraft={controller.setEditingCommentDraft}
                   onSaveEditedComment={controller.saveEditedComment}
                   onCancelEditComment={controller.cancelEditComment}
@@ -660,13 +654,18 @@ export function App() {
                   view={view}
                   pageTheme={pageTheme}
                   area={file.area}
-                  comments={commentsByFile.get(file.path) ?? EMPTY_FILE_COMMENTS}
+                  comments={fileComments}
+                  editingCommentIndex={editing ? editingCommentIndex : null}
+                  editingCommentDraft={editing ? editingCommentDraft : ""}
                   openForms={openFormsByFile.get(file.path) ?? EMPTY_FILE_FORMS}
                   hasOpenForm={hasOpenForm}
                   onAddCommentForm={controller.addCommentForm}
                   onSubmitComment={controller.submitComment}
                   onCancelCommentForm={controller.cancelCommentForm}
-                  onEditComment={handleAvailableEditComment}
+                  onEditComment={controller.editComment}
+                  onChangeEditingDraft={controller.setEditingCommentDraft}
+                  onSaveEditedComment={controller.saveEditedComment}
+                  onCancelEditComment={controller.cancelEditComment}
                   onDeleteComment={controller.deleteComment}
                   onResolveComment={controller.resolveComment}
                   onReplyComment={controller.replyToComment} />
@@ -777,10 +776,21 @@ function InlineCommentEditForm({
   onSave: (body: string) => void;
   onCancel: () => void;
 }) {
+  const textareaRef = useRef<HTMLTextAreaElement>(null);
+  useEffect(() => {
+    setTimeout(() => {
+      const box = textareaRef.current;
+      box?.focus();
+      box?.setSelectionRange(box.value.length, box.value.length);
+    }, 0);
+  }, []);
+
   return (
-    <div data-pidiff-unavailable-edit-form="true" className="max-w-[95%] sm:max-w-[70%] m-5">
+    <div data-pidiff-edit-form="true" className="max-w-[95%] sm:max-w-[70%] m-5"
+      style={{ whiteSpace: "normal", fontFamily: "Geist Variable, sans-serif" }}>
       <div className="bg-card rounded-xl border p-4 shadow-sm">
         <textarea
+          ref={textareaRef}
           value={draft}
           onChange={e => onChangeDraft(e.target.value)}
           placeholder="Edit comment"
@@ -927,7 +937,7 @@ function useExplorerWidth(initial: number, min: number, max: number) {
 
 // ── FileBlock ───────────────────────────────────────────────────────
 
-export const FileBlock = memo(function FileBlock({ fileDiff, counts, change, path, view, pageTheme, area, comments, openForms, hasOpenForm, onAddCommentForm, onSubmitComment, onCancelCommentForm, onEditComment, onDeleteComment, onResolveComment, onReplyComment }: {
+export const FileBlock = memo(function FileBlock({ fileDiff, counts, change, path, view, pageTheme, area, comments, editingCommentIndex, editingCommentDraft, openForms, hasOpenForm, onAddCommentForm, onSubmitComment, onCancelCommentForm, onEditComment, onChangeEditingDraft, onSaveEditedComment, onCancelEditComment, onDeleteComment, onResolveComment, onReplyComment }: {
   fileDiff: FileDiffMetadata;
   counts: LineCounts;
   change: FileChange;
@@ -936,12 +946,17 @@ export const FileBlock = memo(function FileBlock({ fileDiff, counts, change, pat
   pageTheme: Theme;
   area?: "staged" | "unstaged";
   comments: readonly IndexedFileComment[];
+  editingCommentIndex: number | null;
+  editingCommentDraft: string;
   openForms: readonly OpenCommentForm[];
   hasOpenForm: boolean;
   onAddCommentForm: (file: string, side: "deletions" | "additions", lineNumber: number) => void;
   onSubmitComment: (file: string, side: "deletions" | "additions", lineNumber: number, body: string) => void;
   onCancelCommentForm: (file: string, side: "deletions" | "additions", lineNumber: number) => void;
   onEditComment: (index: number) => void;
+  onChangeEditingDraft: (draft: string) => void;
+  onSaveEditedComment: (index: number, body: string) => void;
+  onCancelEditComment: () => void;
   onDeleteComment: (index: number) => void;
   onResolveComment: (index: number) => void;
   onReplyComment: (index: number, body: string) => void;
@@ -961,13 +976,11 @@ export const FileBlock = memo(function FileBlock({ fileDiff, counts, change, pat
     }
 
     for (const { comment, globalIndex } of comments) {
-      if (!comment.resolved) {
-        annotations.push({
-          side: "additions" as const,
-          lineNumber: comment.line,
-          metadata: { type: "thread" as const, comment, globalIndex },
-        });
-      }
+      annotations.push({
+        side: comment.side === "old" ? "deletions" : "additions",
+        lineNumber: comment.line,
+        metadata: { type: "thread" as const, comment, globalIndex },
+      });
     }
 
     return annotations;
@@ -981,6 +994,8 @@ export const FileBlock = memo(function FileBlock({ fileDiff, counts, change, pat
     onAddCommentForm(path, side, Math.max(range.end, range.start));
   }, [path, onAddCommentForm]);
 
+  // A comment can be edited from the sidebar while its file is collapsed.
+  const isCollapsed = collapsed && editingCommentIndex === null;
   const { fontSize, theme, ...diffOptions } = view;
   const options = useMemo(() => ({
     ...diffOptions,
@@ -989,12 +1004,12 @@ export const FileBlock = memo(function FileBlock({ fileDiff, counts, change, pat
       : { theme: theme as any, themeType: "dark" as const }),
     expandUnchanged: false,
     disableFileHeader: true,
-    collapsed,
+    collapsed: isCollapsed,
     enableLineSelection: !hasOpenForm,
     enableGutterUtility: !hasOpenForm,
     onLineSelectionEnd: handleLineSelectionEnd,
     onGutterUtilityClick: handleLineSelectionEnd,
-  }), [view, pageTheme, collapsed, hasOpenForm, handleLineSelectionEnd]);
+  }), [view, pageTheme, isCollapsed, hasOpenForm, handleLineSelectionEnd]);
 
   // The library reads its own variables, not `font-size`.
   const style = useMemo(() => ({
@@ -1016,18 +1031,23 @@ export const FileBlock = memo(function FileBlock({ fileDiff, counts, change, pat
         onSubmit={onSubmitComment} onCancel={onCancelCommentForm} />;
     }
 
+    if (meta.type === "thread" && meta.globalIndex === editingCommentIndex) {
+      return <InlineCommentEditForm draft={editingCommentDraft} onChangeDraft={onChangeEditingDraft}
+        onSave={(body) => onSaveEditedComment(meta.globalIndex, body)} onCancel={onCancelEditComment} />;
+    }
+
     if (meta.type === "thread") {
       return <InlineComment comment={meta.comment} globalIndex={meta.globalIndex}
         onEdit={onEditComment} onDelete={onDeleteComment} onResolve={onResolveComment} onReply={onReplyComment} />;
     }
 
     return null;
-  }, [onSubmitComment, onCancelCommentForm, onEditComment, onDeleteComment, onResolveComment, onReplyComment]);
+  }, [editingCommentIndex, editingCommentDraft, onSubmitComment, onCancelCommentForm, onEditComment, onChangeEditingDraft, onSaveEditedComment, onCancelEditComment, onDeleteComment, onResolveComment, onReplyComment]);
 
   return (
     <div data-diff-file={path} className="scroll-mt-3 overflow-hidden rounded-[14px] border border-border bg-card">
       <FileCardHeader path={path} area={area} counts={counts} copyText={patch} copyTitle="Copy the changes as a patch"
-        collapsed={collapsed} onToggle={toggleCollapsed} />
+        collapsed={isCollapsed} onToggle={toggleCollapsed} />
       <FileDiff
         fileDiff={fileDiff}
         options={options}
