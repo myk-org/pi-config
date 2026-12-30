@@ -66,6 +66,14 @@ describe("commands with `..` that stay inside the project (#2368)", () => {
     "ls -L a/..",
     "grep -rS x a/..",
     "git -C../.. status",
+    // A file attached to an option.
+    "grep -flink a/../b.txt",
+    "rg -nflink a/../b.txt",
+    "touch -rlink a/../b.txt",
+    // The redirect can fail, so the change may not happen.
+    "cd a >&9; cat ../b.txt",
+    "cd a > b.txt; cat ../b.txt",
+    "D=a 2>&9; cat $D/../b.txt",
     "cat -f../../x",
     // Not plain words.
     "cat a/../*",

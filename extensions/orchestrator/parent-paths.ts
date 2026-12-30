@@ -9,6 +9,8 @@
 const PLAIN_PROGRAMS = new Set(["cat", "echo", "grep", "head", "ls", "mkdir", "pwd", "rg", "tail", "touch", "wc"]);
 /** Short options only: a long one can hold a path or a program (`rg --pre`). `R`, `L` and `S` can follow links. */
 const PLAIN_OPTION_RE = /^-(?!.*[RLS])[A-Za-z0-9]*$/;
+/** These letters take a file, which can be attached (`grep -fnames`). */
+const FILE_OPTION: Readonly<Record<string, RegExp>> = { grep: /f/, rg: /f/, touch: /r/ };
 const TOKEN_RE =
   /[ \t]+|(;|&&|\||\n)|(\d?>&\d(?![\w./$"'-]))|(\d?>>?|<)|((?:[\w@%+:,./=-]|\$\w+|\$\{\w+\}|"[^"\\`]*"|'[^']*')+)/y;
 const PIECE_RE = /'([^']*)'|"([^"]*)"|[^'"]+/g;
@@ -44,6 +46,7 @@ export function parentPathsStayInside(command: string, checks: ParentPathChecks)
   let words: string[] = [];
   let targets: string[] = [];
   let expectsTarget = false;
+  let copiesDescriptor = false;
   let previousEnd = ";";
   /** False after `other-command &&`: what follows may not run. */
   let surelyRuns = true;
@@ -51,7 +54,7 @@ export function parentPathsStayInside(command: string, checks: ParentPathChecks)
   const finish = (end: string): boolean => {
     if (expectsTarget) return false;
     if (words.length === 0) {
-      if (targets.length > 0 || previousEnd === "|" || end === "|") return false;
+      if (targets.length > 0 || copiesDescriptor || previousEnd === "|" || end === "|") return false;
       previousEnd = end;
       return true;
     }
@@ -63,7 +66,8 @@ export function parentPathsStayInside(command: string, checks: ParentPathChecks)
 
     if (assignment || program === "cd") {
       // In a pipe, or when it may not run, the change would not surely count for what follows.
-      if (!surelyRuns || targets.length > 0 || previousEnd === "|" || end === "|") return false;
+      // A redirect can fail, and then the change does not happen.
+      if (!surelyRuns || targets.length > 0 || copiesDescriptor || previousEnd === "|" || end === "|") return false;
       if (assignment) {
         const value = program!.slice(assignment.length + 1);
         if (!/^[\w@%+:,./=-]+$/.test(value) || assignment in checks.env || SPECIAL_NAME_RE.test(assignment)) return false;
@@ -80,6 +84,7 @@ export function parentPathsStayInside(command: string, checks: ParentPathChecks)
       const paths = args.filter((arg) => !PLAIN_OPTION_RE.test(arg));
       // Text such as a search pattern is checked like a path: that can only refuse too much.
       if (paths.some((path) => path.startsWith("-"))) return false;
+      if (args.some((arg) => arg.startsWith("-") && FILE_OPTION[program!]?.test(arg))) return false;
       if (![...paths, ...(files as string[])].every((path) => checks.isInside(path, folder))) return false;
       surelyRuns = end !== "&&" && end !== "|";
     }
@@ -87,6 +92,7 @@ export function parentPathsStayInside(command: string, checks: ParentPathChecks)
     previousEnd = end;
     words = [];
     targets = [];
+    copiesDescriptor = false;
     return true;
   };
 
@@ -94,9 +100,12 @@ export function parentPathsStayInside(command: string, checks: ParentPathChecks)
   while (TOKEN_RE.lastIndex < command.length) {
     const token = TOKEN_RE.exec(command);
     if (!token) return false;
-    const [, end, , redirect, word] = token;
+    const [, end, copy, redirect, word] = token;
     if (end) {
       if (!finish(end)) return false;
+    } else if (copy) {
+      if (expectsTarget) return false;
+      copiesDescriptor = true;
     } else if (redirect) {
       if (expectsTarget) return false;
       expectsTarget = true;

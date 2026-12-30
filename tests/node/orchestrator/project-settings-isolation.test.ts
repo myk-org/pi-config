@@ -21,6 +21,7 @@ import {
   runGuardedTests,
   usesNodeImportTsx,
   findLeftoverProcesses,
+  findLeftoverProcessesWithPs,
   supportsPrivateNetwork,
 } from "../../../scripts/run-guarded-tests.mjs";
 import { fileURLToPath, pathToFileURL } from "node:url";
@@ -213,14 +214,14 @@ describe("test temp-tree repo-root ceiling (issue #1659)", () => {
     const uiDir = path.join(repo, "extensions", ui);
     mkdirSync(uiDir, { recursive: true });
     writeFileSync(path.join(uiDir, "package.json"), "{}");
-    const calls: Array<{ cmd: string; args: string[]; env: NodeJS.ProcessEnv }> = [];
+    const calls: Array<{ cmd: string; args: string[]; env: NodeJS.ProcessEnv; timeout?: number }> = [];
     runGuardedTests(["fake-cmd", "tests/node/**/*.test.ts"], {
       cwd: repo,
       env: { PATH: process.env.PATH, HOME: "/caller-home", GITHUB_TOKEN: "secret", NPM_CONFIG_USERCONFIG: "/caller-home/.npmrc" },
       guardedPaths: [],
       daemonLockPaths: [],
-      spawnSyncFn: (cmd: string, args: string[], opts: { env: NodeJS.ProcessEnv }) => {
-        calls.push({ cmd, args, env: opts.env });
+      spawnSyncFn: (cmd: string, args: string[], opts: { env: NodeJS.ProcessEnv; timeout?: number }) => {
+        calls.push({ cmd, args, env: opts.env, timeout: opts.timeout });
         return { status: 0 } as any;
       },
     });
@@ -769,12 +770,33 @@ describe("test temp-tree repo-root ceiling (issue #1659)", () => {
     assert.match(errOut, /left process[\s\S]*900001: node server\.ts/);
   });
 
+  it("finds the processes of the test workspace with ps on macOS, without their environment", () => {
+    const stdout = [
+      "  900001 node stuck.test.ts TMPDIR=/tmp/pi-test-iso-a/tmp TOKEN=secret",
+      "  900002 node other.ts TMPDIR=/tmp/pi-test-iso-ab/tmp",
+      "  900003 (node)",
+      "",
+    ].join("\n");
+    const ps = (status: number) => (() => ({ status, stdout })) as any;
+    assert.deepEqual(findLeftoverProcessesWithPs("/tmp/pi-test-iso-a", ps(0)), [{ pid: 900001, command: "node stuck.test.ts" }]);
+    assert.deepEqual(findLeftoverProcessesWithPs("/tmp/pi-test-iso-a", ps(1)), []);
+  });
+
+  it("limits the UI install too", () => {
+    assert.ok(runWithMissingUiDependencies()[0]!.timeout! > 0);
+  });
+
   it("stops a run that takes too long and says so", () => {
     let errOut = "";
     let spawnOptions: any;
     const exitCode = runGuardedTests(["fake-cmd"], {
-      cwd: makeTempDir("time-limit-"),
-      env: { PATH: process.env.PATH },
+      cwd: "/virtual/project",
+      env: { PATH: "/virtual/bin", HOME: "/virtual/home", UV_CACHE_DIR: "/virtual/uv", PI_AFK_FILE: "/virtual/afk.json" },
+      isolation: {
+        isoRoot: "/virtual/iso", homeDir: "/virtual/iso/home", piConfigDir: "/virtual/iso/home/.pi",
+        xdgConfigHome: "/virtual/iso/c", xdgDataHome: "/virtual/iso/d", xdgCacheHome: "/virtual/iso/e",
+        xdgRuntimeDir: "/virtual/iso/r", tmpDir: "/virtual/iso/tmp", shimBinDir: "/virtual/iso/bin", cleanup: () => {},
+      },
       guardedPaths: [],
       daemonLockPaths: [],
       reloadFlagPaths: [],
@@ -802,7 +824,7 @@ describe("test temp-tree repo-root ceiling (issue #1659)", () => {
     add("900002", "/tmp/pi-test-iso-ab/home", "node\0other-run.ts\0");
     add("900003", "/home/user", "node\0real.ts\0");
     add("900004", "/tmp/pi-test-iso-a/home", "");
-    assert.deepEqual(findLeftoverProcesses("/tmp/pi-test-iso-a", proc), [{ pid: 900001, command: "node server.ts" }]);
-    assert.deepEqual(findLeftoverProcesses("/tmp/pi-test-iso-a", path.join(proc, "missing")), []);
+    assert.deepEqual(findLeftoverProcesses("/tmp/pi-test-iso-a", proc, "linux"), [{ pid: 900001, command: "node server.ts" }]);
+    assert.deepEqual(findLeftoverProcesses("/tmp/pi-test-iso-a", path.join(proc, "missing"), "linux"), []);
   });
 });

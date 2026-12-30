@@ -16,6 +16,7 @@
 import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import {
+  accessSync,
   closeSync,
   constants as fsConstants,
   existsSync,
@@ -5908,19 +5909,21 @@ function isCommandStrictlyInsideWorkspaceOrExempt(
         const path = resolve(from, target);
         try {
           // A link would make `..` mean two things: `cd` goes back the way it came, programs go to the real parent.
-          return realpathSync(path) === path && statSync(path).isDirectory() && isPathInsideFolder(path, boundaryRoot)
-            ? path
-            : null;
+          if (realpathSync(path) !== path || !statSync(path).isDirectory()) return null;
+          accessSync(path, fsConstants.X_OK);
+          return isPathInsideFolder(path, boundaryRoot) ? path : null;
         } catch {
           return null;
         }
       },
-      isInside: (path, from) =>
-        SAFE_DEV_NULL_PATHS.has(path) ||
-        isPathInsideFolder(
-          resolveCanonicalPath(resolvePathThroughSymlinks(path, from, homeDir), from, homeDir),
-          boundaryRoot,
-        ),
+      isInside: (path, from) => {
+        if (SAFE_DEV_NULL_PATHS.has(path)) return true;
+        // The resolvers trim names and expand `~`, but a quoted name reaches the program as it is.
+        if (path.startsWith("~") || normalizeToolPath(path) !== path) return false;
+        const real = resolvePathThroughSymlinks(path, from, homeDir);
+        if (normalizeToolPath(real) !== real) return false;
+        return isPathInsideFolder(resolveCanonicalPath(real, from, homeDir), boundaryRoot);
+      },
     })
   ) {
     return true;
