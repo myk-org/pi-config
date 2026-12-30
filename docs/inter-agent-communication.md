@@ -49,7 +49,7 @@ That is why the pool only shows peers from the same project group by default. Th
 
 Each session registers with a peer identity: name, purpose, model, color, and cwd. The wrapper uses `--cname` for peer naming so it does not conflict with Pi's own `--name` behavior; passing `--name` is rejected with a "use --cname instead of --name" error.
 
-Interactive TUI sessions (`ctx.mode === "tui"` and `ctx.hasUI === true`) auto-register on COMS when `coms_auto_start` is `true` (default; override via `PI_COMS_AUTO_START=0` or `/pi-config-settings` under `Coms`):
+Interactive TUI sessions (`ctx.mode === "tui"` and `ctx.hasUI === true`) auto-register on COMS when `coms_auto_start` is `true` (default; override via `PI_COMS_AUTO_START=0` or `/pi-config-settings` under `Peers`):
 
 - **Default name and collision suffixing:** Uses the sanitized basename of `cwd` (for example `pi-config` or `example-repo`), suffixing `-2`, `-3`, … only when a different live peer in the same project already holds that name. Stale dead registry entries do not cause suffixing.
 - **Session transitions (`/new`, `/resume`, `/fork`):** Re-registers cleanly on `session_start` for `startup`, `new`, `resume`, and `fork` after ensuring the prior session's `pi-ws-server` registration has finished tearing down so `/new` keeps `<repo>` instead of self-colliding to `<repo>-2`.

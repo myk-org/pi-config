@@ -1594,8 +1594,9 @@ export class SettingsOverlay implements Component {
     if (hasActiveSubmenu) {
       body = [...fitSubmenuLines(this.settingsList.render(inner), maxRows)];
     } else {
-      // The sidebar needs room of its own.
-      const sidebarWidth = inner < 50 ? 0 : Math.max(20, Math.min(32, Math.floor(inner * 0.3)));
+      // The sidebar fits its longest name, but leaves 40 columns for the settings.
+      const longest = Math.max(...this.categories.map((c) => visibleWidth(c.label) + String(c.keys.length).length + 5));
+      const sidebarWidth = inner < 50 ? 0 : Math.max(20, Math.min(longest, inner - 41));
       const itemsStart = sidebarWidth > 0 ? sidebarWidth + 1 : 0;
       const items = this.renderItems(inner - itemsStart, maxRows, isSearchMode, 1 + itemsStart);
       if (sidebarWidth === 0) {

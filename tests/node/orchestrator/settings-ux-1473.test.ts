@@ -184,6 +184,7 @@ describe("scope-aware settings display, sidebar, and cross-category search (#147
       assert.ok(lines.length <= rows, `${lines.length} rows of ${rows}`);
       assert.deepEqual([...new Set(lines.map((line) => visibleWidth(line)))], [width]);
       assert.match(stripAnsi(lines.join("\n")), /❯ Default provider/);
+      if (width >= 80) assert.match(stripAnsi(lines.join("\n")), /Interface & Notifications +\d/, "the longest name is not cut off");
     }
   });
 
