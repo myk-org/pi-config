@@ -41,7 +41,6 @@ if (name === "statuspage") {
     "/usr/bin/env", "python3", path.join(root, "scripts", "statuspage", "statuspage_server.py"),
     "--hub", "--port", String(target.port), "--bind", target.bind,
     "--lockfile", path.join(os.homedir(), ".pi", "statuspage-server.lock"),
-    ...(target.remoteReadOnly ? ["--remote-read-only"] : []),
   ];
 } else {
   const unit = unitPath(name);

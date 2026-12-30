@@ -234,7 +234,15 @@ def test_try_register_remote_bypasses_http_proxy(tmp_path: Path, monkeypatch: py
 
 # --- pi-ws-server discovery & live-hub contracts (#1894) -------------------------------
 
-_PI_WS_ENV_VARS = ("PI_WS_URL", "PI_WS_PORT", "PI_WS_BIND", "PI_WS_TOKEN", "PI_WS_LOCKFILE")
+_PI_WS_ENV_VARS = (
+    "PI_WS_URL",
+    "PI_WS_PORT",
+    "PI_WS_BIND",
+    "PI_WS_TOKEN",
+    "PI_WS_LOCKFILE",
+    "PI_WS_REMOTE_URL",
+    "PI_WS_REMOTE_TOKEN",
+)
 
 
 def _isolate_pi_ws_env(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> Path:
@@ -433,7 +441,7 @@ def test_pi_ws_api_base_discovery(mode: str, tmp_path: Path, monkeypatch: pytest
             monkeypatch.setenv("PI_WS_PORT", "19443")
             expected = "http://127.0.0.1:19443"
 
-        assert sp._pi_ws_api_base(repo_arg) == expected
+        assert sp._pi_ws_target(repo_arg)[0] == expected
     finally:
         server.stop()
 
@@ -861,7 +869,52 @@ def test_pi_ws_api_base_normalizes_ws_urls(
 ) -> None:
     _isolate_pi_ws_env(monkeypatch, tmp_path)
     monkeypatch.setenv("PI_WS_URL", raw_url)
-    assert sp._pi_ws_api_base() == expected
+    assert sp._pi_ws_target()[0] == expected
+
+
+@pytest.mark.parametrize(
+    ("env", "settings", "expected"),
+    [
+        ({}, {"url": "ws://192.0.2.10:19192/ws/peer", "token": "a"}, ("http://192.0.2.10:19192", "a")),
+        (
+            {"PI_WS_REMOTE_URL": "wss://hub.example.com/ws/peer"},
+            {"url": "ws://192.0.2.10:1"},
+            ("https://hub.example.com", ""),
+        ),
+        (
+            {"PI_WS_REMOTE_TOKEN": "b", "PI_WS_TOKEN": "c"},
+            {"url": "ws://192.0.2.10:1", "token": "a"},
+            ("http://192.0.2.10:1", "b"),
+        ),
+        ({"PI_WS_TOKEN": "c"}, {"url": "ws://192.0.2.10:1"}, ("http://192.0.2.10:1", "c")),
+        # The token of the remote hub goes to no other server.
+        ({"PI_WS_URL": "http://192.0.2.20:2"}, {"url": "ws://192.0.2.10:1", "token": "a"}, ("http://192.0.2.20:2", "")),
+        ({}, {"url": "", "token": "a"}, ("http://127.0.0.1:19192", "")),
+        ({}, {"url": "ws://[broken", "token": "a"}, ("http://127.0.0.1:19192", "")),
+    ],
+)
+def test_pi_ws_target_uses_the_remote_hub_of_the_settings(
+    env: dict[str, str], settings: dict[str, str], expected: tuple[str, str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    for var in _PI_WS_ENV_VARS:
+        monkeypatch.delenv(var, raising=False)
+    for name, value in env.items():
+        monkeypatch.setenv(name, value)
+    stored = {f"pi_ws_remote_{key}": value for key, value in settings.items()}
+    monkeypatch.setattr(sp, "_unavailable_network_mount", lambda _path: None)
+    monkeypatch.setattr(sp, "_read_json_object", lambda path: stored if path.name.endswith(".json") else {})
+    monkeypatch.setattr(sp, "_read_pi_ws_lockfile", lambda: (None, None))
+    assert sp._pi_ws_target() == expected
+
+
+def test_daemon_link_names_the_machine_of_the_remote_hub(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(sp, "_remote_hub", lambda: ("http://192.0.2.10:19192", ""))
+    monkeypatch.setattr(sp, "_probe_pi_ws_health", lambda _repo: {"port": 19192, "bind": "0.0.0.0"})
+    monkeypatch.setattr(sp, "_fetch_pidash_json", lambda _path: None)
+    monkeypatch.setattr(sp, "_read_pidiff_lockfile", lambda: (None, None))
+    daemons = sp.collect_daemons("")
+    assert daemons is not None
+    assert daemons["piWs"]["url"] == "http://192.0.2.10:19192"
 
 
 def test_pi_ws_api_base_ignores_project_pi_ws_bind(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -871,7 +924,7 @@ def test_pi_ws_api_base_ignores_project_pi_ws_bind(tmp_path: Path, monkeypatch: 
     (repo_dir / ".pi" / "pi-config-settings.json").write_text(
         json.dumps({"pi_ws_port": 19555, "pi_ws_bind": "198.51.100.9"}), encoding="utf-8"
     )
-    assert sp._pi_ws_api_base(repo_dir) == "http://127.0.0.1:19555"
+    assert sp._pi_ws_target(repo_dir)[0] == "http://127.0.0.1:19555"
 
 
 def test_pidash_api_base_resolves_unified_bind(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:

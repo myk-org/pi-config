@@ -2622,17 +2622,40 @@ def _probe_pidiff_health(port: int, bind: str | None = None, *, timeout: float =
     return None
 
 
-def _pi_ws_api_base(repo_path: Path | str | None = None) -> str:
-    """Discover pi-ws-server HTTP base URL from PI_WS_URL, lockfile, env, settings, or defaults."""
-    raw_url = (os.environ.get("PI_WS_URL") or "").strip()
-    if raw_url:
-        parsed = urllib.parse.urlsplit(raw_url)
-        scheme = parsed.scheme.lower()
-        if scheme in ("http", "https", "ws", "wss") and parsed.netloc:
-            http_scheme = "https" if scheme in ("https", "wss") else "http"
-            trimmed_path = re.sub(r"/ws/(?:client|peer)$", "", parsed.path.rstrip("/"), flags=re.IGNORECASE)
-            base_path = "" if trimmed_path == "/" else trimmed_path
-            return f"{http_scheme}://{parsed.netloc}{base_path}"
+def _http_base(raw_url: str) -> str:
+    """The HTTP address of a hub given as ``ws://host:port/ws/peer`` or similar; empty when it is not usable."""
+    try:
+        parsed = urllib.parse.urlsplit(raw_url.strip())
+    except ValueError:
+        return ""
+    scheme = parsed.scheme.lower()
+    if scheme not in ("http", "https", "ws", "wss") or not parsed.netloc:
+        return ""
+    trimmed_path = re.sub(r"/ws/(?:client|peer)$", "", parsed.path.rstrip("/"), flags=re.IGNORECASE)
+    return f"{'https' if scheme in ('https', 'wss') else 'http'}://{parsed.netloc}{trimmed_path}"
+
+
+def _remote_hub() -> tuple[str, str]:
+    """``(address, token)`` of the hub on another machine, from the same variables and global settings as Pi."""
+    values: dict[str, str] = {}
+    global_dir = Path.home() / ".pi"
+    readable = _unavailable_network_mount(global_dir) is None
+    for key in ("pi_ws_remote_url", "pi_ws_remote_token"):
+        found: Any = os.environ.get(key.upper())
+        for name in ("pi-config-settings.json", "pi-config-settings.jsonc") if readable else ():
+            found = found or _read_json_object(global_dir / name).get(key)
+        values[key] = found.strip() if isinstance(found, str) else ""
+    return _http_base(values["pi_ws_remote_url"]), values["pi_ws_remote_token"]
+
+
+def _pi_ws_target(repo_path: Path | str | None = None) -> tuple[str, str]:
+    """``(address, token)`` of pi-ws-server: PI_WS_URL, the remote hub, then the server of this machine."""
+    token = (os.environ.get("PI_WS_TOKEN") or "").strip()
+    if base := _http_base(os.environ.get("PI_WS_URL") or ""):
+        return base, token
+    remote, remote_token = _remote_hub()
+    if remote:
+        return remote, remote_token or token
 
     port, bind = _read_pi_ws_lockfile()
     if port is None:
@@ -2648,16 +2671,16 @@ def _pi_ws_api_base(repo_path: Path | str | None = None) -> str:
             bind = cfg_bind
 
     host = _resolve_local_probe_host(bind or "127.0.0.1")
-    return f"http://{host}:{port or DEFAULT_PI_WS_PORT}"
+    return f"http://{host}:{port or DEFAULT_PI_WS_PORT}", token
 
 
 def _fetch_pi_ws_json_status(
     path: str, *, timeout: float = 2.0, repo_path: Path | str | None = None
 ) -> tuple[int | None, Any | None]:
     """GET a pi-ws-server JSON endpoint, returning ``(http_status, data)``."""
-    url = f"{_pi_ws_api_base(repo_path)}{path}"
+    base, token = _pi_ws_target(repo_path)
+    url = f"{base}{path}"
     headers = {"Accept": "application/json"}
-    token = (os.environ.get("PI_WS_TOKEN") or "").strip()
     if token:
         headers["Authorization"] = f"Bearer {token}"
     req = urllib.request.Request(url, method="GET", headers=headers)
@@ -2886,9 +2909,10 @@ def collect_coms_peers(repo_path: Path) -> list[dict[str, Any]]:
     if ws_peers is None:
         if slugs:
             log.warning(
-                "pi-ws-server unreachable at %s while collecting COMS peers for %s — run /pi-ws start",
-                _pi_ws_api_base(repo_path),
+                "pi-ws-server unreachable at %s while collecting COMS peers for %s — %s",
+                _pi_ws_target(repo_path)[0],
                 repo_path,
+                "check pi_ws_remote_url" if _remote_hub()[0] else "run /pi-ws start",
             )
         return []
     return ws_peers
@@ -3356,6 +3380,8 @@ def collect_daemons(repo_path: str) -> dict[str, Any] | None:
     path = f"/api/daemons?{urllib.parse.urlencode({'cwd': abs_repo})}" if abs_repo else "/api/daemons"
     data = _fetch_pidash_json(path)
     lan_host = str(data.get("lanHost") or "").strip() if isinstance(data, dict) else ""
+    # A hub on another machine listens on "0.0.0.0" there: its address is the one that was asked.
+    lan_host = lan_host or urllib.parse.urlsplit(_remote_hub()[0]).hostname or ""
     result: dict[str, Any] = {}
 
     if isinstance(data, dict):
