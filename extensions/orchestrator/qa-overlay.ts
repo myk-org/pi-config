@@ -5,6 +5,8 @@
  * - Fullscreen scrollable list -> detail reader with `/` live filter and `b` active/all-branches toggle
  * - Native `ctx.navigateTree()` jump (`g`) to any selected Q&A entry from `/qa` command context
  * - 1-key quoting into the TUI editor via `ctx.ui.pasteToEditor()`: `r` quotes whole answer, `1`–`9` quotes section/item
+ * - Final replies of background turns after a question (`laterReplies`) are kept below its answer: Pi does not record
+ *   which reply answers which question, so the real answer can come in a later background turn (#2383)
  * - 1-line dim "buried answer" widget above editor when >= 1 background turn follows the latest active-branch human answer
  */
 
@@ -51,6 +53,8 @@ export const CRON_USER_MESSAGE_ENTRY_TYPE = "cron-user-message";
 
 const MAX_SESSIONS = 32;
 const MAX_QUOTABLE_SECTIONS = 9;
+/** Digits kept free for later replies when the answer alone could use all of them. */
+const MAX_RESERVED_REPLY_SECTIONS = 4;
 const MAX_QUOTE_LABEL_CHARS = 72;
 const MAX_PREVIEW_CHARS = 60;
 
@@ -59,10 +63,20 @@ const MAX_PREVIEW_CHARS = 60;
 export interface QaSection {
   /** 1-based shortcut digit (`1`..`9`). */
   index: number;
-  kind: "heading" | "item";
+  /** `"reply"` quotes a later reply as a whole. */
+  kind: "heading" | "item" | "reply";
   label: string;
-  /** 0-based line index within `pair.answer.split("\n")`. */
+  /** 0-based line index within the text the section belongs to (`-1` for `"reply"`). */
   lineIndex: number;
+  /** 0-based index in `pair.laterReplies`; absent for sections of `pair.answer`. */
+  replyIndex?: number;
+}
+
+/** Final reply of a background turn between a question and the next message of the user. */
+export interface QaLaterReply {
+  entryId: string;
+  text: string;
+  timestamp?: string;
 }
 
 export interface QaPair {
@@ -78,7 +92,10 @@ export interface QaPair {
   questionPreview: string;
   answer: string;
   answerTitle: string;
+  /** Quotable sections of the answer, then of the later replies. */
   sections: QaSection[];
+  /** Oldest first; absent when no background turn replied. */
+  laterReplies?: QaLaterReply[];
   timestamp?: string;
   /** Resolved Pi `/tree` label on the answer or prompt entry, if any. */
   label?: string;
@@ -264,6 +281,26 @@ export function extractAnswerSections(markdown: string): QaSection[] {
   return sections;
 }
 
+/** Number the sections of the answer and its later replies, so that every reply gets a digit while any is left. */
+function extractPairSections(answer: string, replies: readonly QaLaterReply[]): QaSection[] {
+  const reserved = Math.min(replies.length, MAX_RESERVED_REPLY_SECTIONS);
+  const sections = extractAnswerSections(answer).slice(0, MAX_QUOTABLE_SECTIONS - reserved);
+  for (const [replyIndex, reply] of replies.entries()) {
+    const room = MAX_QUOTABLE_SECTIONS - sections.length;
+    if (room === 0) break;
+    const repliesAfter = replies.length - 1 - replyIndex;
+    const label = extractAnswerTitle(reply.text, `later reply ${replyIndex + 1}`);
+    const own: QaSection[] = [
+      { index: 0, kind: "reply", label, lineIndex: -1 },
+      ...extractAnswerSections(reply.text).filter((s) => s.label !== label),
+    ];
+    for (const section of own.slice(0, Math.max(1, room - repliesAfter))) {
+      sections.push({ ...section, index: sections.length + 1, replyIndex });
+    }
+  }
+  return sections;
+}
+
 /** Extract a concise heading or first meaningful prose line from an assistant answer. */
 export function extractAnswerTitle(markdown: string, fallback = "earlier answer"): string {
   const lines = markdown.split(/\r?\n/);
@@ -428,6 +465,10 @@ interface PendingHumanTurn {
   openToolCallIds: Set<string>;
   /** Latest entry ID in this turn that has zero open tool calls (safe for `ctx.navigateTree()`). */
   safeJumpEntryId?: string;
+  /** Final replies of the background turns since this turn ended. */
+  laterReplies: QaLaterReply[];
+  /** True while a final text of the current background turn replaces the last of `laterReplies`. */
+  backgroundTurnReplied: boolean;
 }
 
 interface QaWalkState {
@@ -437,7 +478,6 @@ interface QaWalkState {
   backgroundTurnsAfterLatest: number;
   backgroundTurnCountedForTrigger: boolean;
   pendingCronCommands: string[];
-  hasCompletedHumanPair: boolean;
 }
 
 interface QaWalkHooks {
@@ -455,7 +495,6 @@ function createInitialWalkState(): QaWalkState {
     backgroundTurnsAfterLatest: 0,
     backgroundTurnCountedForTrigger: false,
     pendingCronCommands: [],
-    hasCompletedHumanPair: false,
   };
 }
 
@@ -466,18 +505,29 @@ function cloneWalkState(state: QaWalkState): QaWalkState {
       ? {
           ...state.pending,
           openToolCallIds: new Set(state.pending.openToolCallIds),
+          laterReplies: [...state.pending.laterReplies],
         }
       : null,
     latestHumanHasAnswer: state.latestHumanHasAnswer,
     backgroundTurnsAfterLatest: state.backgroundTurnsAfterLatest,
     backgroundTurnCountedForTrigger: state.backgroundTurnCountedForTrigger,
     pendingCronCommands: [...state.pendingCronCommands],
-    hasCompletedHumanPair: state.hasCompletedHumanPair,
   };
 }
 
 function finalizePendingTurn(state: QaWalkState, hooks: QaWalkHooks): void {
   const pending = state.pending;
+  if (pending && !pending.answer) {
+    // The turn of the question ended without text: the first later reply is the best answer there is.
+    const first = pending.laterReplies.shift();
+    if (first) {
+      pending.answer = first.text;
+      pending.answerEntryId = first.entryId;
+      pending.answerTimestamp = first.timestamp;
+      pending.safeJumpEntryId = first.entryId;
+      pending.openToolCallIds.clear();
+    }
+  }
   if (!pending || !pending.answer || !pending.answerEntryId) {
     state.pending = null;
     return;
@@ -504,20 +554,21 @@ function finalizePendingTurn(state: QaWalkState, hooks: QaWalkHooks): void {
     questionPreview,
     answer: pending.answer,
     answerTitle,
-    sections: extractAnswerSections(pending.answer),
+    sections: extractPairSections(pending.answer, pending.laterReplies),
+    ...(pending.laterReplies.length > 0 ? { laterReplies: pending.laterReplies } : {}),
     timestamp: pending.answerTimestamp || pending.promptTimestamp,
     ...(label ? { label } : {}),
     ...(onActiveBranch !== undefined ? { onActiveBranch } : {}),
   };
-  state.hasCompletedHumanPair = true;
   state.pending = null;
   hooks.onPair(pair);
 }
 
-function enterBackgroundTurnState(state: QaWalkState, hooks: QaWalkHooks): void {
-  finalizePendingTurn(state, hooks);
+/** The pending pair stays open, so that it can collect the replies of background turns. */
+function enterBackgroundTurnState(state: QaWalkState): void {
+  if (state.pending) state.pending.backgroundTurnReplied = false;
   state.owner = "background";
-  if (state.latestHumanHasAnswer && state.hasCompletedHumanPair) {
+  if (state.latestHumanHasAnswer) {
     state.backgroundTurnsAfterLatest += 1;
     state.backgroundTurnCountedForTrigger = true;
   }
@@ -525,7 +576,6 @@ function enterBackgroundTurnState(state: QaWalkState, hooks: QaWalkHooks): void 
 
 function handleCustomEntryKind(
   state: QaWalkState,
-  hooks: QaWalkHooks,
   customType: string,
   display?: boolean,
   details?: unknown,
@@ -533,10 +583,11 @@ function handleCustomEntryKind(
   const kind = classifyCustomMessage(customType, display, details);
   const isIdleRecoveryAfterAnswer =
     kind === "mid-turn" &&
+    state.owner === "human" &&
     RECOVERY_CUSTOM_TYPES.has((customType || "").trim()) &&
     state.pending?.hasFinalTextAnswer === true;
   if (kind === "background" || isIdleRecoveryAfterAnswer) {
-    enterBackgroundTurnState(state, hooks);
+    enterBackgroundTurnState(state);
   }
 }
 
@@ -566,7 +617,6 @@ function stepQaEntry(
   if (entry.type === "custom_message") {
     handleCustomEntryKind(
       state,
-      hooks,
       typeof entry.customType === "string" ? entry.customType : "",
       typeof entry.display === "boolean" ? entry.display : undefined,
       entry.details,
@@ -583,7 +633,6 @@ function stepQaEntry(
     const customMsg = msg as { customType?: unknown; display?: unknown; details?: unknown };
     handleCustomEntryKind(
       state,
-      hooks,
       typeof customMsg.customType === "string" ? customMsg.customType : "",
       typeof customMsg.display === "boolean" ? customMsg.display : undefined,
       customMsg.details,
@@ -597,11 +646,11 @@ function stepQaEntry(
     const cronMatchIdx = effectiveText ? state.pendingCronCommands.indexOf(effectiveText.trim()) : -1;
     if (cronMatchIdx >= 0) {
       state.pendingCronCommands.splice(cronMatchIdx, 1);
-      enterBackgroundTurnState(state, hooks);
+      enterBackgroundTurnState(state);
       return;
     }
     if (!effectiveText || (!hasImage && isAutomatedUserMessage(effectiveText))) {
-      enterBackgroundTurnState(state, hooks);
+      enterBackgroundTurnState(state);
       return;
     }
     // Real human prompt starts a new human turn and resets buried state.
@@ -616,6 +665,8 @@ function stepQaEntry(
       promptTimestamp: entryTimestamp,
       hasFinalTextAnswer: false,
       openToolCallIds: new Set<string>(),
+      laterReplies: [],
+      backgroundTurnReplied: false,
     };
     return;
   }
@@ -654,11 +705,24 @@ function stepQaEntry(
         state.latestHumanHasAnswer = true;
       }
     } else if (state.owner === "background") {
-      if (
-        state.latestHumanHasAnswer &&
-        state.hasCompletedHumanPair &&
-        !state.backgroundTurnCountedForTrigger
-      ) {
+      // Text next to tool calls is progress, and text of a cancelled or failed response is incomplete: no replies.
+      const { stopReason } = msg as { stopReason?: unknown };
+      const isReply = text && !hasToolCall && stopReason !== "aborted" && stopReason !== "error";
+      if (state.pending && isReply) {
+        if (state.pending.backgroundTurnReplied) state.pending.laterReplies.pop();
+        state.pending.laterReplies.push({
+          entryId,
+          text,
+          ...(entryTimestamp ? { timestamp: entryTimestamp } : {}),
+        });
+        state.pending.backgroundTurnReplied = true;
+        if (!state.latestHumanHasAnswer) {
+          // This reply becomes the answer, so its own turn does not bury it.
+          state.latestHumanHasAnswer = true;
+          state.backgroundTurnCountedForTrigger = true;
+        }
+      }
+      if (state.latestHumanHasAnswer && !state.backgroundTurnCountedForTrigger) {
         state.backgroundTurnsAfterLatest += 1;
         state.backgroundTurnCountedForTrigger = true;
       }
@@ -784,12 +848,19 @@ export function extractQaTreeHistory(
   const recorded = new Map<string, { pair: QaPair; order: number }>();
   let orderCounter = 0;
   let fallbackCounter = 0;
+  const activeById = new Map(active.pairs.map((pair) => [pair.id, pair]));
   const hooks: QaWalkHooks = {
     labelsById,
     activeEntryIds,
-    onPair: (pair) => {
+    onPair: (walked) => {
+      // Branches that fork after an answer share the pair but not its later replies: the active branch wins,
+      // otherwise the one with the most replies.
+      const pair = activeById.get(walked.id) ?? walked;
       const existing = recorded.get(pair.id);
-      if (!existing || (!existing.pair.onActiveBranch && pair.onActiveBranch)) {
+      if (
+        !existing ||
+        (pair.laterReplies?.length ?? 0) > (existing.pair.laterReplies?.length ?? 0)
+      ) {
         recorded.set(pair.id, { pair, order: existing ? existing.order : orderCounter++ });
       }
     },
@@ -847,7 +918,7 @@ export function extractQaTreeHistory(
   };
 }
 
-/** Case-insensitive multi-token live filter across question, answer, and Pi `/tree` label text. */
+/** Case-insensitive multi-token live filter across question, answer, later replies, and Pi `/tree` label text. */
 export function filterQaPairs(pairs: readonly QaPair[], query: string): QaPair[] {
   const tokens = query
     .trim()
@@ -856,7 +927,8 @@ export function filterQaPairs(pairs: readonly QaPair[], query: string): QaPair[]
     .filter(Boolean);
   if (tokens.length === 0) return [...pairs];
   return pairs.filter((pair) => {
-    const haystack = `${pair.question}\n${pair.answer}\n${pair.label ?? ""}`.toLowerCase();
+    const replies = (pair.laterReplies ?? []).map((reply) => reply.text).join("\n");
+    const haystack = `${pair.question}\n${pair.answer}\n${replies}\n${pair.label ?? ""}`.toLowerCase();
     return tokens.every((tok) => haystack.includes(tok));
   });
 }
@@ -872,7 +944,8 @@ export function formatQaPlainText(pairs: readonly QaPair[]): string {
     if (p.onActiveBranch === false) tags.push("[branch]");
     const tagPrefix = tags.length > 0 ? `${tags.join(" ")} ` : "";
     lines.push(`${i + 1}. ${tagPrefix}Q: ${p.questionPreview}`);
-    lines.push(`   A: ${p.answerTitle}`);
+    const later = p.laterReplies?.length ?? 0;
+    lines.push(`   A: ${p.answerTitle}${later > 0 ? ` (+${later} later)` : ""}`);
   }
   if (pairs.length > 20) {
     lines.push(`... and ${pairs.length - 20} more`);
@@ -902,23 +975,26 @@ export function buildQaDetailLines(pair: QaPair, theme: Theme): string[] {
   }
   lines.push("");
 
-  const sectionByLine = new Map<number, QaSection>();
-  for (const s of pair.sections) {
-    sectionByLine.set(s.lineIndex, s);
-  }
-
-  const answerLines = pair.answer.split(/\r?\n/);
-  for (let i = 0; i < answerLines.length; i++) {
-    const raw = answerLines[i];
-    const section = sectionByLine.get(i);
-    if (section) {
-      const badge = theme.fg("accent", `[${section.index}]`);
-      const text = section.kind === "heading" ? theme.bold(raw) : raw;
-      lines.push(`${badge} ${text}`);
-    } else {
-      lines.push(raw);
+  const pushText = (body: string, replyIndex?: number): void => {
+    const sectionByLine = new Map<number, QaSection>();
+    for (const s of pair.sections) {
+      if (s.replyIndex === replyIndex) sectionByLine.set(s.lineIndex, s);
     }
-  }
+    const badge = (s: QaSection): string => `${theme.fg("accent", `[${s.index}]`)} `;
+    if (replyIndex !== undefined) {
+      const whole = sectionByLine.get(-1);
+      const time = formatShortTime(pair.laterReplies?.[replyIndex]?.timestamp);
+      const title = theme.fg("accent", theme.bold(`Later reply${time ? ` · ${time}` : ""}`));
+      lines.push("", `${whole ? badge(whole) : ""}${title}`);
+    }
+    body.split(/\r?\n/).forEach((raw, i) => {
+      const section = sectionByLine.get(i);
+      if (section) lines.push(`${badge(section)}${section.kind === "heading" ? theme.bold(raw) : raw}`);
+      else lines.push(raw);
+    });
+  };
+  pushText(pair.answer);
+  pair.laterReplies?.forEach((reply, i) => pushText(reply.text, i));
   return lines;
 }
 
@@ -1248,6 +1324,9 @@ export class QaListOverlay implements Component {
       const rightParts: string[] = [];
       if (this.scope === "all" && item.onActiveBranch === false) {
         rightParts.push(theme.fg("dim", "[branch]"));
+      }
+      if (item.laterReplies) {
+        rightParts.push(theme.fg("muted", `+${item.laterReplies.length} later`));
       }
       if (item.sections.length > 0) {
         rightParts.push(theme.fg("muted", `1-${item.sections.length}`));
