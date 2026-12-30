@@ -1346,9 +1346,10 @@ if [ "$1" = "run" ]; then
   if [ "$count" -eq 1 ]; then echo "${"c".repeat(64)}"; else echo "${"d".repeat(64)}"; fi
   exit 0
 fi
-if [ "$1" = "inspect" ]; then echo "$$"; exit 0; fi
+if [ "$1" = "inspect" ]; then sleep 2 > /dev/null 2>&1 & echo "$!"; exit 0; fi
 if [ "$1" = "wait" ]; then
-  if [ "$3" = "${"c".repeat(64)}" ]; then echo "${PEER_RELOAD_EXIT_CODE}"; else echo "0"; fi
+  # Podman answers after its cleanup: the 5 s check of the supervisor already finds the process gone.
+  if [ "$3" = "${"c".repeat(64)}" ]; then sleep 8; echo "${PEER_RELOAD_EXIT_CODE}"; else echo "0"; fi
   exit 0
 fi
 exit 0
@@ -1362,7 +1363,7 @@ exit 0
         { env: isolatedChildEnv(tmpHome, { PI_COMS_DIR: comsDir, PI_WS_URL: wsHubUrl, PATH: `${binDir}:${process.env.PATH}` }), stdio: "ignore" },
       );
       const exitCode = await new Promise<number | null>((resolve, reject) => {
-        const t = setTimeout(() => { try { sup.kill("SIGKILL"); } catch { /* ignore */ } reject(new Error("timeout")); }, 15_000);
+        const t = setTimeout(() => { try { sup.kill("SIGKILL"); } catch { /* ignore */ } reject(new Error("timeout")); }, 30_000);
         sup.once("exit", (code) => { clearTimeout(t); resolve(code); });
         sup.once("error", (err) => { clearTimeout(t); reject(err); });
       });
