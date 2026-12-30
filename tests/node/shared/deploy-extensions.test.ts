@@ -1052,6 +1052,7 @@ describe("development/deploy-extensions.sh statuspage restart", () => {
       "deploy-skills.sh",
       "deploy-pidash.sh",
       "deploy-pidiff.sh",
+      "deploy-remote.sh",
     ]) {
       writeFileSync(join(devDir, sub), "#!/bin/bash\nexit 0\n", { mode: 0o755 });
     }
