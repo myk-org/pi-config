@@ -2648,6 +2648,12 @@ def _remote_hub() -> tuple[str, str]:
     return _http_base(values["pi_ws_remote_url"]), values["pi_ws_remote_token"]
 
 
+def _remote_hub_host() -> str:
+    """The machine of the remote hub, ready for a URL; empty when the hub runs here."""
+    host = urllib.parse.urlsplit(_remote_hub()[0]).hostname or ""
+    return f"[{host}]" if ":" in host else host
+
+
 def _pi_ws_target(repo_path: Path | str | None = None) -> tuple[str, str]:
     """``(address, token)`` of pi-ws-server: PI_WS_URL, the remote hub, then the server of this machine."""
     token = (os.environ.get("PI_WS_TOKEN") or "").strip()
@@ -2769,7 +2775,10 @@ def match_remote_interactive_sessions(sessions: list[dict[str, Any]] | None, ide
 
 
 def _pidash_api_base() -> str:
-    """Discover PiDash HTTP base URL from PI_PIDASH_PORT, ~/.pi/pidash.lock, PI_WS_BIND, or pi_ws_bind."""
+    """PiDash of the remote hub's machine, else from PI_PIDASH_PORT, ~/.pi/pidash.lock, PI_WS_BIND, or pi_ws_bind."""
+    if remote_host := _remote_hub_host():
+        health = _probe_pi_ws_health() or {}
+        return f"http://{remote_host}:{_parse_port(health.get('pidashPort')) or DEFAULT_PIDASH_PORT}"
     env_port = _parse_port(os.environ.get("PI_PIDASH_PORT"))
     port = env_port
     bind: str | None = None
@@ -2932,6 +2941,8 @@ def collect_remote_coms_peers(remote: RemoteRepo) -> list[dict[str, Any]]:
 
 def _fetch_pidash_worktrees(repo_path: str) -> dict[str, Any] | None:
     """Fetch PiDash /api/worktrees?cwd=... once so callers can share branch and health data."""
+    if _remote_hub_host():
+        return None  # That PiDash sees the folders of its own machine, not this checkout.
     abs_repo = str(Path(repo_path).resolve())
     query = urllib.parse.urlencode({"cwd": abs_repo})
     data = _fetch_pidash_json(f"/api/worktrees?{query}")
@@ -3377,11 +3388,14 @@ def collect_daemons(repo_path: str) -> dict[str, Any] | None:
     """Probe pi-ws-server ``/api/health`` directly and supplement with PiDash ``/api/daemons``."""
     abs_repo = str(Path(repo_path).resolve()) if repo_path else ""
     pi_ws_health = _probe_pi_ws_health(repo_path)
-    path = f"/api/daemons?{urllib.parse.urlencode({'cwd': abs_repo})}" if abs_repo else "/api/daemons"
+    remote_host = _remote_hub_host()
+    # The folder is only known to a PiDash on this machine.
+    has_folder = abs_repo and not remote_host
+    path = f"/api/daemons?{urllib.parse.urlencode({'cwd': abs_repo})}" if has_folder else "/api/daemons"
     data = _fetch_pidash_json(path)
     lan_host = str(data.get("lanHost") or "").strip() if isinstance(data, dict) else ""
     # A hub on another machine listens on "0.0.0.0" there: its address is the one that was asked.
-    lan_host = lan_host or urllib.parse.urlsplit(_remote_hub()[0]).hostname or ""
+    lan_host = lan_host or remote_host.strip("[]")
     result: dict[str, Any] = {}
 
     if isinstance(data, dict):
@@ -3441,7 +3455,7 @@ def collect_daemons(repo_path: str) -> dict[str, Any] | None:
     # When PiDash is unavailable or did not report a running pidiff port, probe
     # ~/.pi/pidiff-server.lock + /api/health directly (never scan nonexistent diffPort on /api/sessions).
     pidiff_info = result.get("pidiff") or {}
-    if not (pidiff_info.get("running") and pidiff_info.get("port")):
+    if not remote_host and not (pidiff_info.get("running") and pidiff_info.get("port")):
         lock_port, lock_bind = _read_pidiff_lockfile()
         if lock_port is not None:
             probe_bind = (

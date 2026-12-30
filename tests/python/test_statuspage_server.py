@@ -907,6 +907,26 @@ def test_pi_ws_target_uses_the_remote_hub_of_the_settings(
     assert sp._pi_ws_target() == expected
 
 
+def test_a_remote_hub_answers_for_its_own_machine(monkeypatch: pytest.MonkeyPatch) -> None:
+    """PiDash is asked where the hub runs, and never about a folder of this machine."""
+    asked: list[str] = []
+
+    def pidash(path: str) -> dict[str, Any]:
+        asked.append(f"{sp._pidash_api_base()}{path}")
+        return {"pidiff": {"running": False}}
+
+    def no_local_lock() -> tuple[None, None]:
+        raise AssertionError("the lock file of this machine says nothing about the remote hub")
+
+    monkeypatch.setattr(sp, "_remote_hub", lambda: ("http://192.0.2.10:19192", ""))
+    monkeypatch.setattr(sp, "_probe_pi_ws_health", lambda *_a: {"port": 19192, "bind": "0.0.0.0", "pidashPort": 18000})
+    monkeypatch.setattr(sp, "_fetch_pidash_json", pidash)
+    monkeypatch.setattr(sp, "_read_pidiff_lockfile", no_local_lock)
+    sp.collect_daemons("/virtual/project")
+    assert sp._fetch_pidash_worktrees("/virtual/project") is None
+    assert asked == ["http://192.0.2.10:18000/api/daemons"]
+
+
 def test_daemon_link_names_the_machine_of_the_remote_hub(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(sp, "_remote_hub", lambda: ("http://192.0.2.10:19192", ""))
     monkeypatch.setattr(sp, "_probe_pi_ws_health", lambda _repo: {"port": 19192, "bind": "0.0.0.0"})

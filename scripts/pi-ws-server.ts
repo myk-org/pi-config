@@ -88,6 +88,7 @@ const { WebSocketServer } = _require("ws");
 /** Where the other pages of this machine are, for sessions on other machines. */
 const advertisedPorts = (hubLock: string | null) => ({
   statuspagePort: Number(getSetting(process.cwd(), "statuspage_port")),
+  pidashPort: Number(getSetting(process.cwd(), "pidash_port")),
   pidiffPort: (hubLock ? readPidiffLock(path.join(path.dirname(hubLock), "pidiff-server.lock")) : null)?.port ?? Number(getSetting(process.cwd(), "pidiff_port")),
 });
 
