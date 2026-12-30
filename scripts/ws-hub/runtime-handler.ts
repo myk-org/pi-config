@@ -14,6 +14,7 @@ import * as path from "node:path";
 import {
   SETTINGS_RPC_ACTION_RUNTIME_SETTINGS_SET,
   authorizeWsHubSettingsMutation,
+  mintSettingsRpcAuth,
   buildSettingsRpcTargetBinding,
 } from "../../extensions/orchestrator/settings-authority.ts";
 import { applyActivityEvent, shouldAcceptActivityEvent } from "../../extensions/pidash/activity-state.ts";
@@ -1411,13 +1412,15 @@ export function createRuntimeHandler(opts: RuntimeHandlerOptions = {}): RuntimeD
           const sessionId = typeof params.sessionId === "string" ? params.sessionId : req.targetSessionId || "";
           const command = typeof params.command === "string" ? params.command : "";
           if (!sessionId || !command) throw makeCodedError("invalid_params", "sessionId and command are required");
+          let settingsAuth = params._settingsAuth;
           if (command === "settings-set") {
+            const binding = buildSettingsRpcTargetBinding(sessionId, params.scope, params.key);
             const auth = authorizeWsHubSettingsMutation(
               ctx,
               SETTINGS_RPC_ACTION_RUNTIME_SETTINGS_SET,
               params._settingsAuth,
               {
-                binding: buildSettingsRpcTargetBinding(sessionId, params.scope, params.key),
+                binding,
                 allowedChannels: ["pidash_browser_ui"],
                 secret: opts.settingsAuthSecret,
                 replayScope: "ws-hub-runtime",
@@ -1426,9 +1429,15 @@ export function createRuntimeHandler(opts: RuntimeHandlerOptions = {}): RuntimeD
             if (!auth.ok) {
               throw makeCodedError("forbidden", auth.error);
             }
+            // A session on another machine cannot check a proof made with the key file of this machine.
+            const secret = ctx.machineSessionSecret?.(resolvePeerSessionId(sessionId) ?? sessionId);
+            if (secret) {
+              settingsAuth = mintSettingsRpcAuth(auth.proof, { action: SETTINGS_RPC_ACTION_RUNTIME_SETTINGS_SET, binding, secret });
+            }
           }
           const msg: Record<string, unknown> = {
             ...params,
+            ...(settingsAuth !== undefined ? { _settingsAuth: settingsAuth } : {}),
             type: "pidash-command",
             sessionId,
             command,

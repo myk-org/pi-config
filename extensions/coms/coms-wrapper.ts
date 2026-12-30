@@ -94,6 +94,7 @@ import {
     validateRemoteMachineAlias,
     type PeerPoolCapacityBreakdown,
     type ProvisionRemoteHubConfigResult,
+    type RedactedRemoteMachineRecord,
     type RemoteMachineProbeResult,
     type RemoteMachineRecord,
     type RemoteMachineTeardownTarget,
@@ -3244,8 +3245,37 @@ export function registerComs(pi: ExtensionAPI, options: RegisterComsOptions = {}
         };
     };
 
+    /** Machines of the remote hub, which decides which exist and are enabled. */
+    let hubMachines: RemoteMachineRecord[] | null = null;
+
+    /** SSH and Rex details are different on each machine, so they come from the settings here. */
+    const rememberHubMachines = (cwd: string, machines: RedactedRemoteMachineRecord[]): void => {
+        if (!getRemoteHubConfig(cwd)) return;
+        hubMachines = null;
+        const own = readConfiguredRemoteMachines(cwd);
+        hubMachines = machines.map((m) => {
+            const { identityFile, rexId, rexHostId } = own.find((o) => o.alias === m.alias) ?? {};
+            return { ...m, tokenHash: "", identityFile, rexId, rexHostId };
+        });
+    };
+
+    const refreshHubMachines = async (cwd: string): Promise<void> => {
+        const client = getRemoteHubConfig(cwd) ? runtime.getWsHubClient() : null;
+        if (!client?.isConnected()) return;
+        try {
+            const res = await client.rpc<{ machines?: RedactedRemoteMachineRecord[] }>("machines", "list", {});
+            if (Array.isArray(res?.machines)) rememberHubMachines(cwd, res.machines);
+        } catch (err) {
+            log.warn("hub_machines_refresh_failed", { error: err instanceof Error ? err.message : String(err) });
+        }
+    };
+
+    /** The machines belong to the remote hub: without it, a change here would be lost. */
+    const noRemoteHub = () => ({ ok: false as const, error: `The remote hub did not make the change — ${hubHint()}` });
+
     const readConfiguredRemoteMachines = (cwdOverride?: string): RemoteMachineRecord[] => {
         const cwd = cwdOverride || liveCtx?.cwd || process.cwd();
+        if (hubMachines && getRemoteHubConfig(cwd)) return hubMachines;
         try {
             const raw = readSettingFn(cwd, "remote_machines");
             const normalized = normalizeRemoteMachinesList(raw, { mode: "lenient" });
@@ -3357,7 +3387,10 @@ export function registerComs(pi: ExtensionAPI, options: RegisterComsOptions = {}
             if (hub) {
                 try {
                     const res = await hub.rpc<{ machines?: RemoteMachineView[] }>("machines", "list", {});
-                    if (Array.isArray(res?.machines)) return res.machines;
+                    if (Array.isArray(res?.machines)) {
+                        rememberHubMachines(cwd, res.machines);
+                        return res.machines;
+                    }
                 } catch { /* fallback to local global settings */ }
             }
             clearSettingsCache();
@@ -3543,6 +3576,7 @@ export function registerComs(pi: ExtensionAPI, options: RegisterComsOptions = {}
                                 _settingsAuth: mintSettingsRpcAuth(tuiProof, {
                                     action: "machines.import_rex",
                                     binding: buildSettingsRpcSessionBinding(hub.getSessionId() ?? ""),
+                                    secret: hub.getSettingsSecret?.(),
                                 }),
                             },
                             { timeoutMs: isAuto ? 4_000 : 25_000 },
@@ -3560,6 +3594,7 @@ export function registerComs(pi: ExtensionAPI, options: RegisterComsOptions = {}
                         return { ok: false, error: err instanceof Error ? err.message : String(err) };
                     }
                 }
+                if (getRemoteHubConfig(cwd)) return noRemoteHub();
                 const maxPeersOpts = normalizeRexImportMaxPeersOptions({
                     maxPeers: opts?.maxPeers,
                     maxPeersByAlias: opts?.maxPeersByAlias,
@@ -3773,6 +3808,7 @@ export function registerComs(pi: ExtensionAPI, options: RegisterComsOptions = {}
                                 _settingsAuth: mintSettingsRpcAuth(tuiProof, {
                                     action: "machines.add",
                                     binding: buildSettingsRpcSessionBinding(hub.getSessionId() ?? ""),
+                                    secret: hub.getSettingsSecret?.(),
                                 }),
                             },
                             { timeoutMs: 25_000 },
@@ -3790,6 +3826,7 @@ export function registerComs(pi: ExtensionAPI, options: RegisterComsOptions = {}
                         return { ok: false, error: err instanceof Error ? err.message : String(err) };
                     }
                 }
+                if (getRemoteHubConfig(cwd)) return noRemoteHub();
                 const { plaintextToken, tokenHash } = mintRemoteMachineToken();
                 const normalized = normalizeRemoteMachineEntry({
                     ...input,
@@ -3853,6 +3890,7 @@ export function registerComs(pi: ExtensionAPI, options: RegisterComsOptions = {}
                                 _settingsAuth: mintSettingsRpcAuth(tuiProof, {
                                     action: "machines.update",
                                     binding: buildSettingsRpcSessionBinding(hub.getSessionId() ?? ""),
+                                    secret: hub.getSettingsSecret?.(),
                                 }),
                             },
                             { timeoutMs: 25_000 },
@@ -3871,6 +3909,7 @@ export function registerComs(pi: ExtensionAPI, options: RegisterComsOptions = {}
                         return { ok: false, error: err instanceof Error ? err.message : String(err) };
                     }
                 }
+                if (getRemoteHubConfig(cwd)) return noRemoteHub();
                 clearSettingsCache();
                 const current = readConfiguredRemoteMachines(cwd);
                 const idx = current.findIndex((m) => m.alias === input.alias);
@@ -3923,6 +3962,7 @@ export function registerComs(pi: ExtensionAPI, options: RegisterComsOptions = {}
                                 _settingsAuth: mintSettingsRpcAuth(tuiProof, {
                                     action: "machines.sync",
                                     binding: buildSettingsRpcSessionBinding(hub.getSessionId() ?? ""),
+                                    secret: hub.getSettingsSecret?.(),
                                 }),
                             },
                             { timeoutMs: 25_000 },
@@ -3937,6 +3977,7 @@ export function registerComs(pi: ExtensionAPI, options: RegisterComsOptions = {}
                         return { ok: false, error: err instanceof Error ? err.message : String(err) };
                     }
                 }
+                if (getRemoteHubConfig(cwd)) return noRemoteHub();
                 clearSettingsCache();
                 const machine = readConfiguredRemoteMachines(cwd).find((m) => m.alias === alias);
                 if (!machine) return { ok: false, error: `Remote machine "${alias}" not found` };
@@ -4138,6 +4179,7 @@ export function registerComs(pi: ExtensionAPI, options: RegisterComsOptions = {}
                                 _settingsAuth: mintSettingsRpcAuth(tuiProof, {
                                     action: "machines.set_enabled",
                                     binding: buildSettingsRpcSessionBinding(hub.getSessionId() ?? ""),
+                                    secret: hub.getSettingsSecret?.(),
                                 }),
                             },
                         );
@@ -4148,6 +4190,7 @@ export function registerComs(pi: ExtensionAPI, options: RegisterComsOptions = {}
                         return { ok: false, error: err instanceof Error ? err.message : String(err) };
                     }
                 }
+                if (getRemoteHubConfig(cwd)) return noRemoteHub();
                 clearSettingsCache();
                 const current = readConfiguredRemoteMachines(cwd);
                 const idx = current.findIndex((m) => m.alias === alias);
@@ -4177,6 +4220,7 @@ export function registerComs(pi: ExtensionAPI, options: RegisterComsOptions = {}
                                 _settingsAuth: mintSettingsRpcAuth(tuiProof, {
                                     action: "machines.rotate_token",
                                     binding: buildSettingsRpcSessionBinding(hub.getSessionId() ?? ""),
+                                    secret: hub.getSettingsSecret?.(),
                                 }),
                             },
                             { timeoutMs: 25_000 },
@@ -4194,6 +4238,7 @@ export function registerComs(pi: ExtensionAPI, options: RegisterComsOptions = {}
                         return { ok: false, error: err instanceof Error ? err.message : String(err) };
                     }
                 }
+                if (getRemoteHubConfig(cwd)) return noRemoteHub();
                 clearSettingsCache();
                 const current = readConfiguredRemoteMachines(cwd);
                 const idx = current.findIndex((m) => m.alias === alias);
@@ -4219,6 +4264,7 @@ export function registerComs(pi: ExtensionAPI, options: RegisterComsOptions = {}
                                 _settingsAuth: mintSettingsRpcAuth(tuiProof, {
                                     action: "machines.remove",
                                     binding: buildSettingsRpcSessionBinding(hub.getSessionId() ?? ""),
+                                    secret: hub.getSettingsSecret?.(),
                                 }),
                             },
                         );
@@ -4229,6 +4275,7 @@ export function registerComs(pi: ExtensionAPI, options: RegisterComsOptions = {}
                         return { ok: false, error: err instanceof Error ? err.message : String(err) };
                     }
                 }
+                if (getRemoteHubConfig(cwd)) return noRemoteHub();
                 clearSettingsCache();
                 const current = readConfiguredRemoteMachines(cwd);
                 const next = current.filter((m) => m.alias !== alias);
@@ -4918,6 +4965,7 @@ export function registerComs(pi: ExtensionAPI, options: RegisterComsOptions = {}
         const isExplicitLocal = requestedMachineRaw.toLowerCase() === "local";
         const isExplicitRemote = requestedMachineRaw.length > 0 && !isExplicitLocal;
         const remoteEnabled = readRemoteMachinesEnabled(resolvedCwd);
+        if (remoteEnabled && !isExplicitLocal) await refreshHubMachines(resolvedCwd);
         const configuredMachines = readConfiguredRemoteMachines(resolvedCwd);
         const maxConcurrentPeers = readMaxConcurrentPeers(resolvedCwd);
 
@@ -5452,7 +5500,7 @@ export function registerComs(pi: ExtensionAPI, options: RegisterComsOptions = {}
         const killedEntries: KillPlanEntry[] = [];
         const remoteKillPromises: Promise<void>[] = [];
         const killCwd = liveCtx?.cwd || process.cwd();
-        const configuredMachines = getSetting(killCwd, "remote_machines");
+        const configuredMachines = readConfiguredRemoteMachines(killCwd);
         const rawGlobalMachines = getCachedSettingsLayers(killCwd).global.remote_machines;
         const hubConn = resolveWsHubConnection({
             wsHubUrl: options.wsHubUrl,

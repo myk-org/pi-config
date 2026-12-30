@@ -1630,7 +1630,7 @@ export interface SettingsRexAutoImportOptions {
   /** Optional command context or explicit bridge session key for resolving the session's published WsHubClient. */
   ctx?: unknown;
   sessionKey?: string;
-  getWsHubClient?: (sessionKey: string) => Pick<WsHubClient, "isConnected" | "getSessionId" | "rpc"> | null;
+  getWsHubClient?: (sessionKey: string) => Pick<WsHubClient, "isConnected" | "getSessionId" | "getSettingsSecret" | "rpc"> | null;
   onImported?: (count: number) => void;
   timeoutMs?: number;
 }
@@ -1654,6 +1654,7 @@ export async function triggerSettingsRexAutoImport(opts: SettingsRexAutoImportOp
     settingsAuth = mintSettingsRpcAuth(opts.authProof, {
       action: "machines.import_rex",
       binding: buildSettingsRpcSessionBinding(hub.getSessionId() ?? ""),
+      secret: hub.getSettingsSecret?.(),
     });
   } catch (err) {
     log.warn("settings_rex_auto_import_auth_skipped", {

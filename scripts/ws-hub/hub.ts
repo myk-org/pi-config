@@ -101,6 +101,8 @@ export interface WsHubRpcContext {
   isLoopback?: boolean;
   token?: WsHubTokenMetadata | null;
   remoteMachine?: WsHubAuthenticatedRemoteMachine | null;
+  /** Connection secret of a Pi session on a connected machine, which has another settings key file than this one. */
+  machineSessionSecret?: (sessionId: string) => string | undefined;
   broadcastEvent: (ev: WsHubEventInput) => void;
   callPeerRpc: <T = unknown>(
     targetSessionId: string,
@@ -547,6 +549,10 @@ export function createWsHub(opts: WsHubOptions = {}): WsHub {
     return isConnectedMachineToken(peer?.meta.token) && peer?.session?.supervised === false;
   }
 
+  function machineSessionSecret(sessionId: string): string | undefined {
+    return isConnectedMachineSession(peers.get(sessionId)) ? peerSessionSecrets.get(sessionId)?.secret : undefined;
+  }
+
   function getsRedactedEvents(peer: PeerConn): boolean {
     return peer.meta.remoteCaller && !isConnectedMachineSession(peer);
   }
@@ -750,6 +756,7 @@ export function createWsHub(opts: WsHubOptions = {}): WsHub {
         ...(asLocal
           ? { remoteCaller: false, isLoopback: true, token: null, remoteMachine: null }
           : { remoteCaller: meta.remoteCaller, isLoopback: meta.isLoopback, token: meta.token, remoteMachine: meta.remoteMachine ?? null }),
+        machineSessionSecret,
         broadcastEvent,
         callPeerRpc,
         forwardToPeer: (targetSessionId, fwdReq) =>

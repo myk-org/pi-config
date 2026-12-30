@@ -121,6 +121,8 @@ export interface WsHubClient {
   handleRpc(domain: WsHubDomain, method: string, fn: WsHubRpcHandler): () => void;
   /** Optional per-connection secret proving ownership of the WS session to peer-facing HTTP routes. */
   getSessionSecret?(): string | null;
+  /** Signs settings changes for a hub that needs a token: its machine has another settings key file. */
+  getSettingsSecret?(): string | undefined;
   onEvent(fn: (ev: WsHubEventMessage) => void): () => void;
   onWelcome(fn: (welcome: WsHubWelcomeMessage) => void): () => void;
   onClose(fn: () => void): () => void;
@@ -681,6 +683,9 @@ export function createWsHubClient(opts: WsHubClientOptions): WsHubClient {
     },
     getSessionSecret(): string | null {
       return welcomeSessionSecret;
+    },
+    getSettingsSecret(): string | undefined {
+      return opts.token ? (welcomeSessionSecret ?? undefined) : undefined;
     },
     getCapabilities(): WsHubDomain[] {
       return Array.isArray(helloState?.capabilities) ? [...helloState.capabilities] : [];

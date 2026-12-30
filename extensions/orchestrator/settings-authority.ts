@@ -251,7 +251,9 @@ export function mintSettingsRpcAuth(
     log.warn("settings_rpc_mint_denied_headless", { action: opts.action, channel: proof.channel });
     throw new Error("Forbidden: headless subagent and supervised peer sessions cannot mint settings RPC auth");
   }
-  if (proof.channel !== "interactive_tui" && proof.channel !== "pidash_browser_ui") {
+  // The hub signs a checked browser change again for a session on another machine.
+  const channel = proof.channel === "ws_hub_authorized" ? "pidash_browser_ui" : proof.channel;
+  if (channel !== "interactive_tui" && channel !== "pidash_browser_ui") {
     log.warn("settings_rpc_mint_denied_channel", { action: opts.action, channel: proof.channel });
     throw new Error(`Forbidden: proof channel "${proof.channel}" cannot mint settings RPC auth`);
   }
@@ -260,7 +262,6 @@ export function mintSettingsRpcAuth(
     log.warn("settings_rpc_mint_denied_missing_binding", { action: opts.action, channel: proof.channel });
     throw new Error("Forbidden: mintSettingsRpcAuth requires a non-empty caller/target binding");
   }
-  const channel: SettingsRpcAuthChannel = proof.channel;
   const key = deriveSettingsAuthKey(opts);
   if (!key) {
     throw new Error("Unable to derive daemon-internal settings authorization key");

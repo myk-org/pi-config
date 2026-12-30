@@ -1150,6 +1150,7 @@ export function createMachinesHandler(opts: MachinesHandlerOptions = {}): Machin
       allowBrowser && ctx.callerRole === "client"
         ? (authOpts?.clientBinding ?? "")
         : buildSettingsRpcSessionBinding(ctx.callerSessionId ?? "");
+    const machineSecret = ctx.callerSessionId ? ctx.machineSessionSecret?.(ctx.callerSessionId) : undefined;
     const auth = authorizeWsHubSettingsMutation(ctx, action, proofToken, {
       binding,
       allowedChannels: allowBrowser ? ["interactive_tui", "pidash_browser_ui"] : ["interactive_tui"],
@@ -1158,7 +1159,7 @@ export function createMachinesHandler(opts: MachinesHandlerOptions = {}): Machin
         return (
           callerSession?.supervised === true ||
           callerSession?.subagentChild === true ||
-          callerSession?.remote === true
+          (callerSession?.remote === true && !machineSecret)
         );
       },
       ...(opts.sessionsHandler
@@ -1167,7 +1168,7 @@ export function createMachinesHandler(opts: MachinesHandlerOptions = {}): Machin
               Boolean(opts.sessionsHandler?.getSession(sid, { remoteCaller: false })),
           }
         : {}),
-      secret: opts.settingsAuthSecret,
+      secret: machineSecret ?? opts.settingsAuthSecret,
       replayScope: "ws-hub-machines",
     });
     if (!auth.ok) {
