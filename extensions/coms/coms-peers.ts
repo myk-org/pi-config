@@ -2595,7 +2595,7 @@ export async function inspectRemotePeerViaRex(
 const HOST_MOUNTS_TIMEOUT_MS = 10 * 60_000;
 
 /** Write what a local peer would mount into `outDir`. The work is done by the script that local peers use. */
-async function packHostForRemotePeer(outDir: string, agentDir: string, cwd: string, env: NodeJS.ProcessEnv): Promise<HostMount[]> {
+async function packHostForRemotePeer(outDir: string, agentDir: string, cwd: string, env: NodeJS.ProcessEnv, signal?: AbortSignal): Promise<HostMount[]> {
   const packageRoot = resolvePackageRoot();
   const { stdout } = await execFileAsync(
     process.execPath,
@@ -2604,7 +2604,7 @@ async function packHostForRemotePeer(outDir: string, agentDir: string, cwd: stri
       "--out", outDir, "--agent-dir", agentDir, "--package-root", packageRoot, "--workspace", "/workspace",
       "--cwd", cwd,
     ],
-    { env, encoding: "utf8", timeout: HOST_MOUNTS_TIMEOUT_MS, maxBuffer: 16 * 1024 * 1024 },
+    { env, encoding: "utf8", timeout: HOST_MOUNTS_TIMEOUT_MS, maxBuffer: 16 * 1024 * 1024, signal },
   );
   const mounts = JSON.parse(stdout) as HostMount[];
   for (const mount of mounts) {
@@ -2624,7 +2624,7 @@ async function packHostForRemotePeer(outDir: string, agentDir: string, cwd: stri
  * Bring the user's own Pi folder, keys and logins to the remote machine, for its mounts.
  * They lie in the folder of this peer, which is removed when the peer ends.
  */
-async function syncHostMountsViaRex(
+export async function syncHostMountsViaRex(
   machine: Pick<RemoteMachineRecord, "user" | "host" | "port" | "identityFile">,
   remoteBase: string,
   agentDir: string,
@@ -2634,16 +2634,16 @@ async function syncHostMountsViaRex(
   const stageDir = fs.mkdtempSync(path.join(os.tmpdir(), "pi-rex-host-"));
   const base = shellQuotePosix(remoteBase);
   const remoteArchive = `${remoteBase}/host.tar.gz`;
-  const mustRun = async (script: string, label: string): Promise<void> => {
-    const res = await rexExecScript(machine, script, { label, captureOutput: false }, rexDeps);
+  const mustRun = async (script: string, label: string, timeoutMs?: number): Promise<void> => {
+    const res = await rexExecScript(machine, script, { label, captureOutput: false, timeoutMs }, rexDeps);
     if (!res.ok) throw new Error(res.error);
   };
   try {
     const outDir = path.join(stageDir, "host");
     fs.mkdirSync(outDir, { mode: 0o700 });
-    const mounts = await (opts.packHost ?? packHostForRemotePeer)(outDir, agentDir, opts.cwd, opts.env);
+    const mounts = await (opts.packHost ?? packHostForRemotePeer)(outDir, agentDir, opts.cwd, opts.env, rexDeps.signal);
     const archive = path.join(stageDir, "host.tar.gz");
-    await execFileAsync("tar", ["-czf", archive, "-C", outDir, "."], { timeout: HOST_MOUNTS_TIMEOUT_MS });
+    await execFileAsync("tar", ["-czf", archive, "-C", outDir, "."], { timeout: HOST_MOUNTS_TIMEOUT_MS, signal: rexDeps.signal });
     fs.chmodSync(archive, 0o600);
 
     await mustRun(
@@ -2655,10 +2655,12 @@ async function syncHostMountsViaRex(
     await mustRun(
       `tar -xzpf ${shellQuotePosix(remoteArchive)} -C ${base}; rc=$?; rm -f -- ${shellQuotePosix(remoteArchive)}; chmod 700 ${base}; exit $rc`,
       "unpack-host-mounts",
+      HOST_MOUNTS_TIMEOUT_MS,
     );
     return mounts.map((mount) => ({ ...mount, hostPath: `${remoteBase}/${mount.hostPath}` }));
   } finally {
-    fs.rmSync(stageDir, { recursive: true, force: true });
+    // After a cancel, the stopped program may write for one more moment.
+    fs.rmSync(stageDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
   }
 }
 
@@ -3126,7 +3128,7 @@ async function spawnRemotePeerViaRex(
       absRemoteBase,
       args.agentDir,
       { cwd: args.cwd, env: hostEnv, packHost: args.deps?.packHost },
-      rexDeps,
+      cancellableRexDeps,
     );
     throwIfCancelled();
 

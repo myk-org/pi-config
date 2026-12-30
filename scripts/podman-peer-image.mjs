@@ -2563,9 +2563,10 @@ const CACHE_DIR_NAMES = new Set(["cache", "logs", "virtenv"]);
 /** What development tools create in a repository, often gigabytes. `.venv` and `node_modules` stay: an MCP server may run from them. */
 const REPO_CACHE_DIR_NAMES = new Set([".git", ".tox", ".nox", ".mypy_cache", ".pytest_cache", ".ruff_cache", "__pycache__", ".worktrees"]);
 
-/** A folder inside a mounted one that a peer on another machine does not need. */
-export function isLeftOutOfPack(dir, isHomeItem) {
+/** A folder that a peer on another machine does not need. A mounted folder itself is only left out when it holds Git data. */
+export function isLeftOutOfPack(dir, isHomeItem, isMountRoot = false) {
   const name = path.basename(dir);
+  if (isMountRoot) return name === ".git";
   return REPO_CACHE_DIR_NAMES.has(name) || (name === "tmp" && path.basename(path.dirname(dir)) === ".pi") || (isHomeItem && CACHE_DIR_NAMES.has(name));
 }
 
@@ -2639,11 +2640,12 @@ export function packHostMounts(opts) {
   const result = [];
   for (const { hostPath, containerPath, readOnly } of hostMounts) {
     if (fs.statSync(hostPath).isSocket()) continue; // the SSH agent, which only this machine can reach
+    const root = fs.realpathSync(hostPath);
+    if (isLeftOutOfPack(root, false, true)) continue;
     if (!packed.has(hostPath)) {
       const rel = `mounts/${packed.size}`;
       const isHomeItem = HOST_HOME_ITEMS.some((item) => containerPath === `${CONTAINER_HOME}/${item}`);
       // A link would mean nothing on the other machine, and a change to the copy would change the user's own file.
-      const root = fs.realpathSync(hostPath);
       fs.cpSync(root, path.join(opts.outDir, rel), {
         recursive: true,
         verbatimSymlinks: true,

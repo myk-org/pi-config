@@ -691,12 +691,16 @@ describe("Rex transport operations", () => {
   it("copies files via rex cp with colon-prefixed remote path", async () => {
     const machine = makeMachine();
     let seenArgs: string[] = [];
-    const runRex: RexRunner = async (_bin, args) => {
+    let seenSignal: AbortSignal | undefined;
+    const runRex: RexRunner = async (_bin, args, opts) => {
       seenArgs = [...args];
+      seenSignal = opts?.signal;
       return { exitCode: 0, stdout: "", stderr: "" };
     };
-    const res = await rexCopyToRemote(machine, ["/tmp/a", "/tmp/b"], "/home/dev/ws", { recursive: true }, { runRex });
+    const { signal } = new AbortController();
+    const res = await rexCopyToRemote(machine, ["/tmp/a", "/tmp/b"], "/home/dev/ws", { recursive: true }, { runRex, signal });
     assert.equal(res.ok, true);
+    assert.equal(seenSignal, signal, "a cancelled spawn ends the copy");
     assert.deepEqual(seenArgs, ["-S", "ssh://dev@10.0.0.42", "cp", "-r", "/tmp/a", "/tmp/b", ":/home/dev/ws"]);
   });
 

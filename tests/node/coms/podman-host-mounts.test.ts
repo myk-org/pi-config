@@ -198,6 +198,7 @@ describe("a peer on another machine", () => {
     const tools = [".git", ".tox", "a/.mypy_cache", "a/__pycache__", ".worktrees", ".pi/tmp"];
     assert.deepEqual(leftOut([...tools, ".venv", "node_modules", "src", "tmp", "cache", ".pi/skills"]), tools);
     assert.deepEqual(leftOut(["cache", "logs", "config"], true), ["cache", "logs"]);
+    assert.deepEqual([".git", ".tox", "src"].filter((dir) => isLeftOutOfPack(`/w/${dir}`, false, true)), [".git"], "of the mounted folders themselves");
   });
 
   it("gets the same as a local peer", () => {
