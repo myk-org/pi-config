@@ -896,8 +896,8 @@ describe("autocomplete helpers (#1843)", () => {
   });
 
   it("filters setting categories for /settings autocomplete", () => {
-    const catChoices = filterSettingCategoryChoices("enforcement");
-    assert.ok(catChoices.some((c) => c.value.toLowerCase() === "enforcement"));
+    const catChoices = filterSettingCategoryChoices("security");
+    assert.ok(catChoices.some((c) => c.value === "Permissions & Security"));
   });
 });
 

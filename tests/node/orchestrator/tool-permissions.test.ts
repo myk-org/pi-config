@@ -155,7 +155,7 @@ describe("tool_permissions schema & agent-edit protection (#1450)", () => {
     assert.ok(def, "tool_permissions must exist in settings-keys.json");
     assert.equal(def.type, "tool_permissions");
     assert.deepEqual(def.default, {});
-    assert.equal(def.group, "Enforcement");
+    assert.equal(def.group, "Permissions & Security");
     assert.equal(def.env, undefined, "ambient env must not override tool_permissions");
   });
 

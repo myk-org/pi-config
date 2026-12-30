@@ -184,7 +184,7 @@ describe("PiDash /api/peers & /api/settings resource parity (#1562)", () => {
 
   it("includes cached hostResources on collectSettings", () => {
     setHostResourcesForTests({ cpus: 22, totalMemoryGb: 62 });
-    const res = collectSettings(repoDir, "Coms", null);
+    const res = collectSettings(repoDir, "Peers", null);
     assert.deepEqual(res.hostResources, { cpus: 22, totalMemoryGb: 62 });
   });
 

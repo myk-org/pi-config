@@ -678,7 +678,7 @@ describe("extensions/statuspage", () => {
     assert.equal(def.default, 10);
     assert.equal(def.global_only, true);
     assert.equal(def.env, "PI_STATUSPAGE_REFRESH_INTERVAL_MINUTES");
-    assert.equal(def.group, "Dashboard");
+    assert.equal(def.group, "Status Page");
 
     assert.deepEqual(validateSetting("statuspage_refresh_interval_minutes", 0), { ok: true, value: 0 });
     assert.deepEqual(validateSetting("statuspage_refresh_interval_minutes", 10), { ok: true, value: 10 });

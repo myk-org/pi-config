@@ -783,7 +783,7 @@ describe("PiDash settings parity for agent_overrides thinking", () => {
       type: "agent_overrides",
       description: "",
       default: {},
-      group: "Provider",
+      group: "Agents",
     } as any);
     assert.equal(res.error, undefined);
     assert.deepEqual(res.value, {
@@ -797,7 +797,7 @@ describe("PiDash settings parity for agent_overrides thinking", () => {
       type: "agent_overrides",
       description: "",
       default: {},
-      group: "Provider",
+      group: "Agents",
     } as any);
     assert.match(res.error ?? "", /worker\.thinking/);
   });
@@ -818,7 +818,7 @@ describe("PiDash settings parity for agent_overrides thinking", () => {
     );
     clearSettingsCache();
 
-    const payload = collectSettings(cwd, "Provider", null);
+    const payload = collectSettings(cwd, "Agents", null);
     const entry = payload.settings.find((s) => s.key === "agent_overrides");
     assert.deepEqual(entry?.effective, { "custom-agent": { thinking: "low" } });
   });

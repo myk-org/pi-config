@@ -100,8 +100,8 @@ describe("settings_get tool (#1473)", () => {
     assert.equal(overKeys.includes("advisor_enabled"), true);
 
     // Category filter (case-insensitive)
-    const catRes = JSON.parse((await tool.execute("c3", { category: "git" }, undefined, undefined, { cwd: projectDir })).content[0].text);
-    assert.ok(catRes.settings.length > 0 && catRes.settings.every((s: any) => s.category === "Git"));
+    const catRes = JSON.parse((await tool.execute("c3", { category: "git & review" }, undefined, undefined, { cwd: projectDir })).content[0].text);
+    assert.ok(catRes.settings.length > 0 && catRes.settings.every((s: any) => s.category === "Git & Review"));
 
     // Env beats global; project beats env for regular keys; global_only ignores project
     process.env.PI_DCO = "true";

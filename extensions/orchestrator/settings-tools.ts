@@ -355,7 +355,7 @@ export function registerSettingsTools(pi: ExtensionAPI): void {
       ),
       category: Type.Optional(
         Type.String({
-          description: "Filter settings by category name (case-insensitive, e.g. 'Git', 'Enforcement', 'Session').",
+          description: "Filter settings by category name (case-insensitive, e.g. 'Git & Review', 'Memory', 'Logging').",
         }),
       ),
       only_overrides: Type.Optional(

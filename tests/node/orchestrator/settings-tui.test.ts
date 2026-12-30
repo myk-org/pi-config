@@ -115,21 +115,17 @@ describe("Setting source & CATEGORIES schema integrity", () => {
     assert.deepEqual([...seen].sort(), [...allSchemaKeys].sort());
   });
 
-  it("groups remote machine keys in Remote Machines while keeping hub port/bind in Dashboard", () => {
-    const remoteCat = CATEGORIES.find((c) => c.label === "Remote Machines");
-    assert.ok(remoteCat, "Remote Machines category should exist");
-    assert.deepEqual(remoteCat.keys, [
-      "remote_machines_enabled",
-      "remote_machines",
-      "remote_peer_hub_lease_seconds",
+  it("keeps the hub address, its tokens and the remote machines in one category", () => {
+    assert.deepEqual(CATEGORIES.find((c) => c.label === "Hub & Remote Machines")?.keys, [
+      "pi_ws_port",
+      "pi_ws_bind",
       "pi_ws_hub_token",
       "pi_ws_remote_url",
       "pi_ws_remote_token",
+      "remote_machines_enabled",
+      "remote_machines",
+      "remote_peer_hub_lease_seconds",
     ]);
-    const dashboardCat = CATEGORIES.find((c) => c.label === "Dashboard");
-    assert.ok(dashboardCat, "Dashboard category should exist");
-    assert.ok(dashboardCat.keys.includes("pi_ws_port"));
-    assert.ok(dashboardCat.keys.includes("pi_ws_bind"));
   });
 });
 
@@ -1198,7 +1194,7 @@ describe("remote_machines settings TUI submenu (#1895)", () => {
 
   it("displays pi_ws_hub_token unmasked in local /pi-config-settings while keeping pi_ws_remote_token masked", () => {
     assert.equal(SETTINGS_KEYS.pi_ws_hub_token.global_only, true);
-    assert.equal(SETTINGS_KEYS.pi_ws_hub_token.group, "Remote Machines");
+    assert.equal(SETTINGS_KEYS.pi_ws_hub_token.group, "Hub & Remote Machines");
     assert.equal(
       formatValue("pi_ws_hub_token", "pihub_visible_token_1234", SETTINGS_KEYS.pi_ws_hub_token),
       "pihub_visible_token_1234",

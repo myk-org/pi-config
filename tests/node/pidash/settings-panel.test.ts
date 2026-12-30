@@ -21,6 +21,7 @@ import {
   extractAvailableDecisionModelsForSettings,
   extractAvailableModelsForSettings,
 } from "../../../extensions/pidash/browser-ops.ts";
+import { CATEGORIES } from "../../../extensions/orchestrator/settings-tui-helpers.ts";
 import { testApplySetting as applySetting } from "../helpers/settings-auth.js";
 import {
   CUSTOM_PICKER_OPTION_VALUE,
@@ -82,35 +83,12 @@ describe("PiDash settings payload scope isolation (#1473)", () => {
     assert.equal(projAllowlist.source, "P");
   });
 
-  it("groups real schema keys into sidebar categories preserving tail Session category", () => {
-    const payload = buildSettingsPayload(projectDir, "project");
-    const categories = buildSettingsCategories(payload.keys);
-    assert.ok(categories.length >= 17);
-    assert.equal(categories[0].name, "Git");
-    assert.equal(categories[categories.length - 1].name, "Session");
-  });
-
-  it("groups remote machine schema keys into Remote Machines while keeping hub port/bind in Dashboard", () => {
-    const payload = buildSettingsPayload(projectDir, "project");
-    const categories = buildSettingsCategories(payload.keys);
-    const remoteCat = categories.find((c) => c.name === "Remote Machines");
-    assert.ok(remoteCat, "Remote Machines category should exist");
+  it("shows the same categories in the same order as the terminal settings screen", () => {
+    const categories = buildSettingsCategories(buildSettingsPayload(projectDir, "project").keys);
     assert.deepEqual(
-      remoteCat.keys.map((k) => k.key),
-      [
-        "remote_machines_enabled",
-        "remote_machines",
-        "remote_peer_hub_lease_seconds",
-        "pi_ws_hub_token",
-        "pi_ws_remote_url",
-        "pi_ws_remote_token",
-      ],
+      categories.map((c) => ({ label: c.name, keys: c.keys.map((k) => k.key) })),
+      CATEGORIES,
     );
-    const dashboardCat = categories.find((c) => c.name === "Dashboard");
-    assert.ok(dashboardCat, "Dashboard category should exist");
-    const dashboardKeys = dashboardCat.keys.map((k) => k.key);
-    assert.ok(dashboardKeys.includes("pi_ws_port"));
-    assert.ok(dashboardKeys.includes("pi_ws_bind"));
   });
 
   it("filters real schema keys across all categories", () => {
@@ -119,12 +97,12 @@ describe("PiDash settings payload scope isolation (#1473)", () => {
     const keys = sandboxMatches.map((m) => m.key);
     assert.ok(keys.includes("coms_peer_sandbox"));
     assert.ok(keys.includes("coms_peer_sandbox_cpus"));
-    assert.equal(sandboxMatches.find((m) => m.key === "coms_peer_sandbox")?.group, "Coms");
+    assert.equal(sandboxMatches.find((m) => m.key === "coms_peer_sandbox")?.group, "Peers");
     assert.equal(sandboxMatches.find((m) => m.key === "coms_peer_sandbox")?.globalOnly, true);
 
     const snapMatches = filterSettingsKeys(payload.keys, "turn_snapshots");
     assert.equal(snapMatches.length, 1);
-    assert.equal(snapMatches[0].group, "Session");
+    assert.equal(snapMatches[0].group, "Context");
   });
 
   it("resolves copyable value from draft, stored, effective, then default", () => {
@@ -169,11 +147,11 @@ describe("PiDash settings payload scope isolation (#1473)", () => {
     assert.deepEqual(globKey.stored, ["/srv/global-a"]);
   });
 
-  it("surfaces desktop_notifications in UI category with default true (#1731)", () => {
+  it("surfaces desktop_notifications in Interface & Notifications with default true (#1731)", () => {
     const initialGlobal = buildSettingsPayload(projectDir, "global");
     const initialKey = initialGlobal.keys.find((k) => k.key === "desktop_notifications");
     assert.ok(initialKey);
-    assert.equal(initialKey.group, "UI");
+    assert.equal(initialKey.group, "Interface & Notifications");
     assert.equal(initialKey.type, "bool");
     assert.equal(initialKey.default, true);
     assert.equal(initialKey.globalOnly, undefined);

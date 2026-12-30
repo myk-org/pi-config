@@ -929,7 +929,7 @@ describe("discord session router: UI prompts and nudging", () => {
     assert.equal(def.min, 0);
     assert.equal(def.max, 60);
     assert.equal(def.env, "PI_DISCORD_ASK_DELAY_MINUTES");
-    assert.equal(def.group, "Session");
+    assert.equal(def.group, "Interface & Notifications");
     assert.equal(def.global_only, undefined);
 
     assert.deepEqual(validateSetting("discord_ask_delay_minutes", 0), { ok: true, value: 0 });

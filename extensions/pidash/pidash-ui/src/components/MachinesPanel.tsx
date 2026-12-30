@@ -1030,7 +1030,7 @@ export function MachinesPanel({ notify, sendRaw, onMessage, activeRexBlock, open
               data-testid="remote-machines-disabled-hint"
               className="rounded border border-amber-500/30 bg-amber-500/10 px-2 py-1.5 text-[10px] text-amber-700 dark:text-amber-300"
             >
-              Remote machine pool is disabled. Enable <code>remote_machines_enabled</code> in Settings → Remote Machines (or <code>PI_REMOTE_MACHINES_ENABLED=1</code>). Requires <code>rex server</code> on both the local hub and remote machines.
+              Remote machine pool is disabled. Enable <code>remote_machines_enabled</code> in Settings → Hub &amp; Remote Machines (or <code>PI_REMOTE_MACHINES_ENABLED=1</code>). Requires <code>rex server</code> on both the local hub and remote machines.
             </div>
           )}
 

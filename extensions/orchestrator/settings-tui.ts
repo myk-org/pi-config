@@ -1530,8 +1530,7 @@ export class SettingsOverlay implements Component {
       ? (this.searchInput.render(Math.max(8, width - 1))[0] ?? "")
       : theme.fg("dim", this.focusPane === "items" ? "Type to search all settings" : "→ then type to search all settings");
     const head = [truncateToWidth(` ${search}`, width, ""), theme.fg("border", "─".repeat(width))];
-    const category = this.categories[this.categoryIndex]?.label;
-    if (shouldShowHostResourcesHint(category, this.currentItems.map((item) => item.id), isSearchMode)) {
+    if (shouldShowHostResourcesHint(this.currentItems.map((item) => item.id))) {
       head.push(truncateToWidth(`   ${theme.fg("dim", formatHostResourcesHint())}`, width, "…"));
     }
     if (this.currentItems.length === 0) {
@@ -1550,7 +1549,7 @@ export class SettingsOverlay implements Component {
       width,
       selected: selectedIndex,
       focused: this.focusPane === "items",
-      categoryOf: isSearchMode || category === CHANGED_LABEL ? (key) => this.getCategoryLabelFor(key) : undefined,
+      categoryOf: isSearchMode || this.categories[this.categoryIndex]?.label === CHANGED_LABEL ? (key) => this.getCategoryLabelFor(key) : undefined,
     });
     rows.forEach((_, i) => {
       this.renderedSettingRows.set(1 + head.length + i, { key: displayItems[window.start + i]!.id, startCol, endCol: startCol + width });
@@ -1596,7 +1595,7 @@ export class SettingsOverlay implements Component {
       body = [...fitSubmenuLines(this.settingsList.render(inner), maxRows)];
     } else {
       // The sidebar needs room of its own.
-      const sidebarWidth = inner < 50 ? 0 : Math.max(20, Math.min(24, Math.floor(inner * 0.25)));
+      const sidebarWidth = inner < 50 ? 0 : Math.max(20, Math.min(32, Math.floor(inner * 0.3)));
       const itemsStart = sidebarWidth > 0 ? sidebarWidth + 1 : 0;
       const items = this.renderItems(inner - itemsStart, maxRows, isSearchMode, 1 + itemsStart);
       if (sidebarWidth === 0) {
