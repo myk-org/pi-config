@@ -624,11 +624,15 @@ export function settingsTargetJudge(command: string, cwd: string, isNested: bool
 function codeCanSet(code: string, name: string): boolean {
   const unquoted = code.replace(/'[^']*'|"(?:\\[^]|[^"\\])*"|\\[^]/g, (part) => (part.startsWith('"') ? part.replace(/\\[^]/g, "") : ""));
   if (/[$`]/.test(unquoted) || BASH_MANAGED_VAR_RE.test(name)) return true;
-  const text = withoutArgumentWords(withoutQuoteMarks(code));
-  if (HIDES_ASSIGNMENTS.test(text)) return true;
+  const plain = withoutArgumentWords(withoutQuoteMarks(code));
+  if (HIDES_ASSIGNMENTS.test(plain)) return true;
+  // In `echo T=b` it is an argument.
+  const text = plain.replace(/(?<=(?:^|[;&|(){}\n`])[ \t]*)([\w./:@%+~-]+)([ \t][^;&|(){}\n`]*)/g, (all, word, args) =>
+    SHELL_STATE_WORDS.has(word) ? all : word + args.replace(/=/g, "_"),
+  );
   if (/^(?:\d+|[@*])$/.test(name)) return /(?<![\w-])(?:set|shift)(?![\w-])/.test(text);
   return new RegExp(
-    `(?<![\\w$/.-])${name}(?:\\[[^\\]]*\\])?\\+?=|\\$\\{${name}:?=|(?<![\\w-])(?:for|select|read|mapfile|readarray|getopts|printf)\\s(?:[^;&|\\n]*[^\\w$;&|\\n])?${name}(?!\\w)`,
+    `(?<![\\w$/.-])${name}(?:\\[[^\\]]*\\])?\\+?=|\\$\\{${name}:?=|(?<![\\w-])(?:printf\\s+-\\w*v\\s*|(?:for|select|read|mapfile|readarray|getopts)\\s(?:[^;&|\\n]*(?:[^\\w$;&|\\n]|-\\w*))?)${name}(?!\\w)`,
   ).test(text);
 }
 
@@ -654,18 +658,45 @@ const LOOPS = /(?<![\w-])(?:for|while|until|select)(?![\w-])/;
 export function evalsBefore(script: string, start: number, end: number): EvalCall[] {
   if (!withoutQuoteMarks(script).includes("eval")) return [];
   const marked = `${script.slice(0, start)}\n${WRITER}\n${script.slice(end)}`.replace(/<<-?[ \t]*(["'])[\w.-]+\1/g, "");
-  const text = withCommandVarValues(withoutHeredocOpeners(stripUnquotedShellComments(stripHeredocBodiesPreservingOpeners(marked).stripped)), true);
+  const own = script.slice(start, end);
+  const visible = withCommandVarValues(withoutHeredocOpeners(stripUnquotedShellComments(stripHeredocBodiesPreservingOpeners(marked).stripped)), true);
+  const text = withoutUnusedFunctions(visible, own);
   const [before, after] = text.split(WRITER);
   if (after === undefined) return [];
   const plain = maskQuotedRegions(text);
   const isOrdered = !RUNS_ELSEWHERE.test(plain);
   // In `"$(eval …; echo x > $T)"` both are in the same word.
-  const own = script.slice(start, end);
   const inner = own.includes("eval") ? innerCommands(own).filter((command) => /eval[^]*[;&|\n][^]*(?:>|tee|sponge)/.test(command)) : [];
   return [
     ...evalCalls(withoutClosedShells(before!), isOrdered),
     ...(!isOrdered || LOOPS.test(plain) ? [after] : []).concat(inner).flatMap((part) => evalCalls(withoutClosedShells(part), false)),
   ];
+}
+
+/** Takes out each function that nothing calls before `own`, the command that writes. */
+function withoutUnusedFunctions(text: string, own: string): string {
+  const mask = (part: string) => part.replace(/'[^']*'|"(?:\\[^]|[^"\\])*"|\\[^]/g, (quoted) => "x".repeat(quoted.length));
+  const heads = /(?<=(?:^|[;&\n])[ \t]*)(?:function[ \t]+([\w-]+)[ \t]*(?:\([ \t]*\))?|([\w-]+)[ \t]*\([ \t]*\))\s*\{(?=\s)/g;
+  let left = text;
+  // From the last one to the first, so that the earlier positions stay right.
+  for (const match of [...mask(text).matchAll(heads)].reverse()) {
+    const name = (match[1] ?? match[2])!;
+    const masked = mask(left);
+    let end = match.index + match[0].length;
+    for (let depth = 1; depth > 0 && end < masked.length; end++) {
+      if (masked[end] === "{") depth++;
+      else if (masked[end] === "}") depth--;
+    }
+    if (left.slice(match.index, end).includes(WRITER)) continue;
+    const rest = left.slice(0, match.index) + left.slice(end);
+    const plain = maskQuotedRegions(rest);
+    const isOrdered = !RUNS_ELSEWHERE.test(plain) && !LOOPS.test(plain);
+    const callers = withoutQuoteMarks(`${isOrdered ? rest.split(WRITER)[0] : rest}\n${own}`);
+    // Code that is not visible can call any function, and Bash itself calls `command_not_found_handle`.
+    const canRun = callers.includes(name) || /(?:^|[;&|({\n]|\b(?:do|then|else)\s)[ \t]*[$`]/.test(callers) || name.endsWith("_handle");
+    if (!canRun) left = rest;
+  }
+  return left;
 }
 
 function innerCommands(text: string): string[] {
@@ -695,6 +726,8 @@ function evalCodes(command: string): string[] {
   const words = raw.map(withoutQuoteMarks);
   const at = words.indexOf("eval");
   const head = words.slice(0, at === -1 ? undefined : at).filter((word) => !LEADING_WORDS.has(word) && !ASSIGNMENT_RE.test(word));
+  // The options of `time`.
+  while (head[0]?.startsWith("-")) head.shift();
   // The code of `trap … EXIT` runs after everything else.
   if (head[0] === "trap" && !/^(?:EXIT|0)$/.test(words.at(-1)!)) return raw.slice(words.indexOf("trap") + 1).filter((word) => /eval/.test(withoutQuoteMarks(word)));
   if (at === -1) return [];

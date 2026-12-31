@@ -524,6 +524,12 @@ describe("evaluateBashPolicy quoting, dangerous commands & workflow guards", () 
         'eval "$X"; false && T=a; echo x > $T',
         'eval "$X"; (T=a); echo x > $T',
         'T=a; echo "$(eval "$X"; echo x > $T)"',
+        `T=a; time -p eval 'T=.pi/${S}'; echo x > $T`,
+        `T=a; eval printf -vT %s .pi/${S}; echo x > $T`,
+        "T=a; eval 'read -rT < n'; echo x > $T",
+        `T=a; eval 'echo b; T=.pi/${S}'; echo x > $T`,
+        'f() { eval "$X"; }; g() { echo x > $T; }; T=a; f; g',
+        'f() { eval "$X"; }; T=a; for i in 1 2; do echo x > $T; f; done',
         // `$(program)` can print any code.
         'LOG=/tmp/a.log; eval "$(login)"; make > "$LOG"',
       ]) {
@@ -532,6 +538,10 @@ describe("evaluateBashPolicy quoting, dangerous commands & workflow guards", () 
       for (const command of [
         "T=a; eval 'ls -l'; echo x > $T",
         "T=a; eval 'U=b'; echo x > $T",
+        "T=a; eval 'echo T=b'; echo x > $T",
+        'f() { eval "$X"; }; T=a; echo x > $T',
+        'f() { eval "$X"; }; T=a; echo x > $T; f',
+        'T=a; time -p tool eval "$X"; echo x > $T',
         "T=a; eval 'echo \"$T\"'; echo x > $T",
         "C='ls -l'; T=a; eval \"$C\"; echo x > $T",
         'T=a; eval "$X" > $T',
