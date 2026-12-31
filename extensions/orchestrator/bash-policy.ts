@@ -15539,13 +15539,15 @@ export async function evaluateBashStageA(input: BashPolicyInput): Promise<BashSt
             }
           }
           if (priorFileWriteTexts.length > 0) {
-            // Not a program or start file (`BASH_ENV`) that this command wrote itself.
+            // Not a program, function or start file (`BASH_ENV`) that this command made itself.
             const isKnownShell =
               SHELL_WORDS.has(cmdWord) &&
               cmdWord !== "eval" &&
               !priorFileWriteNames.has("$") &&
               !priorFileWriteNames.has(cmdWord) &&
-              !/(?<!\w)(?:BASH_)?ENV\+?=|(?<![\w.-])(?:cp|mv|install|dd|rsync|tar|cpio|unzip|patch|ln|link|hash|alias)(?![\w-])/.test(plainText);
+              !/(?<!\w)(?:BASH_)?ENV\+?=|(?<![\w.-])(?:cp|mv|install|dd|rsync|tar|cpio|unzip|patch|ln|link|hash|alias)(?![\w-])|(?<![\w.-])(?:ba|z|da|k)?sh\s*\(\s*\)|(?<!\w)function\s+(?:ba|z|da|k)?sh(?!\w)/.test(
+                plainText,
+              );
             const scriptFile = expandedTokens[effectiveCmdIdx + 1] ?? "";
             const checkedFile = expandedTokens[effectiveCmdIdx + 2] ?? "";
             // `bash -n file` only checks the syntax, but `bash -n +n file` runs it.

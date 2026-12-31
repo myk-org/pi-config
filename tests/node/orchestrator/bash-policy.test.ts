@@ -531,6 +531,7 @@ describe("evaluateBashPolicy quoting, dangerous commands & workflow guards", () 
         [true, `J=.pi/${S}; echo a > $J; bash -n x.sh`],
         [true, `echo 'F=pi-config; echo a > .pi/$F-settings.json' > x.sh; bash -n +n x.sh`],
         [true, "echo 'F=pi-config; echo a > .pi/$F-settings.json' > f/bash; PATH=f:$PATH bash -n x.sh"],
+        [true, "bash() { . ./x.sh; }; echo 'F=pi-config; echo a > .pi/$F-settings.json' > x.sh; bash -n x.sh"],
       ];
       for (const [refused, command] of cases) assert.equal(await isRefused(command), refused, command);
     });
