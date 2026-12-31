@@ -150,7 +150,9 @@ Declares what is actually code-enforced versus prompt-only. A tier is about
   `.pi/tmp/$X` with an unknown `$X`, or a name that a command prints (`> $(cmd)`), except from `mktemp`. Honest limits:
   with an unknown folder (`$D/result.json`) only the file name is checked, so a link that was already in that folder is
   not seen; `T=$(cmd); echo x > $T` is only checked when the command also names `.pi` in a variable or in the target, and
-  `T=a; eval 'T=…'; echo x > $T` is checked as `a`. Harmless but blocked: a one-line loop or `if` that runs a program with the
+  so is a variable that `source` or `read` sets. After an `eval` that can set the variable of the target, its value is not
+  known. Harmless but blocked: `L=a.log; eval "$(cmd)"; make > $L`, because `cmd` can print any code (set `L` after the
+  `eval`), and a one-line loop or `if` that runs a program with the
   argument `eval`, by name or in a variable (`for i in 1 2; do $A eval x; done; echo x > $S`), before a write to a
   variable. `eval` counts as the one of the shell there. On separate lines it runs.
 - Settings file and Python/Node code in `bash` (`interpreter-writes.ts`, called from `evaluateBashStageA`): code given to

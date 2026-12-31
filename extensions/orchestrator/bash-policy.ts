@@ -30,7 +30,7 @@ import {
 import { resolveTierModels } from "./model-tiers.js";
 import { type CodeLanguage, codeWritesTarget } from "./interpreter-writes.js";
 import { runsOwnSkillScript } from "./own-skill-script.js";
-import { type SettingsTargetJudge, settingsTargetJudge, writtenWords } from "./settings-target.js";
+import { evalsBefore, type SettingsTargetJudge, settingsTargetJudge, writtenWords } from "./settings-target.js";
 import {
   type AllowlistSettingKey,
   authorizeInteractiveConfirmAllowlistMutation,
@@ -15352,6 +15352,12 @@ export async function evaluateBashStageA(input: BashPolicyInput): Promise<BashSt
         // The output of a command can be any name, also when nothing else mentions `.pi`.
         if (words.some((word) => /\$\((?!\()|`/.test(word.replace(/\\[^]/g, "")) && getJudge().canBeSettings(word))) {
           enfLog.debug("protected_settings_command_target_blocked", "targets", words.length);
+          return "settings";
+        }
+        const fromVars = words.filter((word) => word.includes("$"));
+        const evals = fromVars.length > 0 ? evalsBefore(withoutQuotedHeredocs, seg.start, segEnd) : [];
+        if (fromVars.some((word) => getJudge().isSetByEval(word, evals) && getJudge().canBeSettings(word))) {
+          enfLog.debug("protected_settings_eval_target_blocked", "targets", words.length);
           return "settings";
         }
         if (

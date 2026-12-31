@@ -163,11 +163,20 @@ const SETS_NAMED = /(?<![\w./-])(?:read|mapfile|readarray|getopts|let|unset|sele
 /** The start of a command that only reads or removes the files behind it, up to one of them. */
 const ONLY_READS = /(?:^|[;&|(\n])[ \t]*(?:trap\s+["'][ \t]*)?(?:rm|tail|head|cat|ls|wc)[ \t][^;&|()<>\n`]*$/;
 
+interface EvalCall {
+  /** The code, as it is written behind `eval`. */
+  code: string;
+  /** The variables that get a new value between the `eval` and the command that writes. */
+  setAgain: ReadonlySet<string>;
+}
+
 export interface SettingsTargetJudge {
   /** True when the word `raw` can lead to the settings file. */
   canBeSettings: (raw: string) => boolean;
   /** The only value the word can have, or null. */
   onlyValue: (raw: string) => string | null;
+  /** True when one of the `evals` can set a variable that the word `raw` is made from. */
+  isSetByEval: (raw: string, evals: readonly EvalCall[]) => boolean;
 }
 
 /** `isNested` is for a script that another shell runs: its variables can come from the outside. */
@@ -593,7 +602,104 @@ export function settingsTargetJudge(command: string, cwd: string, isNested: bool
       const values = evaluate(raw);
       return values.length === 1 && values[0]!.length === 1 && typeof values[0]![0] === "string" ? values[0]![0] : null;
     },
+    isSetByEval: (raw, evals) => {
+      const names = new Set<string>();
+      const pending = [raw];
+      while (pending.length > 0) {
+        for (const [, indirect, name] of pending.pop()!.matchAll(/\$\{?(!?)(\w+|[@*])/g)) {
+          if (indirect) return evals.length > 0;
+          if (names.has(name!)) continue;
+          names.add(name!);
+          // In `assigned`, `U=$T` can have the old value of `T` in it already.
+          const written = command.matchAll(new RegExp(`(?<![\\w$])${escapeRegExp(name!)}\\+?=((?:"(?:[^"\\\\]|\\\\[^])*"|'[^']*'|\\\\[^]|[^\\s"'\\\\;&|])*)`, "g"));
+          pending.push(...(assigned.get(name!) ?? []), ...[...written].map((match) => match[1]!));
+        }
+      }
+      return evals.some(({ code, setAgain }) => [...names].some((name) => !setAgain.has(name) && codeCanSet(code, name)));
+    },
   };
+}
+
+/** True when the shell code `code`, as it is written behind `eval`, can set `name`. Code that is not all visible can. */
+function codeCanSet(code: string, name: string): boolean {
+  const unquoted = code.replace(/'[^']*'|"(?:\\[^]|[^"\\])*"|\\[^]/g, (part) => (part.startsWith('"') ? part.replace(/\\[^]/g, "") : ""));
+  if (/[$`]/.test(unquoted) || BASH_MANAGED_VAR_RE.test(name)) return true;
+  const text = withoutArgumentWords(withoutQuoteMarks(code));
+  if (HIDES_ASSIGNMENTS.test(text)) return true;
+  if (/^(?:\d+|[@*])$/.test(name)) return /(?<![\w-])(?:set|shift)(?![\w-])/.test(text);
+  return new RegExp(
+    `(?<![\\w$/.-])${name}(?:\\[[^\\]]*\\])?\\+?=|\\$\\{${name}:?=|(?<![\\w-])(?:for|select|read|mapfile|readarray|getopts|printf)\\s(?:[^;&|\\n]*[^\\w$;&|\\n])?${name}(?!\\w)`,
+  ).test(text);
+}
+
+/** Blanks every `( … )` that `text` closes: what it sets is gone behind it. */
+function withoutClosedShells(text: string): string {
+  const masked = text.replace(/'[^']*'|"(?:\\[^]|[^"\\])*"|\\[^]/g, (part) => "x".repeat(part.length));
+  const open: number[] = [];
+  let left = text;
+  for (const { 0: mark, index } of masked.matchAll(/[()]/g)) {
+    const start = mark === "(" ? open.push(index) && -1 : (open.pop() ?? -1);
+    if (start !== -1) left = left.slice(0, start) + " ".repeat(index + 1 - start) + left.slice(index + 1);
+  }
+  return left;
+}
+
+/** Stands for the command that writes. */
+const WRITER = "\u0001";
+/** With a function or a `trap`, the order of the text is not the order in which it runs. */
+const RUNS_ELSEWHERE = /(?<![\w-])(?:function|trap)(?![\w-])|\(\s*\)/;
+const LOOPS = /(?<![\w-])(?:for|while|until|select)(?![\w-])/;
+
+/** Each `eval` that can run in the same shell before the command between `start` and `end` in `script`. */
+export function evalsBefore(script: string, start: number, end: number): EvalCall[] {
+  if (!withoutQuoteMarks(script).includes("eval")) return [];
+  const marked = `${script.slice(0, start)}\n${WRITER}\n${script.slice(end)}`.replace(/<<-?[ \t]*(["'])[\w.-]+\1/g, "");
+  const text = withCommandVarValues(withoutHeredocOpeners(stripUnquotedShellComments(stripHeredocBodiesPreservingOpeners(marked).stripped)), true);
+  const [before, after] = text.split(WRITER);
+  if (after === undefined) return [];
+  const plain = maskQuotedRegions(text);
+  const isOrdered = !RUNS_ELSEWHERE.test(plain);
+  // In `"$(eval …; echo x > $T)"` both are in the same word.
+  const own = script.slice(start, end);
+  const inner = own.includes("eval") ? innerCommands(own).filter((command) => /eval[^]*[;&|\n][^]*(?:>|tee|sponge)/.test(command)) : [];
+  return [
+    ...evalCalls(withoutClosedShells(before!), isOrdered),
+    ...(!isOrdered || LOOPS.test(plain) ? [after] : []).concat(inner).flatMap((part) => evalCalls(withoutClosedShells(part), false)),
+  ];
+}
+
+function innerCommands(text: string): string[] {
+  const inner: string[] = [];
+  shellWords(text, inner);
+  return inner.flatMap((command) => [command, ...innerCommands(command)]);
+}
+
+/** Each `eval` in `text`. `endsAtWriter`: the writing command follows right behind it. */
+function evalCalls(text: string, endsAtWriter: boolean): EvalCall[] {
+  const calls: EvalCall[] = [];
+  const setAgain = new Set<string>();
+  // From the last command to the first, so that the later assignments are known.
+  for (const seg of unquotedSegments(text).reverse()) {
+    const end = seg.start + seg.text.length;
+    // Each part of a pipeline runs in a shell of its own.
+    if (/(?<!\|)\|&?\s*$/.test(text.slice(0, seg.start)) || /^\|(?!\|)/.test(text.slice(end))) continue;
+    calls.push(...evalCodes(seg.text).map((code) => ({ code, setAgain: new Set(setAgain) })));
+    const name = /^\s*(?:export\s+)?([A-Za-z_]\w*)=(?:"(?:[^"\\`]|\\[^])*"|'[^']*'|[^\s"'`()])*\s*$/.exec(seg.text)?.[1];
+    if (name && endsAtWriter && !seg.conditional && !seg.backgrounded && staysInBlock(text.slice(end), false)) setAgain.add(name);
+  }
+  return calls;
+}
+
+function evalCodes(command: string): string[] {
+  const raw = shellWords(command, []).filter((word) => word.redirect === undefined).map((word) => word.raw);
+  const words = raw.map(withoutQuoteMarks);
+  const at = words.indexOf("eval");
+  const head = words.slice(0, at === -1 ? undefined : at).filter((word) => !LEADING_WORDS.has(word) && !ASSIGNMENT_RE.test(word));
+  // The code of `trap … EXIT` runs after everything else.
+  if (head[0] === "trap" && !/^(?:EXIT|0)$/.test(words.at(-1)!)) return raw.slice(words.indexOf("trap") + 1).filter((word) => /eval/.test(withoutQuoteMarks(word)));
+  if (at === -1) return [];
+  const isCommand = head.length === 0 || words[at - 1] === "{" || /^(?:[$`]|(?:command|builtin|case)$)/.test(head[0]!);
+  return isCommand ? [raw.slice(at + 1).join(" ")] : [];
 }
 
 /**

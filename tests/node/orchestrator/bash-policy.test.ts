@@ -505,6 +505,50 @@ describe("evaluateBashPolicy quoting, dangerous commands & workflow guards", () 
       }
     });
 
+    it("forgets the value of a variable that an `eval` can set (#2405)", async (t) => {
+      stubFileSystem(t);
+      for (const command of [
+        `T=a; eval 'T=.pi/${S}'; echo x > $T`,
+        'T=a; eval "$X"; echo x > $T',
+        'eval "$(cat n)"; echo x | tee "$T"',
+        `F=a; eval 'F=pi-config-settings'; echo x > .pi/$F.json`,
+        `T=a; N=T; eval "$N=.pi/${S}"; echo x > $T`,
+        "T=a; eval 'read T < n'; echo x > $T",
+        'T=a; eval "$X"; U=$T; echo x > $U',
+        'T=a; E=eval; command $E "$X"; echo x > $T',
+        'T=a; false && A=tool; $A eval "$X"; echo x > $T',
+        'T=a; if x; then eval "$X"; fi; echo x > $T',
+        'T=a; for i in 1 2; do echo x > $T; eval "$X"; done',
+        'f() { eval "$X"; }; T=a; f; echo x > $T',
+        "T=a; trap 'eval \"$X\"' DEBUG; echo x > $T",
+        'eval "$X"; false && T=a; echo x > $T',
+        'eval "$X"; (T=a); echo x > $T',
+        'T=a; echo "$(eval "$X"; echo x > $T)"',
+        // `$(program)` can print any code.
+        'LOG=/tmp/a.log; eval "$(login)"; make > "$LOG"',
+      ]) {
+        assert.equal(await isRefused(command), true, command);
+      }
+      for (const command of [
+        "T=a; eval 'ls -l'; echo x > $T",
+        "T=a; eval 'U=b'; echo x > $T",
+        "T=a; eval 'echo \"$T\"'; echo x > $T",
+        "C='ls -l'; T=a; eval \"$C\"; echo x > $T",
+        'T=a; eval "$X" > $T',
+        'T=a; eval "$X" | tee $T',
+        'T=a; echo x > $T; eval "$X"',
+        'eval "$X"; T=a; echo x > $T',
+        'eval "$X"; echo x > b',
+        'T=a; eval "$X"; echo x > $T/out.log',
+        'T=a; (eval "$X"); O=$(eval "$X"); echo x > $T',
+        'T=a; tool eval "$X"; echo x > $T',
+        'A="tool --session x"; T=a; for i in 1 2; do $A eval "$X"; done; echo x > $T',
+        'T=a; echo \'eval "$X"\'; git commit -m "fix: eval T=b"; echo x > $T',
+      ]) {
+        assert.equal(await isRefused(command), false, command);
+      }
+    });
+
     it("keeps a `$` in single quotes as text", (t) => {
       stubFileSystem(t, { "/virtual/project/.pi/tmp/$A": `/virtual/project/.pi/${S}` });
       const canBeSettings = (command: string) => settingsTargetJudge(command, "/virtual/project", false).canBeSettings("$T");
