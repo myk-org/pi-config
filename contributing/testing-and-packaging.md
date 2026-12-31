@@ -30,6 +30,7 @@ No test suite may depend on ambient environment variables for asserted behavior:
 - Cover `PI_SUBAGENT_CHILD=1` behavior in its own dedicated test.
 - Unit tests use no real files, ports or programs. When the code under test needs them, make
   `import "../helpers/memory-machine.js";` the first import: files and network then live in memory, and no program starts.
+  `check:test-isolation` requires it in `tests/node/coms/` (rule `real-machine`).
 
 ### Test files must end on their own
 

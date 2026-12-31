@@ -251,7 +251,8 @@ const memory = {
   opendirSync: (target: any) => {
     const left = memory.readdirSync(target, { withFileTypes: true });
     const close = () => undefined;
-    return { path: String(target), readSync: () => left.shift() ?? null, closeSync: close, close: async () => close(), async *[Symbol.asyncIterator]() { yield* left; } };
+    const next = () => left.shift() ?? null;
+    return { path: String(target), readSync: next, read: async () => next(), closeSync: close, close: async () => close(), async *[Symbol.asyncIterator]() { yield* left; } };
   },
   rmSync: (target: any, options?: any) => {
     const node = tryGet(target, false);
@@ -332,10 +333,19 @@ const memory = {
 
 /** These may also look at source files. */
 const READS = ["existsSync", "accessSync", "statSync", "lstatSync", "realpathSync", "readFileSync", "readlinkSync", "openSync", "readdirSync"];
-/** Node reads a source file with these too, on a descriptor of the system (ours start at 1000). */
+/** Descriptors of source files. Node's own `readFileSync` opens, reads and closes through these functions. */
+const sourceFds = new Set<number>();
 const READS_OPEN_FILE = ["closeSync", "readSync", "fstatSync", "readFileSync"];
-const isReal = (sync: string, target: unknown): boolean =>
-  typeof target === "number" ? target < 1000 && READS_OPEN_FILE.includes(sync) : READS.includes(sync) && isSource(target);
+const isReal = (sync: string, [target, flags = "r"]: any[]): boolean => {
+  if (typeof target === "number") return sourceFds.has(target) && READS_OPEN_FILE.includes(sync);
+  return READS.includes(sync) && isSource(target) && (sync !== "openSync" || flags === "r" || flags === fs.constants.O_RDONLY);
+};
+function callReal(sync: string, args: any[]): any {
+  const result = (real as any)[sync](...args);
+  if (sync === "openSync") sourceFds.add(result);
+  if (sync === "closeSync") sourceFds.delete(args[0]);
+  return result;
+}
 
 function watch(target: any, options?: any, listener?: any): EventEmitter {
   get("watch", target);
@@ -355,7 +365,7 @@ function installFiles(): void {
     if (isClass(name) || typeof (real as any)[name] !== "function") continue;
     const sync = name.endsWith("Sync") ? name : `${name}Sync`;
     const run = known[sync]
-      ? (...args: any[]) => (isReal(sync, args[0]) ? (real as any)[sync](...args) : known[sync]!(...args))
+      ? (...args: any[]) => (isReal(sync, args) ? callReal(sync, args) : known[sync]!(...args))
       : () => { throw new Error(`memory-machine does not support fs.${name}`); };
     if (name === sync) target[name] = run;
     else if (name === "exists") target[name] = (at: any, done: any) => queueMicrotask(() => done(run(at)));
@@ -364,7 +374,8 @@ function installFiles(): void {
       let result: any;
       let error: unknown = null;
       try { result = run(...args); } catch (err) { error = err; }
-      setImmediate(() => (error ? done(error) : done(null, result)));
+      // `read` and `write` also give the buffer back.
+      setImmediate(() => (error ? done(error) : name === "read" || name === "write" ? done(null, result, args[1]) : done(null, result)));
     };
   }
   target.realpathSync.native = target.realpathSync;
@@ -372,7 +383,8 @@ function installFiles(): void {
   target.watch = watch;
   for (const name of Object.keys(fs.promises)) {
     if (name === "constants") continue;
-    const run = target[`${name}Sync`];
+    // `open` would have to give a `FileHandle`.
+    const run = name === "open" ? undefined : target[`${name}Sync`];
     (fs.promises as any)[name] = async (...args: any[]) => {
       if (!run) throw new Error(`memory-machine does not support fs.promises.${name}`);
       return run(...args);
@@ -442,6 +454,12 @@ const servers = new Map<number | string, net.Server>();
 const addresses = new WeakMap<net.Server, { key: number | string; address: string; alive: NodeJS.Timeout }>();
 const wires = new WeakMap<net.Server, Set<Wire>>();
 let nextPort = 40_000;
+/** Whether a server that listens on `address` gets a connection to `host`. */
+function reaches(address: string, host: string): boolean {
+  if (address === "::" || address === host) return true;
+  if (address === "0.0.0.0") return !host.includes(":");
+  return (address === "localhost" || host === "localhost") && [address, host].some((at) => at === "127.0.0.1" || at === "::1");
+}
 const LOOPBACK = /^(?:localhost|127\.\d+\.\d+\.\d+|::1|0\.0\.0\.0|::)$/;
 
 const optionsOf = (args: any[]) => (typeof args[0] === "object" && args[0] ? args[0] : typeof args[0] === "string" && !/^\d+$/.test(args[0]) ? { path: args[0] } : { port: Number(args[0] ?? 0), host: typeof args[1] === "string" ? args[1] : undefined });
@@ -456,7 +474,8 @@ function connect(...args: any[]): Wire {
   setImmediate(() => {
     if (client.destroyed) return;
     const host = options.host ?? options.hostname ?? "127.0.0.1";
-    const server = options.path || LOOPBACK.test(String(host)) ? servers.get(key) : undefined;
+    const found = servers.get(key);
+    const server = found && (options.path || (LOOPBACK.test(String(host)) && reaches(addresses.get(found)!.address, String(host)))) ? found : undefined;
     client.connecting = false;
     if (!server) {
       const code = options.path ? "ENOENT" : "ECONNREFUSED";
@@ -511,7 +530,12 @@ function installNetwork(): void {
     clearInterval(at.alive);
     addresses.delete(this);
     const open = wires.get(this)!;
-    const finish = () => { if (open.size === 0) this.emit("close"); };
+    let closed = false;
+    const finish = () => {
+      if (closed || open.size > 0) return;
+      closed = true;
+      this.emit("close");
+    };
     for (const wire of open) wire.once("close", () => setImmediate(finish));
     if (open.size === 0) queueMicrotask(finish);
     return this;

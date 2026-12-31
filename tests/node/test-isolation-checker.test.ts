@@ -895,6 +895,16 @@ describe("test-isolation static checker (scripts/check-test-isolation.mjs, #1627
     assert.deepEqual(checkSource("tests/python/test_good_reload.py", pyGood), []);
   });
 
+  it("keeps coms tests on the in-memory machine", () => {
+    const rules = (file: string, text: string) => checkSource(`tests/node/coms/${file}.test.ts`, text).map((v) => [v.rule, v.line]);
+    const machine = 'import "../helpers/memory-machine.js";\n';
+    const other = 'import fs from "node:fs";\n';
+    assert.deepEqual(rules("new-file", `/** About. */\n${machine}${other}`), []);
+    assert.deepEqual(rules("new-file", other + machine), [[RULES.REAL_MACHINE, 1]]);
+    assert.deepEqual(rules("new-file", `// ${machine}${other}`), [[RULES.REAL_MACHINE, 2]]);
+    assert.deepEqual(rules("podman-sandbox-e2e", other), []);
+  });
+
   it("emits structured error log on failure", () => {
     const dirtyRoot = createFixtureRoot({
       "tests/node/b.test.ts": 'fs.writeFileSync("/home/alice/.pi/x", "1");\n',

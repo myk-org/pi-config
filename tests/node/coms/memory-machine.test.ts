@@ -39,6 +39,17 @@ it("keeps files, links, modes and errors", () => {
   assert.deepEqual(fs.readdirSync("/m", { recursive: true }), ["b", "b/f"]);
 });
 
+it("gives callbacks and promises what Node gives them", async () => {
+  fs.writeFileSync("/f", "text");
+  const fd = fs.openSync("/f", "r");
+  const buffer = Buffer.alloc(4);
+  const got = await new Promise<Buffer>((resolve) => fs.read(fd, buffer, 0, 4, 0, (_err, _count, same) => resolve(same)));
+  assert.equal(got, buffer);
+  assert.equal(got.toString(), "text");
+  fs.closeSync(fd);
+  await assert.rejects(fs.promises.open("/f"), /does not support/);
+});
+
 it("has nothing of the real machine but source files", () => {
   assert.equal(fs.existsSync("/etc/passwd"), false);
   assert.equal(fs.existsSync(".git"), false);
@@ -46,7 +57,9 @@ it("has nothing of the real machine but source files", () => {
   fs.writeFileSync("package.json", "mine");
   assert.equal(fs.readFileSync("package.json", "utf8"), "mine");
   fs.rmSync("package.json");
-  assert.notEqual(fs.readFileSync("package.json", "utf8"), "mine");
+  // Source files can only be read, and descriptors of somebody else cannot be used.
+  assert.equal(code(() => fs.openSync("package.json", "r+")), "ENOENT");
+  assert.equal(code(() => fs.fstatSync(0)), "EBADF");
 });
 
 it("starts no program and signals no process", async () => {
@@ -54,7 +67,7 @@ it("starts no program and signals no process", async () => {
   const error = await new Promise<NodeJS.ErrnoException | null>((resolve) => execFile("ls", (err) => resolve(err as NodeJS.ErrnoException)));
   assert.equal(error?.code, "ENOENT");
   assert.equal(process.kill(process.pid, 0), true);
-  assert.equal(code(() => process.kill(1, 0)), "ESRCH");
+  assert.equal(code(() => process.kill(process.pid + 1, 0)), "ESRCH");
 });
 
 it("connects only to servers of this process", async () => {
@@ -72,6 +85,11 @@ it("connects only to servers of this process", async () => {
   });
   assert.equal(await post("127.0.0.1"), "hello");
   assert.equal(await post("192.0.2.10"), "ECONNREFUSED");
+  assert.equal(await post("::1"), "ECONNREFUSED");
+  let closed = 0;
+  server.on("close", () => closed++);
   await new Promise<void>((resolve) => server.close(() => resolve()));
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(closed, 1);
   assert.equal(await post("127.0.0.1"), "ECONNREFUSED");
 });

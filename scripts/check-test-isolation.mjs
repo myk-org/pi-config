@@ -36,6 +36,8 @@
  *      scoped isolated `PI_WS_LOCKFILE` env isolation.
  *   9. `real-reload-flag-write`: mutating a real-repo or relative
  *      `.pi/(run|tmp)/reload.flag` path instead of staging inside a temp dir.
+ *  10. `real-machine`: a test file in `tests/node/coms/` whose first import is not
+ *      `../helpers/memory-machine.js`, so that it could use real files, ports and programs (#2387).
  *
  * Escape hatch (audited, non-empty reason required):
  *   JS/TS:  // test-isolation-ok: <reason>
@@ -62,8 +64,24 @@ export const RULES = Object.freeze({
   UNGUARDED_PROCESS_KILL: "unguarded-process-kill",
   UNGUARDED_WS_HUB_REGISTER: "unguarded-ws-hub-register",
   REAL_RELOAD_FLAG_WRITE: "real-reload-flag-write",
+  REAL_MACHINE: "real-machine",
   INVALID_ESCAPE_HATCH: "invalid-escape-hatch",
 });
+
+/** Files in `tests/node/coms/` without the in-memory machine. The list only gets shorter (#2387). */
+const COMS_WITHOUT_MEMORY_MACHINE = new Set([
+  // Still to be converted.
+  "coms-abort-and-reload-queue", "coms-auto-start", "coms-peer-model", "coms-peer-supervisor", "coms-revive-activity-log",
+  "coms-rpc-shutdown", "coms-spawn-join-wake", "podman-global-gitignore", "podman-host-mounts", "podman-host-resources",
+  "podman-pidash-bridge", "podman-pidiff-port", "podman-prek-hook", "podman-qodo-mirror", "podman-reload-safety",
+  "podman-sandbox", "podman-static-pi-mirror", "remote-peers", "reply-after-reload", "supervised-peer-guards",
+  // Use nothing real.
+  "coms-drilldown", "coms-enhancements",
+  // The opt-in live test.
+  "podman-sandbox-e2e",
+]);
+const COMS_TEST_RE = /^tests\/node\/coms\/(.+)\.test\.ts$/;
+const MEMORY_MACHINE_IMPORT_RE = /^import\s+["']\.\.\/helpers\/memory-machine\.js["']/;
 
 const SKIP_DIRS = new Set([
   "node_modules",
@@ -2274,6 +2292,19 @@ export function checkSource(relPath, content) {
       : checkPySource(relPosix, codeLines, validEscapeLines, commentOnlyLines);
 
   violations.push(...ruleViolations);
+
+  const comsTest = COMS_TEST_RE.exec(relPosix)?.[1];
+  if (comsTest && !COMS_WITHOUT_MEMORY_MACHINE.has(comsTest)) {
+    const firstImport = Math.max(codeLines.findIndex((line) => /^import\b/.test(line)), 0);
+    if (!MEMORY_MACHINE_IMPORT_RE.test(content.split("\n")[firstImport])) {
+      violations.push({
+        rule: RULES.REAL_MACHINE,
+        file: relPosix,
+        line: firstImport + 1,
+        message: 'the first import must be "../helpers/memory-machine.js", so that the tests use no real files, ports or programs',
+      });
+    }
+  }
   violations.sort(
     (a, b) => a.file.localeCompare(b.file) || a.line - b.line || a.rule.localeCompare(b.rule),
   );
