@@ -530,6 +530,115 @@ describe("evaluateBashPolicy quoting, dangerous commands & workflow guards", () 
     });
   });
 
+  describe("follows `>& file` and a target that a command prints (#2393)", () => {
+    const S = "pi-config-settings.json";
+    const cwd = "/virtual/project/sub";
+    const isRefused = async (command: string) => {
+      const decision = await evaluateBashPolicy({ command, cwd, ui: null });
+      return decision.action === "block" && /pi-config-settings blocked/.test(decision.reason);
+    };
+
+    const stubProject = (t: any) => {
+      stubFileSystem(t, { "/virtual/project/a.log": `/virtual/project/.pi/${S}`, "/virtual/project/link-12": `/virtual/project/.pi/${S}`, "/virtual/project/sub/7.log": `/virtual/project/.pi/${S}`, "/virtual/project/sub/far": "/virtual/other/place", "/virtual/other/b.log": `/virtual/project/.pi/${S}` }, { "/virtual/project/.git": "" });
+      (fs.readdirSync as any).mock.mockImplementation((folder: string) => ({ "/virtual/project": ["link-12"], [cwd]: ["7.log"], "/virtual/other": ["b.log"] })[folder] ?? []);
+    };
+
+    it("blocks a write that can reach the settings file", async (t) => {
+      stubProject(t);
+      for (const command of [
+        `echo x >& .pi/${S}`,
+        `echo x 1>&.pi/${S}`,
+        `echo x >& ".pi/${S}"`,
+        `P=.pi; echo x >& "$P/${S}"`,
+        `P=.pi/${S}; echo x >& $P`,
+        "P=.pi; echo x >& .pi/$A",
+        `cd .pi && echo x >& ${S}`,
+        `bash -c 'echo x >& .pi/${S}'`,
+        "exec {fd}>a; fd=$(cat n); P=.pi; echo x >&$fd",
+        "echo x > `cat n`",
+        "echo x > `cat n | head -1`",
+        'echo x > "$(cat n)"',
+        "echo x >> $(cat n; true)",
+        "echo x &> $(cat n)",
+        "echo x >& $(cat n)",
+        "echo x | tee $(cat n)",
+        "echo x > ./$(cat n)",
+        "echo x > $(printf .pi/pi-config-)$(printf settings.json)",
+        'echo x > $(a)"$(b)"',
+        "x=$(echo x > $(cat n))",
+        "bash -c 'echo x > $(cat n)'",
+        "mktemp(){ cat n; }; echo x > `mktemp`",
+        "P=.pi; echo '{fd}>a'; echo x >&$fd",
+        "P=.pi; (exec {fd}>a); echo x >&$fd",
+        "P=.pi; echo x >&$fd; exec {fd}>a",
+        "exec {fd}>a; P=.pi; echo x > ../link-$fd",
+        "P=.pi; echo x > ../link-$RANDOM",
+        "P=.pi; echo x > ../a.log$SRANDOM",
+        "sh -c 'P=.pi; echo x > ../b$SRANDOM'",
+        "sh -c 'P=.pi; echo x > $RANDOM.log'",
+        "P=.pi; echo x > $RANDOM.log",
+        `P=.pi; for f in ${Array.from({ length: 70 }, (_, i) => `../n${i}`).join(" ")}; do echo x > $f/../a.log; done`,
+        `P=.pi; for f in ${Array.from({ length: 70 }, (_, i) => `../n${i}`).join(" ")}; do echo x > \${f%/*}/a.log; done`,
+        `P=.pi; for f in "" ${Array.from({ length: 70 }, (_, i) => `n${i}`).join(" ")}; do echo x > ../$f/a.log; done`,
+        'P=.pi; echo x > ../$(basename "$1")/a.log',
+        'P=.pi; echo x > $(basename "$1")/a.log',
+        'P=.pi; echo x > far/$(basename "$1")/b.log',
+        "P=.pi; echo x > far/../b$!.log",
+        "P=.pi; cd -P far/..; echo x > $P/../b.log",
+        "P=.pi; exec {fd}>&-; echo x >&$fd",
+        "[[ a ]] > $(cat n)",
+        "[[ a ]] && echo x > $(cat n)",
+        "[[ -n $(echo x > $(cat n)) ]]",
+        "[[ $(true && echo x > $(cat n)) ]]",
+        "[[ a && `true && echo x > $(cat n)` ]]",
+        "echo [[ > $(cat n) ]]",
+        "((a > 1)) && echo x > $(cat n)",
+        "((echo x > $(cat n)); ls)",
+        "((a && b)) || echo x > $(cat n)",
+        "[[ a && b ]] && ls && echo x > $(cat n)",
+        "[[ a && (b) ]]; echo x > $(cat n)",
+        "echo $((1 + $(echo x > $(cat n))))",
+        'echo x > "$(git rev-parse --show-toplevel)/a.log"',
+        "echo x > `git rev-parse --show-toplevel`/a.log",
+        'echo x > "$(git rev-parse --show-toplevel)/.pi/a"',
+      ]) {
+        assert.equal(await isRefused(command), true, command);
+      }
+    });
+
+    it("allows descriptors, comparisons, other files and names that can be worked out", async (t) => {
+      stubProject(t);
+      for (const command of [
+        "P=.pi; make >&2",
+        "P=.pi; make > .pi/tmp/run-$RANDOM.log",
+        'P=.pi; make > .pi/tmp/$(basename "$1")/run.log',
+        `P=.pi; for f in ${Array.from({ length: 70 }, (_, i) => `n${i}`).join(" ")}; do echo x > .pi/tmp/$f.log; done`,
+        "P=.pi; make >& 2",
+        "P=.pi; make 2>&1 | cat",
+        "P=.pi; make >&-",
+        "P=.pi; fd=3; echo x >&$fd",
+        "exec {fd}>.pi/tmp/lock; P=.pi; echo x >&$fd",
+        "make >& .pi/tmp/x.log",
+        "echo x > $(mktemp)",
+        "echo x > `mktemp`",
+        'echo x > "$(mktemp -d)/a.txt"',
+        "echo x > log-$(date +%F).txt",
+        'echo x > "$(git rev-parse --show-toplevel)/notes.md"',
+        "echo x > a$((1 + 2))",
+        '[[ "$a" > "$(cmd)" ]]',
+        "if [[ -n $a && b > $(cmd) ]]; then ls; fi",
+        "((a > $(cmd))) && ls",
+        "while ((a && b > $(cmd))); do ls; done",
+        "echo $((a > $(cmd)))",
+        'P=.pi; [[ "$P" > "$b" ]]; echo $((a > $b))',
+        "echo 'x > $(cat n)'",
+        "# starts with `> review[bot]` as text",
+      ]) {
+        assert.equal(await isRefused(command), false, command);
+      }
+    });
+  });
+
   it("still blocks a write to a hard link after such a variable (#2346)", async (t) => {
     stubFileSystem(t);
     let nlink = 1;

@@ -2073,11 +2073,24 @@ function takesHeredocsAsData(script: string): boolean {
   return true;
 }
 
+/** True when the `((` at `start` is closed by a `))`. Otherwise it opens two shells. */
+function isArithmetic(script: string, start: number): boolean {
+  const end = findBalancedCommandSubstEnd(script, start);
+  return end !== -1 && findBalancedCommandSubstEnd(script, start + 1) === end - 1;
+}
+
 /** `script` from `start` to `end`, or to the end of the word when a `$(…)` in it goes on behind `end`. */
 function withClosedSubstitution(script: string, start: number, end: number): string {
   for (let at = script.indexOf("$(", start); at !== -1 && at < end; at = script.indexOf("$(", at + 2)) {
     const close = findBalancedCommandSubstEnd(script, at);
-    if (close >= end) return script.slice(start, close + 1) + /^[^\s;&|()<>]*/.exec(script.slice(close + 1))![0];
+    if (close < end) continue;
+    let wordEnd = close + 1;
+    while (wordEnd < script.length && !/[\s;&|()<>]/.test(script[wordEnd]!)) {
+      const next = script.startsWith("$(", wordEnd) ? findBalancedCommandSubstEnd(script, wordEnd) : -1;
+      const quoted = /^(?:"(?:[^"\\]|\\[^])*"|'[^']*'|\\[^])/.exec(script.slice(wordEnd));
+      wordEnd = next !== -1 ? next + 1 : wordEnd + (quoted?.[0].length ?? 1);
+    }
+    return script.slice(start, wordEnd);
   }
   return script.slice(start, end);
 }
@@ -2489,8 +2502,8 @@ function getBashWritesRegexes(
   const cached = bashWritesReCache.get(targetSrc);
   if (cached) return cached;
   const pair = {
-    redirectStructural: new RegExp(String.raw`>+\|?\s*\S*${targetSrc}`, "i"),
-    redirectQuoted: new RegExp(String.raw`>+\|?\s*["'][^"']*${targetSrc}`, "i"),
+    redirectStructural: new RegExp(String.raw`>+[|&]?\s*\S*${targetSrc}`, "i"),
+    redirectQuoted: new RegExp(String.raw`>+[|&]?\s*["'][^"']*${targetSrc}`, "i"),
     target: new RegExp(targetSrc, "i"),
   };
   if (bashWritesReCache.size >= BASH_WRITES_RE_CACHE_MAX) {
@@ -15022,10 +15035,14 @@ export async function evaluateBashStageA(input: BashPolicyInput): Promise<BashSt
             let j = i + 1;
             if (text[j] === ">" || text[j] === "|") j++;
             while (j < text.length && /\s/.test(text[j]!)) j++;
-            // Skip pure fd duplications (`2>&1`, `2>&-`)
-            if (text[j] === "&" && /[0-9-]/.test(text[j + 1] ?? "")) {
-              i = j;
-              continue;
+            if (text[j] === "&") {
+              // `2>&1` and `2>&-` copy or close a descriptor, `>& file` writes to a file.
+              if (/^&\s*(?:\d+-?|-)(?=[\s;|&()<>]|$)/.test(text.slice(j))) {
+                i = j;
+                continue;
+              }
+              j++;
+              while (j < text.length && /\s/.test(text[j]!)) j++;
             }
             const wordStart = j;
             let wq: "'" | '"' | null = null;
@@ -15106,12 +15123,15 @@ export async function evaluateBashStageA(input: BashPolicyInput): Promise<BashSt
       const walksUp = /(?<![\w.])\.\.(?![\w.])/.test(plainText);
       let pipeBuffer: string[] = [];
       const priorFileWriteTexts: string[] = [];
+      const test = { open: false, compared: 0 };
       const priorFileWriteNames = new Set<string>();
 
       for (const seg of unquotedSegments(withoutQuotedHeredocs)) {
         const prefixBeforeSeg = seg.start > 0 ? withoutQuotedHeredocs.slice(0, seg.start) : "";
         const pipedFromPrev = prefixBeforeSeg.trimEnd().endsWith("|");
         if (!pipedFromPrev) pipeBuffer = [];
+        // Only `[[ a && b > c ]]` goes on in the next segment.
+        if (!/(?:&&|\|\|)$/.test(prefixBeforeSeg)) test.open = false;
 
         const segEnd = seg.start + seg.text.length;
         const segHeredocBodies = quotedHeredocs
@@ -15275,7 +15295,7 @@ export async function evaluateBashStageA(input: BashPolicyInput): Promise<BashSt
         if (
           mentionsSettingsPath &&
           (bashWritesToPath(defragSeg, maskedSeg, "pi-config-settings") ||
-            /(?:>>?|>\|)\s*["']?[^\s"'`;|&)]*\.pi\/pi-config-settings/i.test(defragSeg))
+            /(?:>>?|>[|&])\s*["']?[^\s"'`;|&)]*\.pi\/pi-config-settings/i.test(defragSeg))
         ) {
           return "settings";
         }
@@ -15311,6 +15331,19 @@ export async function evaluateBashStageA(input: BashPolicyInput): Promise<BashSt
             return "state_db";
           }
         }
+        const text = withClosedSubstitution(withoutQuotedHeredocs, seg.start, segEnd);
+        const opensNumber = /^\s*(?:(?:if|while|until|elif|then|do|else|!)\s+)*\(\((?!\()/.exec(seg.text)?.[0].length;
+        const wasOpen = test.open;
+        test.open = wasOpen || (opensNumber !== undefined && isArithmetic(withoutQuotedHeredocs, seg.start + opensNumber - 2));
+        test.compared = 0;
+        const words = writtenWords(text, cmdWord === "tee" || cmdWord === "sponge", test);
+        // What goes on behind the `&&` can be a `$(…)` in it instead.
+        if (/[(`]/.test(seg.text.slice(wasOpen ? 0 : (opensNumber ?? 0)))) test.open = false;
+        // The output of a command can be any name, also when nothing else mentions `.pi`.
+        if (words.some((word) => /\$\((?!\()|`/.test(word.replace(/\\[^]/g, "")) && getJudge().canBeSettings(word))) {
+          enfLog.debug("protected_settings_command_target_blocked", "targets", words.length);
+          return "settings";
+        }
         if (
           writeTargets.some(
             (target) =>
@@ -15319,10 +15352,9 @@ export async function evaluateBashStageA(input: BashPolicyInput): Promise<BashSt
               (sawPiFragmentVar && /\.pi\/|\$/i.test(target)),
           )
         ) {
-          const words = writtenWords(withClosedSubstitution(withoutQuotedHeredocs, seg.start, segEnd), cmdWord === "tee" || cmdWord === "sponge");
           if (
             !hasCertainText ||
-            words.length < writeTargets.length ||
+            words.length + test.compared < writeTargets.length ||
             words.some((word) => /\.pi\/|[$`*?[{]/i.test(word) && getJudge().canBeSettings(word))
           ) {
             enfLog.debug("protected_settings_redirect_blocked", "targets", words.length);
