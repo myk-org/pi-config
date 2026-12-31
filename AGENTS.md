@@ -46,8 +46,9 @@ A test outside this list must not be added. **Each of these is a rule violation,
 - covers behavior that another test already covers.
 
 **How many:** one test per behavior, not per function, branch or review finding. Put similar inputs into one table in the module's
-existing test file. A review finding gets a test only when it is on the list above.
-**When a change breaks a test:** if the test is on the list above, repair the code or the test; if not, delete it. Never ask for more tests, coverage or split tests outside the list.
+existing test file. A review finding gets a test only for reasons 1-5.
+**When a change breaks a test:** if it protects one of reasons 1-5, repair the code or the test. If not, delete the test.
+**In a review:** never ask for more tests, coverage or split tests beyond reasons 1-5.
 
 ## Definition of Done
 
