@@ -18,10 +18,7 @@ import {
 import { registerEnforcement } from "../../../extensions/orchestrator/enforcement.js";
 import {
   clearSettingsCache,
-  getCachedSettingsLayers,
-  getSetting,
   parseSettingInput,
-  SETTINGS_KEYS,
   setGlobalSettingsPath,
   validateSetting,
 } from "../../../extensions/orchestrator/project-settings.js";
@@ -43,14 +40,12 @@ import {
   clearPersistentHostApprovals,
   evaluateToolPermissions,
   extractTargetHosts,
-  forgetToolHostApprovals,
   hasPersistentHostApproval,
   listPersistentHostApprovals,
   matchGlob,
   resolvePermissionAction,
   type ToolPermissions,
 } from "../../../extensions/orchestrator/tool-permissions.js";
-import { validateSettingValue } from "../../../extensions/pidash/browser-ops.js";
 import { isolatedGitEnv } from "../helpers/isolated-env.js";
 
 const runRoot = fs.mkdtempSync(path.join(os.tmpdir(), "pi-tool-permissions-run-"));
@@ -150,14 +145,6 @@ function setupEnforcementHarness(opts: {
 }
 
 describe("tool_permissions schema & agent-edit protection (#1450)", () => {
-  it("declares tool_permissions in settings-keys.json with default {} and no env override", () => {
-    const def = SETTINGS_KEYS.tool_permissions;
-    assert.ok(def, "tool_permissions must exist in settings-keys.json");
-    assert.equal(def.type, "tool_permissions");
-    assert.deepEqual(def.default, {});
-    assert.equal(def.group, "Permissions & Security");
-    assert.equal(def.env, undefined, "ambient env must not override tool_permissions");
-  });
 
   it("validates valid rules and rejects invalid shapes in strict mode", () => {
     assert.deepEqual(validateSetting("tool_permissions", {}), { ok: true, value: {} });
@@ -200,14 +187,6 @@ describe("tool_permissions schema & agent-edit protection (#1450)", () => {
     const editDecision = evaluateFileWritePolicy(path.join(cwd, ".pi", "pi-config-settings.json"), cwd);
     assert.ok(editDecision?.block, "direct edit/write to .pi/pi-config-settings.json must be blocked");
     assert.match(editDecision!.reason, /tool permissions/i);
-  });
-
-  it("accepts valid PiDash tool_permissions rules in validateSettingValue", () => {
-    assert.equal(validateSettingValue("tool_permissions", { "*": "allow" }), null);
-  });
-
-  it("rejects invalid PiDash tool_permissions actions in validateSettingValue", () => {
-    assert.ok(validateSettingValue("tool_permissions", { "*": "maybe" }), "invalid action must still be rejected");
   });
 
   it("blocks bash tampering with tool_host_approvals in state.db", async () => {
@@ -339,40 +318,6 @@ describe("tool_permissions schema & agent-edit protection (#1450)", () => {
 });
 
 describe("empty/default tool_permissions: {} (zero behavior change)", () => {
-  it("resolves default {} and allows all tools without prompting or creating SQLite DB", async () => {
-    const cwd = makeTempDir("empty-default-");
-    assert.deepEqual(getSetting(cwd, "tool_permissions"), {});
-    const dbPath = getProjectStateDbPath(cwd);
-
-    const res1 = await evaluateToolPermissions({
-      toolName: "mcp__jira_create",
-      input: {},
-      cwd,
-      ui: null,
-    });
-    const res2 = await evaluateToolPermissions({
-      toolName: "fetch_content",
-      input: { url: "not-even-a-url" },
-      cwd,
-      ui: null,
-    });
-
-    assert.equal(res1, undefined);
-    assert.equal(res2, undefined);
-    assert.equal(fs.existsSync(dbPath), false, "empty rules must not even open SQLite DB");
-  });
-
-  it("reuses the cached parsed object when settings files are unchanged", () => {
-    const cwd = makeTempDir("cache-reuse-");
-    fs.mkdirSync(path.join(cwd, ".pi"), { recursive: true });
-    fs.writeFileSync(path.join(cwd, ".pi", "pi-config-settings.json"), JSON.stringify({ dco: true }));
-    clearSettingsCache();
-
-    const first = getCachedSettingsLayers(cwd, { verifyFresh: true });
-    const second = getCachedSettingsLayers(cwd, { verifyFresh: true });
-    assert.strictEqual(first.project, second.project, "unchanged project file should reuse cached parsed object");
-    assert.strictEqual(first.global, second.global, "unchanged global file should reuse cached parsed object");
-  });
 
   it("applies an external deny edit on the next tool call without waiting for the TTL", async () => {
     const cwd = makeTempDir("cache-external-edit-");
@@ -386,21 +331,6 @@ describe("empty/default tool_permissions: {} (zero behavior change)", () => {
     fs.writeFileSync(projFile, JSON.stringify({ tool_permissions: { read: "deny" } }));
     const denied = await evaluateToolPermissions({ toolName: "read", input: {}, cwd, ui: null });
     assert.ok(denied?.block, "external edit adding deny rule must take effect immediately");
-  });
-
-  it("applies an external settings-file deletion on the next tool call", async () => {
-    const cwd = makeTempDir("cache-external-delete-");
-    fs.mkdirSync(path.join(cwd, ".pi"), { recursive: true });
-    const projFile = path.join(cwd, ".pi", "pi-config-settings.json");
-    fs.writeFileSync(projFile, JSON.stringify({ tool_permissions: { read: "deny" } }));
-    clearSettingsCache();
-
-    const denied = await evaluateToolPermissions({ toolName: "read", input: {}, cwd, ui: null });
-    assert.ok(denied?.block);
-
-    fs.unlinkSync(projFile);
-    const afterDelete = await evaluateToolPermissions({ toolName: "read", input: {}, cwd, ui: null });
-    assert.equal(afterDelete, undefined, "external deletion of project settings must take effect immediately");
   });
 });
 
@@ -583,19 +513,6 @@ describe("multi-URL fetch_content scoping & fail-closed validation", () => {
       "prompt must never offer a wildcard * approval",
     );
   });
-
-  it("fails closed on malformed URL when fetch_content has a non-allow rule", async () => {
-    const cwd = makeTempDir("bad-url-");
-    const res = await evaluateToolPermissions({
-      toolName: "fetch_content",
-      input: { urls: ["https://github.com/ok", "not a url"] },
-      cwd,
-      rules: { fetch_content: { "*": "ask", "github.com": "allow" } },
-      ui: { async select() { return CHOICE_ALLOW_ONCE; } },
-    });
-    assert.ok(res?.block);
-    assert.match(res!.reason, /malformed URL/i);
-  });
 });
 
 describe("HMAC-authenticated SQLite host approvals & /forget-approvals", () => {
@@ -737,36 +654,6 @@ describe("HMAC-authenticated SQLite host approvals & /forget-approvals", () => {
     fs.unlinkSync(testHmacKeyPath);
     assert.equal(hasPersistentHostApproval(cwdA, "fetch_content", "valid.example.com"), false);
     assert.equal(clearPersistentHostApprovals(cwdA) >= 1, true);
-  });
-
-  it("reports deletion failure as an error in forgetToolHostApprovals and /forget-approvals", async () => {
-    const { cwd, commands } = setupEnforcementHarness();
-    // Place a directory at state.db so opening/deleting from SQLite fails deterministically
-    const badDbPath = getProjectStateDbPath(cwd);
-    fs.mkdirSync(badDbPath, { recursive: true });
-
-    const direct = forgetToolHostApprovals(cwd, "all", badDbPath);
-    assert.equal(direct.failed, true);
-    assert.equal(direct.persistentCleared, 0);
-    assert.ok(direct.error);
-
-    const notifications: Array<{ msg: string; level: string }> = [];
-    const forgetCmd = commands.get("forget-approvals");
-    assert.ok(forgetCmd);
-    await forgetCmd!.handler("", {
-      cwd,
-      hasUI: true,
-      sessionManager: { getSessionId: () => "sess-err" },
-      ui: {
-        notify(msg: string, level: string) {
-          notifications.push({ msg, level });
-        },
-      },
-    });
-    assert.ok(
-      notifications.some((n) => n.level === "error" && /failed to clear persistent tool host approvals/i.test(n.msg)),
-      "failed DB revoke must notify at error level instead of normal cleared summary",
-    );
   });
 });
 

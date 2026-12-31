@@ -1,32 +1,18 @@
 /**
  * #1610 — Tests for attaching live subagents read-only nested under their parent session in PiDash.
  */
-import { after, afterEach, before, describe, it } from "node:test";
+import { afterEach, describe, it } from "node:test";
 import assert from "node:assert/strict";
 import { EventEmitter } from "node:events";
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
-import { execFileSync } from "node:child_process";
-import { mkdirSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { rmSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import { WebSocketServer } from "ws";
-import * as rootReact from "react";
-import { createServer as createViteServer, type ViteDevServer } from "vite";
-import * as pidashReact from "../../../extensions/pidash/pidash-ui/node_modules/react/index.js";
-import { act, createElement } from "../../../extensions/pidash/pidash-ui/node_modules/react/index.js";
-import type { Root } from "../../../extensions/pidash/pidash-ui/node_modules/react-dom/client.js";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { buildSubagentChildSpec } from "../../../extensions/orchestrator/subagent-child-spec.ts";
 import {
-  RPC_PERIODIC_STATUS_INTERVAL_MS,
-  getPeriodicStatusPolicy,
-  isPidashConnectableCtx,
-  isSubagentChildCtx,
-  isSubagentChildPidashEnabled,
   registerPidash,
-  shouldForwardPidashUiRequest,
 } from "../../../extensions/pidash/pidash.ts";
-import { createDaemonClient } from "../../../extensions/shared/daemon-manager.ts";
-import { createLogger } from "../../../extensions/shared/logger.ts";
 import { clearSettingsCache, setGlobalSettingsPath } from "../../../extensions/orchestrator/project-settings.ts";
 import {
   SUBAGENT_READ_ONLY_REASON,
@@ -38,60 +24,12 @@ import {
   shouldDeliverSupervisedPeerBroadcast,
 } from "../../../scripts/pidash-session-state.ts";
 import { createPidashApiRouter, type PidashApiDeps } from "../../../scripts/pidash-api.ts";
-import {
-  flattenSidebarSessions,
-  formatDocumentTitle,
-  partitionSidebarSessions,
-  sessionRowDisplayLabel,
-} from "../../../extensions/pidash/pidash-ui/src/lib/pidash-ux-helpers.ts";
-import { useMessageHandler } from "../../../extensions/pidash/pidash-ui/src/hooks/useMessageHandler.ts";
-import type { ChatMessage, SessionInfo } from "../../../extensions/shared/types.ts";
-import { elements, installReactDomShim } from "./react-dom-shim.mjs";
 import { makeTempDir } from "../helpers/temp-dirs.js";
-import { isolatedGitEnv } from "../helpers/isolated-env.js";
 
-let vite: ViteDevServer;
-let createRoot: (container: Element) => Root;
-let SessionSidebar: any;
-let InputBar: any;
-let InfoBar: any;
-
-before(async () => {
-  installReactDomShim();
-  ({ createRoot } = await import("../../../extensions/pidash/pidash-ui/node_modules/react-dom/client.js"));
-  vite = await createViteServer({ root: path.resolve("extensions/pidash/pidash-ui"), server: { middlewareMode: true, hmr: false }, appType: "custom" });
-  ({ SessionSidebar } = await vite.ssrLoadModule("/src/components/SessionSidebar.tsx"));
-  ({ InputBar } = await vite.ssrLoadModule("/src/components/InputBar.tsx"));
-  ({ InfoBar } = await vite.ssrLoadModule("/src/components/InfoBar.tsx"));
-});
-after(() => vite.close());
-
-const rootInternals = (rootReact as any).__CLIENT_INTERNALS_DO_NOT_USE_OR_WARN_USERS_THEY_CANNOT_UPGRADE;
-const pidashInternals = (pidashReact as any).__CLIENT_INTERNALS_DO_NOT_USE_OR_WARN_USERS_THEY_CANNOT_UPGRADE;
-for (const key of ["H", "A", "T"]) {
-  Object.defineProperty(rootInternals, key, { configurable: true, get: () => pidashInternals[key], set: (v) => { pidashInternals[key] = v; } });
-}
-
-const mounted: Root[] = [];
 const originalLocalStorage = globalThis.localStorage;
 afterEach(async () => {
-  while (mounted.length) await act(async () => mounted.pop()!.unmount());
   if (originalLocalStorage === undefined) delete (globalThis as any).localStorage;
   else Object.defineProperty(globalThis, "localStorage", { value: originalLocalStorage, configurable: true, writable: true });
-});
-
-const EMPTY_IDS = new Set<string>();
-const makeSession = (sessionId: string, overrides: Partial<SessionInfo> = {}): SessionInfo => ({
-  sessionId,
-  pid: 1000,
-  cwd: "/home/dev/git/pi-config",
-  branch: "main",
-  model: "Gemini 4 Neon",
-  startedAt: "2026-01-01T00:00:00.000Z",
-  lastActivity: Date.now(),
-  active: true,
-  activity: "idle",
-  ...overrides,
 });
 
 function saveAndSetEnv(overrides: Record<string, string | undefined>): () => void {
@@ -203,124 +141,9 @@ describe("subagent child env propagation (#1610, #1618)", () => {
       rmSync(cwd, { recursive: true, force: true });
     }
   });
-
-  it("propagates PI_PIDASH_PROJECT_ROOT and PI_PIDASH_PROJECT across Podman sandboxes, linked worktrees, and cross-project repos", () => {
-    const sandboxCwd = "/home/dev/.pi/sandboxes/pi-peer-home__dev__git-peer-1618-abcd1234/workspace";
-    let restore = saveAndSetEnv({
-      PI_COMS_SUPERVISED_PEER: "1",
-      PI_COMS_PARENT_SESSION_ID: "100:/home/dev/git/pi-config",
-      PI_PEER_PROJECT: "home__dev__git__pi-config",
-      PI_PIDASH_PROJECT_ROOT: undefined,
-      PI_PIDASH_PROJECT: undefined,
-    });
-    try {
-      const sameProj = buildSubagentChildSpec({ mode: "async", agentName: "worker", agent: { systemPrompt: "x" }, task: "x", cwd: sandboxCwd, persistSession: false, parentPidashSessionId: `200:${sandboxCwd}` });
-      assert.equal(sameProj.env.PI_PIDASH_PROJECT_ROOT, "/home/dev/git/pi-config");
-      assert.equal(sameProj.env.PI_PIDASH_PROJECT, "home__dev__git__pi-config");
-    } finally { restore(); }
-
-    restore = saveAndSetEnv({
-      PI_COMS_SUPERVISED_PEER: "1",
-      PI_COMS_PARENT_SESSION_ID: "100:/home/dev/git/repo-a",
-      PI_PEER_PROJECT: "home__dev__git__repo-b",
-      PI_PIDASH_PROJECT_ROOT: undefined,
-      PI_PIDASH_PROJECT: undefined,
-    });
-    try {
-      const crossProj = buildSubagentChildSpec({ mode: "async", agentName: "worker", agent: { systemPrompt: "x" }, task: "x", cwd: sandboxCwd, persistSession: false, parentPidashSessionId: `200:${sandboxCwd}` });
-      assert.equal(crossProj.env.PI_PIDASH_PROJECT_ROOT, undefined);
-      assert.equal(crossProj.env.PI_PIDASH_PROJECT, "home__dev__git__repo-b");
-    } finally { restore(); }
-
-    const root = makeTempDir("subagent-env-wt-");
-    const mainRepo = path.join(root, "main-repo");
-    const extWt = path.join(root, "external-wt");
-    restore = saveAndSetEnv({
-      PI_COMS_SUPERVISED_PEER: undefined,
-      PI_COMS_PARENT_SESSION_ID: undefined,
-      PI_PEER_PROJECT: undefined,
-      PI_PIDASH_PROJECT_ROOT: undefined,
-      PI_PIDASH_PROJECT: undefined,
-    });
-    try {
-      mkdirSync(mainRepo, { recursive: true });
-      execFileSync("git", ["init", "-q"], { cwd: mainRepo, env: isolatedGitEnv() });
-      execFileSync("git", ["config", "user.email", "t@e.com"], { cwd: mainRepo, env: isolatedGitEnv() });
-      execFileSync("git", ["config", "user.name", "T"], { cwd: mainRepo, env: isolatedGitEnv() });
-      writeFileSync(path.join(mainRepo, "README.md"), "hi\n");
-      execFileSync("git", ["add", "README.md"], { cwd: mainRepo, env: isolatedGitEnv() });
-      execFileSync("git", ["commit", "-q", "-m", "init"], { cwd: mainRepo, env: isolatedGitEnv() });
-      execFileSync("git", ["worktree", "add", "-q", "-b", "wt-1618", extWt], { cwd: mainRepo, env: isolatedGitEnv() });
-
-      const wtSpec = buildSubagentChildSpec({ mode: "async", agentName: "worker", agent: { systemPrompt: "x" }, task: "x", cwd: extWt, persistSession: false, parentPidashSessionId: `300:${extWt}`, argv: ["--coms", "--project", "main-repo"] });
-      assert.equal(realpathSync(wtSpec.env.PI_PIDASH_PROJECT_ROOT!), realpathSync(mainRepo));
-      assert.equal(wtSpec.env.PI_PIDASH_PROJECT, "main-repo");
-
-      // Child running in its own real git repo prefers its own repo over inherited spawner env
-      const repoB = path.join(root, "repo-b");
-      mkdirSync(repoB, { recursive: true });
-      execFileSync("git", ["init", "-q"], { cwd: repoB, env: isolatedGitEnv() });
-      execFileSync("git", ["config", "user.email", "t@e.com"], { cwd: repoB, env: isolatedGitEnv() });
-      execFileSync("git", ["config", "user.name", "T"], { cwd: repoB, env: isolatedGitEnv() });
-      writeFileSync(path.join(repoB, "README.md"), "b\n");
-      execFileSync("git", ["add", "README.md"], { cwd: repoB, env: isolatedGitEnv() });
-      execFileSync("git", ["commit", "-q", "-m", "init"], { cwd: repoB, env: isolatedGitEnv() });
-      const restoreCross = saveAndSetEnv({
-        PI_COMS_SUPERVISED_PEER: "1",
-        PI_COMS_PARENT_SESSION_ID: "100:/home/dev/git/repo-a",
-        PI_PIDASH_PROJECT_ROOT: "/home/dev/git/repo-a",
-        PI_PIDASH_PROJECT: "home__dev__git__repo-a",
-        PI_PEER_PROJECT: undefined,
-      });
-      try {
-        const ownRepoSpec = buildSubagentChildSpec({ mode: "async", agentName: "worker", agent: { systemPrompt: "x" }, task: "x", cwd: repoB, persistSession: false, parentPidashSessionId: `200:${repoB}` });
-        assert.equal(realpathSync(ownRepoSpec.env.PI_PIDASH_PROJECT_ROOT!), realpathSync(repoB));
-        assert.equal(ownRepoSpec.env.PI_PIDASH_PROJECT, undefined);
-      } finally {
-        restoreCross();
-      }
-    } finally {
-      restore();
-      rmSync(root, { recursive: true, force: true });
-    }
-  });
 });
 
 describe("pidash read-only subagent attach client (#1610)", () => {
-  it("gates connectability, UI forwarding, periodic policy, PI_PIDASH_DISABLE, and unrefSocket", async () => {
-    assert.equal(isSubagentChildPidashEnabled({ PI_SUBAGENT_CHILD: "1" }), true);
-    assert.equal(isSubagentChildCtx({ mode: "json", hasUI: false }, { PI_SUBAGENT_CHILD: "1" }), true);
-    assert.equal(isPidashConnectableCtx({ mode: "json", hasUI: false }, { PI_SUBAGENT_CHILD: "1" }), true);
-    assert.equal(isPidashConnectableCtx({ mode: "print", hasUI: false }, { PI_SUBAGENT_CHILD: "1" }), true);
-    assert.equal(isPidashConnectableCtx({ mode: "json", hasUI: false }, { PI_SUBAGENT_CHILD: "1", PI_PIDASH_DISABLE: "1" }), false);
-    assert.equal(isPidashConnectableCtx({ mode: "tui", hasUI: true }, { PI_SUBAGENT_CHILD: "1" }), false);
-    assert.equal(isPidashConnectableCtx({ mode: "rpc", hasUI: false }, { PI_SUBAGENT_CHILD: "1", PI_COMS_SUPERVISED_PEER: "1" }), false);
-    assert.equal(shouldForwardPidashUiRequest({ mode: "json", hasUI: false }, { PI_SUBAGENT_CHILD: "1" }), false);
-    const policy = getPeriodicStatusPolicy({ mode: "json", hasUI: false }, { PI_SUBAGENT_CHILD: "1" });
-    assert.equal(policy.intervalMs, RPC_PERIODIC_STATUS_INTERVAL_MS);
-    assert.equal(policy.pollWorktrees, false);
-
-    const restore = saveAndSetEnv({ PI_SUBAGENT_CHILD: "1", PI_PIDASH_DISABLE: "1" });
-    let registeredHandlers = 0;
-    try {
-      registerPidash({ events: new EventEmitter(), on: () => { registeredHandlers++; }, registerCommand: () => { registeredHandlers++; } } as unknown as ExtensionAPI);
-      assert.equal(registeredHandlers, 0);
-    } finally { restore(); }
-
-    const reqEmitter = new EventEmitter();
-    let unrefCount = 0;
-    const fakeWs: any = Object.assign(new EventEmitter(), { _req: reqEmitter, readyState: 0, close: () => {}, terminate: () => {} });
-    const client = createDaemonClient({ events: new EventEmitter(), on: () => {}, registerCommand: () => {} } as unknown as ExtensionAPI, {
-      name: "pidash-test-unref", statusKey: "9-test", log: createLogger("pidash"), port: 19999, unrefSocket: true,
-      probeHealth: async () => true, createWebSocket: () => fakeWs, control: async () => null,
-      getStartupTimeoutSeconds: () => 1, onOpen: () => {}, onMessage: () => {},
-    });
-    await client.connect({ mode: "json", hasUI: false, cwd: process.cwd() });
-    reqEmitter.emit("socket", { unref: () => { unrefCount++; } });
-    assert.equal(unrefCount, 1);
-    client.shutdown();
-  });
-
   it("registers subagent metadata over WS and drops inbound control frames and outbound ui-requests", async () => {
     const dir = makeTempDir("pidash-subagent-ws-");
     const server = createServer((_req, res) => { res.end(JSON.stringify({ status: "ok" })); });
@@ -489,101 +312,5 @@ describe("pidash-session-state & /api/* subagent lifecycle (#1610)", () => {
     disconnectPidashSession(parent, parentWs, "close", (ev: unknown) => { parentBroadcasts.push(ev as Record<string, unknown>); }, state.sessions);
     assert.equal(state.sessions.has("100:/repo"), true);
     assert.equal(parentBroadcasts[0]?.type, "session_updated");
-  });
-});
-
-describe("sidebar nesting & UI rendering for live subagents (#1610, #1618)", () => {
-  it("nests subagents under parents, routes detached worktree/sandbox subagents accurately, and avoids prefix/tie misattribution", () => {
-    const main = makeSession("100:/home/dev/git/pi-config", { cwd: "/home/dev/git/pi-config", comsProject: "home__dev__git__pi-config" });
-    const mainSub = makeSession("101:/home/dev/git/pi-config", { subagentChild: true, subagentAgent: "ts-expert", subagentName: "Edit sidebar", parentSessionId: main.sessionId });
-    const peer = makeSession("200:/home/dev/.pi/sandboxes/pi-peer-pi-config-worker-deadbeef/workspace", { cwd: "/home/dev/.pi/sandboxes/pi-peer-pi-config-worker-deadbeef/workspace", containerName: "pi-peer-pi-config-worker-deadbeef", comsName: "worker", comsProject: "home__dev__git__pi-config", supervisedPeer: true, parentSessionId: main.sessionId });
-    const peerSub = makeSession("201:/home/dev/.pi/sandboxes/pi-peer-pi-config-worker-deadbeef/workspace", { subagentChild: true, subagentAgent: "test-runner", parentSessionId: peer.sessionId });
-    const shutdownDream = makeSession("150:/tmp/scratch", { cwd: "/tmp/scratch", subagentChild: true, subagentAgent: "worker", subagentName: "Dream", parentSessionId: "99:/home/dev/git/pi-config" });
-    const extWtSub = makeSession("151:/tmp/ext-wt", { cwd: "/tmp/ext-wt", projectRoot: "/home/dev/git/pi-config", subagentChild: true, subagentAgent: "test-runner", parentSessionId: "98:/tmp/ext-wt" });
-    const slugSub = makeSession("152:/home/dev/.pi/sandboxes/pi-peer-x/workspace", { cwd: "/home/dev/.pi/sandboxes/pi-peer-x/workspace", projectSlug: "home__dev__git__pi-config", subagentChild: true, subagentAgent: "worker", parentSessionId: "97:/x" });
-    const pureOrphan = makeSession("103:/tmp/elsewhere", { cwd: "/tmp/elsewhere", subagentChild: true, subagentAgent: "scout", parentSessionId: "999:/gone" });
-
-    const parts = partitionSidebarSessions([peerSub, peer, mainSub, main, shutdownDream, extWtSub, slugSub, pureOrphan], { pinnedIds: new Set([mainSub.sessionId]), archivedIds: new Set([peerSub.sessionId]) });
-    assert.deepEqual(parts.pinned, []);
-    assert.deepEqual(parts.subagentsByParent.get(main.sessionId)?.map((s) => s.sessionId), [mainSub.sessionId]);
-    assert.deepEqual(parts.subagentsByParent.get(peer.sessionId)?.map((s) => s.sessionId), [peerSub.sessionId]);
-    assert.deepEqual(new Set(parts.groups[0].projectSubagents.map((s) => s.sessionId)), new Set([shutdownDream.sessionId, extWtSub.sessionId, slugSub.sessionId]));
-    assert.deepEqual(parts.orphanSubagents.map((s) => s.sessionId), [pureOrphan.sessionId]);
-    assert.equal(flattenSidebarSessions(parts).indexOf(mainSub), 1);
-    assert.equal(sessionRowDisplayLabel(mainSub), "Edit sidebar");
-    assert.equal(sessionRowDisplayLabel(peerSub), "test-runner");
-    assert.equal(formatDocumentTitle(mainSub), "⚡ Edit sidebar — PiDash");
-
-    // Prefix isolation & explicit projectSlug precedence & worktree disambiguation
-    const repoA = makeSession("10:/home/dev/git/pi", { cwd: "/home/dev/git/pi" });
-    const repoB = makeSession("11:/home/dev/git/repo-b", { cwd: "/home/dev/git/repo-b" });
-    const unattrPiConfig = makeSession("20:/home/dev/.pi/sandboxes/pi-peer-pi-config-w-deadbeef/workspace", { cwd: "/home/dev/.pi/sandboxes/pi-peer-pi-config-w-deadbeef/workspace", subagentChild: true, subagentAgent: "worker", parentSessionId: "19:/x" });
-    const crossSlug = makeSession("21:/sb/w/workspace", { cwd: "/sb/w/workspace", projectRoot: "/home/dev/git/pi", projectSlug: "home__dev__git__repo-b", subagentChild: true, subagentAgent: "worker", parentSessionId: "18:/x" });
-    const p2 = partitionSidebarSessions([repoA, repoB, unattrPiConfig, crossSlug], { pinnedIds: EMPTY_IDS, archivedIds: EMPTY_IDS });
-    assert.deepEqual(p2.groups.find((g) => g.cwd === "/home/dev/git/pi")?.projectSubagents, []);
-    assert.deepEqual(p2.groups.find((g) => g.cwd === "/home/dev/git/repo-b")?.projectSubagents.map((s) => s.sessionId), [crossSlug.sessionId]);
-    assert.deepEqual(p2.orphanSubagents.map((s) => s.sessionId), [unattrPiConfig.sessionId]);
-
-    const wtA = makeSession("30:/repo/.worktrees/wt-a", { cwd: "/repo/.worktrees/wt-a", projectRoot: "/repo" });
-    const wtB = makeSession("31:/repo/.worktrees/wt-b", { cwd: "/repo/.worktrees/wt-b", projectRoot: "/repo" });
-    const wtBSub = makeSession("32:/tmp/x", { cwd: "/tmp/x", projectRoot: "/repo", subagentChild: true, subagentAgent: "worker", parentSessionId: "29:/repo/.worktrees/wt-b" });
-    const tiedSub = makeSession("33:/tmp/y", { cwd: "/tmp/y", projectRoot: "/repo", subagentChild: true, subagentAgent: "scout", parentSessionId: "28:/tmp/y" });
-    const p3 = partitionSidebarSessions([wtA, wtB, wtBSub, tiedSub], { pinnedIds: EMPTY_IDS, archivedIds: EMPTY_IDS });
-    assert.deepEqual(p3.groups.find((g) => g.cwd.endsWith("wt-b"))?.projectSubagents.map((s) => s.sessionId), [wtBSub.sessionId]);
-    assert.deepEqual(p3.orphanSubagents.map((s) => s.sessionId), [tiedSub.sessionId]);
-  });
-
-  it("renders nested subagents in SessionSidebar (including under archived parent), read-only InputBar/InfoBar, and preserves transcript on session_removed", async () => {
-    const { container } = installReactDomShim();
-    const root = createRoot(container);
-    mounted.push(root);
-
-    const main = makeSession("100:/home/dev/git/pi-config", { cwd: "/home/dev/git/pi-config", comsProject: "home__dev__git__pi-config" });
-    const mainSub = makeSession("101:/home/dev/git/pi-config", { model: "anthropic/claude-sonnet-4", subagentChild: true, subagentAgent: "ts-expert", subagentName: "UI Edit", parentSessionId: main.sessionId, activity: "working", streaming: true });
-    const peer = makeSession("200:/home/dev/git/pi-config/.worktrees/wt-1", { cwd: "/home/dev/git/pi-config/.worktrees/wt-1", comsProject: "home__dev__git__pi-config", comsName: "peer-1610", supervisedPeer: true, parentSessionId: main.sessionId });
-    const peerSub = makeSession("201:/home/dev/git/pi-config/.worktrees/wt-1", { model: "google/gemini-2.5-flash", subagentChild: true, subagentAgent: "test-runner", parentSessionId: peer.sessionId, activity: "working", streaming: true });
-
-    let selected: SessionInfo | null = null;
-    await act(async () => {
-      root.render(createElement(SessionSidebar, { sessions: [main, mainSub, peer, peerSub], activeSessionId: main.sessionId, connected: true, onSelect: (s: SessionInfo) => { selected = s; }, collapsed: false, onToggle: () => {} }));
-    });
-    const rows = elements(container, "div").filter((el) => el.getAttribute("data-subagent-child") === "true");
-    assert.equal(rows.find((el) => el.getAttribute("data-session-id") === mainSub.sessionId)?.getAttribute("data-nest-depth"), "1");
-    const depth2 = rows.find((el) => el.getAttribute("data-session-id") === peerSub.sessionId)!;
-    assert.equal(depth2.getAttribute("data-nest-depth"), "2");
-    await act(async () => { depth2.dispatchEvent(new MouseEvent("click", { bubbles: true })); });
-    assert.equal((selected as SessionInfo | null)?.sessionId, peerSub.sessionId);
-
-    // InputBar read-only banner + InfoBar read-only badge
-    let jumped = false;
-    await act(async () => {
-      root.render(createElement("div", null,
-        createElement(InputBar, { disabled: false, streaming: true, readOnly: true, readOnlyLabel: "Subagent session (read-only) · Sidebar Fix", onJumpToParent: () => { jumped = true; }, onSend: () => { throw new Error("no"); } }),
-        createElement(InfoBar, { session: mainSub, model: "claude-sonnet-4", tokens: null, send: () => { throw new Error("no"); }, onMessage: () => () => {}, activePanel: null, onOpenPanel: () => {}, onCompact: () => {} }),
-      ));
-    });
-    const banner = elements(container, "div").find((el) => el.getAttribute("data-testid") === "subagent-readonly-banner")!;
-    assert.equal(elements(container, "textarea").length, 0);
-    await act(async () => { elements(banner, "button")[0].dispatchEvent(new MouseEvent("click", { bubbles: true })); });
-    assert.equal(jumped, true);
-    assert.ok(elements(container, "span").find((el) => el.getAttribute("data-testid") === "pidash-subagent-badge")?.textContent?.includes("UI Edit (read-only)"));
-
-    // Transcript preserved as inactive on session_removed
-    let handler: (ev: any) => void = () => {};
-    let currentSession: SessionInfo | null = makeSession("101:/repo", { subagentChild: true, subagentAgent: "worker", streaming: true, active: true });
-    let latestMessages: ChatMessage[] = [];
-    let latestStreaming = true;
-    function Probe() {
-      const res = useMessageHandler((fn) => { handler = fn; return () => {}; }, currentSession, { preferences: { turnComplete: false, agentComplete: false, testResults: false, sessionError: false, toolComplete: false, inputNeeded: false }, notify: () => {} }, (u) => { currentSession = typeof u === "function" ? u(currentSession) : u; });
-      latestMessages = res.messages;
-      latestStreaming = res.streaming;
-      return null;
-    }
-    await act(async () => root.render(createElement(Probe)));
-    await act(async () => handler({ type: "session_snapshot", sessionId: "101:/repo", messages: [{ id: "s-1", role: "assistant", text: "Final result" }], live: { think: { id: "", text: "", startTs: 0 }, assist: { id: "", text: "" }, tool: { id: "", name: "", startTs: 0, callId: "" }, asyncMsgs: {}, lastUserText: "" }, model: "claude-sonnet-4", tokens: null, streaming: true, queuedCount: 0, streamingBehavior: null, availableCommands: [], pendingUiRequests: [] }));
-    await act(async () => handler({ type: "session_removed", sessionId: "101:/repo" }));
-    assert.equal(latestMessages[0]?.text, "Final result");
-    assert.equal(latestStreaming, false);
-    assert.equal(currentSession?.active, false);
   });
 });

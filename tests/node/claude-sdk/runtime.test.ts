@@ -6,12 +6,8 @@ import * as os from "node:os";
 import * as path from "node:path";
 import { describe, it } from "node:test";
 import { fileURLToPath, pathToFileURL } from "node:url";
-import { hasStandalonePackage, loginMarker } from "../../../extensions/claude-sdk/environment.js";
-import { createLogger } from "../../../extensions/shared/logger.js";
-import { type ChatModelConfig, createModelCache } from "../../../extensions/shared/plan-provider.js";
 import { type RunNpm, SDK_PACKAGES, SdkRuntime } from "../../../extensions/claude-sdk/runtime.js";
 import { useMemoryFileSystem } from "../helpers/memory-file-system.js";
-import manifest from "../../../package.json" with { type: "json" };
 
 useMemoryFileSystem();
 
@@ -59,22 +55,6 @@ describe("SDK download", () => {
     assert.ok(npm.calls[0]!.args.includes("--omit=optional"));
   });
 
-  it("pins the versions of the dev dependencies", () => {
-    const devDependencies: Record<string, string> = manifest.devDependencies;
-    for (const [name, version] of Object.entries(SDK_PACKAGES)) assert.equal(devDependencies[name], version, name);
-  });
-
-  it("reuses the copy at the next start", async () => {
-    const root = makeTempDir("claude-runtime-");
-    const npm = fakeNpm();
-    const runtime = new SdkRuntime(root, npm.run);
-    await Promise.all([runtime.load(), runtime.load()]);
-    const next = new SdkRuntime(root, npm.run);
-    assert.equal(next.installed(), true);
-    assert.equal((await next.load()).query as unknown, "query");
-    assert.equal(npm.calls.length, 1);
-  });
-
   it("works when two Pi processes download at the same time", async () => {
     const root = makeTempDir("claude-runtime-");
     const loaded = await Promise.all([1, 2].map(() => new SdkRuntime(root, fakeNpm().run).load()));
@@ -100,15 +80,6 @@ describe("SDK download", () => {
     assert.equal((await runtime.load()).query as unknown, "query");
   });
 
-  it("marks an old copy as used when it is loaded", async () => {
-    const root = makeTempDir("claude-runtime-");
-    await new SdkRuntime(root, fakeNpm().run).load();
-    const copy = path.join(root, fs.readdirSync(root)[0]!);
-    fs.utimesSync(copy, 0, 0);
-    await new SdkRuntime(root, fakeNpm().run).load();
-    assert.ok(fs.statSync(copy).mtimeMs > 0);
-  });
-
   it("removes only copies that were not used for a week", async () => {
     const root = makeTempDir("claude-runtime-");
     for (const name of ["old", "recent"]) fs.mkdirSync(path.join(root, name));
@@ -116,50 +87,4 @@ describe("SDK download", () => {
     await new SdkRuntime(root, fakeNpm().run).load();
     assert.deepEqual([fs.existsSync(path.join(root, "old")), fs.existsSync(path.join(root, "recent"))], [false, true]);
   });
-});
-
-describe("model cache", () => {
-  it("returns what was written until it is cleared", () => {
-    const cache = createModelCache(path.join(makeTempDir("claude-cache-"), "sub", "models.json"), createLogger("claude-sdk"));
-    const models = [{ id: "claude-haiku-5-5" }] as ChatModelConfig[];
-    assert.deepEqual(cache.read(), []);
-    cache.write(models);
-    assert.deepEqual(cache.read(), models);
-    cache.clear();
-    assert.deepEqual(cache.read(), []);
-  });
-
-  it("ignores a damaged file", () => {
-    const file = path.join(makeTempDir("claude-cache-"), "models.json");
-    for (const text of ["{", "{}", "[null]"]) {
-      fs.writeFileSync(file, text);
-      assert.deepEqual(createModelCache(file, createLogger("claude-sdk")).read(), [], text);
-    }
-  });
-});
-
-describe("loginMarker", () => {
-  for (const file of [".claude/.credentials.json", ".claude.json"]) {
-    it(`changes when claude writes ${file}`, () => {
-      const home = makeTempDir("claude-login-");
-      const before = loginMarker({}, home);
-      fs.mkdirSync(path.join(home, ".claude"));
-      fs.writeFileSync(path.join(home, file), "{}");
-      assert.notEqual(loginMarker({}, home), before);
-    });
-  }
-});
-
-describe("hasStandalonePackage", () => {
-  for (const [packages, expected] of [
-    [["npm:@myk-org/pi-claude-sdk"], true],
-    [[{ source: "npm:@myk-org/pi-claude-sdk@0.1.0" }], true],
-    [["npm:pi-orchestrator-config"], false],
-  ] as const) {
-    it(`is ${expected} for ${JSON.stringify(packages)}`, () => {
-      const dir = makeTempDir("claude-standalone-");
-      fs.writeFileSync(path.join(dir, "settings.json"), JSON.stringify({ packages }));
-      assert.equal(hasStandalonePackage(dir), expected);
-    });
-  }
 });

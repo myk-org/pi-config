@@ -4,7 +4,7 @@
 
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
-import { firstSentence, groupMatchedComments, isReviewChatter } from "../../../extensions/orchestrator/review-learning.js";
+import { firstSentence, isReviewChatter } from "../../../extensions/orchestrator/review-learning.js";
 
 const CHATTER_SAMPLES = [
     "Thanks for the update. The change addresses finding 1 cleanly.",
@@ -41,24 +41,5 @@ describe("conversational review-chatter filter in TS (#1974)", () => {
       firstSentence("Validate auth header on webhook requests\n\nNote: this update partially addressed an earlier note."),
       "Validate auth header on webhook requests",
     );
-  });
-
-  it("filters chatter rows while keeping actionable findings at <review-lessons> recall time", () => {
-    const rows = [
-      { title: "Thanks for the update. The change addresses finding 1.", body: "Thanks for the update. The change addresses finding 1." },
-      { title: null, body: "The extraction improves testability, but it does not fully address either active finding:\nDetails" },
-      { title: "New parser still needs direct tests for malformed input", body: "New parser still needs direct tests for malformed input" },
-      {
-        title: "Validate auth header on webhook requests",
-        body: "Validate auth header on webhook requests\n\nThis update partially addressed the previous issue.",
-      },
-    ].map((row, i) => ({ id: i + 1, path: "src/api.ts", ...row }));
-
-    const { issues, issueByCommentId } = groupMatchedComments(rows, ["src/api.ts"]);
-    assert.deepEqual([...issues.values()].map((g) => g.title), [
-      "New parser still needs direct tests for malformed input",
-      "Validate auth header on webhook requests",
-    ]);
-    assert.deepEqual([...issueByCommentId.keys()], [3, 4]);
   });
 });

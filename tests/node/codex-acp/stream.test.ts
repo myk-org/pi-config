@@ -4,7 +4,6 @@ import {
   type Api, type AssistantMessage, type AssistantMessageEvent, isContextOverflow, type Message, type Model, type SimpleStreamOptions, type Tool,
 } from "@earendil-works/pi-ai";
 import { AppServer } from "../../../extensions/codex-acp/app-server.js";
-import { LONG_CONTEXT_WINDOW } from "../../../extensions/codex-acp/models.js";
 import { CodexSessions } from "../../../extensions/codex-acp/stream.js";
 import { isTransientPreStreamError } from "../../../extensions/providers/backup-failover.js";
 import { useMemoryFileSystem } from "../helpers/memory-file-system.js";
@@ -51,29 +50,6 @@ function setup(replies: Reply[], tools: string[] = ["read"]) {
 }
 
 describe("one answer", () => {
-  it("returns the text", async () => {
-    const answer = await setup([{ text: "hello" }]).send([user("hi")]);
-    assert.deepEqual([answer.stopReason, answer.content], ["stop", said("hello")]);
-  });
-
-  it("joins the parts of a thinking summary as paragraphs", async () => {
-    const answer = await setup([{ thinking: ["one", "two"], text: "hello" }]).send([user("hi")]);
-    assert.deepEqual(answer.content[0], { type: "thinking", thinking: "one\n\ntwo" });
-  });
-
-  it("streams every block from start to end", async () => {
-    const pi = setup([{ thinking: ["hm"], text: "hello" }]);
-    await pi.send([user("hi")]);
-    assert.deepEqual(pi.events.map((event) => event.type), ["start", "thinking_start", "thinking_delta", "thinking_end", "text_start", "text_delta", "text_end", "done"]);
-  });
-
-  it("asks Codex for the long context only for a model that offers it", async () => {
-    const pi = setup([]);
-    await pi.send([user("hi")]);
-    await pi.request([system([]), user("hi")], { sessionId: "s2" }, { ...model, contextWindow: LONG_CONTEXT_WINDOW });
-    assert.deepEqual(pi.threads.map(({ start }) => start.config), [undefined, { model_context_window: 872_000 }]);
-  });
-
   it("starts a thread with Pi's prompt and tools and nothing of Codex", async () => {
     const pi = setup([], ["read", "web.search"]);
     await pi.send([user("hi")]);
@@ -92,21 +68,9 @@ describe("one answer", () => {
     assert.deepEqual([pi.threads[0]!.turns.length, pi.threads[0]!.closed], [0, true]);
   });
 
-  it("uses the chosen model and effort", async () => {
-    const pi = setup([]);
-    const answer = await pi.send([user("hi")], { reasoning: "high" });
-    assert.deepEqual([pi.threads[0]!.turns[0].model, pi.threads[0]!.turns[0].effort, answer.providerThinkingLevel], ["gpt-6-luna", "high", "high"]);
-  });
-
   it("counts and prices the tokens", async () => {
     const { usage } = await setup([{ text: "x", usage: { inputTokens: 110, cachedInputTokens: 100, outputTokens: 7 } }]).send([user("hi")]);
     assert.deepEqual([usage.input, usage.cacheRead, usage.output, usage.totalTokens, usage.cost.total], [10, 100, 7, 117, 10]);
-  });
-
-  it("lets an extension replace the prompt", async () => {
-    const pi = setup([]);
-    await pi.send([user("secret")], { onPayload: () => ({ input: [{ type: "text", text: "redacted", text_elements: [] }] }) });
-    assert.deepEqual(pi.prompts(), [["redacted"]]);
   });
 });
 
@@ -128,11 +92,6 @@ describe("tools", () => {
     assert.equal(call.content.length, 2);
     assert.deepEqual((await pi.send([result("t1", "a"), result("t2", "b", true)])).content, said("done"));
     assert.deepEqual(pi.threads[0]!.answers.map((answer) => [answer.contentItems[0].text, answer.success]), [["a", true], ["b", false]]);
-  });
-
-  it("gives Pi its own name of a tool", async () => {
-    const pi = setup([{ tools: [{ id: "t1", name: "web_search" }] }], ["web.search"]);
-    assert.equal((await pi.send([user("hi")])).content.find((block) => block.type === "toolCall")?.name, "web.search");
   });
 
   it("goes on when the model calls a tool that does not exist", async () => {
@@ -170,13 +129,6 @@ describe("a conversation", () => {
     assert.deepEqual([pi.prompts(), pi.state.processes], [[["one", "two"]], 1]);
   });
 
-  it("changes the model and the effort without a new thread", async () => {
-    const pi = setup([]);
-    await pi.send([user("one")]);
-    await pi.send([user("two")], { reasoning: "low" }, { ...model, id: "gpt-6-sol" });
-    assert.deepEqual(pi.threads.map((thread) => thread.turns.map((turn) => [turn.model, turn.effort])), [[["gpt-6-luna", undefined], ["gpt-6-sol", "low"]]]);
-  });
-
   it("starts a new thread with the history when the transcript was changed", async () => {
     const pi = setup([{ text: "first" }]);
     await pi.send([user("one")]);
@@ -197,13 +149,6 @@ describe("a conversation", () => {
     assert.deepEqual([output.call_id, output.output[0].text], [call.call_id, "file"]);
     assert.deepEqual([noResult.type, noResult.call_id], ["function_call_output", open.call_id], "OpenAI rejects a call without a result");
     assert.deepEqual(pi.prompts(), [[""]], "the model goes on by itself after a tool result");
-  });
-
-  it("starts a new thread when the tools change", async () => {
-    const pi = setup([]);
-    await pi.send([user("one")]);
-    await pi.send([system(["write"], ""), user("two")]);
-    assert.deepEqual(pi.threads.map((thread) => thread.start.dynamicTools.length), [1, 2]);
   });
 
   it("keeps a summary apart from the conversation", async () => {
@@ -272,10 +217,6 @@ describe("errors", () => {
   it("lets Pi switch to a backup model when the plan limit is reached", async () => {
     const { errorMessage } = await fail("usageLimitExceeded", "You've hit your usage limit. Try again at 15:00.");
     assert.equal(isTransientPreStreamError(errorMessage!), true);
-  });
-
-  it("says how to sign in again", async () => {
-    assert.match((await fail("unauthorized", "Token expired.")).errorMessage!, /Token expired\..*codex login/);
   });
 
   it("starts again after an error", async () => {

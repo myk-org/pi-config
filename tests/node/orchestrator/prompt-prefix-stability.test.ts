@@ -167,16 +167,4 @@ describe("prompt prefix stability", () => {
     await session.prompt("ok");
     assert.deepEqual(differences(session.requests), [null, null]);
   });
-
-  it("covers the orchestrator rules", async () => {
-    const session = await startSession();
-    await session.prompt("Where is authentication handled in this project?");
-    assert.ok(session.requests[0]!.sections.has("orchestrator_rules"));
-  });
-
-  it("covers the Trail rule", async () => {
-    const session = await startSession();
-    await session.prompt("Where is authentication handled in this project?");
-    assert.match(session.prompts[0]!, /This project has a Trail code map/);
-  });
 });

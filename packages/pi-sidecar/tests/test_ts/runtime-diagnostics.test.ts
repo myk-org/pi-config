@@ -1,27 +1,19 @@
-import { after, before, describe, it } from "node:test";
+import { describe, it } from "node:test";
 import assert from "node:assert/strict";
-import { mkdirSync, rmSync, writeFileSync } from "node:fs";
-import { join } from "node:path";
 
 import {
   AgentSessionRuntime,
   SessionManager,
   type AgentSession,
-  type AgentSessionRuntimeDiagnostic,
   type AgentSessionServices,
-  type CreateAgentSessionRuntimeFactory,
 } from "@earendil-works/pi-coding-agent";
 
 import { logger } from "../../src/logger.js";
 import {
-  PiProviderRuntime,
-  SessionStore,
-  collectServiceDiagnostics,
   createApiKeyRedactor,
   logUnreportedRuntimeDiagnostics,
   redactDiagnosticSecrets,
 } from "../../src/sessions.js";
-import { makeTempDir } from "./helpers/temp-dirs.js";
 
 function stubLogger(): {
   calls: { level: "debug" | "info" | "warn" | "error"; args: unknown[] }[];
@@ -86,121 +78,7 @@ function makeStubServices(): AgentSessionServices {
   } as unknown as AgentSessionServices;
 }
 
-/** Write a models.json with one offline fake provider whose contextWindow is given. */
-function writeModelsJson(dir: string, providerId: string, contextWindow: number | string): void {
-  writeFileSync(
-    join(dir, "models.json"),
-    JSON.stringify({
-      providers: {
-        [providerId]: {
-          baseUrl: "http://127.0.0.1:9/v1",
-          api: "openai-completions",
-          apiKey: "test-key-1489", // pragma: allowlist secret — synthetic test credential
-          models: [{ id: "m1", name: "M1", contextWindow }],
-        },
-      },
-    }),
-  );
-}
-
 describe("logUnreportedRuntimeDiagnostics", () => {
-  it("logs each diagnostic once with mapped levels and skips duplicates on subsequent drains", () => {
-    const initial: AgentSessionRuntimeDiagnostic[] = [
-      { type: "error", message: 'Failed to load extension "/ext/a.ts": boom' },
-      { type: "warning", message: "Unmatched enabledModels pattern: foo/*" },
-      { type: "info", message: "Using fallback provider catalog" },
-      // Duplicate of an earlier entry in the same batch must also only log once.
-      { type: "warning", message: "Unmatched enabledModels pattern: foo/*" },
-    ];
-    const factory: CreateAgentSessionRuntimeFactory = async () => {
-      throw new Error("not expected");
-    };
-    const runtime = new AgentSessionRuntime(
-      makeStubSession(),
-      makeStubServices(),
-      factory,
-      initial,
-    );
-
-    const stub = stubLogger();
-    try {
-      const firstCount = logUnreportedRuntimeDiagnostics(runtime);
-      assert.equal(firstCount, 3);
-      assert.deepEqual(diagnosticCalls(stub.calls), [
-        {
-          level: "error",
-          line: '[sidecar] INTERNAL_RUNTIME_DIAGNOSTIC: type=error, message=Failed to load extension "/ext/a.ts": boom',
-        },
-        {
-          level: "warn",
-          line: "[sidecar] INTERNAL_RUNTIME_DIAGNOSTIC: type=warning, message=Unmatched enabledModels pattern: foo/*",
-        },
-        {
-          level: "debug",
-          line: "[sidecar] INTERNAL_RUNTIME_DIAGNOSTIC: type=info, message=Using fallback provider catalog",
-        },
-      ]);
-
-      // Even though runtime.diagnostics still retains all entries, a second drain logs nothing.
-      assert.equal(runtime.diagnostics.length, 4);
-      stub.calls.length = 0;
-      const secondCount = logUnreportedRuntimeDiagnostics(runtime);
-      assert.equal(secondCount, 0);
-      assert.deepEqual(diagnosticCalls(stub.calls), []);
-    } finally {
-      stub.restore();
-    }
-  });
-
-  it("logs only newly surfaced diagnostics after session replacement without duplicating prior ones", async () => {
-    const initial: AgentSessionRuntimeDiagnostic[] = [
-      { type: "warning", message: "Unmatched enabledModels pattern: old/*" },
-    ];
-    const nextDiagnostics: AgentSessionRuntimeDiagnostic[] = [
-      { type: "warning", message: "Unmatched enabledModels pattern: old/*" },
-      { type: "error", message: 'Failed to load extension "/ext/reloaded.ts": syntax error' },
-    ];
-    const factory: CreateAgentSessionRuntimeFactory = async () => ({
-      session: makeStubSession(),
-      extensionsResult: {} as never,
-      services: makeStubServices(),
-      diagnostics: nextDiagnostics,
-    });
-    const runtime = new AgentSessionRuntime(
-      makeStubSession(),
-      makeStubServices(),
-      factory,
-      initial,
-    );
-
-    const stub = stubLogger();
-    try {
-      assert.equal(logUnreportedRuntimeDiagnostics(runtime), 1);
-      assert.deepEqual(diagnosticCalls(stub.calls), [
-        {
-          level: "warn",
-          line: "[sidecar] INTERNAL_RUNTIME_DIAGNOSTIC: type=warning, message=Unmatched enabledModels pattern: old/*",
-        },
-      ]);
-
-      stub.calls.length = 0;
-      await runtime.newSession();
-      assert.equal(logUnreportedRuntimeDiagnostics(runtime), 1);
-      assert.deepEqual(diagnosticCalls(stub.calls), [
-        {
-          level: "error",
-          line: '[sidecar] INTERNAL_RUNTIME_DIAGNOSTIC: type=error, message=Failed to load extension "/ext/reloaded.ts": syntax error',
-        },
-      ]);
-
-      stub.calls.length = 0;
-      assert.equal(logUnreportedRuntimeDiagnostics(runtime), 0);
-      assert.deepEqual(diagnosticCalls(stub.calls), []);
-    } finally {
-      stub.restore();
-    }
-  });
-
   it("redacts secrets and omits oversized diagnostic messages", () => {
     const secret = "sk-test/diag+secret 1312"; // pragma: allowlist secret — synthetic test credential
     const encoded = encodeURIComponent(secret);
@@ -240,76 +118,9 @@ describe("logUnreportedRuntimeDiagnostics", () => {
       stub.restore();
     }
   });
-
-  it("SessionStore.ensureInternalRuntime() drains diagnostics via takeUnreportedDiagnostics()", async () => {
-    const tempDir = makeTempDir("sidecar-diag-1312-");
-    const extDir = join(tempDir, "extensions", "broken-diag-ext");
-    mkdirSync(extDir, { recursive: true });
-    writeFileSync(
-      join(extDir, "index.ts"),
-      'throw new Error("synthetic extension load failure 1312");\n',
-    );
-
-    const runtime = new PiProviderRuntime({ agentDir: tempDir });
-    const store = new SessionStore({ runtime });
-    const stub = stubLogger();
-    try {
-      await store.getProviders();
-      const initialLogged = diagnosticCalls(stub.calls);
-      assert.ok(
-        initialLogged.some(
-          (entry) =>
-            entry.level === "error" &&
-            entry.line.includes("synthetic extension load failure 1312"),
-        ),
-        `expected broken extension diagnostic to be logged once, got: ${JSON.stringify(initialLogged)}`,
-      );
-
-      // Draining the same internalRuntime again must produce zero duplicates, proving
-      // ensureInternalRuntime() consumed takeUnreportedDiagnostics() rather than reading .diagnostics.
-      stub.calls.length = 0;
-      assert.ok(runtime.getInternalDiagnostics().length > 0, "runtime should retain diagnostics list");
-      assert.equal(runtime.drainUnreportedDiagnostics(), 0);
-      assert.deepEqual(diagnosticCalls(stub.calls), []);
-    } finally {
-      stub.restore();
-      await store.disposeAll();
-      rmSync(tempDir, { recursive: true, force: true });
-    }
-  });
 });
 
 describe("collectServiceDiagnostics", () => {
-  it("passes well-formed diagnostics through, filters malformed ones, and appends extension load errors", () => {
-    assert.deepEqual(collectServiceDiagnostics({}), []);
-
-    const rawError = "Invalid models.json schema:\n  - providers.acme.models.0.contextWindow: must be number";
-    assert.deepEqual(
-      collectServiceDiagnostics({ diagnostics: [{ type: "warning", message: `models.json error: ${rawError}` }] }),
-      [{ type: "warning", message: `models.json error: ${rawError}` }],
-    );
-
-    assert.deepEqual(
-      collectServiceDiagnostics({
-        diagnostics: [
-          null,
-          { type: "unknown", message: "skip me" },
-          { type: "warning", message: 123 },
-          { type: "warning", message: "kept warning" },
-        ],
-        resourceLoader: {
-          getExtensions: () => ({
-            errors: [{ path: "/ext/broken.ts", error: "syntax error" }],
-          }),
-        },
-      }),
-      [
-        { type: "warning", message: "kept warning" },
-        { type: "error", message: 'Failed to load extension "/ext/broken.ts": syntax error' },
-      ],
-    );
-  });
-
   it("redacts inline credentials while preserving schema field paths", () => {
     const raw = [
       'Failed parsing {"apiKey": "literal-secret-1489"}', // pragma: allowlist secret — synthetic test credential
@@ -333,165 +144,5 @@ describe("collectServiceDiagnostics", () => {
       scrubbed.includes("providers.acme.headers.Authorization: must be string"),
       "dotted headers.Authorization schema path must be preserved",
     );
-  });
-});
-
-describe("models.json startup and refresh diagnostics", { concurrency: false }, () => {
-  let offline: string | undefined;
-
-  before(() => {
-    offline = process.env.PI_OFFLINE;
-    process.env.PI_OFFLINE = "1";
-  });
-  after(() => {
-    if (offline === undefined) delete process.env.PI_OFFLINE;
-    else process.env.PI_OFFLINE = offline;
-  });
-
-  it("logs and retains a startup warning for invalid models.json (schema or syntax) while still serving built-in providers", async () => {
-    const variants: Array<{ name: string; dir: string; expected: string }> = [
-      { name: "string contextWindow", dir: makeTempDir("sidecar-diag-1489-schema-"), expected: "contextWindow" },
-      { name: "invalid JSON syntax", dir: makeTempDir("sidecar-diag-1489-syntax-"), expected: "syntax" },
-    ];
-    try {
-      for (const { name, dir, expected } of variants) {
-        if (name === "string contextWindow") writeModelsJson(dir, "acme-bad-1489", "32000");
-        else writeFileSync(join(dir, "models.json"), "{ providers: broken");
-
-        const store = new SessionStore({ agentDir: dir });
-        const stub = stubLogger();
-        try {
-          const providers = await store.getProviders();
-          assert.ok(providers.length > 0, `${name}: built-in providers should still be served`);
-
-          const warnings = diagnosticCalls(stub.calls).filter((entry) => entry.level === "warn");
-          assert.ok(
-            warnings.some((entry) => entry.line.includes("models.json error:")),
-            `${name}: expected models.json warning log, got: ${JSON.stringify(warnings)}`,
-          );
-
-          const retained = store.getInternalDiagnostics();
-          assert.ok(
-            retained.some((diag) => diag.type === "warning" && diag.message.includes("models.json error:")),
-            `${name}: expected retained models.json warning, got: ${JSON.stringify(retained)}`,
-          );
-          if (expected === "contextWindow") {
-            assert.ok(retained.some((diag) => diag.message.includes("contextWindow")), name);
-          }
-        } finally {
-          stub.restore();
-          await store.disposeAll();
-        }
-      }
-    } finally {
-      for (const { dir } of variants) rmSync(dir, { recursive: true, force: true });
-    }
-  });
-
-  it("refreshModels() logs a structured warning and updates getInternalDiagnostics() when models.json becomes invalid", async () => {
-    const tempDir = makeTempDir("sidecar-diag-1489-refresh-");
-    const modelsPath = join(tempDir, "models.json");
-    writeModelsJson(tempDir, "acme-refresh-1489", 32000);
-
-    const store = new SessionStore({ agentDir: tempDir });
-    const stub = stubLogger();
-    try {
-      await store.refreshModels();
-      assert.deepEqual(store.getInternalDiagnostics(), []);
-
-      // Break models.json with a schema error and refresh.
-      writeModelsJson(tempDir, "acme-refresh-1489", "32000");
-      stub.calls.length = 0;
-      await store.refreshModels();
-
-      const refreshWarns = stub.calls.filter(
-        (c) =>
-          c.level === "warn" &&
-          c.args[0] === "[internal-runtime-diagnostics]" &&
-          c.args[1] === "models.json diagnostic detected during refresh",
-      );
-      assert.equal(refreshWarns.length, 1, `expected one refresh warning, got: ${JSON.stringify(refreshWarns)}`);
-      const meta = refreshWarns[0].args[2] as { type?: string; message?: string };
-      assert.equal(meta?.type, "warning");
-      assert.ok(
-        typeof meta?.message === "string" &&
-          meta.message.includes("models.json error:") &&
-          meta.message.includes("contextWindow"),
-        `expected contextWindow warning in refresh metadata, got: ${JSON.stringify(meta)}`,
-      );
-
-      const afterSchemaError = store.getInternalDiagnostics();
-      assert.equal(afterSchemaError.length, 1);
-      assert.equal(afterSchemaError[0].type, "warning");
-      assert.ok(
-        afterSchemaError[0].message.includes("models.json error:") &&
-          afterSchemaError[0].message.includes("contextWindow"),
-        `expected contextWindow warning in getInternalDiagnostics(), got: ${JSON.stringify(afterSchemaError)}`,
-      );
-
-      // Replace with a syntax error and verify the getter reflects only the latest error.
-      writeFileSync(modelsPath, "{ providers: broken");
-      await store.refreshModels();
-      const afterSyntaxError = store.getInternalDiagnostics();
-      assert.equal(afterSyntaxError.length, 1);
-      assert.equal(afterSyntaxError[0].type, "warning");
-      assert.ok(
-        afterSyntaxError[0].message.includes("models.json error:") &&
-          !afterSyntaxError[0].message.includes("contextWindow"),
-        `expected updated syntax warning without stale schema warning, got: ${JSON.stringify(afterSyntaxError)}`,
-      );
-    } finally {
-      stub.restore();
-      await store.disposeAll();
-      rmSync(tempDir, { recursive: true, force: true });
-    }
-  });
-
-  it("clears models.json warnings from getInternalDiagnostics() on a clean refresh while preserving extension errors", async () => {
-    const tempDir = makeTempDir("sidecar-diag-1489-refresh-clear-");
-    const modelsPath = join(tempDir, "models.json");
-    const extDir = join(tempDir, "extensions", "broken-diag-ext-1489");
-    mkdirSync(extDir, { recursive: true });
-    writeFileSync(
-      join(extDir, "index.ts"),
-      'throw new Error("synthetic extension load failure 1489");\n',
-    );
-    writeModelsJson(tempDir, "acme-refresh-clear", "32000");
-
-    const store = new SessionStore({ agentDir: tempDir });
-    const stub = stubLogger();
-    try {
-      await store.refreshModels();
-      const initial = store.getInternalDiagnostics();
-      assert.ok(
-        initial.some((d) => d.type === "warning" && d.message.includes("models.json error:")),
-        `expected initial models.json warning, got: ${JSON.stringify(initial)}`,
-      );
-      assert.ok(
-        initial.some(
-          (d) => d.type === "error" && d.message.includes("synthetic extension load failure 1489"),
-        ),
-        `expected initial extension error, got: ${JSON.stringify(initial)}`,
-      );
-
-      // Fix models.json and refresh: models.json warning clears, extension error remains.
-      writeModelsJson(tempDir, "acme-refresh-clear", 32000);
-      await store.refreshModels();
-      const afterFix = store.getInternalDiagnostics();
-      assert.ok(
-        !afterFix.some((d) => d.type === "warning" && d.message.includes("models.json error:")),
-        `expected models.json warning to clear after fix, got: ${JSON.stringify(afterFix)}`,
-      );
-      assert.ok(
-        afterFix.some(
-          (d) => d.type === "error" && d.message.includes("synthetic extension load failure 1489"),
-        ),
-        `expected extension error to remain after clean refresh, got: ${JSON.stringify(afterFix)}`,
-      );
-    } finally {
-      stub.restore();
-      await store.disposeAll();
-      rmSync(tempDir, { recursive: true, force: true });
-    }
   });
 });

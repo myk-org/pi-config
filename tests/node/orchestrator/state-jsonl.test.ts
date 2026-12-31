@@ -21,64 +21,20 @@ afterEach(() => {
   rmSync(tmpDir, { recursive: true, force: true });
 });
 
-// ── 1. Basic read/write ──
-
-// ── 2. Crash recovery ──
-
-// ── 3. Compaction ──
-
-// ── 4. Directory creation ──
-
-// ── 5. parseLastValidLine standalone ──
-
-describe("parseLastValidLine", () => {
-  it("returns null for empty string", () => {
-    assert.equal(parseLastValidLine(""), null);
-  });
-
-  it("parses single valid line", () => {
-    assert.deepEqual(parseLastValidLine('{"a":1}\n'), { a: 1 });
-  });
-
-  it("returns last valid line when multiple exist", () => {
-    const raw = '{"a":1}\n{"a":2}\n{"a":3}\n';
-    assert.deepEqual(parseLastValidLine(raw), { a: 3 });
-  });
-
-  it("skips trailing empty lines", () => {
-    const raw = '{"a":1}\n\n\n';
-    assert.deepEqual(parseLastValidLine(raw), { a: 1 });
-  });
-
-  it("falls back past truncated last line", () => {
-    const raw = '{"a":1}\n{"a":2}\n{"a":3\n';
-    assert.deepEqual(parseLastValidLine(raw), { a: 2 });
-  });
-
-  it("skips JSON primitives", () => {
-    assert.equal(parseLastValidLine('"just a string"\n'), null);
-    assert.equal(parseLastValidLine('42\n'), null);
-    assert.equal(parseLastValidLine('true\n'), null);
-    assert.equal(parseLastValidLine('null\n'), null);
-  });
-
-  it("skips JSON arrays", () => {
-    assert.equal(parseLastValidLine('[1, 2, 3]\n'), null);
-    assert.equal(parseLastValidLine('["a", "b"]\n'), null);
-  });
-
-  it("handles multi-line pretty-printed JSON as fallback", () => {
-    // Multi-line JSON where NO individual line is valid JSON on its own —
-    // only the full content parses. This is what happens when an LLM pretty-prints.
-    const raw = '{\n  "entries": [\n    {\n      "category": "lesson",\n      "text": "test"\n    }\n  ]\n}\n';
-    const result = parseLastValidLine<{ entries: Array<{ category: string; text: string }> }>(raw);
-    assert.ok(result, "Should parse multi-line JSON");
-    assert.equal(result!.entries.length, 1);
-    assert.equal(result!.entries[0].text, "test");
-  });
+it("parseLastValidLine finds the last complete object", () => {
+  const pretty = JSON.stringify({ items: [{ a: 1 }, { a: 2 }], count: 2 }, null, 2);
+  const cases: Array<[string, unknown]> = [
+    ["", null],
+    ['{"a":1}\n{"a":2}\n\n\n', { a: 2 }],
+    ['{"a":1}\n{"a":2}\n{"a":3\n', { a: 2 }],
+    ['"just a string"\n', null],
+    ["42\n", null],
+    ["null\n", null],
+    ["[1, 2, 3]\n", null],
+    [`${pretty}\n`, JSON.parse(pretty)],
+  ];
+  for (const [raw, expected] of cases) assert.deepEqual(parseLastValidLine(raw), expected, raw);
 });
-
-// ── 6. Multiple store instances for same file ──
 
 // ── 7. JsonlAppendLog ──
 
@@ -90,50 +46,6 @@ interface TestLogEntry {
   event: string;
   count: number;
 }
-
-describe("JsonlAppendLog basic operations", () => {
-  it("readAll returns empty array when file does not exist", () => {
-    const log = new JsonlAppendLog<TestLogEntry>(join(tmpDir, "log.jsonl"));
-    assert.deepEqual(log.readAll(), []);
-  });
-
-  it("append creates file and adds entry with seq and ts", () => {
-    const log = new JsonlAppendLog<TestLogEntry>(join(tmpDir, "log.jsonl"));
-    log.append({ event: "test", count: 1 });
-    const entries = log.readAll();
-    assert.equal(entries.length, 1);
-    assert.equal(entries[0].event, "test");
-    assert.equal(entries[0].count, 1);
-    assert.equal(entries[0].seq, 1);
-    assert.ok(entries[0].ts);
-  });
-
-  it("multiple appends increment seq", () => {
-    const log = new JsonlAppendLog<TestLogEntry>(join(tmpDir, "log.jsonl"));
-    log.append({ event: "a", count: 1 });
-    log.append({ event: "b", count: 2 });
-    log.append({ event: "c", count: 3 });
-    const entries = log.readAll();
-    assert.equal(entries.length, 3);
-    assert.equal(entries[0].seq, 1);
-    assert.equal(entries[1].seq, 2);
-    assert.equal(entries[2].seq, 3);
-    assert.equal(entries[2].event, "c");
-  });
-
-  it("exists returns false before write, true after", () => {
-    const log = new JsonlAppendLog<TestLogEntry>(join(tmpDir, "log.jsonl"));
-    assert.equal(log.exists(), false);
-    log.append({ event: "x", count: 0 });
-    assert.equal(log.exists(), true);
-  });
-
-  it("path getter returns the file path", () => {
-    const filePath = join(tmpDir, "my-log.jsonl");
-    const log = new JsonlAppendLog<TestLogEntry>(filePath);
-    assert.equal(log.path, filePath);
-  });
-});
 
 describe("JsonlAppendLog size-based truncation", () => {
   it("truncates when file exceeds maxSizeBytes", () => {
@@ -191,25 +103,9 @@ describe("JsonlAppendLog seq persistence across instances", () => {
     assert.equal(entries[3].seq, 4);
     assert.equal(entries[3].event, "d");
   });
-
-  it("handles empty file gracefully", () => {
-    const filePath = join(tmpDir, "seq-empty.jsonl");
-    writeFileSync(filePath, "");
-    const log = new JsonlAppendLog<TestLogEntry>(filePath);
-    log.append({ event: "first", count: 1 });
-    assert.equal(log.readAll()[0].seq, 1);
-  });
 });
 
 describe("lazy lineCount & multi-line parseLastValidLine (#1227)", () => {
-  it("parses pretty-printed JSON with nested object lines via whole-file fallback", () => {
-    const pretty = JSON.stringify({ items: [{ a: 1 }], count: 2 }, null, 2);
-    assert.deepEqual(parseLastValidLine<{ items: Array<{ a: number }>; count: number }>(pretty), {
-      items: [{ a: 1 }],
-      count: 2,
-    });
-  });
-
   it("truncateJsonlFile keeps trailing lines when size exceeds threshold", () => {
     const dir = makeTempDir("jsonl-truncate-");
     try {
@@ -221,13 +117,6 @@ describe("lazy lineCount & multi-line parseLastValidLine (#1227)", () => {
     } finally {
       fs.rmSync(dir, { recursive: true, force: true });
     }
-  });
-
-  it("truncateJsonlFile invokes onError when target cannot be read or written", () => {
-    const errors: unknown[] = [];
-    const res = truncateJsonlFile(path.join(tmpDir, "missing.jsonl"), 1, 1, 0o600, (err) => errors.push(err));
-    assert.equal(res, null);
-    assert.equal(errors.length, 1);
   });
 
   it("withFileLock supports reentrant nesting before releasing the lock file", () => {

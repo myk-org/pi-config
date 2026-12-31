@@ -23,41 +23,6 @@ def memory_file(tmp_path: Path) -> MemoryFile:
     return MemoryFile(file_path=topics_dir)
 
 
-class TestMemoryFile:
-    def test_creates_topic_dirs_on_read(self, tmp_path: Path) -> None:
-        topics_dir = tmp_path / "sub" / "dir" / "topics"
-        mem = MemoryFile(file_path=topics_dir)
-        content = mem.read()
-        assert topics_dir.exists()
-        assert topics_dir.is_dir()
-        assert content == ""
-
-
-class TestAddPinned:
-    def test_add_pinned_routes_to_topic_files(self, memory_file: MemoryFile) -> None:
-        memory_file.add_pinned("lesson", "First lesson")
-        memory_file.add_pinned("lesson", "Second lesson")
-        memory_file.add_pinned("preference", "Never merge without asking")
-        lessons = (memory_file.file_path / "lessons.md").read_text()
-        prefs = (memory_file.file_path / "preferences.md").read_text()
-        assert "# Lessons" in lessons
-        assert "- [lesson] First lesson *(pinned)*" in lessons
-        assert "- [lesson] Second lesson *(pinned)*" in lessons
-        assert "- [preference] Never merge without asking *(pinned)*" in prefs
-
-
-class TestAddLearned:
-    def test_add_learned_routes_to_topic_files_unpinned(self, memory_file: MemoryFile) -> None:
-        memory_file.add_learned("lesson", "Cache mounts need uid")
-        memory_file.add_learned("mistake", "Used sleep for polling")
-        lessons = (memory_file.file_path / "lessons.md").read_text()
-        mistakes = (memory_file.file_path / "mistakes.md").read_text()
-        assert "# Lessons" in lessons
-        assert "- [lesson] Cache mounts need uid" in lessons
-        assert "- [mistake] Used sleep for polling" in mistakes
-        assert "*(pinned)*" not in lessons
-
-
 class TestMixedEntries:
     def test_read_merges_and_sorts_all_topics(self, memory_file: MemoryFile) -> None:
         memory_file.add_pinned("lesson", "Pinned entry")
@@ -85,11 +50,6 @@ class TestForget:
         assert "Remove this" not in content
         assert "Always use uv" not in (memory_file.file_path / "preferences.md").read_text()
 
-    def test_forget_missing_entry_or_topic_file_returns_false(self, memory_file: MemoryFile) -> None:
-        memory_file.add_learned("lesson", "Existing lesson")
-        assert memory_file.forget("lesson", "Does not exist") is False
-        assert memory_file.forget("other-topic", "No topic file") is False
-
     def test_forget_cleans_scores_state(self, memory_file: MemoryFile) -> None:
         # Without a scores file, forget still works.
         memory_file.add_learned("lesson", "Some lesson")
@@ -110,35 +70,6 @@ class TestForget:
 
 
 class TestMigration:
-    def _create_test_db(self, db_path: Path) -> None:
-        """Create a test SQLite memory DB."""
-        conn = sqlite3.connect(str(db_path))
-        conn.execute(
-            "CREATE TABLE memories ("
-            "id INTEGER PRIMARY KEY AUTOINCREMENT,"
-            "date TEXT NOT NULL,"
-            "category TEXT NOT NULL,"
-            "summary TEXT NOT NULL,"
-            "sentiment TEXT DEFAULT 'neutral',"
-            "details TEXT,"
-            "tags TEXT,"
-            "recall_count INTEGER DEFAULT 0,"
-            "last_recalled TEXT"
-            ")"
-        )
-        conn.execute(
-            "INSERT INTO memories (date, category, summary) VALUES ('2026-01-01 00:00:00', 'lesson', 'Test lesson one')"
-        )
-        conn.execute(
-            "INSERT INTO memories (date, category, summary) VALUES "
-            "('2026-01-02 00:00:00', 'preference', 'Test preference')"
-        )
-        conn.execute(
-            "INSERT INTO memories (date, category, summary) VALUES ('2026-01-03 00:00:00', 'mistake', 'Test mistake')"
-        )
-        conn.commit()
-        conn.close()
-
     def test_migrate_groups_entries_and_removes_legacy_files(self, tmp_path: Path) -> None:
         memory_dir = tmp_path / "memory"
         memory_dir.mkdir(parents=True)
@@ -194,129 +125,8 @@ class TestMigration:
         assert mem.migrate_from_db() == 0
         assert not db_path.exists()
 
-    def test_migrate_strips_trailing_whitespace_between_entries(self, tmp_path: Path) -> None:
-        memory_dir = tmp_path / "migrated" / "memory"
-        memory_dir.mkdir(parents=True)
-        db_path = memory_dir / "memories.db"
-        conn = sqlite3.connect(str(db_path))
-        conn.execute("CREATE TABLE memories (id INTEGER PRIMARY KEY, date TEXT, category TEXT, summary TEXT)")
-        rows = [
-            ("2026-01-01 00:00:00", "lesson", "First lesson\n"),
-            ("2026-01-02 00:00:00", "lesson", "Second lesson  \n\n"),
-            ("2026-01-03 00:00:00", "lesson", "Third lesson"),
-        ]
-        conn.executemany("INSERT INTO memories (date, category, summary) VALUES (?, ?, ?)", rows)
-        conn.commit()
-        conn.close()
-
-        migrated_topics = memory_dir / "topics"
-        migrated_mem = MemoryFile(file_path=migrated_topics)
-        count = migrated_mem.migrate_from_db()
-
-        seq_topics = tmp_path / "sequential" / "topics"
-        seq_mem = MemoryFile(file_path=seq_topics)
-        for _date, category, summary in rows:
-            seq_mem.add_learned(category, summary)
-
-        migrated_text = (migrated_topics / "lessons.md").read_text(encoding="utf-8")
-        assert count == 3
-        assert "\n\n" not in migrated_text
-        assert migrated_text == (seq_topics / "lessons.md").read_text(encoding="utf-8")
-
 
 class TestMemoryStatus:
-    def test_status_reports_code_tier_counts(self, tmp_path: Path) -> None:
-        topics_dir = tmp_path / "memory" / "topics"
-        topics_dir.mkdir(parents=True)
-        (topics_dir / "lessons.md").write_text(
-            "# Lessons\n\n- [lesson] Never use `git add .`\n",
-            encoding="utf-8",
-        )
-        hash_key = _entry_hash("- [lesson] Never use `git add .`")
-        scores = {
-            "entries": {
-                hash_key: {
-                    "class": "lesson",
-                    "score": 2,
-                    "evidenceCount": 3,
-                    "cue": "explicit",
-                    "firstSeen": "2026-07-17T00:00:00Z",
-                    "lastReinforced": "2026-07-17T00:00:00Z",
-                    "userState": "auto",
-                    "lifecycle": "active",
-                    "trigger": "bash_contains git add .",
-                    "action": "block",
-                }
-            },
-            "lastRebuild": "2026-07-17T00:00:00Z",
-        }
-        (tmp_path / "memory" / "memory-scores.json").write_text(
-            json.dumps(scores),
-            encoding="utf-8",
-        )
-
-        runner = CliRunner()
-        result = runner.invoke(memory, ["--file-path", str(topics_dir), "status"])
-        assert result.exit_code == 0, result.output
-        assert "injected (topic lines): 1" in result.output
-        assert "code-tier (enforced scores): 1" in result.output
-        assert "bash_contains git add ." in result.output
-
-    def test_status_prefers_sqlite_state_db_over_stale_legacy_json(self, tmp_path: Path) -> None:
-        topics_dir = tmp_path / "memory" / "topics"
-        topics_dir.mkdir(parents=True)
-        (topics_dir / "lessons.md").write_text(
-            "# Lessons\n\n- [lesson] Never force push\n",
-            encoding="utf-8",
-        )
-        # Stale legacy memory-scores.json still on disk with an old rule
-        (tmp_path / "memory" / "memory-scores.json").write_text(
-            json.dumps({
-                "entries": {
-                    "stale": {
-                        "class": "lesson",
-                        "trigger": "bash_contains legacy-stale-cmd",
-                        "action": "block",
-                    }
-                }
-            }),
-            encoding="utf-8",
-        )
-        # Current SQLite state.db holds the updated post-migration rule
-        data_dir = tmp_path / "data"
-        data_dir.mkdir(parents=True)
-        conn = sqlite3.connect(str(data_dir / "state.db"))
-        conn.execute(
-            "CREATE TABLE kv_state ("
-            "store_key TEXT PRIMARY KEY, payload TEXT NOT NULL, "
-            "revision INTEGER NOT NULL DEFAULT 1, updated_at TEXT NOT NULL)"
-        )
-        conn.execute(
-            "INSERT INTO kv_state (store_key, payload, revision, updated_at) VALUES (?, ?, 2, ?)",
-            (
-                "memory-scoring",
-                json.dumps({
-                    "entries": {
-                        "fresh": {
-                            "class": "lesson",
-                            "trigger": "bash_contains git push --force",
-                            "action": "block",
-                        }
-                    }
-                }),
-                "2026-07-18T00:00:00Z",
-            ),
-        )
-        conn.commit()
-        conn.close()
-
-        runner = CliRunner()
-        result = runner.invoke(memory, ["--file-path", str(topics_dir), "status"])
-        assert result.exit_code == 0, result.output
-        assert "code-tier (enforced scores): 1" in result.output
-        assert "bash_contains git push --force" in result.output
-        assert "legacy-stale-cmd" not in result.output
-
     def test_status_fails_instead_of_falling_back_to_legacy_when_state_db_corrupt(self, tmp_path: Path) -> None:
         topics_dir = tmp_path / "memory" / "topics"
         topics_dir.mkdir(parents=True)

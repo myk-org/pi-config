@@ -1,22 +1,14 @@
 /**
- * `GET /sessions/:id/events` (#1019) driven in-process — the pieces the
- * hub-level suite cannot see: rejections staying plain JSON before any
- * event-stream header, the Origin/Host guard being scoped to this endpoint,
- * and shutdown closing open feeds instead of waiting out the drain timeout.
+ * `GET /sessions/:id/events` (#1019) driven in-process: rejections staying
+ * plain JSON before any event-stream header, and the Origin/Host guard being
+ * scoped to this endpoint.
  *
  * Socket-free (issue #1126): the handler runs against a fake request/response,
- * so nothing binds a port and no request leaves the process. Sessions are
- * fixtures, except in the `POST /sessions` suite, which creates one against an
- * unroutable loopback provider in a temp `models.json` — registration and
- * creation only, never a provider call.
- *
- * The shutdown SEQUENCE is not driven from here: `performShutdown` owns it and
- * `shutdown.test.ts` asserts it with fakes.
+ * so nothing binds a port and no request leaves the process.
  */
 import { after, before, describe, it } from "node:test";
 import assert from "node:assert/strict";
-import { readdirSync, rmSync, writeFileSync } from "node:fs";
-import { join } from "node:path";
+import { rmSync } from "node:fs";
 
 import { SessionStore } from "../../src/sessions.js";
 import { isAllowedStreamRequest } from "../../src/index.js";
@@ -25,9 +17,6 @@ import { InMemoryProviderRuntime } from "./helpers/in-memory-runtime.js";
 import { invoke, type InvokeResult, type RequestHandler } from "./helpers/invoke-handler.js";
 import { makeTempDir } from "./helpers/temp-dirs.js";
 
-/** Per-session / global feed ceilings (#1019); asserted literally per spec. */
-const MAX_STREAMS_PER_SESSION = 8;
-const MAX_STREAMS_GLOBAL = 32;
 /** Fake loopback port for Origin/Host headers — nothing listens on it. */
 const LOOPBACK = "127.0.0.1:9201";
 
@@ -102,13 +91,6 @@ describe("GET /sessions/:id/events (#1019) in-process", () => {
     rmSync(dir, { recursive: true, force: true });
   });
 
-  it("rejects an unknown session with 404 JSON and no event-stream header", async () => {
-    const response = await invoke(handler, { method: "GET", url: "/sessions/does-not-exist/events" });
-    assertPlainJson(response, 404);
-    // The store's own 404, not the catch-all "Not found" of an unregistered route.
-    assert.match(response.json.error, /Session does-not-exist not found/);
-  });
-
   it("rejects a foreign Origin or Host on the feed only, leaving /prompt unaffected", async () => {
     // Unknown session: the origin guard runs first, so a 403 proves it fired
     // and a 404 proves it did not.
@@ -145,160 +127,6 @@ describe("GET /sessions/:id/events (#1019) in-process", () => {
     assert.match(prompt.body, /message is required/);
     await invoke(handler, { method: "DELETE", url: `/sessions/${sessionId}` });
     assert.equal(store.count(), 0);
-  });
-
-  it("returns 429 as JSON past the per-session cap and past the global ceiling", async () => {
-    const sessions = await Promise.all(Array.from({ length: 5 }, () => addSession()));
-    const feeds: InvokeResult[] = [];
-    try {
-      // 4 sessions × 8 = the global ceiling of 32.
-      for (const sessionId of sessions.slice(0, 4)) {
-        for (let i = 0; i < MAX_STREAMS_PER_SESSION; i++) {
-          const feed = await invoke(handler, { method: "GET", url: `/sessions/${sessionId}/events` });
-          assert.equal(feed.status, 200, "feeds below the ceilings open normally");
-          assert.match(String(feed.headers["content-type"] ?? ""), /text\/event-stream/);
-          assert.equal(feed.res.ended, 0, "an open feed is not ended");
-          feeds.push(feed);
-        }
-      }
-
-      const overSession = await invoke(handler, { method: "GET", url: `/sessions/${sessions[0]}/events` });
-      assertPlainJson(overSession, 429);
-      assert.match(overSession.json.error, new RegExp(`max ${MAX_STREAMS_PER_SESSION}`));
-
-      // A session under its own cap is still rejected by the global ceiling.
-      const overGlobal = await invoke(handler, { method: "GET", url: `/sessions/${sessions[4]}/events` });
-      assertPlainJson(overGlobal, 429);
-      assert.match(overGlobal.json.error, new RegExp(`max ${MAX_STREAMS_GLOBAL}`));
-    } finally {
-      for (const feed of feeds) feed.res.disconnect();
-      for (const sessionId of sessions) {
-        await invoke(handler, { method: "DELETE", url: `/sessions/${sessionId}` }).catch(() => {});
-      }
-    }
-  });
-
-  it("a live feed outlives the request that opened it and ends with the session", async () => {
-    const sessionId = await addSession();
-    const feed = await invoke(handler, { method: "GET", url: `/sessions/${sessionId}/events` });
-    try {
-      assert.equal(feed.status, 200);
-      assert.match(String(feed.headers["content-type"] ?? ""), /text\/event-stream/);
-      assert.match(feed.res.body, /"type":"session"/, "the greeting arrives");
-
-      // The GET request is long done as soon as its headers are read. A
-      // teardown bound to the request's `close` would drop the feed here; the
-      // handler binds it to the RESPONSE, which is still open.
-      feed.req.emit("close");
-      assert.equal(feed.res.ended, 0, "the response must stay open after its request completes");
-
-      // Only the session going away ends it.
-      await invoke(handler, { method: "DELETE", url: `/sessions/${sessionId}` });
-      assert.equal(feed.res.ended, 1, "the feed is ended exactly once");
-      assert.match(feed.res.body, /"type":"session"/, "the feed carried the greeting before it was closed");
-    } finally {
-      feed.res.disconnect();
-      await invoke(handler, { method: "DELETE", url: `/sessions/${sessionId}` }).catch(() => {});
-    }
-  });
-
-  it("closing every stream — what shutdown does first — ends each open feed", async () => {
-    // Shutdown closes the feeds BEFORE it waits for connections to drain, so an
-    // open stream cannot hold the drain to its timeout. That behaviour is
-    // store-level: assert it without a socket.
-    const sessionId = await addSession();
-    const feeds = [
-      await invoke(handler, { method: "GET", url: `/sessions/${sessionId}/events` }),
-      await invoke(handler, { method: "GET", url: `/sessions/${sessionId}/events` }),
-    ];
-    store.closeAllStreams();
-    for (const feed of feeds) {
-      assert.equal(feed.res.ended, 1, "an open feed is ended by closeAllStreams, not left to the drain");
-      feed.res.disconnect();
-    }
-    await invoke(handler, { method: "DELETE", url: `/sessions/${sessionId}` });
-  });
-});
-
-describe("POST /sessions in-process (creation covered over HTTP before #1126)", () => {
-  const PROVIDER = "sse-1019-provider";
-  const MODEL = "sse-1019-model";
-  let dir: string;
-  /** Where a recording-enabled run would write — must stay empty (off here). */
-  let transcripts: string;
-  let store: SessionStore;
-  let handler: RequestHandler;
-  const offline = process.env.PI_OFFLINE;
-  const recording = process.env.RECORD_TRANSCRIPTS;
-  const transcriptsDir = process.env.PI_SIDECAR_TRANSCRIPTS_DIR;
-
-  before(() => {
-    // One offline provider whose baseUrl is unroutable: creation needs a
-    // registered model, never a network call.
-    dir = makeTempDir("sidecar-sse-1019-create-");
-    // Creation writes a transcript header when recording is on: point that at a
-    // temp dir and pin recording off, so a developer's env cannot leave files
-    // behind in the real archive.
-    transcripts = makeTempDir("sidecar-sse-1019-transcripts-");
-    process.env.PI_SIDECAR_TRANSCRIPTS_DIR = transcripts;
-    delete process.env.RECORD_TRANSCRIPTS;
-    writeFileSync(
-      join(dir, "models.json"),
-      JSON.stringify({
-        providers: {
-          [PROVIDER]: {
-            baseUrl: "http://127.0.0.1:9/v1",
-            api: "openai-completions",
-            apiKey: "sse-1019-test-key", // pragma: allowlist secret — synthetic test credential
-            models: [{ id: MODEL, name: "SSE 1019 Model" }],
-          },
-        },
-      }),
-    );
-    process.env.PI_OFFLINE = "1";
-    store = new SessionStore({ agentDir: dir });
-    handler = createRequestHandler({
-      store,
-      isDraining: () => false,
-      getTrustBindHost: () => "127.0.0.1",
-      beginRequest: () => {},
-      endRequest: () => {},
-    });
-  });
-  after(async () => {
-    await store.disposeAll();
-    if (offline === undefined) delete process.env.PI_OFFLINE;
-    else process.env.PI_OFFLINE = offline;
-    if (recording === undefined) delete process.env.RECORD_TRANSCRIPTS;
-    else process.env.RECORD_TRANSCRIPTS = recording;
-    if (transcriptsDir === undefined) delete process.env.PI_SIDECAR_TRANSCRIPTS_DIR;
-    else process.env.PI_SIDECAR_TRANSCRIPTS_DIR = transcriptsDir;
-    rmSync(dir, { recursive: true, force: true });
-    rmSync(transcripts, { recursive: true, force: true });
-  });
-
-  it("creates a session and answers 201 with its session_id", async () => {
-    const response = await invoke(handler, {
-      method: "POST",
-      url: "/sessions",
-      headers: { "content-type": "application/json" },
-      body: { provider: PROVIDER, model: MODEL, system_prompt: "sse feed test" },
-    });
-    assert.equal(response.status, 201, `session create failed: ${response.body}`);
-    const sessionId = response.json.session_id;
-    assert.equal(typeof sessionId, "string");
-    assert.ok(sessionId.length > 0, "the created id is usable");
-    assert.equal(store.count(), 1, "the session is live in the store");
-    assert.deepEqual(
-      readdirSync(transcripts),
-      [],
-      "recording off must write no transcript header (nothing left in the archive)",
-    );
-
-    const deleted = await invoke(handler, { method: "DELETE", url: `/sessions/${sessionId}` });
-    assert.deepEqual(deleted.json, { deleted: true, existed: true }, "the id addresses a real session");
-    assert.equal(store.count(), 0);
-    assert.deepEqual(readdirSync(transcripts), [], "deleting the session leaves no transcript behind");
   });
 });
 

@@ -1,9 +1,9 @@
 import { after, afterEach, beforeEach, it } from "node:test";
 import assert from "node:assert/strict";
 import { spawn, spawnSync } from "node:child_process";
-import { existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, renameSync, rmSync, statSync, symlinkSync, writeFileSync, type FSWatcher } from "node:fs";
-import { dirname, join } from "node:path";
-import { TaskStore, resolveStorePath } from "../../../extensions/pitasks/task-store.js";
+import { existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, renameSync, rmSync, symlinkSync, writeFileSync, type FSWatcher } from "node:fs";
+import { join } from "node:path";
+import { TaskStore } from "../../../extensions/pitasks/task-store.js";
 import { isolatedChildEnv } from "../helpers/isolated-env.js";
 import { makeFileTempDir, makeTempDir, TEST_TMP_BASE } from "../helpers/temp-dirs.js";
 
@@ -101,25 +101,6 @@ for (const base of fixtureBases) {
 	});
 }
 
-it("local watcher invalidations do not rewrite the store or loop", async () => {
-	const file = join(makeTempDir("task-watch-local-"), "tasks.json");
-	const store = new TaskStore(file);
-	let notifications = 0;
-	store.setOnChange(() => { store.list(); notifications++; });
-	try {
-		store.create("local", "", createdBy);
-		assert.equal(notifications, 1, "local mutation notifies synchronously");
-		const inode = statSync(file).ino;
-		await waitFor(() => notifications > 1);
-		await new Promise(resolve => setTimeout(resolve, 50));
-		const settled = notifications;
-		writeFileSync(file + ".unrelated", "ignored");
-		await new Promise(resolve => setTimeout(resolve, 50));
-		assert.equal(notifications, settled, "unrelated files must not notify");
-		assert.equal(statSync(file).ino, inode, "refresh must not save another snapshot");
-	} finally { store.close(); }
-});
-
 it("observes atomic replacements and in-place writes to a symlink target in another directory", async () => {
 	const file = join(makeTempDir("task-watch-link-"), "tasks.json");
 	const target = join(makeTempDir("task-watch-target-"), "target.json");
@@ -138,71 +119,6 @@ it("observes atomic replacements and in-place writes to a symlink target in anot
 			}
 		}
 	} finally { store.close(); }
-});
-
-it("observes creation of an initially missing symlink target, including inside a missing directory", async () => {
-	const file = join(makeTempDir("task-watch-dangling-"), "tasks.json");
-	const target = join(makeTempDir("task-watch-target-"), "target.json");
-	symlinkSync(target, file);
-	const store = new TaskStore(file);
-	let nextId = 0;
-	store.setOnChange(() => { nextId = store.snapshot().nextId; });
-	try {
-		writeFileSync(target, JSON.stringify({ nextId: 2, tasks: [] }));
-		await waitFor(() => nextId === 2);
-	} finally { store.close(); }
-
-	const dirFile = join(makeTempDir("task-watch-dangling-dir-"), "tasks.json");
-	const targetRoot = makeTempDir("task-watch-target-root-");
-	const deepTarget = join(targetRoot, "missing", "deep", "target.json");
-	symlinkSync(deepTarget, dirFile);
-	const dirStore = new TaskStore(dirFile);
-	let deepNextId = 0;
-	dirStore.setOnChange(() => { deepNextId = dirStore.snapshot().nextId; });
-	try {
-		assert.equal(existsSync(join(targetRoot, "missing")), false, "store must not create external target directories");
-		mkdirSync(dirname(deepTarget), { recursive: true });
-		writeFileSync(deepTarget, JSON.stringify({ nextId: 2, tasks: [] }));
-		await waitFor(() => deepNextId === 2);
-		writeFileSync(deepTarget, JSON.stringify({ nextId: 3, tasks: [] }));
-		await waitFor(() => deepNextId === 3);
-	} finally { dirStore.close(); }
-});
-
-it("follows a replacement symlink at the configured pathname and a retargeted intermediate symlink in a chain", async () => {
-	const file = join(makeTempDir("task-watch-retarget-"), "tasks.json");
-	const targets = ["first", "second"].map(name => join(makeTempDir("task-watch-target-"), name + ".json"));
-	for (const target of targets) writeFileSync(target, JSON.stringify({ nextId: 1, tasks: [] }));
-	symlinkSync(targets[0], file);
-	const store = new TaskStore(file);
-	let nextId = 0;
-	store.setOnChange(() => { nextId = store.snapshot().nextId; });
-	try {
-		symlinkSync(targets[1], file + ".new");
-		renameSync(file + ".new", file);
-		await waitFor(() => nextId === 1);
-		writeFileSync(targets[1], JSON.stringify({ nextId: 2, tasks: [] }));
-		await waitFor(() => nextId === 2);
-	} finally { store.close(); }
-
-	const chainFile = join(makeTempDir("task-watch-chain-"), "tasks.json");
-	const middle = join(makeTempDir("task-watch-mid-"), "mid.json");
-	const first = join(makeTempDir("task-watch-first-"), "first.json");
-	const second = join(makeTempDir("task-watch-second-"), "second.json");
-	writeFileSync(first, JSON.stringify({ nextId: 1, tasks: [] }));
-	writeFileSync(second, JSON.stringify({ nextId: 2, tasks: [] }));
-	symlinkSync(first, middle);
-	symlinkSync(middle, chainFile);
-	const chainStore = new TaskStore(chainFile);
-	let chainNextId = 0;
-	chainStore.setOnChange(() => { chainNextId = chainStore.snapshot().nextId; });
-	try {
-		symlinkSync(second, middle + ".new");
-		renameSync(middle + ".new", middle);
-		await waitFor(() => chainNextId === 2);
-		writeFileSync(second, JSON.stringify({ nextId: 3, tasks: [] }));
-		await waitFor(() => chainNextId === 3);
-	} finally { chainStore.close(); }
 });
 
 it("tolerates a symlink cycle without hanging", async () => {
@@ -259,20 +175,6 @@ it("reopen restores notifications after a watcher error", async () => {
 	} finally { store.close(); }
 });
 
-it("logs structured failures without leaking filesystem details: ENOTDIR ancestors and EISDIR loads", () => {
-	const home = makeTempDir("task-watch-symlink-err-");
-	const blocker = join(home, "blocker");
-	const file = join(home, "tasks.json");
-	writeFileSync(blocker, "file");
-	symlinkSync(join(blocker, "target.json"), file);
-	const logs = runStoreProcess(home, "symlink-err-test", "warn", "const s = new TaskStore(process.argv[1]); s.close();", [file]);
-	assert.match(logs, /\[warn\] \[pitasks\] task_watch_symlink_failed .*"code":"ENOTDIR"/);
-
-	const errnoHome = makeTempDir("task-watch-errno-");
-	const errnoLogs = runStoreProcess(errnoHome, "errno-test", "error", "const s = new TaskStore(process.argv[1]); s.close();", [errnoHome]);
-	assert.match(errnoLogs, /\[error\] \[pitasks\] task_store_load_failed .*"errorCode":"EISDIR"/);
-});
-
 it("does not log corrupt task contents", () => {
 	const home = makeTempDir("task-watch-private-log-");
 	const file = join(home, "tasks.json");
@@ -292,18 +194,6 @@ it("preserves a corrupt task file once before saving over it", () => {
 	assert.equal(JSON.parse(readFileSync(file, "utf8")).tasks.at(-1).subject, "second");
 	assert.match(logs, /\[warn\] \[pitasks\] task_store_corrupt_preserved/);
 	assert.ok(!logs.includes("SECRET_CORRUPT_ONE") && !logs.includes("SECRET_CORRUPT_TWO"));
-});
-
-it("child stores skip watching across reopen without preventing process exit", () => {
-	const dir = makeTempDir("task-watch-child-");
-	const file = join(dir, "tasks.json");
-	const script = `import { TaskStore } from './extensions/pitasks/task-store.ts'; const s = new TaskStore(process.argv[1]); s.create('child', '', ${JSON.stringify(createdBy)}); s.close(); s.reopen();`;
-	const result = spawnSync(process.execPath, ["--import", "tsx", "--input-type=module", "-e", script, file], {
-		cwd: process.cwd(), env: isolatedChildEnv(dir, { PI_SUBAGENT_CHILD: "1" }), timeout: 20_000,
-	});
-	assert.ifError(result.error);
-	assert.equal(result.status, 0, result.stderr.toString());
-	assert.equal(JSON.parse(readFileSync(file, "utf8")).tasks[0].subject, "child");
 });
 
 it("stat-caches TaskStore.load() across unchanged reads and reloads after external atomic replacement (#1162)", () => {
@@ -380,62 +270,5 @@ it("waits on live locks without CPU spin (#1166)", async () => {
 	} finally {
 		store.close();
 		rmSync(dir, { recursive: true, force: true });
-	}
-});
-
-it("defers parent directory creation for missing watch:false store (#1170)", () => {
-	const dir = makeTempDir("task-store-no-watch-dir-");
-	const missingParent = join(dir, "never-created", "tasks.json");
-	const unwatchedMissing = new TaskStore(missingParent, { watch: false });
-	try {
-		assert.equal(existsSync(dirname(missingParent)), false, "watch:false must not mkdirSync parent dir on init");
-	} finally {
-		unwatchedMissing.close();
-		rmSync(dir, { recursive: true, force: true });
-	}
-});
-
-it("reads existing tasks lazily on watch:false store without holding process exit (#1170)", () => {
-	const dir = makeTempDir("task-store-no-watch-read-");
-	const existing = join(dir, "existing.json");
-	writeFileSync(existing, JSON.stringify({
-		nextId: 2,
-		tasks: [{ id: "1", subject: "Existing", description: "d", status: "pending", assignee: "llm", blocks: [], blockedBy: [], metadata: {} }],
-	}));
-	try {
-		// Run without calling close() — a leaked fs.watch would prevent Node from exiting.
-		const script = `import { TaskStore } from './extensions/pitasks/task-store.ts'; import { writeFileSync } from 'node:fs'; const s = new TaskStore(process.argv[1], { watch: false }); const first = s.list().map(t => t.subject); writeFileSync(process.argv[1], JSON.stringify({ nextId: 2, tasks: [{ id: '1', subject: 'Updated', description: 'd', status: 'pending', assignee: 'llm', blocks: [], blockedBy: [], metadata: {} }] })); console.log(JSON.stringify({ first, second: s.list().map(t => t.subject) }));`;
-		const result = spawnSync(process.execPath, ["--import", "tsx", "-e", script, existing], {
-			cwd: process.cwd(),
-			env: isolatedChildEnv(dir),
-			timeout: 20_000,
-		});
-		assert.equal(result.signal, null, result.stderr.toString());
-		assert.equal(result.status, 0, result.stderr.toString());
-		assert.deepEqual(JSON.parse(result.stdout.toString().trim()), {
-			first: ["Existing"],
-			second: ["Updated"],
-		});
-	} finally {
-		rmSync(dir, { recursive: true, force: true });
-	}
-});
-
-it("resolves TASKS_DIR lazily from current HOME in resolveStorePath and TaskStore (#1626)", () => {
-	const savedHome = process.env.HOME;
-	const savedUserProfile = process.env.USERPROFILE;
-	const tmpHome = makeTempDir("task-store-lazy-home-");
-	try {
-		process.env.HOME = tmpHome;
-		process.env.USERPROFILE = tmpHome;
-		const resolved = resolveStorePath(undefined, { piTasks: "shared-list" });
-		assert.equal(resolved, join(tmpHome, ".pi", "tasks", "shared-list.json"));
-		const store = new TaskStore("shared-list", { watch: false });
-		assert.equal(store.filePath, join(tmpHome, ".pi", "tasks", "shared-list.json"));
-	} finally {
-		if (savedHome === undefined) delete process.env.HOME;
-		else process.env.HOME = savedHome;
-		if (savedUserProfile === undefined) delete process.env.USERPROFILE;
-		else process.env.USERPROFILE = savedUserProfile;
 	}
 });

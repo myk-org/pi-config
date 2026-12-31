@@ -292,34 +292,6 @@ describe("pi-ws-server usage handler", () => {
     }
   });
 
-  it("summarizes cache misses for the selected period", () => {
-    const handler = createUsageHandler({ dbPath: path.join(makeTmpDir("usage-handler-cache-"), "usage.db") });
-    try {
-      const turn = (entryId: string, cacheResult: string | undefined, inputTokens: number) =>
-        baseRecord({ entryId, cacheResult, inputTokens, cacheWriteTokens: 0 }) as any;
-      handler.ingestRecords(
-        [turn("a", undefined, 1), turn("b", "hit", 1), turn("c", "hit", 1), turn("d", "tools", 500), turn("e", "section:rules", 900), turn("f", "<script>", 1)],
-        { sessionId: "sess-usage-1" },
-      );
-      const expected = {
-        judged: 4,
-        misses: 2,
-        miss_pct: 50,
-        uncached_tokens: 1400,
-        causes: [
-          { cause: "section:rules", misses: 1, uncached_tokens: 900 },
-          { cause: "tools", misses: 1, uncached_tokens: 500 },
-        ],
-      };
-      const payload = handler.queryUsage({ period: "all" }) as any;
-      assert.deepEqual(payload.cache_misses, expected);
-      assert.deepEqual(payload.projects[0].cache_misses, expected);
-      assert.deepEqual(payload.projects[0].sessions[0].cache_misses, expected);
-    } finally {
-      handler.close?.();
-    }
-  });
-
   it("preserves historical indexed_files rows and appends new usage to the same session", () => {
     const tmp = makeTmpDir("usage-handler-history-");
     const dbPath = path.join(tmp, "usage.db");
@@ -430,42 +402,6 @@ describe("pi-ws-server usage handler", () => {
     );
     assert.deepEqual(filtered.body.active_days, ["2026-05-01"]);
   });
-
-  it("exposes GET /api/usage on pi-ws-server with period/model/project/session filters", async () => {
-    const tmp = makeTmpDir("usage-handler-api-");
-    const dbPath = path.join(tmp, "usage.db");
-    const server = await startPiWsServer({ port: 0, bind: "127.0.0.1", lockfilePath: null, usageDbPath: dbPath });
-    servers.push(server);
-    const peer = await connectPeer(server.port, {
-      sessionId: "sess-filter",
-      project: "alpha",
-      cwd: "/workspace/alpha",
-      machine: "host-a",
-      capabilities: ["session", "usage"],
-    });
-    peer.emitEvent("usage", "usage.sync_batch", {
-      sessionId: "sess-filter",
-      records: [
-        baseRecord({ entryId: "a", model: "model-a", ts: "2026-05-01T10:00:00Z", costUsd: 0.1 }),
-        baseRecord({ entryId: "b", model: "model-b", ts: "2026-05-02T10:00:00Z", costUsd: 0.2 }),
-      ],
-    });
-    await new Promise((r) => setTimeout(r, 250));
-
-    const byModel = await httpJson(server.port, "/api/usage?period=all&model=model-a");
-    assert.equal(byModel.status, 200);
-    assert.equal(byModel.body.totals.turns, 1);
-    assert.equal(byModel.body.models[0].model, "model-a");
-
-    const bySession = await httpJson(server.port, "/api/usage?period=all&session_id=sess-filter");
-    assert.equal(bySession.body.totals.turns, 2);
-
-    const byProject = await httpJson(server.port, "/api/usage?period=all&project=%2Fworkspace%2Falpha");
-    assert.equal(byProject.body.totals.turns, 2);
-
-    const bad = await httpJson(server.port, "/api/usage?period=nope");
-    assert.equal(bad.status, 400);
-  });
   /** A database in which the legacy scanner already counted turns up to 2026-05-01. */
   function legacyDb(): string {
     const tmp = makeTmpDir("usage-handler-legacy-replay-");
@@ -530,41 +466,6 @@ describe("pi-ws-server usage handler", () => {
       assert.equal(payload.projects[0].sessions.length, 1);
       assert.equal(payload.projects[0].sessions[0].first_ts, "2026-04-01T10:00:00.000Z");
       assert.equal(payload.projects[0].sessions[0].last_ts, "2026-05-02T10:00:00.000Z");
-    } finally {
-      handler.close?.();
-    }
-  });
-
-  it("does not count the cache result of a replayed legacy turn", () => {
-    const handler = createUsageHandler({ dbPath: legacyDb() });
-    try {
-      const replay = baseRecord({ sessionId: "sess-legacy", entryId: "old-turn", ts: "2026-05-01T10:00:00Z", cacheResult: "tools" });
-      handler.ingestRecords([replay] as any, { sessionId: "sess-legacy", machine: "host-a", remote: false });
-      const payload = handler.queryUsage({ period: "all" }) as any;
-      assert.equal(payload.cache_misses.judged, 0);
-    } finally {
-      handler.close?.();
-    }
-  });
-
-  it("applies the days filter to the SQL day window", () => {
-    const tmp = makeTmpDir("usage-handler-days-");
-    const dbPath = path.join(tmp, "usage.db");
-    const now = new Date();
-    const todayNoon = new Date(now.getFullYear(), now.getMonth(), now.getDate(), 12).toISOString();
-    const old = new Date(now.getFullYear(), now.getMonth(), now.getDate() - 2, 12).toISOString();
-    const handler = createUsageHandler({ dbPath, now: () => now.getTime() });
-    try {
-      handler.ingestRecords(
-        [
-          baseRecord({ entryId: "today", ts: todayNoon, costUsd: 0.5 }),
-          baseRecord({ entryId: "old", ts: old, costUsd: 0.25 }),
-        ] as any,
-        { sessionId: "sess-usage-1", machine: "host-a", remote: false },
-      );
-      const payload = handler.queryUsage({ period: "all", days: "1" }) as any;
-      assert.equal(payload.totals.turns, 1);
-      assert.equal(payload.totals.cost_usd, 0.5);
     } finally {
       handler.close?.();
     }

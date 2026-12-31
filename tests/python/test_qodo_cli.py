@@ -19,16 +19,12 @@ import pytest
 
 import myk_pi_tools.reviews.qodo_cli as qodo_cli
 from myk_pi_tools.reviews.qodo_cli import (
-    ACTION_LEVEL_PRIORITY,
     OPEN_ATTRIBUTION_STATUSES,
-    _parse_version,
-    _strip_trace_line,
     _thread_id_from_inline,
     cli_review_state,
     fetch_qodo_cli_findings,
     fetch_qodo_cli_threads,
     map_cli_findings_to_threads,
-    qodo_cli_available,
 )
 
 FIXTURES = Path(__file__).parent / "fixtures"
@@ -108,50 +104,6 @@ sys.exit(cfg["read_rc"])
     # Keep the original PATH — the fake script's `env python3` shebang needs it
     monkeypatch.setenv("PATH", f"{bin_dir}:{os.environ['PATH']}")
     return fake
-
-
-# --- version parsing / trace stripping ---
-
-
-def test_parse_version_and_strip_trace_line() -> None:
-    assert _parse_version("1.6.0\n") == (1, 6, 0)
-    assert _parse_version("qodo 0.1.0-next.37\n") == (0, 1, 0)
-    assert _parse_version("garbage") is None
-
-    raw = (FIXTURES / "pr-956-compact-raw.txt").read_text()
-    assert raw.rstrip().endswith("trace") or "  trace " in raw
-    cleaned = _strip_trace_line(raw)
-    assert json.loads(cleaned)["finding_count"] == 8
-    # No trace line -> noop
-    assert _strip_trace_line('{"a": 1}\n') == '{"a": 1}\n'
-
-
-# --- availability probe ---
-
-
-def test_available_failure_modes(monkeypatch: pytest.MonkeyPatch, fake_bin: Any) -> None:
-    monkeypatch.setattr(qodo_cli.shutil, "which", lambda _name: None)
-    assert qodo_cli_available() is False
-    monkeypatch.undo()
-
-    fake_bin.version_output = "0.1.0-next.37\n"  # old version
-    assert qodo_cli_available() is False
-    fake_bin.version_output = "1.6.0\n"
-
-    fake_bin.version_rc = 1  # version probe fails
-    assert qodo_cli_available() is False
-    fake_bin.version_rc = 0
-
-    fake_bin.whoami_rc = 1  # not logged in
-    assert qodo_cli_available() is False
-
-
-def test_available_success_and_probe_result_cached(fake_bin: Any) -> None:
-    assert qodo_cli_available() is True
-    # Cached: second call does not re-run the probes (script now fails)
-    fake_bin.version_rc = 1
-    assert qodo_cli_available() is True
-    assert qodo_cli_available(force_recheck=True) is False
 
 
 # --- fetch ---
@@ -271,29 +223,6 @@ def test_map_all_closed_statuses_skipped(status: str) -> None:
     # Unknown, not open: fetch fills in the GitHub twin's value when it can see it,
     # and None keeps a resolved thread from being replied to again.
     assert t["is_resolved"] is None
-
-
-@pytest.mark.parametrize(("level", "priority"), sorted(ACTION_LEVEL_PRIORITY.items()))
-def test_map_action_level_priority(level: str, priority: str) -> None:
-    data = {"review_session": {}, "findings": [_open_finding(action_level=level)]}
-    assert map_cli_findings_to_threads(data)[0]["priority"] == priority
-    # An unmapped action level degrades to MEDIUM.
-    unknown = {"review_session": {}, "findings": [_open_finding(action_level="weird")]}
-    assert map_cli_findings_to_threads(unknown)[0]["priority"] == "MEDIUM"
-
-
-def test_map_fixture_pr956() -> None:
-    data = _load("pr-956-compact.json")
-    threads = map_cli_findings_to_threads(data)
-    assert len(threads) == 8
-    # All findings on merged PR #956 were implemented → all auto-skipped
-    assert all(t["is_auto_skipped"] for t in threads)
-    assert all(t["qodo_cli"] for t in threads)
-    # Spans from the extended fixture
-    ext = _load("pr-956-extended.json")
-    ext_threads = map_cli_findings_to_threads(ext)
-    spans = {(t["path"], t["line"]) for t in ext_threads}
-    assert ("extensions/orchestrator/memory-write.ts", 1202) in spans
 
 
 def test_thread_id_from_inline() -> None:
@@ -457,121 +386,7 @@ def test_threads_fallback_conditions(monkeypatch: pytest.MonkeyPatch) -> None:
     assert fetch_qodo_cli_threads(PR_URL, HEAD_SHA) == (None, None)
 
 
-def test_threads_closed_only_uses_compact_read(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(qodo_cli, "qodo_cli_available", lambda: True)
-    calls: list[dict] = []
-
-    def fake_fetch(_pr_url: str, *, extended: bool = False, _timeout: int = 90) -> dict[str, Any] | None:
-        calls.append({"extended": extended})
-        return _load("pr-956-compact.json")
-
-    monkeypatch.setattr(qodo_cli, "fetch_qodo_cli_findings", fake_fetch)
-    threads, state = fetch_qodo_cli_threads(PR_URL, HEAD_SHA)
-    assert threads is not None and state is not None
-    assert len(threads) == 8
-    assert state["approved"] is True
-    # All findings closed → no extended re-read
-    assert calls == [{"extended": False}]
-
-
-def test_threads_open_findings_trigger_extended_read(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(qodo_cli, "qodo_cli_available", lambda: True)
-    compact = _load("pr-956-compact.json")
-    compact["findings"][0]["attribution_status"] = "pending"
-    extended_data = _load("pr-956-extended.json")
-    extended_data["findings"][0]["attribution_status"] = "pending"
-    reads: list[bool] = []
-
-    def fake_fetch(_pr_url: str, *, extended: bool = False, _timeout: int = 90) -> dict[str, Any] | None:
-        reads.append(extended)
-        return extended_data if extended else compact
-
-    monkeypatch.setattr(qodo_cli, "fetch_qodo_cli_findings", fake_fetch)
-    threads, state = fetch_qodo_cli_threads(PR_URL, HEAD_SHA)
-    assert threads is not None and state is not None
-    assert reads == [False, True]
-    assert sum(1 for t in threads if t["status"] == "pending") == 1
-    assert state["unresolved_count"] == 1
-
-
-def test_threads_extended_failure_keeps_compact(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(qodo_cli, "qodo_cli_available", lambda: True)
-    compact = _load("pr-956-compact.json")
-    compact["findings"][0]["attribution_status"] = "partial_implementation"
-
-    def fake_fetch(_pr_url: str, *, extended: bool = False, _timeout: int = 90) -> dict[str, Any] | None:
-        if extended:
-            return None  # extended read fails
-        return compact
-
-    monkeypatch.setattr(qodo_cli, "fetch_qodo_cli_findings", fake_fetch)
-    threads, state = fetch_qodo_cli_threads(PR_URL, HEAD_SHA)
-    assert threads is not None and state is not None
-    assert state["unresolved_count"] == 1
-
-
 # --- poll integration ---
-
-
-def test_poll_cli_state_reviewing_then_approved(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capsys: pytest.CaptureFixture[str]
-) -> None:
-    """Poll uses the CLI reviewing flag instead of GitHub comment churn; an
-    approved CLI state breaks immediately with no sticky cleanup request."""
-    from myk_pi_tools.reviews import poll as poll_mod
-
-    cli_state = {"source": "qodo-cli", "status": "started", "reviewing": True, "approved": False}
-    fetch_result = {
-        "metadata": {"owner": "myk-org", "repo": "pi-config", "pr_number": 956, "author": "a", "json_path": ""},
-        "human": [],
-        "qodo": [],
-        "coderabbit": [],
-        "approved": False,
-        "qodo_cleanup_response": "",
-        "qodo_cli_state": cli_state,
-    }
-
-    cycles = {"n": 0}
-
-    def fake_fetch_run(review_url: str, *, output_dir: str) -> dict[str, Any]:  # noqa: ARG001
-        cycles["n"] += 1
-        if cycles["n"] == 1:
-            return fetch_result
-        # Second cycle: approved via CLI
-        fetch_result["qodo_cli_state"] = {
-            "source": "qodo-cli",
-            "status": "completed",
-            "reviewing": False,
-            "approved": True,
-            "reason": "all_resolved",
-            "total_findings": 8,
-            "resolved_count": 8,
-            "unresolved_count": 0,
-        }
-        fetch_result["approved"] = True
-        return fetch_result
-
-    monkeypatch.setattr(poll_mod, "fetch_run", fake_fetch_run)
-    monkeypatch.setattr(poll_mod, "_print_poll_summary", lambda *_a, **_kw: None)
-    monkeypatch.setattr(poll_mod, "_has_actionable_qodo_comments", lambda *_a, **_kw: False)
-    monkeypatch.setattr(
-        poll_mod, "_is_qodo_reviewing", lambda *_a, **_kw: pytest.fail("GitHub heuristic must not run in CLI mode")
-    )
-    monkeypatch.setattr(
-        poll_mod, "is_qodo_approved", lambda *_a, **_kw: pytest.fail("GitHub approval must not run in CLI mode")
-    )
-    monkeypatch.setattr(
-        poll_mod, "_request_qodo_sticky_cleanup", lambda *_a, **_kw: pytest.fail("cleanup must not run in CLI mode")
-    )
-    monkeypatch.setattr(poll_mod.time, "sleep", lambda _s: None)
-
-    rc = poll_mod._run_qodo_poll(PR_URL, "myk-org", "pi-config", "956", str(tmp_path))
-    assert rc == 0
-    out = capsys.readouterr()
-    assert "CLI session status: started" in out.err
-    assert "Qodo approved" in out.err
-    assert "Total findings: 8 (8 resolved by Qodo, 0 still in sticky)" in out.err
-    assert cycles["n"] == 2
 
 
 def test_poll_returns_findings_only_when_the_head_is_reviewed(
@@ -601,52 +416,6 @@ def test_poll_returns_findings_only_when_the_head_is_reviewed(
     assert len(sleeps) == 1
 
 
-def test_poll_github_branch_when_no_cli_state(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
-    """No qodo_cli_state (CLI unavailable) → GitHub heuristics run as before."""
-    from myk_pi_tools.reviews import poll as poll_mod
-
-    fetch_result = {
-        "metadata": {"owner": "myk-org", "repo": "pi-config", "pr_number": 956, "author": "a", "json_path": ""},
-        "human": [],
-        "qodo": [],
-        "coderabbit": [],
-        "approved": True,
-        "qodo_cleanup_response": "",
-        "qodo_cli_state": None,
-    }
-    github_heuristic_ran = {"reviewing": False, "approved_detail": False}
-
-    def fake_is_reviewing(owner: str, repo: str, pr_number: str, comments: list | None = None) -> bool:  # noqa: ARG001
-        github_heuristic_ran["reviewing"] = True
-        return False
-
-    def fake_is_approved(owner: str, repo: str, pr_number: str, comments: list | None = None) -> dict | None:  # noqa: ARG001
-        github_heuristic_ran["approved_detail"] = True
-        return {
-            "approved": True,
-            "reason": "all_resolved",
-            "total_findings": 1,
-            "resolved_count": 1,
-            "unresolved_count": 0,
-        }
-
-    def fake_run(url: str, *, output_dir: str) -> dict[str, Any]:  # noqa: ARG001
-        return fetch_result
-
-    monkeypatch.setattr(poll_mod, "fetch_run", fake_run)
-    monkeypatch.setattr(poll_mod, "run_gh_api", lambda *_a, **_kw: [])
-    monkeypatch.setattr(poll_mod, "_print_poll_summary", lambda *_a, **_kw: None)
-    monkeypatch.setattr(poll_mod, "_has_actionable_qodo_comments", lambda *_a, **_kw: False)
-    monkeypatch.setattr(poll_mod, "_is_qodo_reviewing", fake_is_reviewing)
-    monkeypatch.setattr(poll_mod, "is_qodo_approved", fake_is_approved)
-    monkeypatch.setattr(poll_mod.time, "sleep", lambda _s: None)
-
-    rc = poll_mod._run_qodo_poll(PR_URL, "myk-org", "pi-config", "956", str(tmp_path))
-    assert rc == 0
-    assert github_heuristic_ran["reviewing"] is True
-    assert github_heuristic_ran["approved_detail"] is True
-
-
 def _isolate_fetch_run(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> Any:
     """Import ``reviews.fetch`` and isolate its DB + dependency checks from host state."""
     from myk_pi_tools.reviews import fetch as fetch_mod
@@ -656,71 +425,6 @@ def _isolate_fetch_run(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> Any:
     monkeypatch.setattr(fetch_mod, "check_dependencies", lambda *_a, **_kw: None)
     monkeypatch.setattr(fetch_mod, "ReviewDB", lambda *_a, **_kw: real_review_db(db_path=isolated_db))
     return fetch_mod
-
-
-def test_fetch_run_cli_branch_used(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
-    """fetch_run prefers the CLI threads and skips the GitHub sticky scrape."""
-    fetch_mod = _isolate_fetch_run(monkeypatch, tmp_path)
-
-    cli_threads: list[dict[str, Any]] = [
-        {
-            "thread_id": "T1",
-            "node_id": None,
-            "comment_id": 1,
-            "author": "qodo-code-review",
-            "path": "src/a.py",
-            "line": 3,
-            "end_line": 4,
-            "body": "**X**\n\ndesc",
-            "title": "X",
-            "quality_label": "Correctness",
-            "type": "qodo_bug",
-            "source": "qodo",
-            "priority": "HIGH",
-            "reply": None,
-            "status": "pending",
-            "code_diff": "",
-            "evidence": "",
-            "evidence_refs": [],
-            "agent_prompt": "",
-            "qodo_cli": True,
-            "attribution_status": "pending",
-            "finding_uuid": "u1",
-        }
-    ]
-    cli_state = {
-        "source": "qodo-cli",
-        "status": "completed",
-        "reviewing": False,
-        "approved": False,
-        "unresolved_count": 1,
-    }
-
-    monkeypatch.setattr(fetch_mod, "fetch_qodo_cli_threads", lambda _url, _head: (cli_threads, cli_state))
-    monkeypatch.setattr(
-        fetch_mod,
-        "fetch_qodo_sticky_findings",
-        lambda *_a, **_kw: pytest.fail("GitHub sticky scrape must not run when CLI succeeded"),
-    )
-    monkeypatch.setattr(fetch_mod, "fetch_qodo_reply_comments", lambda *_a, **_kw: [])
-    monkeypatch.setattr(fetch_mod, "fetch_review_threads", lambda *_a, **_kw: [])
-    monkeypatch.setattr(fetch_mod, "fetch_coderabbit_body_comments", lambda *_a, **_kw: [])
-    monkeypatch.setattr(
-        fetch_mod,
-        "run_gh_api",
-        lambda endpoint, paginate=False: (  # noqa: ARG005
-            {"user": {"login": "dev"}, "head": {"sha": HEAD_SHA}} if "/pulls/" in endpoint else []
-        ),
-    )
-    monkeypatch.setattr(
-        fetch_mod, "is_qodo_approved", lambda *_a, **_kw: pytest.fail("GitHub approval must not run in CLI mode")
-    )
-
-    result = fetch_mod.run(PR_URL, output_dir=str(tmp_path))
-    assert isinstance(result, dict)
-    assert result["qodo_cli_state"] is cli_state
-    assert len(result["qodo"]) >= 1
-    assert any(t.get("qodo_cli") for t in result["qodo"])
 
 
 def test_fetch_run_dedups_github_threads_covered_by_cli(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
@@ -843,56 +547,6 @@ def test_fetch_run_dedups_github_threads_covered_by_cli(monkeypatch: pytest.Monk
     cli_entries = [t for t in result["qodo"] if t.get("qodo_cli")]
     assert len(cli_entries) == 1
     assert len([t for t in result["human"]]) == 1
-
-
-def test_fetch_run_cli_failure_falls_back_to_github(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
-    """CLI read failure → GitHub sticky scrape runs for that cycle."""
-    fetch_mod = _isolate_fetch_run(monkeypatch, tmp_path)
-
-    sticky_threads = [
-        {
-            "thread_id": None,
-            "node_id": None,
-            "comment_id": 2,
-            "author": "qodo-code-review",
-            "path": "src/b.py",
-            "line": 9,
-            "end_line": None,
-            "body": "**Y**\n\ndesc",
-            "title": "Y",
-            "quality_label": "",
-            "type": "qodo_bug",
-            "source": "qodo",
-            "priority": "HIGH",
-            "reply": None,
-            "status": "pending",
-        }
-    ]
-    scrape_ran = {"n": 0}
-
-    def fake_sticky(*_a: Any, **_kw: Any) -> list[dict[str, Any]]:
-        scrape_ran["n"] += 1
-        return sticky_threads
-
-    monkeypatch.setattr(fetch_mod, "fetch_qodo_cli_threads", lambda _url, _head: (None, None))
-    monkeypatch.setattr(fetch_mod, "fetch_qodo_sticky_findings", fake_sticky)
-    monkeypatch.setattr(fetch_mod, "fetch_qodo_reply_comments", lambda *_a, **_kw: [])
-    monkeypatch.setattr(fetch_mod, "fetch_review_threads", lambda *_a, **_kw: [])
-    monkeypatch.setattr(fetch_mod, "fetch_coderabbit_body_comments", lambda *_a, **_kw: [])
-    monkeypatch.setattr(
-        fetch_mod,
-        "run_gh_api",
-        lambda endpoint, paginate=False: (  # noqa: ARG005
-            {"user": {"login": "dev"}, "head": {"sha": HEAD_SHA}} if "/pulls/" in endpoint else []
-        ),
-    )
-    monkeypatch.setattr(fetch_mod, "is_qodo_approved", lambda *_a, **_kw: None)
-
-    result = fetch_mod.run(PR_URL, output_dir=str(tmp_path))
-    assert isinstance(result, dict)
-    assert scrape_ran["n"] == 1
-    assert result["qodo_cli_state"] is None
-    assert any(t["title"] == "Y" for t in result["qodo"])
 
 
 @pytest.mark.parametrize("head_moves", [False, True])

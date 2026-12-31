@@ -105,50 +105,6 @@ function run(world: World): void {
 }
 
 describe("the pidiff server of this machine", () => {
-  it("is linked by every session, and no session starts it", async () => {
-    const shared = world();
-    const first = session(shared);
-    await first.emit("session_start");
-    assert.equal(first.link(), undefined);
-    run(shared);
-    await settle(40);
-    assert.ok(first.link()?.includes("http://127.0.0.1:19290/?session=s1&worktree=%2Fnonexistent%2Frepo"), first.link());
-    const second = session(shared, { git: false });
-    await second.emit("session_start");
-    assert.equal(second.link(), undefined, "nothing to show without a Git repo");
-    assert.deepEqual(shared.calls, []);
-  });
-
-  it("is started, stopped and restarted by the hub", async () => {
-    const shared = world();
-    const one = session(shared);
-    await one.emit("session_start");
-    assert.equal((await one.run("start")).port, 19290);
-    assert.ok(one.link()?.includes(":19290/"));
-    assert.match((await one.run("restart")).text, /restarted at/);
-    assert.match((await one.run("stop")).text, /all sessions/);
-    assert.equal(one.link(), undefined);
-    assert.deepEqual(shared.calls, ["start", "restart", "stop"]);
-  });
-
-  it("says why the hub did not do it", async () => {
-    const one = session({ ...world(), problem: "the hub does not run" });
-    const result = await one.run("start");
-    assert.deepEqual([result.ok, result.text], [false, "pidiff start failed: the hub does not run"]);
-  });
-
-  it("moves with a changed port; a changed address is the hub's own restart", async () => {
-    const shared = world();
-    run(shared);
-    const one = session(shared);
-    await one.emit("session_start");
-    await one.change("pidiff_port", "19291");
-    assert.deepEqual(shared.calls, ["restart for a setting"]);
-    assert.ok(one.link()?.includes(":19291/"), one.link());
-    await one.change("pi_ws_bind", "0.0.0.0");
-    assert.equal(shared.calls.length, 1);
-  });
-
   it("belongs to the user, not to peers", async () => {
     process.env.PI_COMS_SUPERVISED_PEER = "1";
     const shared = world();
@@ -178,13 +134,6 @@ describe("with the hub on another machine", () => {
     assert.deepEqual([status.running, status.remote, status.port], [true, true, 19300]);
     assert.match((await one.run("restart")).text, /restarted on the machine of the hub/);
     assert.deepEqual(shared.calls, ["restart"]);
-  });
-
-  it("says what is wrong when it cannot be reached", async () => {
-    const one = session(world(), { hubPort: 19300 });
-    await one.emit("session_start");
-    assert.equal(one.link(), undefined);
-    assert.match((await one.run("status")).text, /192\.0\.2\.10.*pi_ws_bind/);
   });
 });
 

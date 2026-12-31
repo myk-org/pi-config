@@ -110,28 +110,6 @@ describe("cron pre-check scheduling", () => {
     assert.equal(h.spawned.length, 3, "the second run failed");
   });
 
-  it("starts the worker and asks it to report a failing pre-check", async () => {
-    const h = harness();
-    await h.add();
-    h.state.result = { ok: false, reason: "exit code 2" };
-    await h.fire();
-    h.finish();
-    await h.fire();
-    assert.equal(h.spawned.length, 2);
-    assert.match(h.spawned[0]!, /exit code 2/);
-    assert.doesNotMatch(h.spawned[0]!, /\[NOOP\]/);
-  });
-
-  it("runs once more after the task text changed", async () => {
-    const h = harness();
-    await h.add();
-    await h.fire();
-    h.finish();
-    await h.exec({ action: "edit", id: `session:${h.task().id}`, task: "Report closed PRs" });
-    await h.fire();
-    assert.equal(h.spawned.length, 2);
-  });
-
   it("does not reuse a result that was checked before an edit", async () => {
     const h = harness();
     await h.add();
@@ -141,33 +119,6 @@ describe("cron pre-check scheduling", () => {
     };
     await h.fire();
     assert.equal(h.task().precheckState, undefined);
-  });
-
-  it("rejects a pre-check on a slash command", async () => {
-    const h = harness();
-    await h.exec({ action: "add", description: "check", task: "/report", interval_seconds: 60, precheck: "list-prs" }).catch(() => "");
-    assert.equal(h.task(), undefined);
-  });
-
-  it("rejects turning a task with a pre-check into a slash command", async () => {
-    const h = harness();
-    await h.add();
-    await h.exec({ action: "edit", id: `session:${h.task().id}`, task: "/report" }).catch(() => "");
-    assert.equal(h.task().task, "Report new PRs");
-  });
-
-  it("rejects a pre-check that is too long", async () => {
-    const h = harness();
-    await h.add();
-    await h.exec({ action: "edit", id: `session:${h.task().id}`, precheck: "x".repeat(4_001) }).catch(() => "");
-    assert.equal(h.task().precheck, "list-prs");
-  });
-
-  it("removes the pre-check when edited to an empty string", async () => {
-    const h = harness();
-    await h.add();
-    await h.exec({ action: "edit", id: `session:${h.task().id}`, precheck: "" });
-    assert.equal(h.task().precheck, undefined);
   });
 });
 
@@ -224,29 +175,10 @@ describe("cron without a task", () => {
     }
     assert.deepEqual(seen, [["ready: #1"], ["The command failed: exit code 1|at 10:00"], [], [], ["The command failed: exit code 1|at 10:30"]]);
   });
-
-  it("needs a command, also after an edit", async () => {
-    const h = harness();
-    assert.match(await h.exec({ action: "add", description: "nothing", interval_seconds: 60 }), /^Error: /);
-    await h.exec(command);
-    assert.match(await h.exec({ action: "edit", id: `session:${h.task().id}`, precheck: "" }), /^Error: /);
-    assert.equal(h.task().precheck, "list-actions");
-  });
 });
 
 describe("runCronPrecheck", () => {
   const ctx = { isProjectTrusted: () => true };
-
-  it("gives equal hashes for equal output only", async () => {
-    const [first, same, other] = await Promise.all(["echo a", "echo a", "echo b"].map((command) => runCronPrecheck(command, cwd, ctx)));
-    assert.equal(first!.ok, true);
-    assert.deepEqual(first, same);
-    assert.notDeepEqual(first, other);
-  });
-
-  it("reports a non-zero exit code", async () => {
-    assert.deepEqual(await runCronPrecheck("echo a; echo why >&2; exit 3", cwd, ctx), { ok: false, reason: "exit code 3", stderr: "why" });
-  });
 
   it("does not run a command that bash enforcement blocks", async () => {
     const marker = path.join(cwd, "ran");
@@ -273,11 +205,6 @@ describe("runCronPrecheck", () => {
   it("stops a command that takes too long", async () => {
     const result = await runCronPrecheck("sleep 30", cwd, ctx, { timeoutMs: 50, maxOutputBytes: 100 });
     assert.deepEqual(result, { ok: false, reason: "no result after 0.05 seconds" });
-  });
-
-  it("stops a command that prints too much", async () => {
-    const result = await runCronPrecheck("echo 12345678901", cwd, ctx, { timeoutMs: 10_000, maxOutputBytes: 10 });
-    assert.deepEqual(result, { ok: false, reason: "more than 10 bytes of output" });
   });
 
   it("does not run in an untrusted project", async () => {

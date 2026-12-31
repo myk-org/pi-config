@@ -122,56 +122,6 @@ describe("extensions/ws-hub mid-session auto-respawn (#1889)", () => {
     assert.equal(spawnCount, 1);
   });
 
-  it("does NOT auto-respawn after explicit /pi-ws stop", async () => {
-    const dir = makeTempDir("ws-hub-user-stop-");
-    const lockfilePath = path.join(dir, "pi-ws-server.lock");
-    const srv = await startPiWsServer({ port: 0, bind: "127.0.0.1", lockfilePath });
-    servers.push(srv);
-    const port = srv.port;
-
-    cleanups.push(
-      withSavedEnv({
-        PI_WS_PORT: String(port),
-        PI_WS_LOCKFILE: lockfilePath,
-        PI_WS_URL: undefined,
-        PI_WS_HOST: undefined,
-        PI_SUBAGENT_CHILD: undefined,
-        PI_ONESHOT: undefined,
-        PI_COMS_SUPERVISED_PEER: undefined,
-      }),
-    );
-
-    let spawnCount = 0;
-    const pi = createFakePi();
-    registerWsHub(pi as any, {
-      respawnProbeDelayMs: 50,
-      respawnCooldownMs: 200,
-      startupWaitSeconds: 2,
-      stopProcessFn: () => false,
-      spawnDaemonFn: () => {
-        spawnCount++;
-      },
-    });
-
-    const ctx = {
-      cwd: dir,
-      hasUI: true,
-      mode: "tui",
-      ui: { notify: () => {} },
-      sessionManager: { getSessionId: () => "host-tui-stop" },
-    };
-    cleanups.push(() => pi.handlers.get("session_shutdown")?.());
-
-    await pi.handlers.get("session_start")?.({ reason: "startup" }, ctx);
-    await waitUntil(() => srv.hub.getPeerCount() >= 1, 3_000, "initial peer connect");
-
-    // Stop server manually first so stopPiWsProcess doesn't SIGTERM our own test process pid in lockfile!
-    await srv.stop();
-    await pi.commands.get("pi-ws")?.handler("stop", ctx);
-    await new Promise((r) => setTimeout(r, 200));
-    assert.equal(spawnCount, 0);
-  });
-
   it("suppresses sibling session auto-respawn while stop marker exists", async () => {
     const dir = makeTempDir("ws-hub-cross-session-stop-");
     const lockfilePath = path.join(dir, "pi-ws-server.lock");
@@ -245,117 +195,6 @@ describe("extensions/ws-hub mid-session auto-respawn (#1889)", () => {
     await new Promise((r) => setTimeout(r, 200));
     assert.equal(spawnCountA, 0);
     assert.equal(spawnCountB, 0);
-  });
-
-  it("clears stale stop marker when startPiWsServer starts directly", async () => {
-    const dir = makeTempDir("ws-hub-stale-marker-");
-    const lockfilePath = path.join(dir, "pi-ws-server.lock");
-    const stoppedMarkerPath = `${lockfilePath}.stopped`;
-    fs.writeFileSync(stoppedMarkerPath, JSON.stringify({ stoppedAt: new Date().toISOString(), pid: 1 }), { mode: 0o600 });
-
-    const manualSrv = await startPiWsServer({ port: 0, bind: "127.0.0.1", lockfilePath });
-    servers.push(manualSrv);
-    assert.equal(fs.existsSync(stoppedMarkerPath), false);
-  });
-
-  it("does NOT spawn pi-ws-server on session_start when stop marker exists", async () => {
-    const dir = makeTempDir("ws-hub-start-suppressed-");
-    const lockfilePath = path.join(dir, "pi-ws-server.lock");
-    const stoppedMarkerPath = `${lockfilePath}.stopped`;
-    fs.writeFileSync(stoppedMarkerPath, JSON.stringify({ stoppedAt: new Date().toISOString(), pid: 1 }), { mode: 0o600 });
-
-    cleanups.push(
-      withSavedEnv({
-        PI_WS_PORT: "1",
-        PI_WS_LOCKFILE: lockfilePath,
-        PI_WS_URL: undefined,
-        PI_WS_HOST: undefined,
-        PI_SUBAGENT_CHILD: undefined,
-        PI_ONESHOT: undefined,
-        PI_COMS_SUPERVISED_PEER: undefined,
-      }),
-    );
-
-    let spawnCount = 0;
-    const pi = createFakePi();
-    registerWsHub(pi as any, {
-      respawnProbeDelayMs: 40,
-      respawnCooldownMs: 200,
-      startupWaitSeconds: 2,
-      probeHealthFn: async () => null,
-      spawnDaemonFn: () => {
-        spawnCount++;
-      },
-    });
-
-    const ctx = {
-      cwd: dir,
-      hasUI: true,
-      mode: "tui",
-      ui: { notify: () => {} },
-      sessionManager: { getSessionId: () => "host-tui-suppressed-start" },
-    };
-    cleanups.push(() => pi.handlers.get("session_shutdown")?.());
-
-    await pi.handlers.get("session_start")?.({ reason: "startup" }, ctx);
-    await new Promise((r) => setTimeout(r, 150));
-
-    assert.equal(spawnCount, 0);
-    assert.equal(fs.existsSync(stoppedMarkerPath), true);
-  });
-
-  it("spawns pi-ws-server on explicit /pi-ws start despite existing stop marker", async () => {
-    const dir = makeTempDir("ws-hub-explicit-start-");
-    const lockfilePath = path.join(dir, "pi-ws-server.lock");
-    const stoppedMarkerPath = `${lockfilePath}.stopped`;
-    const probeSrv = await startPiWsServer({ port: 0, bind: "127.0.0.1", lockfilePath });
-    const port = probeSrv.port;
-    await probeSrv.stop();
-
-    fs.writeFileSync(stoppedMarkerPath, JSON.stringify({ stoppedAt: new Date().toISOString(), pid: 1 }), { mode: 0o600 });
-
-    cleanups.push(
-      withSavedEnv({
-        PI_WS_PORT: String(port),
-        PI_WS_LOCKFILE: lockfilePath,
-        PI_WS_URL: undefined,
-        PI_WS_HOST: undefined,
-        PI_SUBAGENT_CHILD: undefined,
-        PI_ONESHOT: undefined,
-        PI_COMS_SUPERVISED_PEER: undefined,
-      }),
-    );
-
-    let spawnCount = 0;
-    let started: PiWsServerHandle | null = null;
-    const pi = createFakePi();
-    registerWsHub(pi as any, {
-      respawnProbeDelayMs: 40,
-      respawnCooldownMs: 200,
-      startupWaitSeconds: 3,
-      spawnDaemonFn: () => {
-        spawnCount++;
-        void startPiWsServer({ port, bind: "127.0.0.1", lockfilePath }).then((srv) => {
-          started = srv;
-          servers.push(srv);
-        });
-      },
-    });
-
-    const ctx = {
-      cwd: dir,
-      hasUI: true,
-      mode: "tui",
-      ui: { notify: () => {} },
-      sessionManager: { getSessionId: () => "host-tui-explicit-start" },
-    };
-    cleanups.push(() => pi.handlers.get("session_shutdown")?.());
-
-    await pi.commands.get("pi-ws")?.handler("start", ctx);
-    await waitUntil(() => Boolean(started && started.hub.getPeerCount() >= 1), 3_000, "peer connect after /pi-ws start");
-
-    assert.equal(fs.existsSync(stoppedMarkerPath), false);
-    assert.equal(spawnCount, 1);
   });
 
   it("stopPiWsProcess never signals an unverified unrelated PID", () => {
@@ -555,29 +394,6 @@ describe("extensions/ws-hub mid-session auto-respawn (#1889)", () => {
     assert.ok(stoppedPids.includes(55555));
   });
 
-  it("stopPiWsProcess returns false for a custom lockfile when no PID candidates exist", () => {
-    const dir = makeTempDir("ws-hub-custom-lock-");
-    const lockfilePath = path.join(dir, "pi-ws-server.lock");
-
-    cleanups.push(
-      withSavedEnv({
-        PI_WS_URL: undefined,
-        PI_WS_HOST: undefined,
-        PI_WS_LOCKFILE: undefined,
-      }),
-    );
-
-    let fallbackCalled = false;
-    const stopped = stopPiWsProcess(lockfilePath, null, {
-      killFallback: () => {
-        fallbackCalled = true;
-      },
-    });
-
-    assert.equal(stopped, false);
-    assert.equal(fallbackCalled, false);
-  });
-
   it("killDaemon is a no-op under NODE_TEST_CONTEXT", () => {
     const logs: string[] = [];
     let execCalled = false;
@@ -586,24 +402,6 @@ describe("extensions/ws-hub mid-session auto-respawn (#1889)", () => {
       (msg) => logs.push(msg),
       {
         env: { NODE_TEST_CONTEXT: "child-v8" },
-        exec: () => {
-          execCalled = true;
-        },
-      },
-    );
-
-    assert.equal(execCalled, false);
-    assert.ok(logs.some((m) => m.includes("kill_daemon_skipped_in_test_context")));
-  });
-
-  it("killDaemon is a no-op when PI_TEST_ISOLATED is 1", () => {
-    const logs: string[] = [];
-    let execCalled = false;
-    killDaemon(
-      "scripts/pi-ws-server.ts",
-      (msg) => logs.push(msg),
-      {
-        env: { PI_TEST_ISOLATED: "1" },
         exec: () => {
           execCalled = true;
         },

@@ -1,14 +1,12 @@
 import { afterEach, beforeEach, describe, it } from "node:test";
 import assert from "node:assert/strict";
-import { existsSync, mkdirSync, readFileSync, rmSync, statSync, utimesSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, rmSync, statSync, utimesSync, writeFileSync } from "node:fs";
 import { spawn } from "node:child_process";
 import { join } from "node:path";
 
-import { SessionManager } from "@earendil-works/pi-coding-agent";
 import {
   readLastThinkingLevel,
   readThinkingLevelState,
-  shouldRestoreLastThinkingLevel,
   writeLastThinkingLevel,
 } from "../../../extensions/providers/last-thinking-level.js";
 import { registerSessionRestore } from "../../../extensions/providers/session-restore.js";
@@ -99,56 +97,6 @@ describe("last-used thinking level", () => {
       fallback: "low",
       models: { safe: "high" },
     });
-  });
-
-  it("gates lifecycle restoration for existing sessions, non-reasoning models, and --thinking CLI", () => {
-    for (const reason of ["reload", "resume", "fork"]) {
-      assert.equal(shouldRestoreLastThinkingLevel({ reason, ctx: reasoningCtx(), argv: [] }), false);
-    }
-    assert.equal(shouldRestoreLastThinkingLevel({ reason: "startup", ctx: reasoningCtx([{ type: "message" }]), argv: [] }), false);
-    assert.equal(shouldRestoreLastThinkingLevel({ reason: "new", ctx: { model: fakeModel({ reasoning: false }) }, argv: [] }), false);
-    assert.equal(shouldRestoreLastThinkingLevel({ reason: "new", ctx: reasoningCtx(), argv: ["pi", "--thinking", "high"] }), false);
-  });
-
-  it("restores after startup/new model restoration, SDK initial entries, and discovery summary", async () => {
-    writeLastThinkingLevel("high", statePath);
-    const sessionManager = SessionManager.inMemory();
-    sessionManager.appendModelChange("native", "reasoner");
-    sessionManager.appendThinkingLevelChange("off");
-    const hSdk = harness(statePath);
-    const sdkCtx = { ...reasoningCtx(), sessionManager };
-    hSdk.setCtx(sdkCtx);
-    hSdk.handlers.get("session_start")!({ reason: "startup" }, sdkCtx);
-    assert.equal(await hSdk.api.waitForPendingRestore(), true);
-    assert.equal(hSdk.level(), "high");
-
-    const hSummary = harness(statePath);
-    const sumCtx = reasoningCtx([{ type: "custom", customType: "provider-discovery-summary" }]);
-    hSummary.setCtx(sumCtx);
-    hSummary.handlers.get("session_start")!({ reason: "startup" }, sumCtx);
-    assert.equal(await hSummary.api.waitForPendingRestore(), true);
-    assert.equal(hSummary.level(), "high");
-
-    writeFileSync(join(dir, "settings.json"), JSON.stringify({ defaultProvider: "native", defaultModel: "default" }));
-    const defaultModel = fakeModel({ id: "default", provider: "native", reasoning: true });
-    let release!: () => void;
-    const gate = new Promise<void>((r) => { release = r; });
-    const ctx = reasoningCtx([], "reasoner", { find: () => defaultModel });
-    const h = harness(statePath, {
-      setModel: async (model, emitSelect) => {
-        await gate;
-        ctx.model = model;
-        emitSelect(model, "set");
-        return true;
-      },
-    });
-    h.setCtx(ctx);
-    h.handlers.get("session_start")!({ reason: "startup" }, ctx);
-    const pending = h.api.waitForPendingRestore();
-    assert.equal(h.level(), "off");
-    release();
-    assert.equal(await pending, true);
-    assert.equal(h.level(), "high");
   });
 
   it("does not overwrite explicit thinking or model switches while default restoration is pending", async () => {

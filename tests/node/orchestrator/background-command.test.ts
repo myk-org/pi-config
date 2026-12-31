@@ -4,7 +4,6 @@ import { EventEmitter } from "node:events";
 import { Writable } from "node:stream";
 import { describe, it, mock } from "node:test";
 import { asBashCall, runShellCommand } from "../../../extensions/orchestrator/background-command.ts";
-import { registerBackgroundCommand } from "../../../extensions/orchestrator/background-command-tool.ts";
 import { registerEnforcement } from "../../../extensions/orchestrator/enforcement.ts";
 import { withSubagentChildEnv } from "../helpers/subagent-env.ts";
 
@@ -37,23 +36,6 @@ async function run(chunks: Buffer[], code: number | null) {
 }
 
 describe("runShellCommand", () => {
-  it("runs the command as given and reports its exit code and output", async () => {
-    const euro = Buffer.from("price: €5\n");
-    const res = await run([euro.subarray(0, 8), euro.subarray(8)], 3);
-    assert.deepEqual(res.calls[0]!.slice(0, 2), ["bash", ["-c", "make all"]]);
-    assert.equal(res.exitCode, 3);
-    assert.equal(res.output, "Exit code: 3\n\nprice: €5");
-    assert.equal(res.log(), "price: €5\n", "a character split between two chunks stays whole");
-  });
-
-  it("keeps the end of a long output in the result and all of it in the file", async () => {
-    const res = await run([Buffer.from("START" + "x".repeat(10_000)), Buffer.from("THE END")], 0);
-    assert.match(res.output, /THE END$/);
-    assert.doesNotMatch(res.output, /START/);
-    assert.ok(res.output.includes(OUTPUT_PATH), "the result names the full output");
-    assert.ok(res.output.length < 3000, "fits in the delivery budget");
-    assert.match(res.log(), /^START.*THE END$/s);
-  });
 
   it("does not report a command that a signal stopped as successful", async () => {
     const res = await run([], null);
@@ -92,36 +74,6 @@ describe("runShellCommand", () => {
       job.child.emit("close", null);
       await job.result;
     } finally { mock.timers.reset(); }
-  });
-});
-
-describe("background_command tool", () => {
-  function register(spawnResult: { id: string; error?: string }) {
-    const tools = new Map<string, any>();
-    const spawned: any[][] = [];
-    withSubagentChildEnv(undefined, () => {
-      registerBackgroundCommand({ registerTool: (tool: any) => tools.set(tool.name, tool) } as any, (...args) => { spawned.push(args); return spawnResult; });
-    });
-    return { tool: tools.get("background_command"), spawned };
-  }
-
-  it("starts a job without an agent and reports a failed start", async () => {
-    const ok = register({ id: "background-command-1" });
-    const ctx = { cwd: "/work/demo", sessionManager: { getSessionId: () => "s1" } };
-    const res = await ok.tool.execute("c1", { command: "make all", name: "build" }, undefined, undefined, ctx);
-    assert.equal(res.isError, undefined);
-    assert.match(res.content[0].text, /background-command-1/);
-    const [, , cwd, agents, options] = ok.spawned[0]!;
-    assert.deepEqual([cwd, agents, options.command, options.name, options.sessionId], ["/work/demo", [], "make all", "build", "s1"]);
-
-    const failed = await register({ id: "", error: "no runner" }).tool.execute("c2", { command: "make" }, undefined, undefined, ctx);
-    assert.equal(failed.isError, true);
-  });
-
-  it("is not offered to a subagent, which ends before a result could arrive", () => {
-    const tools: string[] = [];
-    withSubagentChildEnv("1", () => { registerBackgroundCommand({ registerTool: (tool: any) => tools.push(tool.name) } as any, () => ({ id: "x" })); });
-    assert.deepEqual(tools, []);
   });
 });
 

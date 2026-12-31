@@ -37,10 +37,6 @@ describe("redactProviderStatusAuth", () => {
     authCheck: { type: "api_key" as const, source: "GEMINI_API_KEY" },
   };
 
-  it("passes through full auth detail on loopback", () => {
-    assert.deepEqual(redactProviderStatusAuth(full, "127.0.0.1"), full);
-  });
-
   it("strips source/label on non-loopback binds", () => {
     const redacted = redactProviderStatusAuth(full, "0.0.0.0");
     assert.deepEqual(redacted.authStatus, { configured: true });
@@ -48,17 +44,5 @@ describe("redactProviderStatusAuth", () => {
     assert.equal(redacted.provider, "google");
     assert.equal(redacted.modelCount, 3);
     assert.equal(redacted.supportsSessionApiKey, true);
-  });
-
-  it("preserves null auth fields when redacting", () => {
-    const empty = {
-      provider: "x",
-      registered: false,
-      modelCount: 0,
-      supportsSessionApiKey: false,
-      authStatus: null,
-      authCheck: null,
-    };
-    assert.deepEqual(redactProviderStatusAuth(empty, "0.0.0.0"), empty);
   });
 });

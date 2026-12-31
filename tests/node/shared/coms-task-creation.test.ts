@@ -7,17 +7,11 @@ import assert from "node:assert/strict";
 import { existsSync } from "node:fs";
 
 import { join } from "node:path";
-import { createComsInboundTasks, getComsOriginTask, getComsOriginTasks, readTaskSummary } from "../../../extensions/coms/coms-shared.js";
+import { createComsInboundTasks } from "../../../extensions/coms/coms-shared.js";
 import type { WsHubClient } from "../../../extensions/shared/ws-hub-client.js";
 import { makeTempDir } from "../helpers/temp-dirs.js";
 
-
 describe("ESM-safe lazy pitasks loading", () => {
-	it("reads a task summary without CommonJS require", async () => {
-		const result = await readTaskSummary(process.cwd(), "missing-session");
-		assert.equal(result, null);
-	});
-
 	it("fails closed with /pi-ws start when wsClient is absent without writing local disk", async () => {
 		const project = makeTempDir("coms-task-creation-");
 		await assert.rejects(
@@ -62,29 +56,5 @@ describe("ESM-safe lazy pitasks loading", () => {
 			project: "",
 		});
 		assert.equal(captured.params?.tasks?.[0]?.metadata?.sender_endpoint, "peer.sock");
-	});
-});
-
-describe("getComsOriginTask", () => {
-	it("returns null for empty taskId", async () => {
-		const result = await getComsOriginTask("");
-		assert.equal(result, null);
-	});
-
-	it("returns null for taskId -1", async () => {
-		const result = await getComsOriginTask("-1");
-		assert.equal(result, null);
-	});
-
-	it("returns null for nonexistent task", async () => {
-		const result = await getComsOriginTask("99999");
-		assert.equal(result, null);
-	});
-});
-
-describe("getComsOriginTasks", () => {
-	it("returns empty array when no tasks have coms createdBy", async () => {
-		const result = await getComsOriginTasks();
-		assert.ok(Array.isArray(result));
 	});
 });

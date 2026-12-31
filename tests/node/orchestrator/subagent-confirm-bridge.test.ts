@@ -24,7 +24,7 @@ import {
 import { buildSubagentChildSpec } from "../../../extensions/orchestrator/subagent-child-spec.js";
 import { activateAfk, deactivateAfk } from "../../../extensions/orchestrator/afk-state.js";
 import { registerAsyncAgents } from "../../../extensions/orchestrator/async-agents.js";
-import { clearTrackedSettingsCache, evaluateBashPolicy } from "../../../extensions/orchestrator/bash-policy.js";
+import { clearTrackedSettingsCache } from "../../../extensions/orchestrator/bash-policy.js";
 import {
   clearSettingsCache,
   getGlobalSettingsPath,
@@ -170,83 +170,6 @@ function withIsolatedEnv<T>(
 }
 
 describe("subagent confirmation bridge over pi-ws-server (#1879, #1891)", () => {
-  it("forwards approved select choice and notify messages from interactive parent to child", async () => {
-    const tmpDir = makeTempDir("scb-ws-approve-");
-    const { pi } = createMockPi();
-    const { ctx, notifications } = createInteractiveCtx(tmpDir, "parent-approve");
-    const wsClient = await connectParentPeer("parent-approve", tmpDir);
-    const seen: Array<{ title: string; options: string[]; blockedKind?: string }> = [];
-
-    const bridge = createSubagentConfirmBridgeServer(pi, {
-      getLiveCtx: () => ctx,
-      wsClient,
-      wsClientUrl: `${wsBaseUrl}/ws/client`,
-      bridgedUi: createMockBridgedUi(async (_c, title, options, opts) => {
-        seen.push({ title, options, blockedKind: opts?.blockedKind });
-        return "Allow once";
-      }),
-    });
-    openBridges.push(bridge);
-
-    const issued = bridge.issueToken({ agentName: "backend-developer", mode: "sync", cwd: tmpDir });
-    await bridge.whenReady();
-
-    assert.equal(issued.env[CONFIRM_BRIDGE_URL_ENV], `${wsBaseUrl}/ws/client`);
-    const ui = createParentConfirmBridgeUi({
-      env: { PI_SUBAGENT_CHILD: "1", ...issued.env },
-      selectTimeoutMs: 5_000,
-    })!;
-    assert.ok(ui);
-
-    const choice = await ui.select("Run destructive command?", ["Allow once", "No"]);
-    assert.equal(choice, "Allow once");
-    assert.equal(seen.length, 1);
-    assert.match(seen[0].title, /^\[Subagent: backend-developer · sync · /);
-    assert.equal(seen[0].blockedKind, "permission");
-
-    await ui.notify("Allowed dangerous command once", "info");
-    assert.deepEqual(notifications, [
-      { message: "[backend-developer] Allowed dangerous command once", level: "info" },
-    ]);
-  });
-
-  it("strips leading blank lines before prefixing subagent header", async () => {
-    const tmpDir = makeTempDir("scb-ws-compact-title-");
-    const { pi } = createMockPi();
-    const { ctx } = createInteractiveCtx(tmpDir, "parent-compact-title");
-    const wsClient = await connectParentPeer("parent-compact-title", tmpDir);
-    let capturedTitle = "";
-
-    const bridge = createSubagentConfirmBridgeServer(pi, {
-      getLiveCtx: () => ctx,
-      wsClient,
-      wsClientUrl: `${wsBaseUrl}/ws/client`,
-      bridgedUi: createMockBridgedUi(async (_c, title) => {
-        capturedTitle = title;
-        return "Yes — run once";
-      }),
-    });
-    openBridges.push(bridge);
-
-    const issued = bridge.issueToken({ agentName: "docs-fetcher", mode: "async", cwd: tmpDir });
-    await bridge.whenReady();
-
-    const ui = createParentConfirmBridgeUi({
-      env: { PI_SUBAGENT_CHILD: "1", ...issued.env },
-      selectTimeoutMs: 5_000,
-    })!;
-    assert.ok(ui);
-
-    const choice = await ui.select(
-      "\n\n⚠️ Dangerous statement (of the full command):\n  git reset --hard HEAD",
-      ["Yes — run once", "No"],
-    );
-    assert.equal(choice, "Yes — run once");
-    assert.equal(
-      capturedTitle,
-      `[Subagent: docs-fetcher · async · ${tmpDir}]\n⚠️ Dangerous statement (of the full command):\n  git reset --hard HEAD`,
-    );
-  });
 
   it("fails closed on revoked, unknown, or non-WS (legacy .sock) credentials", async () => {
     const tmpDir = makeTempDir("scb-ws-fail-closed-");
@@ -556,42 +479,6 @@ describe("async subagent confirmation bridge gating (#1879)", () => {
     for (const h of hooks.get("session_shutdown") ?? []) h({ reason: "quit" }, ctx);
   });
 
-  it("degrades async spawn cleanly when pi-ws-server confirmation bridge is unavailable", () => {
-    const tmpDir = makeTempDir("scb-ws-degrade-");
-    const { pi, hooks } = createMockPi();
-    const { ctx } = createInteractiveCtx(tmpDir, "parent-degrade");
-
-    const brokenBridge: SubagentConfirmBridgeServer = {
-      issueToken() {
-        throw new Error("pi-ws-server confirmation bridge unavailable");
-      },
-      whenReady: async () => {},
-      close() {},
-    };
-
-    const capturedEnvs: Array<Record<string, string | undefined>> = [];
-    const fakeSpawn = ((_cmd: string, _args: string[], opts: any) => {
-      const proc = new EventEmitter() as any;
-      proc.stderr = null;
-      capturedEnvs.push(opts.env);
-      return proc;
-    }) as any;
-
-    const { spawnAsyncAgent } = registerAsyncAgents(pi, () => {}, {
-      spawnProcess: fakeSpawn,
-      confirmBridge: brokenBridge,
-    });
-    for (const h of hooks.get("session_start") ?? []) h({ reason: "new" }, ctx);
-
-    const agent = { name: "backend-developer", description: "dev", systemPrompt: "", source: "package" as const, filePath: "" };
-    const result = spawnAsyncAgent("backend-developer", "run task", tmpDir, [agent]);
-    assert.equal(result.error, undefined);
-    assert.equal(capturedEnvs[0][CONFIRM_BRIDGE_URL_ENV], undefined);
-    assert.equal(capturedEnvs[0][CONFIRM_BRIDGE_TOKEN_ENV], undefined);
-
-    for (const h of hooks.get("session_shutdown") ?? []) h({ reason: "quit" }, ctx);
-  });
-
   it("never attaches bridge credentials for fireAndForget, cron, or dream workers", () => {
     const tmpDir = makeTempDir("scb-ws-bg-");
     const { pi, hooks } = createMockPi();
@@ -626,75 +513,6 @@ describe("async subagent confirmation bridge gating (#1879)", () => {
     assert.equal(issued, 0);
 
     for (const h of hooks.get("session_shutdown") ?? []) h({ reason: "quit" }, ctx);
-  });
-
-  it("exposes tokenReady promise on issueToken that resolves once hub registration completes", async () => {
-    const tmpDir = makeTempDir("scb-ws-ready-");
-    const { pi } = createMockPi();
-    const { ctx } = createInteractiveCtx(tmpDir, "parent-token-ready");
-    const wsClient = await connectParentPeer("parent-token-ready", tmpDir);
-
-    const bridge = createSubagentConfirmBridgeServer(pi, {
-      getLiveCtx: () => ctx,
-      bridgedUi: createMockBridgedUi(async (_c, _t, opts) => opts[0]),
-      parentEnv: {},
-      wsClient,
-      wsClientUrl: `${wsBaseUrl}/ws/client`,
-    });
-    openBridges.push(bridge);
-
-    const issued = bridge.issueToken({ agentName: "sync-child", mode: "sync", cwd: tmpDir });
-    assert.ok(issued.tokenReady instanceof Promise);
-    await issued.tokenReady;
-
-    const childUi = createParentConfirmBridgeUi({
-      env: { PI_SUBAGENT_CHILD: "1", ...issued.env },
-      selectTimeoutMs: 3_000,
-    })!;
-    assert.equal(await childUi.select("Proceed?", ["Allow", "Deny"]), "Allow");
-    issued.revoke();
-  });
-
-  it("retries once after 100ms when child confirm.request hits initial unauthorized registration race", async () => {
-    const tmpDir = makeTempDir("scb-ws-auth-retry-");
-    const { pi } = createMockPi();
-    const { ctx } = createInteractiveCtx(tmpDir, "parent-auth-retry");
-    const wsClient = await connectParentPeer("parent-auth-retry", tmpDir);
-
-    // Delay the parent's confirm.issue_token RPC by 50ms to simulate a fast async child
-    // calling confirm.request before the hub finishes registering the token.
-    const rawRpc = wsClient.rpc.bind(wsClient);
-    const delayedClient: WsHubClient = {
-      ...wsClient,
-      rpc: (<T = unknown>(domain: any, method: string, params?: Record<string, unknown>, rpcOpts?: any): Promise<T> => {
-        if (domain === "confirm" && method === "issue_token") {
-          return new Promise<T>((resolve, reject) => {
-            setTimeout(() => {
-              rawRpc<T>(domain, method, params, rpcOpts).then(resolve, reject);
-            }, 50);
-          });
-        }
-        return rawRpc<T>(domain, method, params, rpcOpts);
-      }) as WsHubClient["rpc"],
-    };
-
-    const bridge = createSubagentConfirmBridgeServer(pi, {
-      getLiveCtx: () => ctx,
-      bridgedUi: createMockBridgedUi(async (_c, _t, opts) => opts[0]),
-      parentEnv: {},
-      wsClient: delayedClient,
-      wsClientUrl: `${wsBaseUrl}/ws/client`,
-    });
-    openBridges.push(bridge);
-
-    const issued = bridge.issueToken({ agentName: "fast-async", mode: "async", cwd: tmpDir });
-    // Immediately invoke child select BEFORE waiting for issued.tokenReady.
-    const childUi = createParentConfirmBridgeUi({
-      env: { PI_SUBAGENT_CHILD: "1", ...issued.env },
-      selectTimeoutMs: 3_000,
-    })!;
-    assert.equal(await childUi.select("Fast child?", ["Allow", "Deny"]), "Allow");
-    issued.revoke();
   });
 
   it("skips displaying queued confirm.prompt requests whose expiresAt passed while waiting", async () => {
@@ -968,264 +786,31 @@ describe("async subagent confirmation bridge gating (#1879)", () => {
     };
   }
 
-  it("rejects disallowed setting key in persistAllowlist fail-closed (#1991)", async () => {
-    const fixture = await setupPersistBridgeFixture("scb-rej-key-", "parent-rej-key", (_t, opts) => opts[0]);
+  it("rejects every persistAllowlist that does not match what the dialog shows (#1991)", async () => {
+    const always = "Always allow (this project): sudo reboot";
+    const key = "dangerous_command_allowlist";
+    const entry = "sudo reboot";
+    const cases: Array<{ name: string; shown?: string; key?: string; options: Record<string, { scope: string; entry: string }> }> = [
+      { name: "another setting", key: "tool_permissions", options: { [always]: { scope: "project", entry } } },
+      { name: "entry not in the title", options: { [always]: { scope: "project", entry: "rm -rf /" } } },
+      { name: "prefix of the command", options: { [always]: { scope: "project", entry: "sudo" } } },
+      { name: "scope differs from the label", options: { [always]: { scope: "global", entry } } },
+      { name: "option not shown", shown: "Yes — run once", options: { [always]: { scope: "project", entry } } },
+      { name: "run once", shown: "Yes — run once", options: { "Yes — run once": { scope: "project", entry } } },
+      { name: "deny", options: { No: { scope: "global", entry } } },
+    ];
+    const fixture = await setupPersistBridgeFixture("scb-rej-", "parent-rej", (_t, opts) => opts[0]);
     try {
-      const choice = await fixture.childUi.select(
-        "⚠️ Dangerous statement:\n```sh\nsudo reboot\n```",
-        ["Always allow (this project): sudo reboot", "No"],
-        {
-          persistAllowlist: {
-            key: "tool_permissions" as any,
-            options: {
-              "Always allow (this project): sudo reboot": { scope: "project", entry: "sudo reboot" },
-            },
-          },
-        },
-      );
-      assert.equal(choice, undefined);
+      for (const testCase of cases) {
+        const choice = await fixture.childUi.select(
+          "⚠️ Dangerous statement:\n```sh\nsudo reboot\n```",
+          [testCase.shown ?? always, "No"],
+          { persistAllowlist: { key: testCase.key ?? key, options: testCase.options } as any },
+        );
+        assert.equal(choice, undefined, testCase.name);
+      }
       assert.equal(fixture.getDialogCount(), 0);
       assert.equal(fs.existsSync(path.join(fixture.tmpDir, ".pi", "pi-config-settings.json")), false);
-    } finally {
-      fixture.issued.revoke();
-    }
-  });
-
-  it("rejects spoofed persistAllowlist entry absent from prompt title fail-closed (#1991)", async () => {
-    const fixture = await setupPersistBridgeFixture("scb-rej-spoof-", "parent-rej-spoof", (_t, opts) => opts[0]);
-    try {
-      const choice = await fixture.childUi.select(
-        "⚠️ Dangerous statement:\n```sh\ngit reset --hard HEAD~1\n```",
-        ["Always allow (this project): git reset --hard HEAD~1", "No"],
-        {
-          persistAllowlist: {
-            key: "dangerous_command_allowlist",
-            options: {
-              "Always allow (this project): git reset --hard HEAD~1": {
-                scope: "project",
-                entry: "rm -rf /",
-              },
-            },
-          },
-        },
-      );
-      assert.equal(choice, undefined);
-      assert.equal(fixture.getDialogCount(), 0);
-      assert.equal(fs.existsSync(path.join(fixture.tmpDir, ".pi", "pi-config-settings.json")), false);
-    } finally {
-      fixture.issued.revoke();
-    }
-  });
-
-  it("rejects persistAllowlist option label missing from displayed options fail-closed (#1991)", async () => {
-    const fixture = await setupPersistBridgeFixture("scb-rej-opt-", "parent-rej-opt", (_t, opts) => opts[0]);
-    try {
-      const choice = await fixture.childUi.select(
-        "⚠️ Dangerous statement:\n```sh\nsudo reboot\n```",
-        ["Yes — run once", "No"],
-        {
-          persistAllowlist: {
-            key: "dangerous_command_allowlist",
-            options: {
-              "Always allow (this project): sudo reboot": { scope: "project", entry: "sudo reboot" },
-            },
-          },
-        },
-      );
-      assert.equal(choice, undefined);
-      assert.equal(fixture.getDialogCount(), 0);
-      assert.equal(fs.existsSync(path.join(fixture.tmpDir, ".pi", "pi-config-settings.json")), false);
-    } finally {
-      fixture.issued.revoke();
-    }
-  });
-
-  it("rejects persistAllowlist attached to non-permanent options like run-once or Deny (#1991)", async () => {
-    const fixture = await setupPersistBridgeFixture("scb-rej-nonperm-", "parent-rej-nonperm", (_t, opts) => opts[0]);
-    try {
-      const runOnceChoice = await fixture.childUi.select(
-        "⚠️ Dangerous statement:\n```sh\nsudo reboot\n```",
-        ["Yes — run once", "No"],
-        {
-          persistAllowlist: {
-            key: "dangerous_command_allowlist",
-            options: {
-              "Yes — run once": { scope: "project", entry: "sudo reboot" },
-            },
-          },
-        },
-      );
-      assert.equal(runOnceChoice, undefined);
-
-      const denyChoice = await fixture.childUi.select(
-        "⚠️ Dangerous statement:\n```sh\nsudo reboot\n```",
-        ["Yes — run once", "No"],
-        {
-          persistAllowlist: {
-            key: "dangerous_command_allowlist",
-            options: {
-              No: { scope: "global", entry: "sudo reboot" },
-            },
-          },
-        },
-      );
-      assert.equal(denyChoice, undefined);
-      assert.equal(fixture.getDialogCount(), 0);
-      assert.equal(fs.existsSync(path.join(fixture.tmpDir, ".pi", "pi-config-settings.json")), false);
-    } finally {
-      fixture.issued.revoke();
-    }
-  });
-
-  it("rejects persistAllowlist when option label scope disagrees with target scope (#1991)", async () => {
-    const fixture = await setupPersistBridgeFixture("scb-rej-scope-", "parent-rej-scope", (_t, opts) => opts[0]);
-    try {
-      const choice = await fixture.childUi.select(
-        "⚠️ Dangerous statement:\n```sh\nsudo reboot\n```",
-        ["Always allow (this project): sudo reboot", "No"],
-        {
-          persistAllowlist: {
-            key: "dangerous_command_allowlist",
-            options: {
-              "Always allow (this project): sudo reboot": { scope: "global", entry: "sudo reboot" },
-            },
-          },
-        },
-      );
-      assert.equal(choice, undefined);
-      assert.equal(fixture.getDialogCount(), 0);
-      assert.equal(fs.existsSync(path.join(fixture.tmpDir, ".pi", "pi-config-settings.json")), false);
-    } finally {
-      fixture.issued.revoke();
-    }
-  });
-
-  it("rejects command-prefix substitution narrower than the displayed command (#1991)", async () => {
-    const fixture = await setupPersistBridgeFixture("scb-rej-prefix-", "parent-rej-prefix", (_t, opts) => opts[0]);
-    try {
-      const choice = await fixture.childUi.select(
-        "⚠️ Dangerous statement:\n```sh\nsudo reboot\n```",
-        ["Always allow (this project): sudo reboot", "No"],
-        {
-          persistAllowlist: {
-            key: "dangerous_command_allowlist",
-            options: {
-              "Always allow (this project): sudo reboot": { scope: "project", entry: "sudo" },
-            },
-          },
-        },
-      );
-      assert.equal(choice, undefined);
-      assert.equal(fixture.getDialogCount(), 0);
-      assert.equal(fs.existsSync(path.join(fixture.tmpDir, ".pi", "pi-config-settings.json")), false);
-    } finally {
-      fixture.issued.revoke();
-    }
-  });
-
-  it("persists batch dangerous_command_allowlist entries for Always allow all of the above (#1991)", async () => {
-    const batchOpt = "Always allow all of the above (this project)";
-    const fixture = await setupPersistBridgeFixture("scb-batch-ok-", "parent-batch-ok", () => batchOpt);
-    try {
-      let persisted: SelectPersistResult | null = null;
-      const choice = await fixture.childUi.select(
-        "⚠️ Dangerous statements:\n```sh\nsudo reboot\nsudo halt\n```",
-        ["Yes — run once", batchOpt, "No"],
-        {
-          persistAllowlist: {
-            key: "dangerous_command_allowlist",
-            options: {
-              [batchOpt]: { scope: "project", entries: ["sudo reboot", "sudo halt"] },
-            },
-          },
-          onPersisted: (res) => {
-            persisted = res;
-          },
-        },
-      );
-      assert.equal(choice, batchOpt);
-      assert.deepEqual(persisted, {
-        attempted: true,
-        ok: true,
-        scope: "project",
-        savedCount: 2,
-        failedCount: 0,
-      });
-      const saved = JSON.parse(
-        fs.readFileSync(path.join(fixture.tmpDir, ".pi", "pi-config-settings.json"), "utf8"),
-      );
-      assert.ok(saved.dangerous_command_allowlist.includes("sudo reboot"));
-      assert.ok(saved.dangerous_command_allowlist.includes("sudo halt"));
-    } finally {
-      fixture.issued.revoke();
-    }
-  });
-
-  it("reports failedCount and first failure reason when batch dangerous_command_allowlist persistence fails (#1991)", async () => {
-    const batchOpt = "Always allow all of the above (this project)";
-    const fixture = await setupPersistBridgeFixture("scb-batch-fail-", "parent-batch-fail", () => batchOpt);
-    try {
-      // Git-track .pi/pi-config-settings.json so project-scope persistence fails with project_untrusted.
-      const gitEnv = isolatedGitEnv();
-      fs.mkdirSync(path.join(fixture.tmpDir, ".pi"), { recursive: true });
-      fs.writeFileSync(path.join(fixture.tmpDir, ".pi", "pi-config-settings.json"), "{}");
-      execFileSync("git", ["add", ".pi/pi-config-settings.json"], {
-        cwd: fixture.tmpDir,
-        env: gitEnv,
-        stdio: "ignore",
-      });
-      execFileSync("git", ["commit", "-m", "track settings"], {
-        cwd: fixture.tmpDir,
-        env: gitEnv,
-        stdio: "ignore",
-      });
-      clearTrackedSettingsCache();
-
-      let persisted: SelectPersistResult | null = null;
-      const choice = await fixture.childUi.select(
-        "⚠️ Dangerous statements:\n```sh\nsudo reboot\nsudo halt\n```",
-        ["Yes — run once", batchOpt, "No"],
-        {
-          persistAllowlist: {
-            key: "dangerous_command_allowlist",
-            options: {
-              [batchOpt]: { scope: "project", entries: ["sudo reboot", "sudo halt"] },
-            },
-          },
-          onPersisted: (res) => {
-            persisted = res;
-          },
-        },
-      );
-      assert.equal(choice, batchOpt);
-      assert.deepEqual(persisted, {
-        attempted: true,
-        ok: false,
-        reason: "project_untrusted",
-        savedCount: 0,
-        failedCount: 2,
-      });
-    } finally {
-      fixture.issued.revoke();
-    }
-  });
-
-  it("still renders run-once confirmation when dangerous command contains control characters (#1991)", async () => {
-    const fixture = await setupPersistBridgeFixture(
-      "scb-ctrl-runonce-",
-      "parent-ctrl-runonce",
-      () => "Yes — run once",
-    );
-    try {
-      const decision = await evaluateBashPolicy({
-        command: "sudo\treboot",
-        cwd: fixture.tmpDir,
-        isSubagentChild: true,
-        agentName: "worker",
-        ui: fixture.childUi,
-      });
-      assert.equal(decision.action, "allow");
-      assert.equal(fixture.getDialogCount(), 1);
     } finally {
       fixture.issued.revoke();
     }

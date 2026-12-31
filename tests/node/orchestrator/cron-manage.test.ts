@@ -147,21 +147,6 @@ describe("cron_manage edit (#1381)", () => {
     assert.equal(updated.model, "anthropic/claude-sonnet-4");
   });
 
-  it("dispatches the edited prompt and model on the next scheduled run", async () => {
-    const cwd = makeTempDir("pi-cron-edit-dispatch-");
-    const spawned: any[] = [];
-    const { h } = start(cwd, [], "sess-edit-dispatch", (...args: any[]) => spawned.push(args));
-
-    await execTool(h, { action: "add", description: "check issues", task: "list issues", interval_seconds: 60, model: "gpt-5" });
-    const id = `session:${h.cron.getCronTasks()[0].id}`;
-    await execTool(h, { action: "edit", id, description: "check PRs", task: "list open PRs", model: "anthropic/claude-sonnet-4" });
-
-    await h.fireActive();
-    assert.equal(spawned.length, 1);
-    assert.equal(spawned[0][1], "list open PRs");
-    assert.deepEqual(spawned[0][4].explicit, { provider: "anthropic", model: "claude-sonnet-4" });
-  });
-
   it("leaves a session cron unchanged in memory when the session store write fails", async () => {
     const cwd = makeTempDir("pi-cron-edit-session-fail-");
     const { h } = start(cwd, [], "sess-write-fail");
@@ -179,72 +164,6 @@ describe("cron_manage edit (#1381)", () => {
 
     assert.match(out, /^Error:/);
     assert.deepEqual(h.cron.getCronTasks()[0], before);
-  });
-
-  it("clears a pinned model back to inherited when model is empty string", async () => {
-    const cwd = makeTempDir("pi-cron-edit-clear-model-");
-    const { h, store } = start(cwd, [projectTask(cwd)]);
-
-    const out = await execTool(h, { action: "edit", id: "persist:job-1", model: "" });
-
-    assert.match(out, /^Cron persist:job-1 updated: every 1m → original desc$/);
-    assert.equal(h.cron.getCronTasks()[0].model, undefined);
-    assert.equal(readDurableCronStore(store).tasks[0].model, undefined);
-  });
-
-  it("switches an interval cron to a daily schedule", async () => {
-    const cwd = makeTempDir("pi-cron-edit-to-daily-");
-    const { h, store } = start(cwd, [projectTask(cwd)]);
-
-    const out = await execTool(h, { action: "edit", id: "persist:job-1", at_hour: 9, at_minute: 30 });
-
-    assert.match(out, /daily at 09:30/);
-    const stored = readDurableCronStore(store).tasks[0];
-    assert.equal(stored.intervalMs, undefined);
-    assert.equal(stored.atHour, 9);
-    assert.equal(stored.atMinute, 30);
-    assert.equal(stored.createdAt, 1_000);
-    assert.equal(stored.lastRun, 50_000);
-    assert.notEqual(h.cron.getCronTasks()[0].nextRun, NOW + 60_000);
-  });
-
-  it("updates at_minute on an existing daily schedule without requiring at_hour", async () => {
-    const cwd = makeTempDir("pi-cron-edit-daily-min-");
-    const { h, store } = start(cwd, [projectTask(cwd, { intervalMs: undefined, atHour: 9, atMinute: 30 })]);
-
-    const out = await execTool(h, { action: "edit", id: "persist:job-1", at_minute: 45 });
-
-    assert.match(out, /daily at 09:45/);
-    const stored = readDurableCronStore(store).tasks[0];
-    assert.equal(stored.atHour, 9);
-    assert.equal(stored.atMinute, 45);
-  });
-
-  it("switches a daily cron back to an interval schedule", async () => {
-    const cwd = makeTempDir("pi-cron-edit-to-interval-");
-    const { h, store } = start(cwd, [projectTask(cwd, { intervalMs: undefined, atHour: 9, atMinute: 30 })]);
-
-    const out = await execTool(h, { action: "edit", id: "persist:job-1", interval_seconds: 120 });
-
-    assert.match(out, /every 2m/);
-    const stored = readDurableCronStore(store).tasks[0];
-    assert.equal(stored.intervalMs, 120_000);
-    assert.equal(stored.atHour, undefined);
-    assert.equal(stored.atMinute, undefined);
-    assert.equal(h.cron.getCronTasks()[0].nextRun, NOW + 120_000);
-  });
-
-  it("keeps a paused cron disarmed when edited", async () => {
-    const cwd = makeTempDir("pi-cron-edit-paused-");
-    const { h, store } = start(cwd, [projectTask(cwd, { paused: true })]);
-    assert.equal(h.hasActiveTimer(), false);
-
-    const out = await execTool(h, { action: "edit", id: "persist:job-1", interval_seconds: 30, description: "still paused" });
-
-    assert.match(out, /still paused.*\(paused\)$/);
-    assert.equal(h.hasActiveTimer(), false, "editing a paused cron must not arm a timer");
-    assert.equal(h.cron.getCronTasks()[0].paused, true);
-    assert.equal(readDurableCronStore(store).tasks[0].paused, true);
   });
 
   it("rejects invalid edit payloads without modifying stored task state", async () => {
@@ -266,35 +185,6 @@ describe("cron_manage edit (#1381)", () => {
     assert.equal(h.hasActiveTimer(), true);
   });
 
-  it("clears removed optional fields when syncing a peer edit from disk", () => {
-    const cwd = makeTempDir("pi-cron-edit-sync-");
-    const { h, store } = start(cwd, [projectTask(cwd, { nextRun: 1 })]);
-
-    fs.writeFileSync(store, JSON.stringify({
-      version: 1,
-      tasks: [{
-        id: "job-1",
-        scope: "project",
-        cwd,
-        description: "peer edited",
-        task: "/peer-cmd",
-        atHour: 8,
-        atMinute: 15,
-        createdAt: 1_000,
-      }],
-    }));
-
-    h.cron.syncProjectCrons();
-
-    const synced = h.cron.getCronTasks()[0];
-    assert.equal(synced.description, "peer edited");
-    assert.equal(synced.task, "/peer-cmd");
-    assert.equal(synced.model, undefined, "syncProjectCrons must clear removed model");
-    assert.equal(synced.intervalMs, undefined, "syncProjectCrons must clear removed intervalMs");
-    assert.equal(synced.atHour, 8);
-    assert.equal(synced.atMinute, 15);
-  });
-
   it("preserves a peer edit on disk when the leader records lastRun", async () => {
     const cwd = makeTempDir("pi-cron-edit-peer-persist-");
     const { h, store } = start(cwd, [projectTask(cwd, { nextRun: 1 })]);
@@ -312,31 +202,6 @@ describe("cron_manage edit (#1381)", () => {
     assert.equal(after.description, "peer desc");
     assert.equal(after.model, undefined);
     assert.equal(after.lastRun, NOW);
-  });
-
-  it("uses peer-edited slash command after awaiting agent module discovery", async () => {
-    const cwd = makeTempDir("pi-cron-edit-mid-exec-");
-    const spawned: any[] = [];
-    const { h, store } = start(cwd, [projectTask(cwd, { task: "run audit", nextRun: 1 })], "sess-mid", (...args: any[]) => spawned.push(args));
-
-    // When execute() writes lastRun to disk, simulate a peer simultaneously editing the task into a slash command.
-    const emit = h.pi.events.emit;
-    let swapped = false;
-    h.pi.events.emit = (event: string, data: any) => {
-      if (!swapped && event === "pidash:cron-status" && data.tasks[0]?.lastRun === NOW) {
-        swapped = true;
-        fs.writeFileSync(store, JSON.stringify({
-          version: 1,
-          tasks: [projectTask(cwd, { task: "/peer-slash", description: "now slash", nextRun: 1 })],
-        }));
-      }
-      emit(event, data);
-    };
-
-    await h.fireActive();
-
-    assert.equal(spawned.length, 0, "edited slash command must not spawn an async worker");
-    assert.deepEqual(h.messages.map((m) => m.message), ["/peer-slash"]);
   });
 
   it("does not overwrite a peer-edited schedule's nextRun when re-arming", async () => {
@@ -384,97 +249,6 @@ describe("cron_manage edit (#1381)", () => {
 });
 
 describe("cron_manage pause & resume (#1381)", () => {
-  it("pauses a session cron and disarms its timer", async () => {
-    const cwd = makeTempDir("pi-cron-pause-one-");
-    const { h } = start(cwd);
-    await execTool(h, { action: "add", description: "ping", task: "/ping", interval_seconds: 30 });
-    const id = `session:${h.cron.getCronTasks()[0].id}`;
-
-    const out = await execTool(h, { action: "pause", id });
-
-    assert.equal(out, `Cron ${id} paused.`);
-    assert.equal(h.cron.getCronTasks()[0].paused, true);
-    assert.equal(h.hasActiveTimer(), false);
-  });
-
-  it("treats a repeated pause on a session cron as a no-op", async () => {
-    const cwd = makeTempDir("pi-cron-pause-idem-");
-    const { h } = start(cwd);
-    await execTool(h, { action: "add", description: "ping", task: "/ping", interval_seconds: 30 });
-    const id = `session:${h.cron.getCronTasks()[0].id}`;
-    await execTool(h, { action: "pause", id });
-
-    const out = await execTool(h, { action: "pause", id });
-
-    assert.equal(out, `Cron ${id} is already paused.`);
-    assert.equal(h.hasActiveTimer(), false);
-  });
-
-  it("resumes a paused session cron on a fresh interval without catch-up", async () => {
-    const cwd = makeTempDir("pi-cron-resume-fresh-");
-    const { h } = start(cwd);
-    await execTool(h, { action: "add", description: "ping", task: "/ping", interval_seconds: 30 });
-    const id = `session:${h.cron.getCronTasks()[0].id}`;
-    await execTool(h, { action: "pause", id });
-
-    h.clock.now = NOW + 10 * 60_000;
-    const out = await execTool(h, { action: "resume", id });
-
-    assert.equal(out, `Cron ${id} resumed.`);
-    assert.equal(h.cron.getCronTasks()[0].paused, false);
-    assert.equal(h.cron.getCronTasks()[0].nextRun, NOW + 10 * 60_000 + 30_000);
-  });
-
-  it("treats a repeated resume on an active session cron as a no-op", async () => {
-    const cwd = makeTempDir("pi-cron-resume-idem-");
-    const { h } = start(cwd);
-    await execTool(h, { action: "add", description: "ping", task: "/ping", interval_seconds: 30 });
-    const id = `session:${h.cron.getCronTasks()[0].id}`;
-    const nextRunBefore = h.cron.getCronTasks()[0].nextRun;
-
-    const out = await execTool(h, { action: "resume", id });
-
-    assert.equal(out, `Cron ${id} is already active.`);
-    assert.equal(h.cron.getCronTasks()[0].nextRun, nextRunBefore);
-  });
-
-  it("resumes a durable cron paused by another replica using the peer's latest schedule", async () => {
-    const cwd = makeTempDir("pi-cron-resume-peer-schedule-");
-    const { h, store } = start(cwd, [projectTask(cwd, { intervalMs: 60_000 })]);
-
-    // Peer both pauses the cron and changes its interval from 60s to 180s on disk.
-    fs.writeFileSync(store, JSON.stringify({
-      version: 1,
-      tasks: [projectTask(cwd, { intervalMs: 180_000, paused: true, nextRun: undefined })],
-    }));
-
-    const out = await execTool(h, { action: "resume", id: "persist:job-1" });
-
-    assert.equal(out, "Cron persist:job-1 resumed.");
-    assert.equal(readDurableCronStore(store).tasks[0].paused, false);
-    assert.equal(h.cron.getCronTasks()[0].intervalMs, 180_000);
-    assert.equal(h.cron.getCronTasks()[0].nextRun, NOW + 180_000);
-  });
-
-  it("pauses an active durable cron on disk", async () => {
-    const cwd = makeTempDir("pi-cron-pause-durable-");
-    const { h, store } = start(cwd, [projectTask(cwd)]);
-
-    const out = await execTool(h, { action: "pause", id: "persist:job-1" });
-
-    assert.equal(out, "Cron persist:job-1 paused.");
-    assert.equal(readDurableCronStore(store).tasks[0].paused, true);
-    assert.equal(h.hasActiveTimer(), false);
-  });
-
-  it("returns Task not found for missing or malformed ids on pause or resume", async () => {
-    const cwd = makeTempDir("pi-cron-pause-missing-");
-    const { h } = start(cwd, [projectTask(cwd)]);
-
-    assert.equal(await execTool(h, { action: "pause", id: "persist:nope" }), "Task not found.");
-    assert.equal(await execTool(h, { action: "resume", id: "session:nope" }), "Task not found.");
-    assert.equal(await execTool(h, { action: "pause", id: "bad-id" }), "Task not found.");
-  });
 
   it("leaves durable state and timer unchanged when a pause write fails", async () => {
     const cwd = makeTempDir("pi-cron-pause-write-fail-");

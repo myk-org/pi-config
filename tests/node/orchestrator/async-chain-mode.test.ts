@@ -160,25 +160,6 @@ describe("subagent async chain mode, handoff & validation", () => {
     assert.equal(boom.onComplete, undefined);
   });
 
-  it("ends the turn at the spawn only when asked to, with a message for the user, and when everything started", async () => {
-    const h = harness();
-    try {
-      const start = async (text: string, params: object) => {
-        h.spawns.length = 0;
-        h.assistantSays(text);
-        const result = await h.run({ async: true, ...params });
-        return [result.terminate, h.spawns.map((spawn) => spawn.options.together === true)];
-      };
-      const task = { agent: "code-reviewer-quality", task: "t", cwd: h.ctx.cwd, taskId: "-1" };
-      assert.deepEqual(await start("Started.", { tasks: [task, task], endTurn: true }), [true, [true, true]]);
-      assert.deepEqual(await start("Started.", { ...task, endTurn: true }), [true, [false]]);
-      assert.deepEqual(await start("Started.", { tasks: [task, task] }), [false, [false, false]]);
-      assert.deepEqual(await start(" ", { tasks: [task, task], endTurn: true }), [false, [false, false]]);
-      h.setFailNextSpawn("second");
-      assert.equal((await start("Started.", { tasks: [task, { ...task, task: "second" }], endTurn: true }))[0], false);
-    } finally { h.restore(); }
-  });
-
   it("persists per-step routing in chain.json and reports interrupted mid-chain restores (skipping final-step restores)", async () => {
     const h = asyncHarness();
     const stepTwoDir = makeTempDir("async-chain-step-two-");

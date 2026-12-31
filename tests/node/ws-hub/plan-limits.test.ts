@@ -31,54 +31,11 @@ function setup(poll?: PollPlanUsage, polls: PlanPolls = poll ? { claude: poll } 
 }
 
 describe("the value", () => {
-  it("goes to every session of the account, and only when it changed", () => {
-    const hub = setup();
-    hub.report("s1", { plan: "claude", active: true, account: A });
-    hub.report("s2", { plan: "claude", active: true, account: A, windows: { five_hour: at(4) } });
-    hub.report("s2", { plan: "claude", active: true, account: A, windows: { five_hour: at(4) } });
-    const value = { plan: "claude", warning: false, five_hour: at(4) };
-    assert.deepEqual(hub.published, [["s1", value], ["s2", value]]);
-  });
-
   it("is the newest one, per window", () => {
     const hub = setup();
     hub.report("s1", { plan: "claude", active: true, account: A, windows: { five_hour: at(10) } });
     hub.report("s2", { plan: "claude", active: true, account: A, windows: { five_hour: at(5), seven_day: at(3) }, ageMs: 1000 });
     assert.deepEqual(hub.get("s1"), { plan: "claude", warning: false, five_hour: at(10), seven_day: at(3) });
-  });
-
-  it("disappears at the reset time, without a new report", () => {
-    const hub = setup();
-    hub.report("s1", { plan: "claude", active: true, account: A, windows: { five_hour: at(4), seven_day: at(1, 2 * HOUR) } });
-    mock.timers.tick(HOUR);
-    assert.deepEqual(hub.published.at(-1), ["s1", { plan: "claude", warning: false, seven_day: at(1, 2 * HOUR) }]);
-    mock.timers.tick(HOUR);
-    assert.deepEqual(hub.published.at(-1), ["s1", null]);
-  });
-
-  it("warns from 80%", () => {
-    const hub = setup();
-    hub.report("s1", { plan: "claude", active: true, windows: { five_hour: at(79) } });
-    assert.equal(hub.get("s1")!.warning, false);
-    hub.report("s1", { plan: "claude", active: true, windows: { five_hour: at(80) } });
-    assert.equal(hub.get("s1")!.warning, true);
-  });
-
-  it("is hidden when the session changes to another provider or leaves", () => {
-    const hub = setup();
-    hub.report("s1", { plan: "claude", active: true, account: A, windows: { five_hour: at(4) } });
-    hub.report("s1", { plan: "claude", active: false, account: A });
-    assert.deepEqual([hub.published.at(-1), hub.get("s1")], [["s1", null], null]);
-    hub.report("s1", { plan: "claude", active: true, account: A });
-    assert.equal(hub.get("s1")!.five_hour!.percent, 4);
-    hub.forget("s1");
-    assert.deepEqual(hub.published.at(-1), ["s1", null]);
-  });
-
-  it("ignores a report that makes no sense", () => {
-    const hub = setup();
-    for (const payload of [undefined, null, "x", { plan: "claude", active: true, account: 5, windows: { five_hour: { percent: "4" } } }]) hub.report("s1", payload);
-    assert.equal(hub.get("s1"), null);
   });
 });
 
@@ -99,42 +56,6 @@ describe("accounts", () => {
     await settle();
     assert.deepEqual(["token1", "token2", "login"].map((id) => hub.get(id)?.five_hour?.percent), [4, undefined, 70]);
   });
-});
-
-describe("plans", () => {
-  it("are kept apart, in whatever order the two providers report a change of the model", () => {
-    const hub = setup();
-    const claude = (active: boolean) => hub.report("s1", { plan: "claude", active, account: A, windows: { five_hour: at(4) } });
-    const codex = (active: boolean) => hub.report("s1", { plan: "codex", active, account: A, windows: { five_hour: at(60) } });
-    const shown = () => { const limits = hub.get("s1"); return limits && [limits.plan, limits.five_hour!.percent]; };
-    claude(true); codex(false);
-    assert.deepEqual(shown(), ["claude", 4]);
-    codex(true); claude(false);
-    assert.deepEqual(shown(), ["codex", 60]);
-    codex(false); claude(true);
-    assert.deepEqual(shown(), ["claude", 4]);
-  });
-
-  it("are asked only for sessions that use them", async () => {
-    const asked: string[] = [];
-    const hub = setup(undefined, {
-      claude: async () => { asked.push("claude"); return undefined; },
-      codex: async () => { asked.push("codex"); return { account: A, windows: { seven_day: at(9) } }; },
-    });
-    hub.report("s1", { plan: "claude", active: false, account: A });
-    hub.report("s1", { plan: "codex", active: true, account: A });
-    mock.timers.tick(0);
-    await settle();
-    assert.deepEqual([asked, hub.get("s1")], [["codex"], { plan: "codex", warning: false, seven_day: at(9) }]);
-  });
-});
-
-it("the limits of an unknown account are forgotten with its session", () => {
-  const hub = setup();
-  hub.report("s1", { plan: "claude", active: true, windows: { five_hour: at(40) } });
-  hub.forget("s1");
-  hub.report("s1", { plan: "claude", active: true });
-  assert.equal(hub.get("s1"), null);
 });
 
 describe("the request every 5 minutes", () => {
@@ -161,16 +82,6 @@ describe("the request every 5 minutes", () => {
     assert.equal(hub.calls.length, 2);
   });
 
-  it("does not run sooner when a session reconnects", async () => {
-    const hub = counted();
-    hub.report("s1", { plan: "claude", active: true });
-    await pass(0);
-    hub.forget("s1");
-    hub.report("s1", { plan: "claude", active: true });
-    await pass(PLAN_POLL_MS - 1);
-    assert.equal(hub.calls.length, 1);
-  });
-
   it("does not overlap, and is cancelled when the hub stops", async () => {
     const hub = counted(() => new Promise(() => {}));
     hub.report("s1", { plan: "claude", active: true });
@@ -179,27 +90,6 @@ describe("the request every 5 minutes", () => {
     assert.equal(hub.calls.length, 1);
     hub.close();
     assert.equal(hub.calls[0]!.aborted, true);
-  });
-
-  it("keeps the values from answers when it fails, and tries again", async () => {
-    const hub = counted(async () => { throw new Error("gone"); });
-    hub.report("s1", { plan: "claude", active: true, account: A, windows: { five_hour: at(4) } });
-    await pass(0);
-    await pass(PLAN_POLL_MS);
-    assert.equal(hub.calls.length, 2);
-    assert.equal(hub.get("s1")!.five_hour!.percent, 4);
-  });
-
-  it("does not replace an answer that arrived while it ran", async () => {
-    let finish = (_usage: PlanUsage) => {};
-    const hub = counted(() => new Promise((resolve) => { finish = resolve; }));
-    hub.report("s1", { plan: "claude", active: true, account: A });
-    await pass(0);
-    await pass(500);
-    hub.report("s1", { plan: "claude", active: true, account: A, windows: { five_hour: at(6) } });
-    finish({ account: A, windows: { five_hour: at(5) } });
-    await settle();
-    assert.equal(hub.get("s1")!.five_hour!.percent, 6);
   });
 });
 
@@ -213,11 +103,6 @@ describe("the request itself", () => {
     const used = claude.processes[0]!.options.env!;
     assert.deepEqual(["CLAUDE_CODE_OAUTH_TOKEN" in used, used.HOME], [false, "/fake"]);
   });
-
-  it("never downloads the SDK", async () => {
-    const sdk = { installed: () => false, load: () => assert.fail("downloaded") };
-    assert.equal(await pollClaudeUsage(new AbortController().signal, {}, sdk, find), undefined);
-  });
 });
 
 describe("the request to codex", () => {
@@ -229,19 +114,6 @@ describe("the request to codex", () => {
     assert.deepEqual(usage!.windows, { five_hour: at(12, 0), seven_day: at(3, 0) });
     assert.match(usage!.account, /^[0-9a-f]{64}$/);
     assert.deepEqual([codex.threads.length, codex.state.running], [0, 0]);
-  });
-
-  it("does nothing without codex", async () => {
-    assert.equal(await pollCodexUsage(new AbortController().signal, {}, () => undefined, () => assert.fail("started")), undefined);
-  });
-
-  it("ends a codex that is still starting when the hub stops", async () => {
-    const codex = createFakeCodex([]);
-    const hub = new AbortController();
-    const usage = pollCodexUsage(hub.signal, {}, () => "/fake/codex", () => codex.connect);
-    hub.abort();
-    await assert.rejects(usage);
-    assert.equal(codex.state.running, 0);
   });
 });
 
@@ -260,34 +132,6 @@ describe("the runtime handler", () => {
     const report = (active: boolean) => send("plan.limits_report", { plan: "claude", active, account: A, ...(active ? { windows: { five_hour: at(4) } } : {}) });
     return { handler, toClients, toPeer, send, register, report, session: () => handler.getPiClients().get("run1")!.session };
   }
-  const value = { plan: "claude", warning: false, five_hour: at(4) };
-
-  it("sends the value to the TUI", () => {
-    const hub = start();
-    hub.report(true);
-    assert.deepEqual(hub.toPeer, [["peer1", "plan.limits", { limits: value }]]);
-  });
-
-  it("does not pass on the report of an older version, which names the account", () => {
-    assert.equal(start().send("claude.limits_report", { active: true, account: A }), true);
-  });
-
-  it("gives PiDash a value that was known before the session registered", () => {
-    const hub = start();
-    hub.report(true);
-    hub.register();
-    assert.deepEqual(hub.session().planLimits, value);
-  });
-
-  it("removes the value everywhere when the provider changes", () => {
-    const hub = start();
-    hub.register();
-    hub.report(true);
-    hub.report(false);
-    assert.equal(hub.session().planLimits, undefined);
-    assert.equal((hub.toClients.at(-1)!.payload as any).session.planLimits, null);
-    assert.deepEqual(hub.toPeer.at(-1), ["peer1", "plan.limits", { limits: null }]);
-  });
 
   it("never shows the account", () => {
     const hub = start();

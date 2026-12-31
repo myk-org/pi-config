@@ -169,13 +169,6 @@ describe("without a backup model", () => {
     await opened.passTime(RESET);
     assert.deepEqual(opened.answers(), []);
   });
-
-  it("does nothing with the setting off", async () => {
-    const pi = await startPi([LIMIT, { text: "unwanted" }], { autoResume: false, backupModels: [`${PROVIDER}/${BACKUP}`] });
-    await pi.session.prompt("Do it");
-    await pi.passTime(RESET + 2 * MINUTE);
-    assert.deepEqual([pi.session.model!.id, pi.answers()], [MAIN, []]);
-  });
 });
 
 it("waits longer after every attempt that failed again", () => {

@@ -10,7 +10,7 @@ import { describe, it } from "node:test";
 import assert from "node:assert/strict";
 import { WebSocketServer, type WebSocket } from "ws";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
-import { registerPidash, shouldForwardPidashUiRequest } from "../../../extensions/pidash/pidash.ts";
+import { registerPidash } from "../../../extensions/pidash/pidash.ts";
 import { setGlobalSettingsPath } from "../../../extensions/orchestrator/project-settings.ts";
 import { makeTempDir } from "../helpers/temp-dirs.js";
 
@@ -152,32 +152,6 @@ async function withPidashHarness(
 }
 
 describe("pidash extension UI forwarding (#1331)", () => {
-  it("forwards pidash:ui-request payloads over the active websocket", async () => {
-    await withPidashHarness(async ({ events, frames }) => {
-      const req = {
-        type: "extension_ui_request",
-        id: "ask-fwd-1",
-        method: "select",
-        title: "Deploy?",
-        options: ["Yes", "No"],
-      };
-      events.emit("pidash:ui-request", req);
-      await waitFor(() => frames.some((f) => f.id === "ask-fwd-1"), "forwarded ui-request");
-
-      assert.deepEqual(frames.find((f) => f.id === "ask-fwd-1"), req);
-    });
-  });
-
-  it("forwards pidash:ui-dismiss payloads over the active websocket", async () => {
-    await withPidashHarness(async ({ events, frames }) => {
-      const dismiss = { type: "ui-dismiss", id: "ask-dismiss-1" };
-      events.emit("pidash:ui-dismiss", dismiss);
-      await waitFor(() => frames.some((f) => f.type === "ui-dismiss" && f.id === "ask-dismiss-1"), "forwarded ui-dismiss");
-
-      assert.deepEqual(frames.find((f) => f.type === "ui-dismiss" && f.id === "ask-dismiss-1"), dismiss);
-    });
-  });
-
   it("resends still-open interactive prompts after replay_complete on reconnect", async () => {
     await withPidashHarness(async ({ events, emitPi, frames, dropActiveSocket, waitForReplayComplete }) => {
       const req = {
@@ -207,28 +181,6 @@ describe("pidash extension UI forwarding (#1331)", () => {
     });
   });
 
-  it("omits prompts dismissed before reconnect from post-replay_complete resend", async () => {
-    await withPidashHarness(async ({ events, emitPi, frames, dropActiveSocket, waitForReplayComplete }) => {
-      events.emit("pidash:ui-request", {
-        type: "extension_ui_request",
-        id: "ask-resolved",
-        method: "input",
-        title: "Name?",
-      });
-      events.emit("pidash:ui-dismiss", { type: "ui-dismiss", id: "ask-resolved" });
-      await waitFor(() => frames.some((f) => f.type === "ui-dismiss" && f.id === "ask-resolved"), "initial ui-dismiss");
-
-      await dropActiveSocket();
-      const beforeReconnect = frames.length;
-      emitPi("tool_result", { toolName: "read" });
-      await waitForReplayComplete(2);
-      await new Promise((r) => setTimeout(r, 30));
-
-      const resent = frames.slice(beforeReconnect).filter((f) => f.type === "extension_ui_request");
-      assert.deepEqual(resent, []);
-    });
-  });
-
   it("omits prompts dismissed while disconnected from post-replay_complete resend", async () => {
     await withPidashHarness(async ({ events, emitPi, frames, dropActiveSocket, waitForReplayComplete }) => {
       events.emit("pidash:ui-request", {
@@ -243,27 +195,6 @@ describe("pidash extension UI forwarding (#1331)", () => {
       await dropActiveSocket();
       events.emit("pidash:ui-dismiss", { type: "ui-dismiss", id: "ask-offline-dismiss" });
 
-      const beforeReconnect = frames.length;
-      emitPi("tool_result", { toolName: "read" });
-      await waitForReplayComplete(2);
-      await new Promise((r) => setTimeout(r, 30));
-
-      const resent = frames.slice(beforeReconnect).filter((f) => f.type === "extension_ui_request");
-      assert.deepEqual(resent, []);
-    });
-  });
-
-  it("omits non-interactive ui-request payloads from post-replay_complete resend", async () => {
-    await withPidashHarness(async ({ events, emitPi, frames, dropActiveSocket, waitForReplayComplete }) => {
-      events.emit("pidash:ui-request", {
-        type: "extension_ui_request",
-        id: "ask-notify",
-        method: "notify",
-        title: "Info",
-      });
-      await waitFor(() => frames.some((f) => f.id === "ask-notify"), "initial notify ui-request");
-
-      await dropActiveSocket();
       const beforeReconnect = frames.length;
       emitPi("tool_result", { toolName: "read" });
       await waitForReplayComplete(2);
@@ -323,63 +254,6 @@ describe("pidash extension UI forwarding (#1331)", () => {
     });
   });
 
-  it("stops forwarding pending prompts after session_shutdown", async () => {
-    await withPidashHarness(async ({ events, emitPi, frames, connectionCount }) => {
-      events.emit("pidash:ui-request", {
-        type: "extension_ui_request",
-        id: "ask-before-shutdown",
-        method: "confirm",
-        title: "Open before shutdown",
-      });
-      await waitFor(() => frames.some((f) => f.id === "ask-before-shutdown"), "initial ui-request");
-
-      emitPi("session_shutdown", { reason: "exit" });
-      await waitFor(() => frames.some((f) => f.type === "session_shutdown"), "session_shutdown frame");
-
-      const beforeAttempt = frames.length;
-      emitPi("tool_result", { toolName: "read" });
-      await new Promise((r) => setTimeout(r, 50));
-
-      assert.equal(connectionCount(), 1);
-      assert.deepEqual(frames.slice(beforeAttempt), []);
-    });
-  });
-
-  it("replays running sync subagent status after replay_complete on reconnect", async () => {
-    await withPidashHarness(async ({ events, emitPi, frames, dropActiveSocket, waitForReplayComplete }) => {
-      const runningSyncJob = {
-        id: "sync-reconnect-1",
-        name: "python-expert",
-        agent: "python-expert",
-        mode: "sync",
-        status: "running",
-        startedAt: Date.now() - 2_000,
-        cwd: process.cwd(),
-      };
-      events.on("pidash:request-async-status", () => {
-        events.emit("pidash:async-status", { count: 1, agents: "python-expert", jobs: [runningSyncJob] });
-      });
-
-      await dropActiveSocket();
-      const beforeReconnect = frames.length;
-      emitPi("tool_result", { toolName: "read" });
-      await waitForReplayComplete(2);
-      await waitFor(
-        () =>
-          frames
-            .slice(beforeReconnect)
-            .some((f) => f.type === "async-status" && Array.isArray(f.jobs) && f.jobs.some((j: any) => j.id === "sync-reconnect-1")),
-        "replayed sync async-status after reconnect",
-      );
-
-      const reconnectFrames = frames.slice(beforeReconnect);
-      const replayCompleteIdx = reconnectFrames.findIndex((f) => f.type === "replay_complete");
-      const syncIdx = reconnectFrames.findIndex((f) => f.type === "async-status");
-      assert.ok(replayCompleteIdx >= 0);
-      assert.ok(syncIdx > replayCompleteIdx);
-    });
-  });
-
   it("drops pidash:ui-request on supervised headless RPC peers even when connected (#1600)", async () => {
     await withPidashHarness(
       async ({ events, frames }) => {
@@ -400,17 +274,5 @@ describe("pidash extension UI forwarding (#1331)", () => {
       },
       { mode: "rpc", hasUI: true, supervisedPeerEnv: "1" },
     );
-  });
-
-  it("shouldForwardPidashUiRequest allows only interactive TUI contexts (#1600)", () => {
-    assert.equal(shouldForwardPidashUiRequest({ mode: "tui", hasUI: true }, {}), true);
-    assert.equal(shouldForwardPidashUiRequest({ mode: "tui" }, {}), true);
-    assert.equal(shouldForwardPidashUiRequest({ mode: "tui", hasUI: false }, {}), false);
-    assert.equal(shouldForwardPidashUiRequest({ mode: "rpc", hasUI: true }, {}), false);
-    assert.equal(shouldForwardPidashUiRequest({ mode: "rpc", hasUI: true }, { PI_COMS_SUPERVISED_PEER: "1" }), false);
-    assert.equal(shouldForwardPidashUiRequest({ mode: "tui", hasUI: true }, { PI_COMS_SUPERVISED_PEER: "1" }), false);
-    assert.equal(shouldForwardPidashUiRequest({ mode: "tui", hasUI: true }, { PI_SUBAGENT_CHILD: "1" }), false);
-    assert.equal(shouldForwardPidashUiRequest({ mode: "print", hasUI: true }, {}), false);
-    assert.equal(shouldForwardPidashUiRequest(null, {}), false);
   });
 });

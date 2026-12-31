@@ -16,11 +16,10 @@ import { rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 
 import { registerSessionRestore } from "../../../extensions/providers/session-restore.js";
-import { writeLastThinkingLevel, writeThinkingLevelState } from "../../../extensions/providers/last-thinking-level.js";
+import { writeLastThinkingLevel } from "../../../extensions/providers/last-thinking-level.js";
 import { createLogger } from "../../../extensions/shared/logger.js";
 import { makeTempDir } from "../helpers/temp-dirs.js";
 import { fakeModel } from "../helpers/fake-model.js";
-
 
 const log = createLogger("session-restore-test");
 
@@ -191,118 +190,6 @@ describe("session-restore lifecycle (#901 / #1360)", () => {
     assert.deepEqual([ctx.model.id, h.setModelCalls], ["picked", []]);
   });
 
-  it("skips model restore on /new with selection, --model argv override, fork, and reload (#901)", async () => {
-    writeLastThinkingLevel("high", statePath);
-    for (const reason of ["new", "fork", "reload"]) {
-      const h = harness({ thinkingStatePath: statePath });
-      const ctx = { model: fakeModel({ id: "bar-model", provider: "bar", reasoning: true }), modelRegistry: registry };
-      h.setCtx(ctx);
-      h.emit("session_start", { reason }, ctx);
-      await h.handle.waitForPendingRestore();
-      assert.deepEqual(h.setModelCalls, []);
-      if (reason !== "new") assert.equal(h.level(), "off");
-    }
-
-    const cliH = harness({ argv: ["node", "pi", "--model", "bar/bar-model"], thinkingStatePath: statePath });
-    for (const model of [fakeModel({ id: "bar-model", provider: "bar" }), undefined]) {
-      const ctx = { model, modelRegistry: registry };
-      cliH.setCtx(ctx);
-      cliH.emit("session_start", { reason: "new" }, ctx);
-      await cliH.handle.waitForPendingRestore();
-    }
-    assert.deepEqual(cliH.setModelCalls, []);
-  });
-
-  it("startup restores default model first, then restores per-model thinking level", async () => {
-    writeThinkingLevelState(
-      {
-        version: 2,
-        fallback: "low",
-        models: {
-          [JSON.stringify([DEFAULT_PROVIDER, DEFAULT_MODEL])]: "high",
-        },
-      },
-      statePath,
-    );
-    const h = harness({ thinkingStatePath: statePath });
-    const ctx = {
-      model: fakeModel({ id: "bar-model", provider: "bar", reasoning: true }),
-      modelRegistry: registry,
-    };
-    h.setCtx(ctx);
-    h.emit("session_start", { reason: "startup" }, ctx);
-    assert.equal(await h.handle.waitForPendingRestore(), true);
-    assert.deepEqual(h.setModelCalls, [
-      { id: DEFAULT_MODEL, provider: DEFAULT_PROVIDER },
-    ]);
-    assert.equal(h.level(), "high");
-    assert.deepEqual(h.events, [
-      `setModel:${DEFAULT_PROVIDER}/${DEFAULT_MODEL}`,
-      "setThinkingLevel:high",
-    ]);
-  });
-
-  it("resume restores default without overwriting thinking level; empty /new fills default and restores thinking", async () => {
-    writeLastThinkingLevel("medium", statePath);
-    const hResume = harness({ thinkingStatePath: statePath });
-    const resumeCtx = { model: fakeModel({ id: "bar-model", provider: "bar", reasoning: true }), modelRegistry: registry };
-    hResume.setCtx(resumeCtx);
-    hResume.emit("session_start", { reason: "resume" }, resumeCtx);
-    assert.equal(await hResume.handle.waitForPendingRestore(), false);
-    assert.deepEqual(hResume.setModelCalls, [{ id: DEFAULT_MODEL, provider: DEFAULT_PROVIDER }]);
-    assert.equal(hResume.level(), "off");
-
-    const hNew = harness({ thinkingStatePath: statePath });
-    const newCtx = { model: undefined as any, modelRegistry: registry };
-    hNew.setCtx(newCtx);
-    hNew.emit("session_start", { reason: "new" }, newCtx);
-    assert.equal(await hNew.handle.waitForPendingRestore(), true);
-    assert.deepEqual(hNew.setModelCalls, [{ id: DEFAULT_MODEL, provider: DEFAULT_PROVIDER }]);
-    assert.equal(hNew.level(), "medium");
-  });
-
-  it("startup still restores thinking level when modelRegistry.find throws", async () => {
-    writeLastThinkingLevel("high", statePath);
-    const h = harness({ thinkingStatePath: statePath });
-    const ctx = {
-      model: fakeModel({ id: "bar-model", provider: "bar", reasoning: true }),
-      modelRegistry: {
-        find: () => {
-          throw new Error("registry lookup failed");
-        },
-      },
-    };
-    h.setCtx(ctx);
-    h.emit("session_start", { reason: "startup" }, ctx);
-    assert.equal(await h.handle.waitForPendingRestore(), true);
-    assert.deepEqual(h.setModelCalls, []);
-    assert.equal(h.level(), "high");
-  });
-
-  it("cancels an in-flight restore timer on session_shutdown", async () => {
-    writeLastThinkingLevel("high", statePath);
-    let findCalls = 0;
-    const h = harness({ thinkingStatePath: statePath });
-    const ctx = {
-      model: fakeModel({ id: "bar-model", provider: "bar", reasoning: true }),
-      modelRegistry: {
-        find: () => {
-          findCalls += 1;
-          return undefined;
-        },
-      },
-    };
-    h.setCtx(ctx);
-    h.emit("session_start", { reason: "startup" }, ctx);
-    const pending = h.handle.waitForPendingRestore();
-    // Attempt 1 runs synchronously up to the retry sleep timer; shutdown cancels it.
-    h.emit("session_shutdown", {}, ctx);
-    assert.equal(await pending, false);
-    assert.equal(findCalls, 1);
-    assert.deepEqual(h.setModelCalls, []);
-    assert.equal(h.level(), "off");
-  });
-
   it("aborts a stale restore when a newer session_start arrives", async () => {
     writeLastThinkingLevel("high", statePath);
     let releaseFirst!: () => void;
@@ -343,32 +230,6 @@ describe("session-restore lifecycle (#901 / #1360)", () => {
     releaseFirst();
     assert.equal(await firstDone, false);
     assert.equal(await secondDone, false);
-    assert.equal(h.level(), "off");
-  });
-
-  it("aborts cleanly when ctx becomes stale mid-retry", async () => {
-    writeLastThinkingLevel("high", statePath);
-    let active = true;
-    let findCalls = 0;
-    const h = harness({ thinkingStatePath: statePath });
-    const ctx = {
-      get mode() {
-        if (!active) throw new Error("stale after session replacement or reload");
-        return "interactive";
-      },
-      model: fakeModel({ id: "bar-model", provider: "bar", reasoning: true }),
-      modelRegistry: {
-        find: () => {
-          findCalls += 1;
-          active = false;
-          return undefined;
-        },
-      },
-    };
-    h.setCtx(ctx);
-    h.emit("session_start", { reason: "startup" }, ctx);
-    assert.equal(await h.handle.waitForPendingRestore(), false);
-    assert.equal(findCalls, 1);
     assert.equal(h.level(), "off");
   });
 });

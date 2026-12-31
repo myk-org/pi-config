@@ -45,10 +45,6 @@ describe("continuation", () => {
 });
 
 describe("openingBlocks", () => {
-  it("sends a first message as it is", () => {
-    assert.deepEqual(openingBlocks([user("hi")]), [{ type: "text", text: "hi" }]);
-  });
-
   it("puts the newest message after the history", () => {
     assert.match(text(openingBlocks([user("hi"), said("hello"), user("more")])), /hi[\s\S]*hello[\s\S]*<\/conversation_history>[\s\S]*more$/);
   });

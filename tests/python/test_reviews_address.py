@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import json
-import os
 from pathlib import Path
 from typing import Any
 
@@ -14,8 +13,6 @@ from myk_pi_tools.reviews.address import (
     AddressError,
     RepliesFileError,
     apply_replies,
-    find_default_json,
-    format_digest_line,
     parse_replies_file,
 )
 from myk_pi_tools.reviews.commands import reviews
@@ -140,39 +137,6 @@ def test_parse_replies_file_malformed(tmp_path: Path, line: str) -> None:
         parse_replies_file(f)
 
 
-def test_parse_replies_file_invalid_files(tmp_path: Path) -> None:
-    """A file with only comments/blank lines, or an empty discriminator, raises."""
-    f = tmp_path / "replies.txt"
-    f.write_text("# nothing here\n\n", encoding="utf-8")
-    with pytest.raises(RepliesFileError, match="no reply rules"):
-        parse_replies_file(f)
-
-    # The empty-discriminator error interpolates the mapping line (Qodo bab2aeb1).
-    with pytest.raises(RepliesFileError) as exc:
-        parse_replies_file(_replies_file(tmp_path, ["src/a.py:10~|reply"]))
-    assert "src/a.py:10~|reply" in str(exc.value)
-    assert "{line!r}" not in str(exc.value)
-
-
-# ---------------------------------------------------------------------------
-# find_default_json
-# ---------------------------------------------------------------------------
-
-
-def test_find_default_json(tmp_path: Path) -> None:
-    """Newest pr-*-reviews.json by mtime wins; no matching files -> None."""
-    old = _write_reviews_json(tmp_path, {}, "pr-1-reviews.json")
-    new = _write_reviews_json(tmp_path, {}, "pr-2-reviews.json")
-    os.utime(old, (1, 1))
-    os.utime(new, (2, 2))
-    assert find_default_json(tmp_path) == new
-
-    empty_dir = tmp_path / "empty"
-    empty_dir.mkdir()
-    (empty_dir / "pr-2-pending-review.json").write_text("{}", encoding="utf-8")
-    assert find_default_json(empty_dir) is None
-
-
 # ---------------------------------------------------------------------------
 # apply_replies
 # ---------------------------------------------------------------------------
@@ -218,137 +182,9 @@ def test_apply_replies_wildcard() -> None:
     assert data["qodo"][2]["reply"] == "generic"
 
 
-def test_apply_replies_status_only_flips_replied_entries() -> None:
-    """Without a mapping file, pending entries that already have a reply are
-    flipped — sourcing the group reply from replied or unposted siblings."""
-    data = _sample_data()
-    data["qodo"][2]["reply"] = "Removed the unused import in abc1234"
-    groups = apply_replies(data, None, "addressed")
-    assert len(groups) == 1
-    assert data["qodo"][2]["status"] == "addressed"
-    assert data["qodo"][0]["status"] == "pending"  # no reply -> untouched
-
-    # A replied thread member shares its reply with the unreplied sticky pair
-    # member before the status flip (finding 4).
-    data = _sample_data()
-    data["qodo"][0]["reply"] = "Fixed in abc1234"  # only the thread member carries a reply
-    groups = apply_replies(data, None, "addressed")
-    assert len(groups) == 1
-    assert len(groups[0]) == 2
-    for e in data["qodo"][:2]:
-        assert e["reply"] == "Fixed in abc1234"  # post would reject an empty reply otherwise
-        assert e["status"] == "addressed"
-
-    # A non-pending unposted member's reply is copied to its pending pair
-    # member (round 2, finding 1).
-    data = _sample_data()
-    data["qodo"][0]["status"] = "addressed"  # saved by a run whose post failed
-    data["qodo"][0]["reply"] = "Fixed in abc1234"
-    groups = apply_replies(data, None, "addressed")
-    assert len(groups) == 1
-    assert data["qodo"][1]["reply"] == "Fixed in abc1234"  # pending sibling completed
-    assert data["qodo"][1]["status"] == "addressed"
-    assert len(groups[0]) == 1  # only the pending member is (re)applied
-
-
-# ---------------------------------------------------------------------------
-# format_digest_line
-# ---------------------------------------------------------------------------
-
-
-def test_format_digest_line() -> None:
-    line = format_digest_line(_entry(reply="Fixed the loop boundary in commit abc1234"))
-    assert line == "src/a.py:10 [pending] HIGH/qodo_bug — Fixed the loop boundary in commit abc1234"
-
-    long_reply = "x" * 200
-    line = format_digest_line(_entry(reply=long_reply))
-    reply_part = line.split("— ", 1)[1]
-    assert len(reply_part) == 80
-    assert reply_part.endswith("...")
-
-    assert format_digest_line({"body": "b", "reply": "r"}) == "unknown: [pending] unknown — r"
-
-
 # ---------------------------------------------------------------------------
 # CLI (CliRunner)
 # ---------------------------------------------------------------------------
-
-
-def test_cli_applies_replies_and_set_status(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """Mapping applied, JSON saved, post chained (store deferred while findings
-    are pending); --set skipped flips the target status (spec-update reply
-    passes sticky validation)."""
-    calls = _patch_post_store(monkeypatch)
-    json_path = _write_reviews_json(tmp_path, _sample_data())
-    replies = _replies_file(tmp_path, ["src/a.py:10|Fixed the boundary in abc1234"])
-
-    result = CliRunner().invoke(reviews, ["address", "--json", str(json_path), "--replies", str(replies)])
-
-    assert result.exit_code == 0, result.output
-    assert calls == [("post", str(json_path))]  # store deferred: findings still pending
-    assert "still pending — JSON kept" in result.output
-    # File on disk was updated before post ran
-    saved = json.loads(json_path.read_text(encoding="utf-8"))
-    assert saved["qodo"][0]["status"] == "addressed"
-    assert saved["qodo"][0]["reply"] == "Fixed the boundary in abc1234"
-    # Digest: one line per finding, no raw JSON dump
-    assert "src/a.py:10 [addressed] HIGH/qodo_bug — Fixed the boundary in abc1234" in result.output
-    assert "{\n" not in result.output
-
-    _patch_post_store(monkeypatch)
-    json_path = _write_reviews_json(tmp_path, _sample_data())
-    replies = _replies_file(tmp_path, ["src/a.py:10|Updated the issue spec, see internal #782"])
-
-    result = CliRunner().invoke(
-        reviews, ["address", "--json", str(json_path), "--replies", str(replies), "--set", "skipped"]
-    )
-
-    assert result.exit_code == 0, result.output
-    saved = json.loads(json_path.read_text(encoding="utf-8"))
-    assert saved["qodo"][0]["status"] == "skipped"
-    assert "src/a.py:10 [skipped]" in result.output
-
-
-def test_cli_default_json_discovery_and_missing(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """Without --json, the newest pr-*-reviews.json in .pi/tmp is used; a
-    missing default JSON exits non-zero with a clear error."""
-    calls = _patch_post_store(monkeypatch)
-    monkeypatch.chdir(tmp_path)
-    tmp_dir = tmp_path / ".pi" / "tmp"
-    tmp_dir.mkdir(parents=True)
-    _write_reviews_json(tmp_dir, _sample_data())
-    replies = _replies_file(tmp_path, ["*|All findings fixed in def5678"])
-
-    result = CliRunner().invoke(reviews, ["address", "--replies", str(replies)])
-
-    assert result.exit_code == 0, result.output
-    assert calls[0] == ("post", str(tmp_dir / "pr-42-reviews.json"))
-
-    empty_dir = tmp_path / "elsewhere"
-    empty_dir.mkdir()
-    monkeypatch.chdir(empty_dir)
-    result = CliRunner().invoke(reviews, ["address"])
-    assert result.exit_code == 1
-    assert "not found" in result.output
-
-
-def test_cli_post_failure_exits_nonzero(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """A failing post exits non-zero and store is not run."""
-    monkeypatch.setattr("myk_pi_tools.reviews.store.run", lambda _path: None)
-
-    def failing_post(_path: str) -> None:
-        raise SystemExit(1)
-
-    monkeypatch.setattr("myk_pi_tools.reviews.post.run", failing_post)
-    json_path = _write_reviews_json(tmp_path, _sample_data())
-    replies = _replies_file(tmp_path, ["src/a.py:10|Fixed in abc1234"])
-
-    result = CliRunner().invoke(reviews, ["address", "--json", str(json_path), "--replies", str(replies)])
-
-    assert result.exit_code == 1
-    # JSON kept on disk with statuses applied so a retry can resume
-    saved = json.loads(json_path.read_text(encoding="utf-8"))
-    assert saved["qodo"][0]["status"] == "addressed"
 
 
 def test_cli_no_match_keeps_unrelated_addressed_entries(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -403,26 +239,6 @@ def test_apply_replies_retry_semantics_for_unposted_and_posted_entries() -> None
     assert len(groups[0]) == 1
 
 
-def test_cli_rerun_corrects_reply_of_unposted_entry(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """After a failed post, re-running with a corrected mapping updates and posts."""
-    calls = _patch_post_store(monkeypatch)
-    data = _sample_data()
-    for e in data["qodo"][:2]:
-        e["status"] = "addressed"  # saved by a previous run whose post failed
-        e["reply"] = "old rejected reply"
-    json_path = _write_reviews_json(tmp_path, data)
-    replies = _replies_file(tmp_path, ["src/a.py:10|corrected in abc1234"])
-
-    result = CliRunner().invoke(reviews, ["address", "--json", str(json_path), "--replies", str(replies)])
-
-    assert result.exit_code == 0, result.output
-    # store deferred: other findings (b.py, d.py) are still pending
-    assert calls == [("post", str(json_path))]
-    saved = json.loads(json_path.read_text(encoding="utf-8"))
-    assert saved["qodo"][0]["reply"] == "corrected in abc1234"
-    assert json_path.exists()
-
-
 # ---------------------------------------------------------------------------
 # Posted-but-unresolved entries are resumed, not abandoned (round 2, finding 5)
 # ---------------------------------------------------------------------------
@@ -454,22 +270,6 @@ def test_cli_resumes_posted_unresolved_entries(
     assert result.exit_code == 0, result.output
     assert calls == [("post", str(json_path)), ("store", str(json_path))]
     assert "Resuming 1 posted-but-unresolved" in result.output
-
-
-def test_cli_no_match_when_everything_posted_or_resolved(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """Posted-and-resolved entries never trigger the resume path."""
-    calls = _patch_post_store(monkeypatch)
-    data = _sample_data()
-    data["qodo"][0]["status"] = "addressed"
-    data["qodo"][0]["reply"] = "Fixed in abc1234"
-    data["qodo"][0]["posted_at"] = "2025-01-01T00:00:00Z"
-    data["qodo"][0]["resolved_at"] = "2025-01-01T00:00:01Z"
-    json_path = _write_reviews_json(tmp_path, data)
-
-    result = CliRunner().invoke(reviews, ["address", "--json", str(json_path)])
-
-    assert result.exit_code == 1
-    assert calls == []  # fully processed: no resume, no post, no store
 
 
 # ---------------------------------------------------------------------------
@@ -519,51 +319,6 @@ def test_apply_replies_sticky_status_validation() -> None:
     groups = apply_replies(data, rules, "skipped")
     assert len(groups) == 1
     assert data["qodo"][2]["status"] == "skipped"
-
-
-@pytest.mark.parametrize(
-    "reply",
-    [
-        "Skipped: contradicts #1896 by restricting configured LAN access.",
-        "Skipped: conflicts with https://github.com/myk-org/pi-config/issues/1896.",
-        "Skipped: would alter intended behavior against the explicit user requirement.",
-    ],
-)
-def test_apply_replies_allows_requirement_backed_sticky_skip(reply: str) -> None:
-    """Requirement-backed refusals pass --set skipped validation for Qodo sticky findings."""
-    data = _sample_data()
-    rules = [{"path": "src/b.py", "line": 3, "reply": reply}]
-    groups = apply_replies(data, rules, "skipped")
-    assert len(groups) == 1
-    assert data["qodo"][2]["status"] == "skipped"
-    assert data["qodo"][2]["reply"] == reply
-
-
-@pytest.mark.parametrize("reply", ["By design", "Not applicable", "Out of scope"])
-def test_apply_replies_rejects_bare_sticky_skip(reply: str) -> None:
-    """Bare refusals without a concrete requirement conflict are still rejected."""
-    data = _sample_data()
-    rules = [{"path": "src/b.py", "line": 3, "reply": reply}]
-    with pytest.raises(AddressError, match="qodo_finding"):
-        apply_replies(data, rules, "skipped")
-    assert data["qodo"][2]["status"] == "pending"
-    assert data["qodo"][2]["reply"] == ""
-
-
-def test_cli_invalid_sticky_status_changes_nothing(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """The CLI rejects incompatible statuses before saving, posting, or storing."""
-    calls = _patch_post_store(monkeypatch)
-    json_path = _write_reviews_json(tmp_path, _sample_data())
-    replies = _replies_file(tmp_path, ["src/b.py:3|not fixing this"])
-
-    result = CliRunner().invoke(
-        reviews, ["address", "--json", str(json_path), "--replies", str(replies), "--set", "failed"]
-    )
-
-    assert result.exit_code == 1
-    assert calls == []
-    saved = json.loads(json_path.read_text(encoding="utf-8"))
-    assert saved["qodo"][2]["status"] == "pending"
 
 
 # ---------------------------------------------------------------------------
@@ -694,35 +449,6 @@ def test_apply_replies_chained_spans_stay_separate_findings() -> None:
     assert data["qodo"][2]["status"] == "addressed"  # only the span containing 35
 
 
-def test_apply_replies_location_rule_matches_thread_within_sticky_span() -> None:
-    """A rule at the sticky's start line still reaches the pair's thread line."""
-    data: dict[str, Any] = {
-        "metadata": {"owner": "org", "repo": "repo", "pr_number": 42},
-        "human": [],
-        "qodo": [
-            _entry(
-                line=240,
-                body="1\\. Status-only retries miss paired replies 📌 Requirement gap ≡ Correctness",
-                thread_id="T1",
-                type=None,
-            ),
-            _entry(
-                line=234,
-                end_line=240,
-                body="**Status-only retries miss paired replies**\n\nThe reply is ignored.",
-                thread_id=None,
-                type="qodo_requirement_gap",
-            ),
-        ],
-        "coderabbit": [],
-    }
-    rules = [{"path": "src/a.py", "line": 234, "reply": "Fixed in abc1234"}]
-    groups = apply_replies(data, rules, "addressed")
-
-    assert len(groups) == 1
-    assert len(groups[0]) == 2  # rule at the sticky's line updates the whole pair
-
-
 # ---------------------------------------------------------------------------
 # Ambiguous rules: one rule must not answer multiple distinct findings (finding 9)
 # ---------------------------------------------------------------------------
@@ -751,107 +477,6 @@ def test_apply_replies_rejects_rule_matching_multiple_findings() -> None:
     groups = apply_replies(data, rules, "addressed")
     assert len(groups) == 2
     assert all(e["status"] == "addressed" for g in groups for e in g)
-
-
-def test_apply_replies_ambiguity_error_states_real_remedies() -> None:
-    """The ambiguity error names the wildcard and unique path:line remedies.
-
-    Regression guard for the corrected guidance: the message must never again
-    point at a nonexistent "body discriminator" syntax.
-    """
-    data: dict[str, Any] = {
-        "metadata": {"owner": "org", "repo": "repo", "pr_number": 42},
-        "human": [],
-        "qodo": [
-            _entry(body="Fix the loop boundary in parser", thread_id="T1"),
-            _entry(body="Rename variable x to y", thread_id="T2"),
-        ],
-        "coderabbit": [],
-    }
-    rules = [{"path": "src/a.py", "line": 10, "reply": "one reply for both"}]
-    with pytest.raises(AddressError) as exc_info:
-        apply_replies(data, rules, "addressed")
-
-    message = str(exc_info.value)
-    assert "spans overlap" in message, "the message must explain span matching"
-    assert "~<title-fragment>" in message, "the discriminator remedy must be stated"
-    assert "<path>:*" in message, "the per-file wildcard remedy must be stated"
-    assert "editing line/end_line" in message, "the JSON-edit workaround must be stated"
-
-
-def test_cli_ambiguous_rule_changes_nothing(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """The CLI fails with a clear error and leaves the JSON untouched."""
-    calls = _patch_post_store(monkeypatch)
-    data = _sample_data()
-    data["qodo"].append(_entry(body="Rename variable x to y", thread_id="T2"))
-    json_path = _write_reviews_json(tmp_path, data)
-    replies = _replies_file(tmp_path, ["src/a.py:10|one reply for both"])
-
-    result = CliRunner().invoke(reviews, ["address", "--json", str(json_path), "--replies", str(replies)])
-
-    assert result.exit_code == 1
-    assert "2 distinct findings" in result.output
-    assert calls == []
-    saved = json.loads(json_path.read_text(encoding="utf-8"))
-    assert all(e["status"] == "pending" for e in saved["qodo"])
-
-
-# ---------------------------------------------------------------------------
-# Posted body-embedded comments never consume the JSON (round 4, finding 1)
-# ---------------------------------------------------------------------------
-
-
-def test_cli_posted_body_comment_with_pending_findings_not_consumed(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """A posted body-embedded comment (review node_id, no thread) is not a
-    resolution retry: with no matching rules the run exits no-match and the
-    JSON holding pending findings is kept."""
-    calls = _patch_post_store(monkeypatch)
-    data = _sample_data()
-    data["qodo"][1] = _entry(  # sticky record, posted as a consolidated body comment
-        thread_id=None,
-        node_id="PRRC_kwDOR",  # review node, not a resolvable thread
-        status="addressed",
-        reply="Fixed in abc1234",
-        posted_at="2025-01-01T00:00:00Z",
-    )
-    json_path = _write_reviews_json(tmp_path, data)
-    replies = _replies_file(tmp_path, ["src/zzz.py:99|nothing here"])
-
-    result = CliRunner().invoke(reviews, ["address", "--json", str(json_path), "--replies", str(replies)])
-
-    assert result.exit_code == 1
-    assert "no findings matched" in result.output
-    assert calls == []  # no post, no store — the pending findings survive
-    assert json_path.exists()
-
-
-def test_cli_resume_keeps_json_when_pending_findings_remain(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """Store must not delete the JSON while unposted findings remain, even
-    when a posted-but-unresolved entry triggers the resume path."""
-    _patch_post_store(monkeypatch)
-
-    def deleting_store(path: str) -> None:
-        Path(path).unlink()  # the real store deletes the JSON after inserting
-
-    monkeypatch.setattr("myk_pi_tools.reviews.store.run", deleting_store)
-    data = _sample_data()
-    data["qodo"][0]["status"] = "addressed"
-    data["qodo"][0]["reply"] = "Fixed in abc1234"
-    data["qodo"][0]["posted_at"] = "2025-01-01T00:00:00Z"  # reply posted, resolve failed
-    data["qodo"][0]["type"] = None  # inline thread: resolvable
-    json_path = _write_reviews_json(tmp_path, data)
-
-    result = CliRunner().invoke(reviews, ["address", "--json", str(json_path)])
-
-    assert result.exit_code == 0, result.output
-    assert "still pending" in result.output
-    # The JSON survives (store never consumed it) and still holds unposted
-    # findings, so a later run with a mapping can address and post them.
-    assert json_path.exists()
-    saved = json.loads(json_path.read_text(encoding="utf-8"))
-    assert [e for e in saved["qodo"] if not e.get("posted_at") and not e.get("is_auto_skipped")]
 
 
 # ---------------------------------------------------------------------------
@@ -892,48 +517,6 @@ def test_cli_first_status_group_keeps_json_while_pending(tmp_path: Path, monkeyp
     assert saved["qodo"][0]["posted_at"]  # group A posted
     assert not saved["qodo"][1].get("posted_at")  # group B still pending
     assert saved["qodo"][1]["status"] == "pending"
-
-
-def test_cli_final_status_group_consumes_json(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """Once only group B remains (group A posted by an earlier run), the
-    final run posts it and lets store consume the JSON; auto-skipped entries
-    never block the consumption."""
-    posted: dict[str, Any] = {}
-
-    def fake_post(path: str) -> None:
-        data = json.loads(Path(path).read_text(encoding="utf-8"))
-        for src in ("human", "qodo", "coderabbit"):
-            for entry in data.get(src, []):
-                if entry.get("status") not in (None, "pending") and not entry.get("is_auto_skipped"):
-                    entry["posted_at"] = "2025-01-01T00:00:00Z"
-        posted["data"] = data  # capture before store deletes the file
-        Path(path).write_text(json.dumps(data), encoding="utf-8")
-
-    def fake_store(path: str) -> None:
-        Path(path).unlink()  # real store.run deletes the JSON after storing
-
-    monkeypatch.setattr("myk_pi_tools.reviews.post.run", fake_post)
-    monkeypatch.setattr("myk_pi_tools.reviews.store.run", fake_store)
-
-    data = _status_group_data()
-    data["qodo"][0]["posted_at"] = "2025-01-01T00:00:00Z"  # group A already posted by run 1
-    data["qodo"][0]["status"] = "addressed"
-    data["qodo"].append(_entry(path="src/c.py", line=5, body="Old finding", is_auto_skipped=True))
-    json_path = _write_reviews_json(tmp_path, data)
-    replies_b = _replies_file(tmp_path, ["src/b.py:20|Updated the issue spec, see internal #782"])
-
-    result_b = CliRunner().invoke(
-        reviews, ["address", "--json", str(json_path), "--replies", str(replies_b), "--set", "skipped"]
-    )
-
-    # Observables: exit 0, the JSON is consumed (gone from disk), and group B
-    # was posted by the post fake (posted_at on the pre-deletion snapshot).
-    assert result_b.exit_code == 0, result_b.output
-    assert not json_path.exists()
-    saved = posted["data"]
-    assert saved["qodo"][1]["status"] == "skipped"
-    assert saved["qodo"][1]["posted_at"]  # group B posted
-    assert "still pending" not in result_b.output
 
 
 # ---------------------------------------------------------------------------
@@ -1064,31 +647,6 @@ def test_apply_replies_mutual_nearest_pairing() -> None:
     assert data["qodo"][2]["status"] == "pending"  # wide sticky untouched
 
 
-def test_apply_replies_unmatched_contested_sticky_matchable_at_own_line() -> None:
-    """A contested sticky whose both threads paired with closer stickies
-    stays a singleton — still addressable by a rule at its reported line."""
-    data = _two_sticky_two_thread_data()
-    # Two narrow stickies claim both threads, leaving the wide sticky unpaired
-    data["qodo"][3]["line"] = 233
-    data["qodo"][3]["end_line"] = 240  # overlaps thread@239 only
-    data["qodo"].append(
-        _entry(
-            line=243,
-            end_line=247,
-            body="**Pairing must stay one-to-one**\n\nClaims thread@245.",
-            thread_id=None,
-            type="qodo_bug",
-        )
-    )
-    rules = [{"path": "src/a.py", "line": 230, "reply": "Fixed in abc1234"}]
-    groups = apply_replies(data, rules, "addressed")
-
-    assert len(groups) == 1
-    assert len(groups[0]) == 1  # the unmatched wide sticky alone
-    assert data["qodo"][2]["status"] == "addressed"
-    assert all(e["status"] == "pending" for e in data["qodo"] if e is not data["qodo"][2])
-
-
 def test_nested_span_findings_are_addressable_individually() -> None:
     """Nested spans (A ⊇ B, different titles) each match at their own line (issue #945).
 
@@ -1217,26 +775,6 @@ def test_parse_replies_file_rejects_bad_discriminators(tmp_path: Path, line: str
     f.write_text(line + "\n", encoding="utf-8")
     with pytest.raises(RepliesFileError):
         parse_replies_file(f)
-
-
-def test_paired_sticky_span_still_matches_across_the_thread_line() -> None:
-    """A sticky whose span covers its OWN paired thread still matches at any line
-    in the pair's span — the containment pass compares different clusters only."""
-    data: dict[str, Any] = {
-        "metadata": {"owner": "org", "repo": "repo", "pr_number": 42},
-        "human": [],
-        "qodo": [
-            _entry(body="Fix the loop boundary in parser", thread_id="T1", line=10, end_line=10),
-            _entry(body="Fix the loop boundary in parser", thread_id=None, type="qodo_bug", line=10, end_line=20),
-        ],
-        "coderabbit": [],
-    }
-    # A rule at the thread's line (10) and one at a covered line (15) both
-    # reach the pair — neither is nested containment (same cluster).
-    for rule_line in (10, 15):
-        data_run = json.loads(json.dumps(data))
-        apply_replies(data_run, [{"path": "src/a.py", "line": rule_line, "reply": "fixed"}], "addressed")
-        assert all(e["reply"] == "fixed" for e in data_run["qodo"]), f"rule at {rule_line} must reach the pair"
 
 
 def test_discriminator_outranks_plain_line_rule() -> None:

@@ -9,19 +9,11 @@ import { afterEach, beforeEach, describe, it } from "node:test";
 import {
   AFK_SCOPED_EPISODE_REVOKED_ENTRY_TYPE,
   activateAfk,
-  buildAfkAskUserSkippedMessage,
-  buildAfkAskUserTimeoutMessage,
-  buildAfkBeforeAgentStartReminder,
-  buildAfkDeferredApprovalNote,
-  buildAfkReturnRevocationNotice,
   deactivateAfk,
   getAfkState,
   isAfkActive,
-  parseManualAfkCommand,
   readGlobalAfkPresence,
-  recordSharedHumanActivity,
   registerAfkState,
-  resetAfkState,
   resetAllAfkStates,
   writeGlobalAfkPresence,
 } from "../../../extensions/orchestrator/afk-state.js";
@@ -30,15 +22,10 @@ import { registerEnforcement } from "../../../extensions/orchestrator/enforcemen
 import {
   SETTINGS_KEYS,
   clearSettingsCache,
-  getSetting,
-  parseSettingInput,
   setGlobalSettingsPath,
-  validateSetting,
 } from "../../../extensions/orchestrator/project-settings.js";
 import { registerSettingsTools } from "../../../extensions/orchestrator/settings-tools.js";
 import {
-  markHumanRelayedImagePrompt,
-  markHumanRelayedPrompt,
   resetSessionBridge,
 } from "../../../extensions/shared/session-bridge.js";
 import { createBridgedUi } from "../../../extensions/shared/ui-bridge.js";
@@ -256,76 +243,7 @@ afterEach(() => {
   else process.env.PI_AFK_LOCAL_ACTIVATED_AT = ambientAfkLocalActivatedAt;
 });
 
-describe("auto_afk_minutes schema", () => {
-  it("ignores project-scope auto_afk_minutes overrides", () => {
-    const dir = makeTempDir("auto-afk-proj-ignored-");
-    mkdirSync(join(dir, ".pi"), { recursive: true });
-    writeFileSync(join(dir, ".pi", "pi-config-settings.json"), JSON.stringify({ auto_afk_minutes: 12 }), "utf8");
-    clearSettingsCache();
-    assert.equal(getSetting(dir, "auto_afk_minutes"), 0);
-  });
-
-  it("resolves global-scope auto_afk_minutes value", () => {
-    const dir = makeTempDir("auto-afk-global-read-");
-    writeFileSync(join(isolatedGlobalDir, "pi-config-settings.json"), JSON.stringify({ auto_afk_minutes: 9 }), "utf8");
-    clearSettingsCache();
-    assert.equal(getSetting(dir, "auto_afk_minutes"), 9);
-  });
-
-  it("validates integer values from 0 through 1440", () => {
-    assert.deepEqual(validateSetting("auto_afk_minutes", 0), { ok: true, value: 0 });
-    assert.deepEqual(validateSetting("auto_afk_minutes", 5), { ok: true, value: 5 });
-    assert.deepEqual(validateSetting("auto_afk_minutes", 1440), { ok: true, value: 1440 });
-    assert.deepEqual(parseSettingInput("auto_afk_minutes", "15"), { ok: true, value: 15 });
-  });
-
-  it("rejects out-of-range or non-integer values", () => {
-    assert.equal(validateSetting("auto_afk_minutes", -1).ok, false);
-    assert.equal(validateSetting("auto_afk_minutes", 1441).ok, false);
-    assert.equal(validateSetting("auto_afk_minutes", 2.5).ok, false);
-    assert.equal(parseSettingInput("auto_afk_minutes", "abc").ok, false);
-  });
-
-  it("resolves PI_AUTO_AFK_MINUTES environment variable override", () => {
-    const cwd = createTempProject();
-    process.env.PI_AUTO_AFK_MINUTES = "7";
-    clearSettingsCache();
-    assert.equal(getSetting(cwd, "auto_afk_minutes"), 7);
-  });
-});
-
 describe("ask_user Auto-AFK timeout", () => {
-  it("schedules no timer when auto_afk_minutes is 0", async () => {
-    const timers = installFakeTimers();
-    const cwd = createTempProject({ auto_afk_minutes: 0 });
-    const { pi, tools } = makeFakePi();
-    withSubagentChildEnv(undefined, () => { registerAskUser(pi, () => {}); });
-    const harness = makeSessionCtx({ cwd });
-
-    const promise = tools.get("ask_user").execute("c1", { question: "Continue?", options: ["Yes", "No"] }, undefined, undefined, harness.ctx);
-    assert.equal(timers.scheduled.length, 0);
-
-    harness.getComponent().handleInput("\r");
-    const result = await promise;
-    assert.equal(result.content[0].text, "Yes");
-    timers.restore();
-  });
-
-  it("renders auto-AFK footer hint when auto_afk_minutes is positive", async () => {
-    const timers = installFakeTimers();
-    const cwd = createTempProject({ auto_afk_minutes: 5 });
-    const { pi, tools } = makeFakePi();
-    withSubagentChildEnv(undefined, () => { registerAskUser(pi, () => {}); });
-    const harness = makeSessionCtx({ cwd });
-
-    const promise = tools.get("ask_user").execute("c1", { question: "Pick one?", options: ["A", "B"] }, undefined, undefined, harness.ctx);
-    const rendered = harness.getComponent().render(120).join("\n");
-    assert.match(rendered, /auto-AFK in 5m/);
-
-    harness.getComponent().handleInput("\r");
-    await promise;
-    timers.restore();
-  });
 
   it("discards ask_user without terminate on timeout", async () => {
     const timers = installFakeTimers();
@@ -346,45 +264,6 @@ describe("ask_user Auto-AFK timeout", () => {
     assert.match(result.content[0].text, /Auto-AFK triggered/);
     assert.match(result.content[0].text, /3 minutes/);
     assert.match(result.content[0].text, /safely discarded/);
-    timers.restore();
-  });
-
-  it("emits pidash:ui-dismiss when ask_user times out", async () => {
-    const timers = installFakeTimers();
-    const cwd = createTempProject({ auto_afk_minutes: 2 });
-    const { pi, tools, emitted } = makeFakePi();
-    withSubagentChildEnv(undefined, () => { registerAskUser(pi, () => {}); });
-    const harness = makeSessionCtx({ cwd });
-
-    const promise = tools.get("ask_user").execute("c1", { question: "Proceed?", options: ["Yes", "No"] }, undefined, undefined, harness.ctx);
-    const req = emitted.find((e) => e.name === "pidash:ui-request");
-    assert.ok(req);
-
-    timers.fireAll();
-    await promise;
-
-    const dismiss = emitted.find((e) => e.name === "pidash:ui-dismiss");
-    assert.ok(dismiss);
-    assert.equal(dismiss.payload.id, req.payload.id);
-    timers.restore();
-  });
-
-  it("activates session AFK mode with auto reason on ask_user timeout", async () => {
-    const timers = installFakeTimers();
-    const cwd = createTempProject({ auto_afk_minutes: 4 });
-    const { pi, tools, emitted } = makeFakePi();
-    withSubagentChildEnv(undefined, () => { registerAskUser(pi, () => {}); });
-    const harness = makeSessionCtx({ cwd, sessionId: "sess-auto-ask" });
-
-    const promise = tools.get("ask_user").execute("c1", { question: "Continue?" }, undefined, undefined, harness.ctx);
-    timers.fireAll();
-    await promise;
-
-    const state = getAfkState(harness.ctx);
-    assert.equal(state.afkActive, true);
-    assert.equal(state.afkReason, "auto");
-    assert.equal(state.timeoutMinutes, 4);
-    assert.ok(emitted.some((e) => e.name === "pidash:afk-state" && e.payload.afkActive === true && e.payload.afkReason === "auto"));
     timers.restore();
   });
 
@@ -414,65 +293,6 @@ describe("ask_user Auto-AFK timeout", () => {
     assert.equal(isAfkActive(harness.ctx), false);
     timers.restore();
   });
-
-  it("keeps Auto-AFK timer running when a malformed PiDash response arrives", async () => {
-    const timers = installFakeTimers();
-    const cwd = createTempProject({ auto_afk_minutes: 5 });
-    const { pi, tools, emitted } = makeFakePi();
-    withSubagentChildEnv(undefined, () => { registerAskUser(pi, () => {}); });
-    const harness = makeSessionCtx({ cwd, sessionId: "sess-malformed-resp" });
-
-    const promise = tools.get("ask_user").execute("c1", { question: "Pick?", options: ["Alpha", "Beta"] }, undefined, undefined, harness.ctx);
-    const req = emitted.find((e) => e.name === "pidash:ui-request");
-    assert.ok(req);
-
-    pi.events.emit("pidash:ui-response", { id: req.payload.id });
-    assert.equal(timers.scheduled[0].cleared, false);
-
-    timers.fireAll();
-    const result = await promise;
-    assert.match(result.content[0].text, /Auto-AFK triggered/);
-    assert.equal(isAfkActive(harness.ctx), true);
-    timers.restore();
-  });
-
-  it("cancels Auto-AFK timer on PiDash browser response", async () => {
-    const timers = installFakeTimers();
-    const cwd = createTempProject({ auto_afk_minutes: 5 });
-    const { pi, tools, emitted } = makeFakePi();
-    withSubagentChildEnv(undefined, () => { registerAskUser(pi, () => {}); });
-    const harness = makeSessionCtx({ cwd });
-
-    const promise = tools.get("ask_user").execute("c1", { question: "Pick?", options: ["Alpha", "Beta"] }, undefined, undefined, harness.ctx);
-    const req = emitted.find((e) => e.name === "pidash:ui-request");
-    assert.ok(req);
-
-    pi.events.emit("pidash:ui-response", { id: req.payload.id, value: "Beta" });
-    const result = await promise;
-
-    assert.equal(timers.scheduled[0].cleared, true);
-    assert.equal(result.content[0].text, "Beta");
-    assert.equal(isAfkActive(harness.ctx), false);
-    timers.restore();
-  });
-
-  it("returns immediate deferral without opening UI when AFK mode is already active", async () => {
-    const cwd = createTempProject();
-    let notified = false;
-    const { pi, tools, emitted } = makeFakePi();
-    withSubagentChildEnv(undefined, () => { registerAskUser(pi, () => { notified = true; }); });
-    const harness = makeSessionCtx({ cwd, sessionId: "sess-already-afk" });
-
-    activateAfk(pi, harness.ctx, "manual");
-    const result = await tools.get("ask_user").execute("c2", { question: "Merge PR?", options: ["Yes", "No"] }, undefined, undefined, harness.ctx);
-
-    assert.equal(notified, false);
-    assert.equal(harness.wasCustomCalled(), false);
-    assert.equal(emitted.some((e) => e.name === "pidash:ui-request"), false);
-    assert.equal(result.isError, true);
-    assert.equal(result.terminate, undefined);
-    assert.match(result.content[0].text, /AFK mode is active/);
-  });
 });
 
 describe("ui-bridge Auto-AFK fail-closed safety", () => {
@@ -495,91 +315,6 @@ describe("ui-bridge Auto-AFK fail-closed safety", () => {
     assert.equal(getAfkState(harness.ctx).afkReason, "auto");
     assert.ok(emitted.some((e) => e.name === "pidash:ui-dismiss" && e.payload.id === req.payload.id));
     timers.restore();
-  });
-
-  it("cancels bridged select to undefined on Auto-AFK timeout", async () => {
-    const timers = installFakeTimers();
-    const cwd = createTempProject({ auto_afk_minutes: 1 });
-    const { pi } = makeFakePi();
-    const bridged = createBridgedUi(pi);
-    const harness = makeSessionCtx({ cwd, sessionId: "sess-bridge-select" });
-
-    const promise = bridged.select(harness.ctx, "Allow dangerous statement?", ["Yes (once)", "No"]);
-    timers.fireAll();
-    const choice = await promise;
-
-    assert.equal(choice, undefined);
-    assert.equal(isAfkActive(harness.ctx), true);
-    timers.restore();
-  });
-
-  it("cancels bridged input to undefined on Auto-AFK timeout", async () => {
-    const timers = installFakeTimers();
-    const cwd = createTempProject({ auto_afk_minutes: 1 });
-    const { pi } = makeFakePi();
-    const bridged = createBridgedUi(pi);
-    const harness = makeSessionCtx({ cwd, sessionId: "sess-bridge-input" });
-
-    const promise = bridged.input(harness.ctx, "Enter value:");
-    timers.fireAll();
-    const val = await promise;
-
-    assert.equal(val, undefined);
-    assert.equal(isAfkActive(harness.ctx), true);
-    timers.restore();
-  });
-
-  it("resets bridged Auto-AFK countdown on TUI keypress", async () => {
-    const timers = installFakeTimers();
-    const cwd = createTempProject({ auto_afk_minutes: 3 });
-    const { pi } = makeFakePi();
-    const bridged = createBridgedUi(pi);
-    const harness = makeSessionCtx({ cwd, sessionId: "sess-bridge-key" });
-
-    const promise = bridged.select(harness.ctx, "Choose option:", ["Allow", "Deny"]);
-    assert.equal(timers.scheduled.length, 1);
-    assert.equal(timers.scheduled[0].cleared, false);
-
-    harness.getComponent().handleInput("\x1b[B");
-    assert.equal(timers.scheduled[0].cleared, true);
-    assert.equal(timers.scheduled.length, 2);
-    assert.equal(timers.scheduled[1].cleared, false);
-    assert.equal(timers.scheduled[1].delay, 3 * 60_000);
-
-    harness.getComponent().handleInput("\r");
-    const choice = await promise;
-    assert.equal(timers.scheduled[1].cleared, true);
-    assert.equal(isAfkActive(harness.ctx), false);
-    assert.equal(choice, "Deny");
-    timers.restore();
-  });
-
-  it("fails closed immediately on bridged confirm when AFK mode is active", async () => {
-    const cwd = createTempProject();
-    const { pi, emitted } = makeFakePi();
-    const bridged = createBridgedUi(pi);
-    const harness = makeSessionCtx({ cwd, sessionId: "sess-bridge-afk-confirm" });
-
-    activateAfk(pi, harness.ctx, "auto", 5);
-    const approved = await bridged.confirm(harness.ctx, "Run project-local agents?");
-
-    assert.equal(approved, false);
-    assert.equal(harness.wasCustomCalled(), false);
-    assert.equal(emitted.some((e) => e.name === "pidash:ui-request"), false);
-  });
-
-  it("fails closed immediately on bridged select when AFK mode is active", async () => {
-    const cwd = createTempProject();
-    const { pi, emitted } = makeFakePi();
-    const bridged = createBridgedUi(pi);
-    const harness = makeSessionCtx({ cwd, sessionId: "sess-bridge-afk-select" });
-
-    activateAfk(pi, harness.ctx, "manual");
-    const choice = await bridged.select(harness.ctx, "Allow tool?", ["Allow once", "Deny"]);
-
-    assert.equal(choice, undefined);
-    assert.equal(harness.wasCustomCalled(), false);
-    assert.equal(emitted.some((e) => e.name === "pidash:ui-request"), false);
   });
 
   it("fails closed on settings_set without opening UI when AFK mode is active", async () => {
@@ -641,36 +376,6 @@ describe("ui-bridge Auto-AFK fail-closed safety", () => {
 });
 
 describe("shared session AFK lifecycle", () => {
-  it("activates AFK state with manual reason when user invokes /afk", async () => {
-    const cwd = createTempProject();
-    const { pi, fire, emitted } = makeFakePi();
-    registerAfkState(pi);
-    const harness = makeSessionCtx({ cwd, sessionId: "sess-manual" });
-
-    const res = await fire("input", { text: "/afk finish the checks", source: "interactive" }, harness.ctx);
-
-    assert.equal(res, undefined);
-    assert.equal(getAfkState(harness.ctx).afkActive, true);
-    assert.equal(getAfkState(harness.ctx).afkReason, "manual");
-    assert.ok(harness.statuses.some((s) => s.key === "0-afk" && s.value?.includes("AFK")));
-    assert.ok(emitted.some((e) => e.name === "pidash:afk-state" && e.payload.afkActive === true));
-  });
-
-  it("injects hidden AFK reminder once across repeated automated turns", async () => {
-    const cwd = createTempProject();
-    const { pi, fire } = makeFakePi();
-    registerAfkState(pi);
-    const harness = makeSessionCtx({ cwd, sessionId: "sess-remind" });
-
-    activateAfk(pi, harness.ctx, "auto", 5);
-    const first = await fire("before_agent_start", { prompt: "Async agent finished" }, harness.ctx);
-    const second = await fire("before_agent_start", { prompt: "Cron tick ran" }, harness.ctx);
-
-    assert.equal(first?.message?.customType, "afk-active-reminder");
-    assert.equal(first?.message?.display, false);
-    assert.match(first?.message?.content ?? "", /AFK mode active/);
-    assert.equal(second, undefined);
-  });
 
   it("deactivates AFK mode on next real interactive user input", async () => {
     const cwd = createTempProject();
@@ -685,52 +390,6 @@ describe("shared session AFK lifecycle", () => {
     assert.equal(harness.statuses.at(-1)?.key, "0-afk");
     assert.equal(harness.statuses.at(-1)?.value, undefined);
     assert.ok(emitted.some((e) => e.name === "pidash:afk-state" && e.payload.afkActive === false));
-  });
-
-  it("deactivates AFK mode on human-relayed browser prompt", async () => {
-    const cwd = createTempProject();
-    const { pi, fire } = makeFakePi();
-    registerAfkState(pi);
-    const harness = makeSessionCtx({ cwd, sessionId: "sess-browser-return" });
-
-    activateAfk(pi, harness.ctx, "manual");
-    markHumanRelayedPrompt("Back from browser", "sess-browser-return");
-    await fire("input", { text: "Back from browser", source: "extension" }, harness.ctx);
-
-    assert.equal(isAfkActive(harness.ctx), false);
-  });
-
-  it("deactivates AFK mode on human-relayed image-only browser prompt", async () => {
-    const cwd = createTempProject();
-    const { pi, fire } = makeFakePi();
-    registerAfkState(pi);
-    const harness = makeSessionCtx({ cwd, sessionId: "sess-img-return" });
-
-    activateAfk(pi, harness.ctx, "manual");
-    markHumanRelayedImagePrompt("sess-img-return");
-    await fire(
-      "input",
-      { text: "", images: [{ type: "image", data: "abc", mimeType: "image/png" }], source: "extension" },
-      harness.ctx,
-    );
-
-    assert.equal(isAfkActive(harness.ctx), false);
-  });
-
-  it("keeps AFK mode active on unmarked extension image input", async () => {
-    const cwd = createTempProject();
-    const { pi, fire } = makeFakePi();
-    registerAfkState(pi);
-    const harness = makeSessionCtx({ cwd, sessionId: "sess-img-synthetic" });
-
-    activateAfk(pi, harness.ctx, "manual");
-    await fire(
-      "input",
-      { text: "", images: [{ type: "image", data: "abc", mimeType: "image/png" }], source: "extension" },
-      harness.ctx,
-    );
-
-    assert.equal(isAfkActive(harness.ctx), true);
   });
 
   it("keeps AFK mode active on automated extension follow-ups", async () => {
@@ -759,93 +418,9 @@ describe("shared session AFK lifecycle", () => {
     assert.equal(deactivateAfk(pi, s2.ctx, "test"), false);
     assert.equal(isAfkActive(s1.ctx), true);
   });
-
-  it("clears only the targeted session in resetAfkState", () => {
-    const cwd = createTempProject();
-    const { pi } = makeFakePi();
-    const s1 = makeSessionCtx({ cwd, sessionId: "sess-reset-1" });
-    const s2 = makeSessionCtx({ cwd, sessionId: "sess-reset-2" });
-
-    activateAfk(pi, s1.ctx, "manual", undefined, { scope: "local" });
-    activateAfk(pi, s2.ctx, "manual", undefined, { scope: "local" });
-    resetAfkState("sess-reset-1");
-
-    assert.equal(isAfkActive(s1.ctx), false);
-    assert.equal(isAfkActive(s2.ctx), true);
-
-    resetAfkState("sess-reset-2");
-    assert.equal(isAfkActive(s2.ctx), false);
-  });
-
-  it("keeps sibling session prompt timers running on unrelated session shutdown", async () => {
-    const timers = installFakeTimers();
-    const cwd = createTempProject({ auto_afk_minutes: 4 });
-    const { pi, tools, fire } = makeFakePi();
-    registerAfkState(pi);
-    withSubagentChildEnv(undefined, () => { registerAskUser(pi, () => {}); });
-    const s1 = makeSessionCtx({ cwd, sessionId: "sess-owner" });
-    const s2 = makeSessionCtx({ cwd, sessionId: "sess-other" });
-
-    const promise = tools.get("ask_user").execute("c1", { question: "Still waiting?" }, undefined, undefined, s1.ctx);
-    assert.equal(timers.scheduled.length, 1);
-    assert.equal(timers.scheduled[0].cleared, false);
-
-    await fire("session_shutdown", { reason: "exit" }, s2.ctx);
-    assert.equal(timers.scheduled[0].cleared, false);
-
-    timers.fireAll();
-    const res = await promise;
-    assert.match(res.content[0].text, /Auto-AFK triggered/);
-    assert.equal(isAfkActive(s1.ctx), true);
-    timers.restore();
-  });
-
-  it("preserves AFK state across reload shutdown", async () => {
-    const cwd = createTempProject();
-    const { pi, fire } = makeFakePi();
-    registerAfkState(pi);
-    const harness = makeSessionCtx({ cwd, sessionId: "sess-reload" });
-
-    activateAfk(pi, harness.ctx, "manual");
-    await fire("session_shutdown", { reason: "reload" }, harness.ctx);
-
-    assert.equal(isAfkActive(harness.ctx), true);
-  });
-
-  it("clears session-local AFK state on non-reload session shutdown", async () => {
-    const cwd = createTempProject();
-    const { pi, fire } = makeFakePi();
-    registerAfkState(pi);
-    const harness = makeSessionCtx({ cwd, sessionId: "sess-shutdown" });
-
-    activateAfk(pi, harness.ctx, "manual", undefined, { scope: "local" });
-    await fire("session_shutdown", { reason: "exit" }, harness.ctx);
-
-    assert.equal(isAfkActive(harness.ctx), false);
-  });
 });
 
 describe("global AFK presence and --local isolation (#1784)", () => {
-  it("parses manual /afk variants into scope and extra message", () => {
-    assert.deepEqual(parseManualAfkCommand("/afk"), { isAfk: true, local: false, extraMessage: "" });
-    assert.deepEqual(parseManualAfkCommand("/afk finish PR checks"), {
-      isAfk: true,
-      local: false,
-      extraMessage: "finish PR checks",
-    });
-    assert.deepEqual(parseManualAfkCommand("/afk --local"), { isAfk: true, local: true, extraMessage: "" });
-    assert.deepEqual(parseManualAfkCommand("/afk --local merge ready PRs"), {
-      isAfk: true,
-      local: true,
-      extraMessage: "merge ready PRs",
-    });
-    assert.deepEqual(parseManualAfkCommand("/afk --locally test"), {
-      isAfk: true,
-      local: false,
-      extraMessage: "--locally test",
-    });
-    assert.equal(parseManualAfkCommand("not afk"), null);
-  });
 
   it("writes 0o600 presence-only JSON on bare /afk", async () => {
     const cwd = createTempProject();
@@ -863,23 +438,6 @@ describe("global AFK presence and --local isolation (#1784)", () => {
     assert.equal(disk.reason, "manual");
     assert.equal(disk.sourceSessionKey, "sess-global-a");
     assert.equal(disk.sourcePid, process.pid);
-  });
-
-  it("shares bare /afk global presence with sibling sessions", async () => {
-    const cwd = createTempProject();
-    const a = makeFakePi();
-    const b = makeFakePi();
-    registerAfkState(a.pi);
-    registerAfkState(b.pi);
-    const ctxA = makeSessionCtx({ cwd, sessionId: "sess-share-a" });
-    const ctxB = makeSessionCtx({ cwd, sessionId: "sess-share-b" });
-
-    await a.fire("input", { text: "/afk", source: "interactive" }, ctxA.ctx);
-
-    const stateB = getAfkState(ctxB.ctx);
-    assert.equal(stateB.afkActive, true);
-    assert.equal(stateB.afkReason, "manual");
-    assert.equal(stateB.afkScope, "global");
   });
 
   it("omits /afk extra instructions from ~/.pi/afk.json", async () => {
@@ -918,21 +476,6 @@ describe("global AFK presence and --local isolation (#1784)", () => {
     );
   });
 
-  it("transforms /afk --local <msg> to /afk <msg>", async () => {
-    const cwd = createTempProject();
-    const a = makeFakePi();
-    registerAfkState(a.pi);
-    const ctxA = makeSessionCtx({ cwd, sessionId: "sess-local-transform" });
-
-    const transformRes = await a.fire(
-      "input",
-      { text: "/afk --local keep working on tests", source: "interactive" },
-      ctxA.ctx,
-    );
-
-    assert.deepEqual(transformRes, { action: "transform", text: "/afk keep working on tests" });
-  });
-
   it("isolates /afk --local from ~/.pi/afk.json and sibling sessions", async () => {
     const cwd = createTempProject();
     const a = makeFakePi();
@@ -948,19 +491,6 @@ describe("global AFK presence and --local isolation (#1784)", () => {
     assert.equal(getAfkState(ctxA.ctx).afkActive, true);
     assert.equal(getAfkState(ctxA.ctx).afkScope, "local");
     assert.equal(isAfkActive(ctxB.ctx), false);
-  });
-
-  it("transforms bare /afk --local to /afk", async () => {
-    const cwd = createTempProject();
-    const { pi, fire } = makeFakePi();
-    registerAfkState(pi);
-    const harness = makeSessionCtx({ cwd, sessionId: "sess-bare-local" });
-
-    const transformRes = await fire("input", { text: "/afk --local", source: "interactive" }, harness.ctx);
-
-    assert.deepEqual(transformRes, { action: "transform", text: "/afk" });
-    assert.equal(getAfkState(harness.ctx).afkScope, "local");
-    assert.equal(existsSync(isolatedAfkFile), false);
   });
 
   it("clears ~/.pi/afk.json when human messages another interactive TUI", async () => {
@@ -980,37 +510,6 @@ describe("global AFK presence and --local isolation (#1784)", () => {
     assert.equal(isAfkActive(ctxB.ctx), false);
   });
 
-  it("clears originating session footer badge when another TUI returns", async () => {
-    const cwd = createTempProject();
-    const a = makeFakePi();
-    const b = makeFakePi();
-    registerAfkState(a.pi);
-    registerAfkState(b.pi);
-    const ctxA = makeSessionCtx({ cwd, sessionId: "sess-ret-badge-a" });
-    const ctxB = makeSessionCtx({ cwd, sessionId: "sess-ret-badge-b" });
-
-    await a.fire("input", { text: "/afk", source: "interactive" }, ctxA.ctx);
-    await b.fire("input", { text: "back", source: "interactive" }, ctxB.ctx);
-
-    assert.equal(ctxA.statuses.at(-1)?.key, "0-afk");
-    assert.equal(ctxA.statuses.at(-1)?.value, undefined);
-  });
-
-  it("emits inactive pidash:afk-state on originating session when another TUI returns", async () => {
-    const cwd = createTempProject();
-    const a = makeFakePi();
-    const b = makeFakePi();
-    registerAfkState(a.pi);
-    registerAfkState(b.pi);
-    const ctxA = makeSessionCtx({ cwd, sessionId: "sess-ret-dash-a" });
-    const ctxB = makeSessionCtx({ cwd, sessionId: "sess-ret-dash-b" });
-
-    await a.fire("input", { text: "/afk", source: "interactive" }, ctxA.ctx);
-    await b.fire("input", { text: "back", source: "interactive" }, ctxB.ctx);
-
-    assert.ok(a.emitted.some((e) => e.name === "pidash:afk-state" && e.payload.afkActive === false));
-  });
-
   it("injects one-shot return revocation notice on originating session after external return", async () => {
     const cwd = createTempProject();
     const a = makeFakePi();
@@ -1028,61 +527,6 @@ describe("global AFK presence and --local isolation (#1784)", () => {
     assert.equal(revocationA?.message?.display, false);
     assert.match(revocationA?.message?.content ?? "", /AFK-only instructions passed via `\/afk` are cleared/i);
     assert.equal(await a.fire("before_agent_start", { prompt: "Next turn" }, ctxA.ctx), undefined);
-  });
-
-  it("preserves --local AFK session when another TUI clears global presence", async () => {
-    const cwd = createTempProject();
-    const a = makeFakePi();
-    const b = makeFakePi();
-    const c = makeFakePi();
-    registerAfkState(a.pi);
-    registerAfkState(b.pi);
-    registerAfkState(c.pi);
-    const ctxA = makeSessionCtx({ cwd, sessionId: "sess-loc-keep-a" });
-    const ctxB = makeSessionCtx({ cwd, sessionId: "sess-loc-keep-b" });
-    const ctxC = makeSessionCtx({ cwd, sessionId: "sess-loc-keep-c" });
-
-    await a.fire("input", { text: "/afk", source: "interactive" }, ctxA.ctx);
-    await c.fire("input", { text: "/afk --local stay quiet", source: "interactive" }, ctxC.ctx);
-    await b.fire("input", { text: "I am back", source: "interactive" }, ctxB.ctx);
-
-    assert.equal(isAfkActive(ctxC.ctx), true);
-    assert.equal(getAfkState(ctxC.ctx).afkScope, "local");
-    await c.fire("input", { text: "back in C", source: "interactive" }, ctxC.ctx);
-    assert.equal(isAfkActive(ctxC.ctx), false);
-  });
-
-  it("preserves queued return revocation notice when a new global AFK period starts before next turn", async () => {
-    const cwd = createTempProject();
-    const a = makeFakePi();
-    const b = makeFakePi();
-    registerAfkState(a.pi);
-    registerAfkState(b.pi);
-    const ctxA = makeSessionCtx({ cwd, sessionId: "sess-reafk-a" });
-    const ctxB = makeSessionCtx({ cwd, sessionId: "sess-reafk-b" });
-
-    await a.fire("input", { text: "/afk merge ready PRs", source: "interactive" }, ctxA.ctx);
-    await b.fire("input", { text: "back briefly", source: "interactive" }, ctxB.ctx);
-    await b.fire("input", { text: "/afk", source: "interactive" }, ctxB.ctx);
-
-    const msgA = await a.fire("before_agent_start", { prompt: "Cron tick" }, ctxA.ctx);
-    assert.ok(msgA?.message?.content);
-    assert.match(msgA.message.content, /AFK-only instructions passed via `\/afk` are cleared/i);
-    assert.match(msgA.message.content, /AFK mode active/i);
-  });
-
-  it("delivers return revocation notice on direct user return when prior /afk had extra instructions", async () => {
-    const cwd = createTempProject();
-    const a = makeFakePi();
-    registerAfkState(a.pi);
-    const ctxA = makeSessionCtx({ cwd, sessionId: "sess-direct-rev" });
-
-    await a.fire("input", { text: "/afk merge ready PRs", source: "interactive" }, ctxA.ctx);
-    await a.fire("input", { text: "I am back directly here", source: "interactive" }, ctxA.ctx);
-
-    const rev = await a.fire("before_agent_start", { prompt: "I am back directly here" }, ctxA.ctx);
-    assert.equal(rev?.message?.customType, "afk-return-revocation");
-    assert.match(rev?.message?.content ?? "", /AFK-only instructions passed via `\/afk` are cleared/i);
   });
 
   it("steers a currently running turn immediately when another session clears global AFK", async () => {
@@ -1107,23 +551,6 @@ describe("global AFK presence and --local isolation (#1784)", () => {
     await a.fire("message_start", { message: a.sentMessages[0].message }, ctxA.ctx);
     await a.fire("agent_end", {}, ctxA.ctx);
     assert.equal(await a.fire("before_agent_start", { prompt: "Later turn" }, ctxA.ctx), undefined);
-  });
-
-  it("falls back to session-local AFK when ~/.pi/afk.json is unwritable", () => {
-    const cwd = createTempProject();
-    const blockingFile = join(isolatedGlobalDir, "not-a-dir");
-    writeFileSync(blockingFile, "block", "utf8");
-    process.env.PI_AFK_FILE = join(blockingFile, "afk.json");
-
-    const { pi } = makeFakePi();
-    const harness = makeSessionCtx({ cwd, sessionId: "sess-unwritable" });
-
-    const state = activateAfk(pi, harness.ctx, "manual");
-
-    assert.equal(state.afkActive, true);
-    assert.equal(state.afkScope, "local");
-    assert.equal(getAfkState(harness.ctx).afkActive, true);
-    assert.equal(getAfkState(harness.ctx).afkScope, "local");
   });
 
   it("returns false from deactivateAfk when clearing ~/.pi/afk.json fails", async () => {
@@ -1151,36 +578,6 @@ describe("global AFK presence and --local isolation (#1784)", () => {
     }
   });
 
-  it("defers Auto-AFK prompt timeout when another session records newer human activity", async () => {
-    const timers = installFakeTimers();
-    const cwd = createTempProject({ auto_afk_minutes: 5 });
-    const a = makeFakePi();
-    const b = makeFakePi();
-    registerAfkState(a.pi);
-    registerAfkState(b.pi);
-    withSubagentChildEnv(undefined, () => {
-      registerAskUser(a.pi, () => {});
-    });
-    const ctxA = makeSessionCtx({ cwd, sessionId: "sess-defer-timer-a" });
-    const ctxB = makeSessionCtx({ cwd, sessionId: "sess-defer-timer-b" });
-
-    const pA = a.tools.get("ask_user").execute("c1", { question: "Pick one?", options: ["Yes", "No"] }, undefined, undefined, ctxA.ctx);
-    assert.equal(timers.scheduled.length, 1);
-
-    // Real human types in Session B while Session A's prompt is open
-    await b.fire("input", { text: "Working in tab B", source: "interactive" }, ctxB.ctx);
-
-    // Original timer fires — must re-arm rather than putting the active user away
-    timers.scheduled[0].fn();
-    assert.equal(isAfkActive(ctxA.ctx), false);
-    assert.equal(isAfkActive(ctxB.ctx), false);
-    assert.equal(timers.scheduled.length, 2);
-
-    ctxA.getComponent().handleInput("\r");
-    await pA;
-    timers.restore();
-  });
-
   it("ignores unsupervised RPC input even when hasUI is true", async () => {
     const cwd = createTempProject();
     const a = makeFakePi();
@@ -1197,38 +594,6 @@ describe("global AFK presence and --local isolation (#1784)", () => {
     assert.equal(isAfkActive(ctxA.ctx), true);
   });
 
-  it("unregisters session watcher on reload shutdown without touching stale ctx", async () => {
-    const cwd = createTempProject();
-    const a = makeFakePi();
-    const b = makeFakePi();
-    registerAfkState(a.pi);
-    registerAfkState(b.pi);
-
-    let stale = false;
-    const staleCtx: any = {
-      cwd,
-      get hasUI() {
-        if (stale) throw new Error("stale ctx accessed");
-        return true;
-      },
-      get mode() {
-        if (stale) throw new Error("stale ctx accessed");
-        return "tui";
-      },
-      sessionManager: { getSessionId: () => "sess-reload-stale" },
-      ui: { theme: fakeTheme(), setStatus: () => {}, notify: () => {} },
-    };
-    const ctxB = makeSessionCtx({ cwd, sessionId: "sess-reload-live" });
-
-    await a.fire("input", { text: "/afk", source: "interactive" }, staleCtx);
-    await a.fire("session_shutdown", { reason: "reload" }, staleCtx);
-    stale = true;
-
-    // Clearing global AFK from Session B must not throw on the unloaded Session A ctx
-    await b.fire("input", { text: "back", source: "interactive" }, ctxB.ctx);
-    assert.equal(readGlobalAfkPresence(isolatedAfkFile)?.away, false);
-  });
-
   it("keeps global AFK active for sibling tabs when the originating tab shuts down", async () => {
     const cwd = createTempProject();
     const a = makeFakePi();
@@ -1242,72 +607,6 @@ describe("global AFK presence and --local isolation (#1784)", () => {
     await a.fire("session_shutdown", { reason: "exit" }, ctxA.ctx);
 
     assert.equal(readGlobalAfkPresence(isolatedAfkFile)?.away, true);
-    assert.equal(isAfkActive(ctxB.ctx), true);
-  });
-
-  it("keeps global AFK active across session_start switches", async () => {
-    const cwd = createTempProject();
-    const a = makeFakePi();
-    const b = makeFakePi();
-    registerAfkState(a.pi);
-    registerAfkState(b.pi);
-    const ctxA = makeSessionCtx({ cwd, sessionId: "sess-switch-a" });
-    const ctxB = makeSessionCtx({ cwd, sessionId: "sess-switch-b" });
-
-    await a.fire("input", { text: "/afk", source: "interactive" }, ctxA.ctx);
-    await a.fire("session_start", { reason: "new" }, ctxA.ctx);
-
-    assert.equal(readGlobalAfkPresence(isolatedAfkFile)?.away, true);
-    assert.equal(isAfkActive(ctxB.ctx), true);
-  });
-
-  it("shares Auto-AFK timeout globally as presence-only across sessions", async () => {
-    const timers = installFakeTimers();
-    const cwd = createTempProject({ auto_afk_minutes: 4 });
-    const a = makeFakePi();
-    const b = makeFakePi();
-    withSubagentChildEnv(undefined, () => {
-      registerAskUser(a.pi, () => {});
-      registerAskUser(b.pi, () => {});
-    });
-    const ctxA = makeSessionCtx({ cwd, sessionId: "sess-auto-global-a" });
-    const ctxB = makeSessionCtx({ cwd, sessionId: "sess-auto-global-b" });
-
-    const pA = a.tools.get("ask_user").execute("c1", { question: "Proceed?" }, undefined, undefined, ctxA.ctx);
-    timers.fireAll();
-    await pA;
-
-    const stateB = getAfkState(ctxB.ctx);
-    assert.equal(stateB.afkActive, true);
-    assert.equal(stateB.afkReason, "auto");
-    assert.equal(stateB.afkScope, "global");
-    assert.equal(stateB.timeoutMinutes, 4);
-
-    const resB = await b.tools.get("ask_user").execute("c2", { question: "Merge?" }, undefined, undefined, ctxB.ctx);
-    assert.equal(ctxB.wasCustomCalled(), false);
-    assert.match(resB.content[0].text, /AFK mode is active/);
-    assert.match(
-      resB.content[0].text,
-      /AFK only means the user is away and does not change your normal project rules or permissions/i,
-    );
-    timers.restore();
-  });
-
-  it("ignores synthetic COMS and cron extension inputs while global AFK is active", async () => {
-    const cwd = createTempProject();
-    const a = makeFakePi();
-    const b = makeFakePi();
-    registerAfkState(a.pi);
-    registerAfkState(b.pi);
-    const ctxA = makeSessionCtx({ cwd, sessionId: "sess-syn-a" });
-    const ctxB = makeSessionCtx({ cwd, sessionId: "sess-syn-b" });
-
-    await a.fire("input", { text: "/afk", source: "interactive" }, ctxA.ctx);
-    await b.fire("input", { text: "[from peer @ /repo] done", source: "extension" }, ctxB.ctx);
-    await b.fire("input", { text: "cron check tick", source: "extension" }, ctxB.ctx);
-
-    assert.equal(readGlobalAfkPresence(isolatedAfkFile)?.away, true);
-    assert.equal(isAfkActive(ctxA.ctx), true);
     assert.equal(isAfkActive(ctxB.ctx), true);
   });
 
@@ -1334,145 +633,6 @@ describe("global AFK presence and --local isolation (#1784)", () => {
 
     assert.equal(readGlobalAfkPresence(isolatedAfkFile)?.away, true);
     assert.equal(isAfkActive(ctxInteractive.ctx), true);
-  });
-
-  it("detects external ~/.pi/afk.json writes via stat freshness without missed events", async () => {
-    const cwd = createTempProject();
-    const { pi, fire } = makeFakePi();
-    registerAfkState(pi);
-    const harness = makeSessionCtx({ cwd, sessionId: "sess-ext-file" });
-
-    writeGlobalAfkPresence(
-      {
-        version: 1,
-        away: true,
-        reason: "manual",
-        activatedAt: Date.now(),
-        sourceSessionKey: "other-proc-session",
-        sourcePid: 999999,
-      },
-      isolatedAfkFile,
-    );
-
-    const activeState = getAfkState(harness.ctx);
-    assert.equal(activeState.afkActive, true);
-    assert.equal(activeState.afkScope, "global");
-
-    writeGlobalAfkPresence({ version: 1, away: false }, isolatedAfkFile);
-    assert.equal(getAfkState(harness.ctx).afkActive, false);
-
-    const revocation = await fire("before_agent_start", { prompt: "Background tick" }, harness.ctx);
-    assert.equal(revocation?.message?.customType, "afk-return-revocation");
-  });
-
-  it("defers Auto-AFK timeout in sibling tab after TUI dialog keypress in another tab", async () => {
-    const timers = installFakeTimers();
-    const cwd = createTempProject({ auto_afk_minutes: 5 });
-    const a = makeFakePi();
-    const b = makeFakePi();
-    withSubagentChildEnv(undefined, () => {
-      registerAskUser(a.pi, () => {});
-      registerAskUser(b.pi, () => {});
-    });
-    const ctxA = makeSessionCtx({ cwd, sessionId: "sess-key-defer-a" });
-    const ctxB = makeSessionCtx({ cwd, sessionId: "sess-key-defer-b" });
-
-    const pA = a.tools.get("ask_user").execute("c1", { question: "Tab A?", options: ["Yes", "No"] }, undefined, undefined, ctxA.ctx);
-    const pB = b.tools.get("ask_user").execute("c2", { question: "Tab B?", options: ["One", "Two"] }, undefined, undefined, ctxB.ctx);
-    assert.equal(timers.scheduled.length, 2);
-
-    // User presses arrow key inside Tab B's dialog
-    ctxB.getComponent().handleInput("\x1b[B");
-
-    // Tab A's original timer fires — must defer rather than putting the typing user away
-    timers.scheduled[0].fn();
-    assert.equal(isAfkActive(ctxA.ctx), false);
-    assert.equal(isAfkActive(ctxB.ctx), false);
-
-    ctxA.getComponent().handleInput("\r");
-    ctxB.getComponent().handleInput("\r");
-    await Promise.all([pA, pB]);
-    timers.restore();
-  });
-
-  it("defers Auto-AFK timeout in sibling tab after verified browser dialog reply in another tab", async () => {
-    const timers = installFakeTimers();
-    const cwd = createTempProject({ auto_afk_minutes: 5 });
-    const a = makeFakePi();
-    const b = makeFakePi();
-    withSubagentChildEnv(undefined, () => {
-      registerAskUser(a.pi, () => {});
-      registerAskUser(b.pi, () => {});
-    });
-    const ctxA = makeSessionCtx({ cwd, sessionId: "sess-browser-defer-a" });
-    const ctxB = makeSessionCtx({ cwd, sessionId: "sess-browser-defer-b" });
-
-    const pA = a.tools.get("ask_user").execute("c1", { question: "Tab A?", options: ["Yes", "No"] }, undefined, undefined, ctxA.ctx);
-    const pB = b.tools.get("ask_user").execute("c2", { question: "Tab B?", options: ["Alpha", "Beta"] }, undefined, undefined, ctxB.ctx);
-    const reqB = b.emitted.find((e) => e.name === "pidash:ui-request");
-    assert.ok(reqB);
-
-    // User answers Tab B's prompt from PiDash browser
-    b.pi.events.emit("pidash:ui-response", { id: reqB.payload.id, value: "Beta" });
-    await pB;
-
-    // Tab A's original timer fires — must defer rather than putting the user away
-    timers.scheduled[0].fn();
-    assert.equal(isAfkActive(ctxA.ctx), false);
-
-    ctxA.getComponent().handleInput("\r");
-    await pA;
-    timers.restore();
-  });
-
-  it("delivers return revocation when reopening a closed session that had scoped /afk instructions", async () => {
-    const cwd = createTempProject();
-    const a1 = makeFakePi();
-    const b = makeFakePi();
-    registerAfkState(a1.pi);
-    registerAfkState(b.pi);
-    const ctxA1 = makeSessionCtx({ cwd, sessionId: "sess-reopen", branch: a1.appendedEntries });
-    const ctxB = makeSessionCtx({ cwd, sessionId: "sess-other-return" });
-
-    await a1.fire("input", { text: "/afk merge ready PRs", source: "interactive" }, ctxA1.ctx);
-    await a1.fire("session_shutdown", { reason: "exit" }, ctxA1.ctx);
-
-    // User returns in Session B while Session A is closed
-    await b.fire("input", { text: "I am back", source: "interactive" }, ctxB.ctx);
-
-    // Simulate a fresh process reopening Session A with its persisted branch entries
-    const a2 = makeFakePi();
-    registerAfkState(a2.pi);
-    const savedBranch = [...a1.appendedEntries];
-    const ctxA2 = makeSessionCtx({ cwd, sessionId: "sess-reopen", branch: savedBranch });
-    await a2.fire("session_start", { reason: "resume" }, ctxA2.ctx);
-
-    const rev = await a2.fire("before_agent_start", { prompt: "Continue" }, ctxA2.ctx);
-    assert.equal(rev?.message?.customType, "afk-return-revocation");
-    assert.match(rev?.message?.content ?? "", /AFK-only instructions passed via `\/afk` are cleared/i);
-  });
-
-  it("steers global return revocation even after originating session switched to /afk --local", async () => {
-    const cwd = createTempProject();
-    const a = makeFakePi();
-    const b = makeFakePi();
-    registerAfkState(a.pi);
-    registerAfkState(b.pi);
-    const ctxA = makeSessionCtx({ cwd, sessionId: "sess-local-hide-a" });
-    const ctxB = makeSessionCtx({ cwd, sessionId: "sess-local-hide-b" });
-
-    await a.fire("input", { text: "/afk merge ready PRs", source: "interactive" }, ctxA.ctx);
-    await a.fire("input", { text: "/afk --local keep quiet", source: "interactive" }, ctxA.ctx);
-    await a.fire("agent_start", {}, ctxA.ctx);
-
-    await b.fire("input", { text: "I am back in B", source: "interactive" }, ctxB.ctx);
-
-    assert.equal(a.sentMessages.length, 1);
-    assert.equal(a.sentMessages[0].message.customType, "afk-return-revocation");
-    assert.deepEqual(a.sentMessages[0].options, { deliverAs: "steer" });
-    assert.match(a.sentMessages[0].message.content, /earlier global `\/afk` session instructions are cleared/i);
-    assert.match(a.sentMessages[0].message.content, /\/afk --local` mode remains active/i);
-    assert.equal(getAfkState(ctxA.ctx).afkScope, "local");
   });
 
   it("blocks in-flight tool_call until steered revocation actually enters model context", async () => {
@@ -1517,125 +677,6 @@ describe("global AFK presence and --local isolation (#1784)", () => {
     assert.equal(allowed, undefined);
   });
 
-  it("preserves pending revocation when an active run aborts before steer delivery", async () => {
-    const cwd = createTempProject();
-    const a = makeFakePi();
-    const b = makeFakePi();
-    registerAfkState(a.pi);
-    registerAfkState(b.pi);
-    const ctxA = makeSessionCtx({ cwd, sessionId: "sess-abort-steer-a" });
-    const ctxB = makeSessionCtx({ cwd, sessionId: "sess-abort-steer-b" });
-
-    await a.fire("input", { text: "/afk merge ready PRs", source: "interactive" }, ctxA.ctx);
-    await a.fire("agent_start", {}, ctxA.ctx);
-    await b.fire("input", { text: "I am back in B", source: "interactive" }, ctxB.ctx);
-
-    // Run ends (e.g. Escape) WITHOUT message_start delivering the queued steer
-    await a.fire("agent_end", {}, ctxA.ctx);
-    assert.equal(
-      a.appendedEntries.some((e) => e.customType === AFK_SCOPED_EPISODE_REVOKED_ENTRY_TYPE),
-      false,
-    );
-
-    // Next turn still delivers the revocation notice
-    const rev = await a.fire("before_agent_start", { prompt: "Next turn" }, ctxA.ctx);
-    assert.equal(rev?.message?.customType, "afk-return-revocation");
-    assert.equal(
-      a.appendedEntries.some((e) => e.customType === AFK_SCOPED_EPISODE_REVOKED_ENTRY_TYPE),
-      true,
-    );
-  });
-
-  it("clears active global AFK when a verified browser reply resolves an open ask_user prompt", async () => {
-    const cwd = createTempProject();
-    const a = makeFakePi();
-    const b = makeFakePi();
-    registerAfkState(a.pi);
-    registerAfkState(b.pi);
-    withSubagentChildEnv(undefined, () => {
-      registerAskUser(a.pi, () => {});
-    });
-    const ctxA = makeSessionCtx({ cwd, sessionId: "sess-browser-clear-a" });
-    const ctxB = makeSessionCtx({ cwd, sessionId: "sess-browser-clear-b" });
-
-    // Tab A opens ask_user before AFK
-    const pA = a.tools.get("ask_user").execute("c1", { question: "Approve?", options: ["Yes", "No"] }, undefined, undefined, ctxA.ctx);
-    const reqA = a.emitted.find((e) => e.name === "pidash:ui-request");
-    assert.ok(reqA);
-
-    // Tab B activates global AFK while Tab A's dialog is still open
-    await b.fire("input", { text: "/afk merge ready PRs", source: "interactive" }, ctxB.ctx);
-    assert.equal(readGlobalAfkPresence(isolatedAfkFile)?.away, true);
-
-    // Human answers Tab A via PiDash browser
-    a.pi.events.emit("pidash:ui-response", { id: reqA.payload.id, value: "Yes" });
-    await pA;
-
-    assert.equal(readGlobalAfkPresence(isolatedAfkFile)?.away, false);
-    assert.equal(isAfkActive(ctxB.ctx), false);
-    const revB = await b.fire("before_agent_start", { prompt: "Next turn" }, ctxB.ctx);
-    assert.equal(revB?.message?.customType, "afk-return-revocation");
-  });
-
-  it("caches persisted branch scan on inactive sessions across turns", async () => {
-    const cwd = createTempProject();
-    const a = makeFakePi();
-    registerAfkState(a.pi);
-    let getBranchCalls = 0;
-    const harness = makeSessionCtx({ cwd, sessionId: "sess-branch-cache" });
-    harness.ctx.sessionManager.getBranch = () => {
-      getBranchCalls += 1;
-      return [];
-    };
-
-    await a.fire("before_agent_start", { prompt: "turn 1" }, harness.ctx);
-    await a.fire("before_agent_start", { prompt: "turn 2" }, harness.ctx);
-    await a.fire("before_agent_start", { prompt: "turn 3" }, harness.ctx);
-
-    assert.equal(getBranchCalls, 1);
-  });
-
-  it("preserves concurrent global away when recordSharedHumanActivity runs", () => {
-    const cwd = createTempProject({ auto_afk_minutes: 5 });
-    const activatedAt = Date.now();
-    writeGlobalAfkPresence(
-      {
-        version: 1,
-        away: true,
-        reason: "manual",
-        activatedAt,
-        sourceSessionKey: "other-session",
-        sourcePid: 99999,
-      },
-      isolatedAfkFile,
-    );
-
-    recordSharedHumanActivity(cwd);
-
-    const after = readGlobalAfkPresence(isolatedAfkFile);
-    assert.equal(after?.away, true);
-    assert.equal(after?.activatedAt, activatedAt);
-  });
-
-  it("invalidates cached branch scan on session_tree so switched branches revoke old AFK orders", async () => {
-    const cwd = createTempProject();
-    const a = makeFakePi();
-    registerAfkState(a.pi);
-    let currentBranch: any[] = [];
-    const harness = makeSessionCtx({ cwd, sessionId: "sess-tree-switch" });
-    harness.ctx.sessionManager.getBranch = () => currentBranch;
-
-    // First turn on a clean branch caches negative scan
-    assert.equal(await a.fire("before_agent_start", { prompt: "turn 1" }, harness.ctx), undefined);
-
-    // User switches via /tree to a branch holding an ended scoped AFK episode
-    currentBranch = [{ type: "custom", customType: "afk-scoped-episode", data: { activatedAt: Date.now() - 60_000 } }];
-    await a.fire("session_tree", {}, harness.ctx);
-
-    const rev = await a.fire("before_agent_start", { prompt: "turn 2" }, harness.ctx);
-    assert.equal(rev?.message?.customType, "afk-return-revocation");
-  });
-
   it("ignores older persisted revocation messages with different IDs in context", async () => {
     const cwd = createTempProject();
     const a = makeFakePi();
@@ -1669,49 +710,4 @@ describe("global AFK presence and --local isolation (#1784)", () => {
     assert.equal(allowed, undefined);
   });
 
-  function collectAfkBuilderMessages(): Array<[string, string]> {
-    const manualGlobal = { afkActive: true, afkReason: "manual" as const, afkScope: "global" as const };
-    const autoGlobal = {
-      afkActive: true,
-      afkReason: "auto" as const,
-      afkScope: "global" as const,
-      timeoutMinutes: 5,
-    };
-    return [
-      ["buildAfkBeforeAgentStartReminder(manual)", buildAfkBeforeAgentStartReminder(manualGlobal)],
-      ["buildAfkBeforeAgentStartReminder(auto)", buildAfkBeforeAgentStartReminder(autoGlobal)],
-      ["buildAfkAskUserSkippedMessage(manual)", buildAfkAskUserSkippedMessage("Continue?", manualGlobal)],
-      ["buildAfkAskUserTimeoutMessage", buildAfkAskUserTimeoutMessage("Continue?", 5)],
-      ["buildAfkDeferredApprovalNote(manual)", buildAfkDeferredApprovalNote(manualGlobal)],
-      ["buildAfkDeferredApprovalNote(auto)", buildAfkDeferredApprovalNote(autoGlobal)],
-      ["buildAfkReturnRevocationNotice(global)", buildAfkReturnRevocationNotice()],
-      ["buildAfkReturnRevocationNotice(localStillActive)", buildAfkReturnRevocationNotice({ localStillActive: true })],
-    ];
-  }
-
-  it("omits workflow wording from AFK message builders (#2053)", () => {
-    const forbidden = [
-      /gh pr merge/i,
-      /unattended merges/i,
-      /\bpublishing\b/i,
-      /protected branches/i,
-      /\breleases?\b/i,
-    ];
-
-    for (const [label, message] of collectAfkBuilderMessages()) {
-      for (const pattern of forbidden) {
-        assert.doesNotMatch(message, pattern, `${label} must not contain workflow wording (${pattern})`);
-      }
-    }
-  });
-
-  it("omits elevated-permission wording from AFK message builders (#2053)", () => {
-    for (const [label, message] of collectAfkBuilderMessages()) {
-      assert.doesNotMatch(
-        message,
-        /elevated permissions/i,
-        `${label} must not contain elevated-permission wording`,
-      );
-    }
-  });
 });

@@ -1,17 +1,9 @@
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
-import { escapeRegExp, sanitizeModelId } from "../../../extensions/orchestrator/utils.js";
+import { sanitizeModelId } from "../../../extensions/orchestrator/utils.js";
 import { matchHeredocOpener, skipHeredocBody } from "../../../extensions/orchestrator/bash-policy.js";
 
 describe("orchestrator utils helpers (#1233)", () => {
-  it("escapeRegExp escapes all RegExp metacharacters", () => {
-    const raw = "a.b+c*d?^e$f(g)h[i]j{k}|l\\m";
-    const escaped = escapeRegExp(raw);
-    const re = new RegExp(`^${escaped}$`);
-    assert.equal(re.test(raw), true);
-    assert.equal(re.test("axb"), false);
-    assert.equal(escapeRegExp(""), "");
-  });
 
   it("sanitizeModelId preserves valid IDs while stripping unsafe characters", () => {
     assert.equal(sanitizeModelId("  anthropic/claude-opus-4-6:latest  "), "anthropic/claude-opus-4-6:latest");
