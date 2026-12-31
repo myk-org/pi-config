@@ -2,6 +2,10 @@
 import assert from "node:assert/strict";
 import { it } from "node:test";
 import { type DeleteDisk, readDeletes } from "../../../extensions/orchestrator/project-deletes.js";
+import { useMemoryFileSystem } from "../helpers/memory-file-system.js";
+
+// Also for the logger, which would write files.
+useMemoryFileSystem();
 
 const HOME = "/home/dev";
 const PROJECT = "/home/dev/project";
