@@ -773,6 +773,8 @@ export interface PiClient extends PendingUiRequestStore {
   connectionGeneration: number;
   /** Currently selected Pi session ID inside this Pi process (updated on register / session_switch) (#1509). */
   currentPiSessionId?: string | null;
+  /** The parent as the session named it, before `resolveParentSessionId`. */
+  reportedParent?: string;
   /** Running or queued async job IDs last reported by Pi's `async-status` frames (#1509). */
   asyncStatusRunningIds?: Set<string>;
   /** Running or queued non-sync jobs in `async-status` lacking a string `id` (#1509). */
@@ -1574,15 +1576,19 @@ export function modelInfoPayload(
  */
 export function resolveParentSessionId(sessions: Map<string, PiClient>, reported: string): string {
   if (sessions.has(reported)) return reported;
-  for (const { session } of sessions.values()) {
-    if (isParentReference(session, reported)) return session.sessionId;
-  }
-  return reported;
+  const all = [...sessions.values()].map(({ session }) => session).filter((s) => isParentReference(s, reported));
+  const own = all.filter((s) => !s.remote);
+  if (own.length > 0) return (own.find((s) => s.active) ?? own[0]!).sessionId;
+  // Process ids repeat on other machines, and two machines can have the same name: only a single match is certain.
+  if (new Set(all.map((s) => s.machine)).size > 1) return reported;
+  const active = all.filter((s) => s.active);
+  const matches = active.length > 0 ? active : all;
+  return matches.length === 1 ? matches[0]!.sessionId : reported;
 }
 
 function isParentReference(session: SessionInfo, reported: string): boolean {
-  // Only a main session on this host reports this form: process ids repeat in containers and on other machines.
-  if (session.subagentChild || session.supervisedPeer || session.container || session.remote) return false;
+  // Only a main session is named in this form: process ids repeat in containers.
+  if (session.subagentChild || session.supervisedPeer || session.container) return false;
   return `${session.pid}:${session.cwd}` === reported;
 }
 
@@ -1598,6 +1604,7 @@ export function registerPidashSession(
   // - If parentSessionId wasn't provided or doesn't match a live session, match __PI_PARENT_SESSION_ID.
   // - If any ancestor session is a supervisedPeer or localhostOnly, inherit localhostOnly=true
   //   so LAN browsers can never watch a supervised peer's subagent transcript.
+  const reportedParent = session.parentSessionId ?? sessions.get(session.sessionId)?.reportedParent;
   if (session.parentSessionId) session.parentSessionId = resolveParentSessionId(sessions, session.parentSessionId);
   if (session.subagentChild === true) {
     const parentPiSid = normalizePiSessionId(parsed?.parentPiSessionId);
@@ -1693,15 +1700,17 @@ export function registerPidashSession(
       connectionGeneration: 1,
     };
   }
+  client.reportedParent = reportedParent;
   sessions.set(session.sessionId, client);
   log.info(`session registered: session=${session.sessionId} streaming=${session.streaming}`);
   broadcast({ type: "session_added", session });
-  // After a hub restart a child can register before its parent.
-  for (const { session: child } of sessions.values()) {
-    if (child !== session && child.parentSessionId && isParentReference(session, child.parentSessionId)) {
-      child.parentSessionId = session.sessionId;
-      broadcast({ type: "session_updated", session: child });
-    }
+  // A child can register before its parent, and a later session can be the better match or make the parent uncertain.
+  for (const { session: child, reportedParent: reported } of sessions.values()) {
+    if (child === session || !reported || !isParentReference(session, reported)) continue;
+    const parentSessionId = resolveParentSessionId(sessions, reported);
+    if (parentSessionId === child.parentSessionId) continue;
+    child.parentSessionId = parentSessionId;
+    broadcast({ type: "session_updated", session: child });
   }
   return client;
 }

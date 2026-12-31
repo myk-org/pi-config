@@ -1,4 +1,4 @@
-import { describe, it } from "node:test";
+import { after, describe, it, mock } from "node:test";
 import assert from "node:assert/strict";
 import {
   applyEventToViewState,
@@ -9,11 +9,17 @@ import {
   handlePidashBrowserMessage,
   isInteractiveUiRequest,
   processPiPendingUiEvent,
+  type PiClient,
   recordPendingUiRequest,
+  registerPidashSession,
   buildSessionSnapshot,
   snapshotPendingUiRequests,
   updatePidashSession,
 } from "../../../scripts/pidash-session-state.ts";
+import { stubFileSystem } from "../helpers/stub-file-system.ts";
+
+// No logs on the disk and no `git` for the settings.
+stubFileSystem({ mock, after });
 
 function registration(overrides: Record<string, unknown> = {}) {
   return {
@@ -462,5 +468,54 @@ describe("pidash Q&A disconnected command handling (#1597)", () => {
     assert.equal(frame.requestId, "req-2");
     assert.equal(frame.ok, false);
     assert.equal(frame.reason, "disconnected");
+  });
+});
+
+const FOLDER = "/home/dev/project";
+const MAIN = { pid: 100, cwd: FOLDER };
+const PEER = { sessionId: "peer", pid: 7, cwd: "/home/dev/sandbox", supervisedPeer: true, container: true, parentSessionId: `100:${FOLDER}` };
+
+function register(...sessions: object[]): (id: string) => string | undefined {
+  const clients = new Map<string, PiClient>();
+  for (const session of sessions) registerPidashSession(clients, { send() {} }, session, () => {});
+  return (id) => clients.get(id)?.session.parentSessionId;
+}
+
+describe("parent of a peer that knows it by process id and folder", () => {
+  const remote = { ...MAIN, sessionId: "main", remote: true, machine: "desk" };
+
+  it("finds a parent on another machine than the hub, whoever connects first", () => {
+    assert.equal(register(remote, PEER)("peer"), "main");
+    assert.equal(register(PEER, remote)("peer"), "main");
+  });
+
+  it("prefers a session on the machine of the hub", () => {
+    assert.equal(register(remote, { ...MAIN, sessionId: "own" }, PEER)("peer"), "own");
+  });
+
+  it("finds none when two remote sessions match, whoever connects first", () => {
+    for (const machine of ["server", remote.machine]) {
+      const other = { ...remote, sessionId: "other", machine };
+      assert.equal(register(remote, other, PEER)("peer"), PEER.parentSessionId);
+      assert.equal(register(remote, PEER, other)("peer"), PEER.parentSessionId);
+    }
+  });
+
+  it("moves to the session on the machine of the hub when that connects later", () => {
+    assert.equal(register(remote, PEER, { ...MAIN, sessionId: "own" })("peer"), "own");
+  });
+
+  it("keeps a disconnected parent on the machine of the hub", () => {
+    const clients = new Map<string, PiClient>();
+    registerPidashSession(clients, {}, { ...MAIN, sessionId: "own" }, () => {});
+    clients.get("own")!.session.active = false;
+    registerPidashSession(clients, {}, remote, () => {});
+    registerPidashSession(clients, {}, PEER, () => {});
+    assert.equal(clients.get("peer")?.session.parentSessionId, "own");
+  });
+
+  it("never takes another peer or a subagent", () => {
+    assert.equal(register({ ...remote, supervisedPeer: true }, PEER)("peer"), PEER.parentSessionId);
+    assert.equal(register({ ...remote, subagentChild: true }, PEER)("peer"), PEER.parentSessionId);
   });
 });
