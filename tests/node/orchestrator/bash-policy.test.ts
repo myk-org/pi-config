@@ -31,6 +31,7 @@ import {
   withProjectMktemp,
   type BashPolicyUi,
 } from "../../../extensions/orchestrator/bash-policy.js";
+import { settingsTargetJudge } from "../../../extensions/orchestrator/settings-target.js";
 import { scanBashOutsideCwdTargets } from "../../../extensions/orchestrator/cwd-boundary.js";
 import { clearSettingsCache, setGlobalSettingsPath } from "../../../extensions/orchestrator/project-settings.js";
 import { clearLogLevelCache, getPiLogPath, setGlobalSessionId } from "../../../extensions/shared/file-logger.js";
@@ -495,12 +496,20 @@ describe("evaluateBashPolicy quoting, dangerous commands & workflow guards", () 
         "P=.pi; x+=(\"$a\"); T=$(mktemp .pi/tmp/x-XXXX); trap 'rm -f \"$T\"' EXIT; make > $T",
         'P=.pi; T=.pi/tmp/log; printf symlink > "$T"',
         `S=.pi/tmp/a.mjs\ncat > $S <<'EOF'\nconst d = "/home/dev/.pi/agent/sessions/";\nconst n = list(d).filter((x) => x.size > min);\nEOF\nA="timeout 20 tool --x"; $A eval 'const a = b; (a)($c)' | head -5\nnode $S`,
+        "P=.pi; cd /virtual 0<<EOF\nx\nEOF\nD=.pi/tmp; echo x > $D/a.txt",
         `A="timeout 20 tool --x"; $A eval 'x'\nS=.pi/tmp/a.mjs; echo x > $S\nnode $S`,
         "gh issue comment 1 --body-file - <<'EOF'\nText with `code` in ~/.pi/agent, a > b\nEOF\nfor n in 1 2; do gh issue view $n --jq .body | sed 's/- \\[ \\]/- [x]/' > .pi/tmp/dir/issue-$n.md && gh issue edit $n --body-file .pi/tmp/dir/issue-$n.md; done\ngit log --oneline -3; gh pr list | head",
         'cd a && Q=/srv/tool; for i in 1 2; do $Q read x > .pi/tmp/q-$i.json; done',
       ]) {
         assert.equal(await isRefused(command), false, command);
       }
+    });
+
+    it("keeps a `$` in single quotes as text", (t) => {
+      stubFileSystem(t, { "/virtual/project/.pi/tmp/$A": `/virtual/project/.pi/${S}` });
+      const canBeSettings = (command: string) => settingsTargetJudge(command, "/virtual/project", false).canBeSettings("$T");
+      assert.equal(canBeSettings("A=tool; T='.pi/tmp/$A'; echo x > $T"), true);
+      assert.equal(canBeSettings('A=tool; T=".pi/tmp/$A"; echo x > $T'), false);
     });
 
     it("still blocks a value that can be the settings file", async (t) => {
@@ -529,6 +538,10 @@ describe("evaluateBashPolicy quoting, dangerous commands & workflow guards", () 
         'false && A=tool; T=.pi/tmp/a; $A eval "$X"; echo x > $T',
         'T=.pi/tmp/a; $A eval "$X"; A=tool; echo x > $T',
         'A="command eval"; T=.pi/tmp/a; $A "$X"; echo x > $T',
+        'x | A=tool; T=.pi/tmp/a; $A eval "$X"; echo x > $T',
+        'A=tool | cat; T=.pi/tmp/a; $A eval "$X"; echo x > $T',
+        'REPLY=tool; read < n; T=.pi/tmp/a; $REPLY eval "$X"; echo x > $T',
+        'MAPFILE=tool; mapfile < n; T=.pi/tmp/a; $MAPFILE eval "$X"; echo x > $T',
         "echo 'T=.pi/$A; echo x > $T' > s; bash s",
         "echo 'T=.pi/$A; echo x > $T' | bash",
         "cat <<EOF > s\nT=.pi/$A; echo x > .pi/$A\nEOF\nbash s",

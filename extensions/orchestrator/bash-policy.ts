@@ -1915,8 +1915,8 @@ export const SHELL_STATE_WORDS = new Set(
     "bash sh zsh dash ksh"
   ).split(" "),
 );
-const BASH_MANAGED_VAR_RE =
-  /^(?:_|PWD|OLDPWD|S?RANDOM|SECONDS|LINENO|REPLY|HISTCMD|E?UID|PPID|PIPESTATUS|GROUPS|FUNCNAME|EPOCH\w+|BASH\w*)$/;
+export const BASH_MANAGED_VAR_RE =
+  /^(?:_|PWD|OLDPWD|S?RANDOM|SECONDS|LINENO|REPLY|HISTCMD|E?UID|PPID|PIPESTATUS|GROUPS|FUNCNAME|MAPFILE|OPTARG|OPTIND|DIRSTACK|COPROC|EPOCH\w+|BASH\w*)$/;
 
 /**
  * True only when `command` names `name` as a possible assignment target exactly once, so the one
@@ -1974,11 +1974,11 @@ function isAfterClosedBlocks(prefix: string): boolean {
 
 /** Removes the `<<EOF` of heredocs whose texts are gone already, so that they do not look unclosed. */
 export function withoutHeredocOpeners(stripped: string): string {
-  return stripped.replace(/(?<!<)<<-?[ \t]*(["']?)[\w.-]+\1/g, "");
+  return stripped.replace(/(?:(?<=\s)\d+|(?<!<))<<-?[ \t]*(["']?)[\w.-]+\1/g, "");
 }
 
-/** Writes out `$B/tool` and `$S open` after a plain `B=/usr/bin` or `S="browser --quiet"`, so that the command is visible. */
-export function withCommandVarValues(script: string): string {
+/** Writes out `$B/tool` and `$S open` after a plain `B=/usr/bin` or `S="browser --quiet"`, so that the command is visible. `asShell` leaves `'$B'` and `\$B` as they are. */
+export function withCommandVarValues(script: string, asShell = false): string {
   if (!/\$/.test(script)) return script;
   // Heredocs stay: `script` can be without their texts already, and a second removal would take the commands after them.
   let text = script;
@@ -1989,8 +1989,13 @@ export function withCommandVarValues(script: string): string {
     if (!m || seg.depth > 0 || seg.conditional || seg.backgrounded || BASH_MANAGED_VAR_RE.test(m[1]!)) continue;
     if (!isNamedOnce(plain, m[1]!) || !isAfterClosedBlocks(text.slice(0, seg.start))) continue;
     const end = seg.start + seg.text.length;
-    const use = new RegExp(`\\$(?:${m[1]}(?!\\w)|\\{${m[1]}\\})`, "g");
-    text = text.slice(0, end) + text.slice(end).replace(use, () => (m[2] ?? m[3] ?? m[4])!);
+    // In a pipeline it is set in a shell of its own.
+    if (/^\|(?!\|)/.test(text.slice(end))) continue;
+    const value = (m[2] ?? m[3] ?? m[4])!;
+    const name = `\\$(?:${m[1]}(?!\\w)|\\{${m[1]}\\})`;
+    const expand = (part: string): string => part.replace(new RegExp(`${asShell ? "\\\\[^]|" : ""}(${name})`, "g"), (all, found) => (found ? value : all));
+    const rest = text.slice(end);
+    text = text.slice(0, end) + (asShell ? rest.replace(/'[^']*'|(?:"(?:\\[^]|[^"\\])*"|\\[^]|[^'"\\])+/g, (part) => (part.startsWith("'") ? part : expand(part))) : expand(rest));
   }
   return text;
 }
