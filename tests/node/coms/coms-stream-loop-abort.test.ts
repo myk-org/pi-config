@@ -1,6 +1,7 @@
 /**
  * Integration tests coordinating stream-loop-guard aborts with COMS replies (issue #1374).
  */
+import "../helpers/memory-machine.js";
 import assert from "node:assert/strict";
 import { afterEach, describe, it } from "node:test";
 import { mkdirSync, rmSync, writeFileSync } from "node:fs";

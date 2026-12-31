@@ -1,6 +1,7 @@
 /**
  * Unit tests for compact 1-line COMS TUI message renderers & legacy customType compatibility (#1454).
  */
+import "../helpers/memory-machine.js";
 import assert from "node:assert/strict";
 import { afterEach, describe, it } from "node:test";
 import { mkdirSync, rmSync, writeFileSync } from "node:fs";

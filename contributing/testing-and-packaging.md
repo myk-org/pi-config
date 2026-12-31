@@ -28,6 +28,8 @@ No test suite may depend on ambient environment variables for asserted behavior:
 - Assert `assert.ok(tool)` immediately after registration.
 - Never wrap async test bodies in `withSubagentChildEnv`.
 - Cover `PI_SUBAGENT_CHILD=1` behavior in its own dedicated test.
+- Unit tests use no real files, ports or programs. When the code under test needs them, make
+  `import "../helpers/memory-machine.js";` the first import: files and network then live in memory, and no program starts.
 
 ### Test files must end on their own
 

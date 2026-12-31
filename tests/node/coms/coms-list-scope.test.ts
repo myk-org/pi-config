@@ -2,6 +2,7 @@
  * Unit tests for #1748 / #1891: consolidated `coms_peers` project/include_explicit scoping
  * over `pi-ws-server`, traversal rejection, welcome banner wording, aligned schemas, and logging.
  */
+import "../helpers/memory-machine.js";
 import assert from "node:assert/strict";
 import { afterEach, describe, it } from "node:test";
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";

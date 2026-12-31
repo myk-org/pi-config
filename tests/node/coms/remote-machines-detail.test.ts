@@ -6,6 +6,7 @@
  * 3. `buildMachineDetailRows`, `formatMachineDetailRows`, and live `createComsMachinesComponent`
  *    detail view (`OverlayScrollDetail`) wrapping with 13-space hanging indent at 80 and 100 columns.
  */
+import "../helpers/memory-machine.js";
 import assert from "node:assert/strict";
 import * as http from "node:http";
 import { describe, it } from "node:test";

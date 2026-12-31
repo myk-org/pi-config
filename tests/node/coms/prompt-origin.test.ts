@@ -2,6 +2,7 @@
  * #1077 / #1084 — envelope origin: only the command layer (`sendAsUser`) can stamp
  * origin "user"; tool input and peer text can never spoof human authority.
  */
+import "../helpers/memory-machine.js";
 import assert from "node:assert/strict";
 import { afterEach, describe, it } from "node:test";
 import { mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";

@@ -2,6 +2,7 @@
  * #1090 — owner (`assignee: "user"`) tasks are excluded from the agent workload count,
  * tagged `[you]` in drilldowns, and protected against peer `task_manage` tampering.
  */
+import "../helpers/memory-machine.js";
 import assert from "node:assert/strict";
 import { mkdirSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";

@@ -2,6 +2,7 @@
  * Unit tests for #1682: stalled-idle push-wake, unexpected Peer left wake,
  *
  */
+import "../helpers/memory-machine.js";
 import assert from "node:assert/strict";
 import { afterEach, describe, it } from "node:test";
 import { mkdirSync, rmSync, writeFileSync } from "node:fs";

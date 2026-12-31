@@ -1,6 +1,7 @@
 /**
  * #1084 — peer logging privacy & deduplication: logs metadata/counts only, never raw peer text or names.
  */
+import "../helpers/memory-machine.js";
 import assert from "node:assert/strict";
 import { existsSync, readFileSync } from "node:fs";
 import { after, before, describe, it } from "node:test";

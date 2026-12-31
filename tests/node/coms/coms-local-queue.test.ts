@@ -1,6 +1,7 @@
 /**
  * Unit tests for `coms_local_queue` LLM tool (#1384) and queue overlay (#1392).
  */
+import "../helpers/memory-machine.js";
 import assert from "node:assert/strict";
 import { afterEach, describe, it } from "node:test";
 import { mkdirSync, writeFileSync } from "node:fs";

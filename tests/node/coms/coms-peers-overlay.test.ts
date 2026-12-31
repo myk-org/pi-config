@@ -2,6 +2,7 @@
  * #1077 / #1084 / #1392 — peers overlay compose key, drilldown, multi-select delivery truth,
  * selection lifetime, scope toggle, and queue jump.
  */
+import "../helpers/memory-machine.js";
 import assert from "node:assert/strict";
 import { existsSync, readFileSync } from "node:fs";
 import { after, before, describe, it } from "node:test";

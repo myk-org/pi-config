@@ -2,6 +2,7 @@
  * Unit tests for #1466: accurate COMS busy reporting during non-inbound agent turns
  * across registry entries and agent cards.
  */
+import "../helpers/memory-machine.js";
 import assert from "node:assert/strict";
 import { afterEach, describe, it } from "node:test";
 import { mkdirSync, writeFileSync } from "node:fs";

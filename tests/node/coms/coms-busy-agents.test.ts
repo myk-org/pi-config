@@ -3,6 +3,7 @@
  * as busy across UI/table/overlay/PiDash surfaces while keeping raw turn-active
  * `busy` false in the registry for inbound delivery.
  */
+import "../helpers/memory-machine.js";
 import assert from "node:assert/strict";
 import { afterEach, describe, it } from "node:test";
 import { mkdirSync, writeFileSync } from "node:fs";

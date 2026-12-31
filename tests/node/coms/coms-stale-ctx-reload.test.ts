@@ -1,6 +1,7 @@
 /**
  * Regression tests for coms-p2p stale-ctx reload safety and cleanup timers (#1404).
  */
+import "../helpers/memory-machine.js";
 import assert from "node:assert/strict";
 import { mkdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";

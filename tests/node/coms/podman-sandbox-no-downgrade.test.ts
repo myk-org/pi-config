@@ -1,3 +1,4 @@
+import "../helpers/memory-machine.js";
 import assert from "node:assert/strict";
 import { EventEmitter } from "node:events";
 import fs from "node:fs";

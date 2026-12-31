@@ -1,4 +1,5 @@
 /** The claude-sdk provider in Podman peers (#2104). All tokens here are made up. */
+import "../helpers/memory-machine.js";
 import assert from "node:assert/strict";
 import * as fs from "node:fs";
 import * as path from "node:path";

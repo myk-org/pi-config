@@ -1,6 +1,7 @@
 /**
  * Regression tests for COMS inbound FIFO queue drain & followUp starvation (#1226).
  */
+import "../helpers/memory-machine.js";
 import assert from "node:assert/strict";
 import { afterEach, describe, it } from "node:test";
 import { mkdirSync, rmSync, writeFileSync } from "node:fs";

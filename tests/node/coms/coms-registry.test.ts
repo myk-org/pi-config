@@ -1,6 +1,7 @@
 /**
  * Unit and boundary tests for `pi-ws-server`-only ComsRegistry and isolated ComsPeerRuntime instances (#1356).
  */
+import "../helpers/memory-machine.js";
 import assert from "node:assert/strict";
 import { existsSync, rmSync } from "node:fs";
 import { join } from "node:path";

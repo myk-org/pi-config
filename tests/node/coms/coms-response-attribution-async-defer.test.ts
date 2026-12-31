@@ -9,6 +9,7 @@
  *      replies, settling via unref'd watcher if a job ends without a turn or hits max deferral,
  *      and never deferring `fireAndForget` jobs, explicit aborts, stream-loop aborts, or shutdown.
  */
+import "../helpers/memory-machine.js";
 import assert from "node:assert/strict";
 import { afterEach, describe, it } from "node:test";
 import { mkdirSync, rmSync, writeFileSync } from "node:fs";

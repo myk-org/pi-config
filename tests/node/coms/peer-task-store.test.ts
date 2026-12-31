@@ -2,6 +2,7 @@
  * Regression tests for #1080 / #1890 — task store path resolution and strict fail-closed
  * `pi-ws-server` task RPC routing (zero local-disk fallback).
  */
+import "../helpers/memory-machine.js";
 import assert from "node:assert/strict";
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";

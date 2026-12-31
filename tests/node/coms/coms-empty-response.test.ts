@@ -1,6 +1,7 @@
 /**
  * Regression tests for #1442: non-empty COMS response/message guard.
  */
+import "../helpers/memory-machine.js";
 import assert from "node:assert/strict";
 import { afterEach, describe, it } from "node:test";
 import { mkdirSync, rmSync, writeFileSync } from "node:fs";
