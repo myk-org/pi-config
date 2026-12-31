@@ -223,8 +223,9 @@ export function installService(run: Run = defaultRun): string[] {
   }
   writeUnit(process.env.PATH ?? "");
   if (!MAC) {
-    run("systemctl", ["--user", "enable", unitPath()]);
+    // Last, so a step that fails leaves nothing new enabled. It reloads systemd again itself.
     run("systemctl", ["--user", "daemon-reload"]);
+    run("systemctl", ["--user", "enable", unitPath()]);
   }
   if (MAC) return ["The hub starts when you log in."];
   const lingers = (): boolean => {
