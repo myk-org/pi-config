@@ -147,7 +147,10 @@ export function useMemoryFileSystem(): void {
     mkdirSync(os.tmpdir(), { recursive: true });
   };
   reset();
-  beforeEach(reset);
+  beforeEach(() => {
+    reset();
+    syncBuiltinESMExports(); // The test before may have put its own fakes into named imports.
+  });
   Object.assign(fs, fileSystem);
   fs.promises.access = async (target, mode) => fileSystem.accessSync(target as Target, mode);
   for (const name of ["exec", "execSync", "execFile", "execFileSync", "spawn", "spawnSync", "fork"] as const) {

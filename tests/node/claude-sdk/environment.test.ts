@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import childProcess from "node:child_process";
+import childProcess, { execFile } from "node:child_process";
 import * as fs from "node:fs";
 import { syncBuiltinESMExports } from "node:module";
 import * as os from "node:os";
@@ -112,5 +112,9 @@ describe("readLoginStatus", () => {
   it("reports a binary that cannot run", async (t) => {
     claudeFails(t, "ENOENT", "");
     assert.equal((await readLoginStatus("/fake/claude", {})).ok, false);
+  });
+
+  it("does not leave its fake program to the next test", () => {
+    assert.throws(() => execFile("/fake/claude"), /ENOENT/);
   });
 });
