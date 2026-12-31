@@ -58,8 +58,10 @@ const HARMLESS = new Set([
 ]);
 const HARMLESS_GIT = new Set(["branch", "diff", "fetch", "log", "ls-files", "rev-parse", "show", "status"]);
 const FIND_WORDS = /^-(?:a|and|atime|ctime|delete|depth|empty|i?name|i?path|maxdepth|mindepth|mmin|mtime|newer|not|o|or|print|prune|size|type|xdev|\d+)$/;
-const MAX_ENTRIES = 100_000;
+const MAX_ENTRIES = 20_000;
 const MAX_LOOP = 100;
+/** The session waits for the check, so it asks when it takes longer. */
+const MAX_MS = 3_000;
 const STOP = Symbol("stop");
 
 const defaultDisk: DeleteDisk = {
@@ -75,7 +77,7 @@ const defaultDisk: DeleteDisk = {
     const env = Object.fromEntries(Object.entries(process.env).filter(([name]) => !name.startsWith("GIT_")));
     try {
       return execFileSync("git", ["-c", "core.fsmonitor=false", "--literal-pathspecs", ...args], {
-        cwd: folder, env: { ...env, GIT_OPTIONAL_LOCKS: "0" }, encoding: "utf8", timeout: 10_000, maxBuffer: 32 * 1024 * 1024,
+        cwd: folder, env: { ...env, GIT_OPTIONAL_LOCKS: "0" }, encoding: "utf8", timeout: MAX_MS, maxBuffer: 32 * 1024 * 1024,
         stdio: ["ignore", "pipe", "ignore"],
       });
     } catch {
@@ -146,7 +148,10 @@ function literal(word: Word | undefined): string | null {
 export function readDeletes(command: string, opts: ReadDeletesOptions): ReadDeletes {
   const unchanged = { command, unsaved: [] };
   if (!/\brm\b|\s-delete\b/.test(command)) return unchanged;
+  // The shell would run its own function in place of the program.
+  if (Object.keys(process.env).some((name) => /^BASH_(?:ENV$|FUNC_(?:rm|find|cd|true)%%)/.test(name))) return unchanged;
   const disk = opts.disk ?? defaultDisk;
+  const deadline = Date.now() + MAX_MS;
   const home = opts.home ?? homedir();
   const project = disk.realpath(opts.cwd);
   // With a home folder as project, "ignored by Git" says nothing about what may go.
@@ -162,10 +167,11 @@ export function readDeletes(command: string, opts: ReadDeletesOptions): ReadDele
   const tokens = readTokens(command);
   const vars = new Map([["HOME", home], ["PWD", opts.cwd], ["PROJECT_TMP_DIR", join(opts.cwd, ".pi", "tmp")]]);
   let cwd: string | null = project;
-  let hasDeleted = false;
   /** Start of a delete to its end, and whether it is free every time it runs. */
   const deletes = new Map<number, { end: number; free: boolean }>();
   const unsaved = new Set<string>();
+  /** Deletes in a pipeline that is not read to its end: its parts run at the same time. */
+  const inOpenPipe = new Set<number>();
 
   /** The text of a word, or null when it is not known. */
   function expand(word: Word, options: { glob?: boolean } = {}): string | null {
@@ -186,7 +192,10 @@ export function readDeletes(command: string, opts: ReadDeletesOptions): ReadDele
     return out;
   }
 
-  /** Git repositories below a folder. Null when there is too much to look at. */
+  /**
+   * Git repositories below a folder. Null when there is too much to look at.
+   * shortcut: a package in `node_modules` is only looked at itself, not its folders. Look deeper when somebody keeps a repository there.
+   */
   function repositoriesIn(folder: string): { path: string; own: boolean }[] | null {
     const found: { path: string; own: boolean }[] = [];
     const open = [folder];
@@ -195,14 +204,15 @@ export function readDeletes(command: string, opts: ReadDeletesOptions): ReadDele
       const at = open.pop()!;
       const entries = disk.list(at);
       if (entries === null) return null;
-      seen += entries.length;
-      if (seen > MAX_ENTRIES) return null;
+      const isPackage = /^(?:@[^/]+\/)?[^/@.][^/]*$/.test(at.split("/node_modules/").at(-1)!) && at.includes("/node_modules/");
+      if (!isPackage) seen += entries.length;
+      if (seen > MAX_ENTRIES || Date.now() > deadline) return null;
       const names = new Set(entries.map((entry) => entry.name));
       const git = entries.find((entry) => entry.name === ".git");
       if (git) found.push({ path: at, own: git.folder });
       if (names.has("HEAD") && names.has("objects") && names.has("refs")) found.push({ path: at, own: true });
       for (const entry of entries) {
-        if (entry.folder && entry.name !== ".git" && entry.name !== "node_modules") open.push(join(at, entry.name));
+        if (entry.folder && entry.name !== ".git" && (!isPackage || entry.name === "node_modules")) open.push(join(at, entry.name));
       }
     }
     return found;
@@ -211,10 +221,15 @@ export function readDeletes(command: string, opts: ReadDeletesOptions): ReadDele
   /** Files that are only in `path`: changed, new, or commits on no branch. Null when that is not known. */
   function unsavedIn(path: string): string[] | null {
     const changed = (target: string, folder: string): string[] | null => {
+      if (Date.now() > deadline) return null;
       const out = disk.git(
         ["status", "--porcelain=v1", "-z", "--no-renames", "--untracked-files=all", "--ignore-submodules=none", "--", target], folder,
       );
-      return out === null ? null : out.split("\0").filter(Boolean).map((line) => line.slice(3));
+      const tracked = disk.git(["ls-files", "-v", "-z", "--", target], folder);
+      if (out === null || tracked === null) return null;
+      // `assume-unchanged` (small letter) and `skip-worktree` (S): `status` says nothing about their changes.
+      const hidden = tracked.split("\0").filter((line) => /^[a-zS] /.test(line)).map((line) => `${line.slice(2)} (Git does not look at it)`);
+      return [...out.split("\0").filter(Boolean).map((line) => line.slice(3)), ...hidden];
     };
     let entry: { name: string; folder: boolean } | undefined;
     let at = project!;
@@ -353,6 +368,7 @@ export function readDeletes(command: string, opts: ReadDeletesOptions): ReadDele
       else if (next > at || after !== ";") throw STOP;
 
       if (after === "||" || after === ";") forget();
+      if (after !== "|") inOpenPipe.clear();
       before = after;
       at = next + 1;
 
@@ -383,7 +399,8 @@ export function readDeletes(command: string, opts: ReadDeletesOptions): ReadDele
           const folder = known ? disk.realpath(resolve(cwd ?? "/", target)) : null;
           vars.delete("PWD");
           cwd = folder !== null && before !== "||" && disk.list(folder) !== null ? folder : null;
-          if (before === "&&" || hasDeleted) maybeCwd = true;
+          // Only what follows behind `&&` runs in that folder for certain.
+          maybeCwd = true;
           return;
         }
         if (name === "find" && !texts.every((text) => text !== null && (!/^-/.test(text) || FIND_WORDS.test(text)))) throw STOP;
@@ -391,7 +408,7 @@ export function readDeletes(command: string, opts: ReadDeletesOptions): ReadDele
           const free = !span.writesFile && isDeleteFree(name, args);
           const old = deletes.get(span.start);
           deletes.set(span.start, { end: span.end, free: free && (old?.free ?? true) });
-          hasDeleted = true;
+          if (inPipe) inOpenPipe.add(span.start);
           return;
         }
         if (name === "find") return;
@@ -443,6 +460,7 @@ export function readDeletes(command: string, opts: ReadDeletesOptions): ReadDele
     runList(0, false);
   } catch (error) {
     if (error !== STOP) throw error;
+    for (const start of inOpenPipe) deletes.delete(start);
   }
 
   let out = "";

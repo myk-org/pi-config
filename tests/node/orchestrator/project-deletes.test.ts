@@ -19,9 +19,11 @@ interface Machine {
   /** Repositories with commits that are on no branch. */
   looseCommits?: string[];
   gitFails?: boolean;
+  /** Files marked `assume-unchanged`. */
+  hidden?: string[];
 }
 
-function fakeDisk({ paths = [], links = {}, changed = [], looseCommits = [], gitFails = false }: Machine): DeleteDisk {
+function fakeDisk({ paths = [], links = {}, changed = [], looseCommits = [], gitFails = false, hidden = [] }: Machine): DeleteDisk {
   const all = [`${PROJECT}/`, `${PROJECT}/.git/`, ...paths];
   const realpath = (path: string): string => {
     const link = Object.keys(links).find((from) => path === from || path.startsWith(`${from}/`));
@@ -42,6 +44,7 @@ function fakeDisk({ paths = [], links = {}, changed = [], looseCommits = [], git
       if (gitFails) return null;
       if (args[0] === "log") return looseCommits.includes(folder) ? "abc1234\n" : "";
       const target = args.at(-1)!;
+      if (args[0] === "ls-files") return hidden.filter((file) => file.startsWith(`${target}/`)).map((file) => `h ${file.slice(folder.length + 1)}\0`).join("");
       return changed.filter((file) => file === target || file.startsWith(`${target}/`)).map((file) => ` M ${file.slice(folder.length + 1)}\0`).join("");
     },
   };
@@ -76,6 +79,7 @@ it("asks when a delete would lose work, and names the files", () => {
   assert.equal(read("rm -rf dist; rm -rf src", machine).command, "true; rm -rf src");
   assert.equal(read("for d in dist src; do rm -rf $d; done", machine).command, "for d in dist src; do rm -rf $d; done");
   assert.equal(read("rm -rf dist", { ...DIST, gitFails: true }).command, "rm -rf dist");
+  assert.deepEqual(read("rm -rf dist", { ...DIST, hidden: [`${PROJECT}/dist/a.js`] }).unsaved, ["dist/a.js (Git does not look at it)"]);
 });
 
 it("looks into repositories and worktrees below the folder", () => {
@@ -85,6 +89,11 @@ it("looks into repositories and worktrees below the folder", () => {
   assert.deepEqual(read("rm -rf .worktrees/one", { ...worktree, changed: [`${tree}/a.ts`] }).command, "rm -rf .worktrees/one");
   assert.deepEqual(read("rm -rf .worktrees/one", { ...worktree, looseCommits: [tree] }).unsaved, [".worktrees/one (commits on no branch)"]);
   assert.deepEqual(read("rm -rf lib", { paths: [`${PROJECT}/lib/.git/HEAD`] }).unsaved, ["lib (a repository of its own)"]);
+  const modules = `${PROJECT}/node_modules`;
+  assert.equal(read("rm -rf node_modules", { paths: [`${modules}/a/index.js`, `${modules}/@x/b/src/c.js`] }).command, "true");
+  for (const at of ["a", "@x/b", "a/node_modules/c"]) {
+    assert.deepEqual(read("rm -rf node_modules", { paths: [`${modules}/${at}/.git/HEAD`] }).unsaved, [`node_modules/${at} (a repository of its own)`]);
+  }
 });
 
 it("always asks for the project itself, Git, Pi's folder, the home folder and everything outside", () => {
@@ -115,7 +124,7 @@ it("asks when it cannot tell what is deleted", () => {
     "rm -rf $UNKNOWN/dist", "D=$(cat x); rm -rf \"$D\"", "rm -rf $(cat x)", "rm -rf {dist,.git}", "eval x; rm -rf dist", "source x; rm -rf dist",
     "./build.sh; rm -rf dist", "cd $X; rm -rf dist", "ln -s /srv dist; rm -rf dist/x", "sudo rm -rf dist", "rm -rf --no-preserve-root dist",
     "D=dist; false && D=.git; rm -rf $D", "cd missing; rm -rf dist", "rm -rf dist > src/a.ts", "find dist -exec rm {} + -delete", "PATH=x; rm -rf dist",
-    "echo x | while read d; do rm -rf dist; done",
+    "echo x | while read d; do rm -rf dist; done", "cd dist; rm -rf a.js", "cd dist || rm -rf src", "rm -rf dist/* | ln -s ~ dist",
   ]) {
     assert.ok(/rm -rf|-delete/.test(read(command, DIST).command), command);
   }

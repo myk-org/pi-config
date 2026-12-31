@@ -158,7 +158,7 @@ a model:
 | The same with changed or new files, commits that are on no branch, or a repository of its own | Asks, and names the files |
 | The project folder itself, `.git`, `.pi` apart from `.pi/tmp`, a restricted folder, a path outside the project, a link that leads out | Asks or is blocked, as before |
 
-Variables with a known value, loops over fixed names, `cd` into a folder and `*` as the last part of a path work too. When
+Variables with a known value, loops over fixed names, `cd <folder> && rm …` and `*` as the last part of a path work too. When
 the command contains something that cannot be read for certain before the delete, the normal checks apply.
 
 > [!WARNING]
