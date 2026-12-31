@@ -204,7 +204,7 @@ export function isSessionWaitingForInput(
 
 /** Format `document.title` for the active watched session (or `"pidash"` when none selected). */
 export function formatDocumentTitle(
-  session: Pick<SessionInfo, "sessionId" | "name" | "cwd" | "model" | "active" | "activity" | "subagentChild" | "subagentAgent" | "subagentName"> | null | undefined,
+  session: Pick<SessionInfo, "sessionId" | "name" | "cwd" | "model" | "active" | "activity" | "comsName" | "supervisedPeer" | "subagentChild" | "subagentAgent" | "subagentName"> | null | undefined,
   hasPendingPrompt = false,
 ): string {
   if (!session) return "PiDash";
@@ -213,6 +213,7 @@ export function formatDocumentTitle(
     return `⚡ ${subLabel} — PiDash`;
   }
   const label = session.name?.trim()
+    || (session.supervisedPeer && session.comsName?.trim())
     || (session.cwd || "").replace(/\/+$/, "").split("/").pop()
     || session.cwd?.trim()
     || session.model?.trim()

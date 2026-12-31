@@ -1638,6 +1638,35 @@ def _fetch_live_ws_sessions(timeout: float = 0.75) -> list[dict[str, Any]] | Non
     return [s for s in sessions if isinstance(s, dict)] if isinstance(sessions, list) else None
 
 
+def _fetch_service_ports() -> dict[str, int]:
+    """Ports of PiDash and PiDiff, which the hub starts next to this page."""
+    mod = _load_statuspage_mod()
+    health = mod._probe_pi_ws_health(timeout=0.75) or {}
+    ports = {name: mod._parse_port(health.get(f"{name}Port")) for name in ("pidash", "pidiff")}
+    return {name: port for name, port in ports.items() if port}
+
+
+def _session_repo_slug(sessions: list[dict[str, Any]], targets: list[RepoTarget], session_id: str) -> str:
+    """The repo a session works in, also for a peer in its own clone; ``""`` when it is not on this page."""
+    session = next((s for s in sessions if s.get("sessionId") == session_id), None)
+    if session is None:
+        return ""
+    origin = _load_statuspage_mod().session_repo_origin(session).lower()
+    folder = str(session.get("projectRoot") or session.get("cwd") or "").rstrip("/")
+    machine = str(session.get("machine") or "")
+    best, slug = (False, False, False), ""
+    for target in targets:
+        state = target.remote
+        identity = state.origin if state is not None else target.local_identity()
+        path = (state.main_path if state is not None else str(target.repo_path)).rstrip("/")
+        same_repo = bool(origin) and identity.lower() == origin
+        same_folder = bool(path) and f"{folder}/".startswith(f"{path}/")
+        score = (same_repo, machine == (state.machine if state is not None else ""), same_folder)
+        if (same_repo or same_folder) and score > best:
+            best, slug = score, target.slug
+    return slug
+
+
 def _collect_remote_repo_states(
     sessions: list[dict[str, Any]], local_identities: set[str]
 ) -> dict[tuple[str, str], RemoteRepoState]:
@@ -2554,9 +2583,12 @@ class StatusPageHandler(BaseHTTPRequestHandler):
             sessions = _fetch_live_ws_sessions()
             self.server.sync_remote_repos(sessions)
             targets = self.server.all_targets()
+            session_id = parse_qs(urlsplit(self.path).query).get("session", [""])[0]
             self._send_json(
                 200,
                 {
+                    "services": _fetch_service_ports() if sessions is not None else {},
+                    "session_repo": _session_repo_slug(sessions or [], targets, session_id) if session_id else "",
                     "multi": bool(self.server.multi_repo or self.server.hub_mode),
                     "hub": bool(self.server.hub_mode),
                     "repos": [

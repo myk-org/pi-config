@@ -537,8 +537,8 @@ export function SessionSidebar({
       >
         {opts.showLocation && (
           <div className="mb-0.5 flex min-w-0 items-center gap-2 text-xs text-muted-foreground">
-            <ProjectTile cwd={s.cwd} />
-            <span className="min-w-0 flex-1 truncate" title={`Session lives in ${s.cwd}`}>{projectName(s.cwd)}</span>
+            <ProjectTile cwd={s.projectRoot || s.cwd} />
+            <span className="min-w-0 flex-1 truncate" title={`Session lives in ${s.cwd}`}>{projectName(s.projectRoot || s.cwd)}</span>
           </div>
         )}
         <div className={cn("flex min-w-0 items-center gap-1.5", isActive || isWaiting ? "font-semibold text-foreground" : s.active ? "font-medium text-foreground" : "text-muted-foreground")}>

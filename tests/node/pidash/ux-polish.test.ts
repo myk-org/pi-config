@@ -108,6 +108,7 @@ describe("formatDocumentTitle (#1448)", () => {
     assert.equal(formatDocumentTitle(null), "PiDash");
     assert.equal(formatDocumentTitle(makeSession("s1", { name: "Auth Refactor", activity: "idle" })), "Auth Refactor — PiDash");
     assert.equal(formatDocumentTitle(makeSession("s1", { name: "", cwd: "/home/dev/pi-config/" })), "pi-config — PiDash");
+    assert.equal(formatDocumentTitle(makeSession("s1", { name: "", cwd: "/home/dev/peer/workspace", supervisedPeer: true, comsName: "docs-peer" })), "docs-peer — PiDash");
     assert.equal(formatDocumentTitle(makeSession("s1", { name: "Deploy", activity: "waiting_for_input", active: true })), "[!] Deploy — PiDash");
     assert.equal(formatDocumentTitle(makeSession("s1", { name: "Review", activity: "idle", active: true }), true), "[!] Review — PiDash");
     assert.equal(formatDocumentTitle(makeSession("s1", { name: "Old", activity: "waiting_for_input", active: false }), true), "Old — PiDash");

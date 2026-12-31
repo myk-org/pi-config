@@ -42,7 +42,7 @@ const remoteRepo = (state: string): Json => ({
 const flush = () => new Promise((resolve) => setTimeout(resolve, 20));
 
 /** Load the page with a fake server; `answers` maps a URL path to its JSON (missing: 404). */
-async function open(repos: Json[], answers: Record<string, Json | (() => Promise<Json>)>, query = "") {
+async function open(repos: Json[], answers: Record<string, Json | (() => Promise<Json>)>, query = "", hubInfo: Json = {}) {
   const html = TEMPLATE.replace("__DATA__", JSON.stringify(status("example-org/first"))).replace(/__[A-Z_]+__/g, "");
   const calls: string[] = [];
   const onEvent: Record<string, () => void> = {};
@@ -58,7 +58,7 @@ async function open(repos: Json[], answers: Record<string, Json | (() => Promise
       w.fetch = async (rawUrl: string) => {
         const url = String(rawUrl).split("?")[0]!;
         calls.push(url);
-        const answer = url === "/repos.json" ? { multi: true, hub: true, repos } : answers[url];
+        const answer = url === "/repos.json" ? { multi: true, hub: true, repos, ...hubInfo } : answers[url];
         if (!answer) return { ok: false, status: 404, json: async () => ({ error: "not found" }) };
         if (typeof answer === "object" && answer.failWith) return { ok: false, status: answer.failWith, json: async () => ({ error: answer.error }) };
         const body = typeof answer === "function" ? await answer() : answer;
@@ -169,6 +169,15 @@ describe("Status Page with repos of other machines", () => {
     t.after(page.close);
     assert.match(page.text("repo-note"), /PR data is not available/);
     assert.match(page.title(), /^second /);
+  });
+
+  it("opens the project of the session that a link names, not the first one", async (t) => {
+    const page = await open([localRepo, remoteRepo("connected")], {
+      ...FIRST,
+      "/r/second-build-host/status.json": status("example-org/second"),
+    }, "?session=s-1&worktree=%2Fhome%2Fdev%2Fpeer%2Fworkspace", { session_repo: "second-build-host" });
+    t.after(page.close);
+    assert.match(page.title(), /example-org\/second/);
   });
 
   it("offers to remove a remote repo only when it is not connected", async (t) => {

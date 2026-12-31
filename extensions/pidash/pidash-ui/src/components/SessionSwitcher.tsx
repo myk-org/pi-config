@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from "react";
 import type { SessionInfo } from "@/types";
-import { ProjectTile } from "@ui/project-tile";
+import { ProjectTile, projectName } from "@ui/project-tile";
 import { sessionActivityDisplay } from "@/lib/activity-display";
 import { sessionRowDisplayLabel } from "@/lib/pidash-ux-helpers";
 
@@ -20,7 +20,7 @@ export function SessionSwitcher({ sessions, activeSessionId, onSelect, onClose }
   const filtered = sessions.filter(s => {
     if (!query) return true;
     const q = query.toLowerCase();
-    const name = (s.cwd || "").split("/").pop() || "";
+    const name = projectName(s.projectRoot || s.cwd);
     return sessionRowDisplayLabel(s).toLowerCase().includes(q) || name.toLowerCase().includes(q) || (s.model || "").toLowerCase().includes(q) || (s.branch || "").toLowerCase().includes(q);
   });
 
@@ -67,7 +67,7 @@ export function SessionSwitcher({ sessions, activeSessionId, onSelect, onClose }
             <div className="p-4 text-center text-muted-foreground text-sm">No matching sessions</div>
           )}
           {filtered.map((s, i) => {
-            const name = (s.cwd || "").split("/").pop() || s.cwd;
+            const name = projectName(s.projectRoot || s.cwd);
             const isActive = s.sessionId === activeSessionId;
             const isSelected = i === selectedIdx;
             const status = sessionActivityDisplay(s);
@@ -81,7 +81,7 @@ export function SessionSwitcher({ sessions, activeSessionId, onSelect, onClose }
                 onMouseEnter={() => setSelectedIdx(i)}
               >
                 <span className={`w-2 h-2 rounded-full flex-shrink-0 ${status.indicatorClassName}`} aria-label={status.label} />
-                <ProjectTile cwd={s.cwd} />
+                <ProjectTile cwd={s.projectRoot || s.cwd} />
                 <span className="min-w-0 flex-1 truncate text-sm"><span className="font-medium">{sessionRowDisplayLabel(s)}</span> <span className="text-muted-foreground">{name}</span></span>
                 <span className="text-xs text-muted-foreground truncate max-w-[200px] max-md:hidden">
                   {s.model || "—"}{s.branch ? ` · ${s.branch}` : ""}

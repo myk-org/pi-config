@@ -1600,12 +1600,7 @@ function render(data) {
   }
 
   const daemons = currentData.daemons || null;
-  const services = document.getElementById("services");
-  if (services && typeof renderServiceNav === "function") {
-    const urlOf = (d) => (d && d.running ? rewriteLoopbackDaemonUrl(d.url, d.port, d.bind) : "");
-    const shownRepo = activeRepoEntry();
-    renderServiceNav(services, "statuspage", { pidash: urlOf(daemons && daemons.pidash), pidiff: urlOf(daemons && daemons.pidiff) }, { worktree: shownRepo && shownRepo.path });
-  }
+  renderServices();
   const pidashLink = document.getElementById("pidash-link");
   if (pidashLink) {
     const pd = daemons && daemons.pidash;
@@ -1742,6 +1737,9 @@ let hubReposSeq = 0;
 let repoTabsRequestSeq = 0;
 let statusRequestSeq = 0;
 let hubReposSnapshot = null;
+let servicePorts = {};
+/** The session of PiDash or PiDiff that opened this page, and its project: the links go back to it. */
+let cameFrom = null;
 let lastFaviconReady = null;
 let activeView = "status";
 let usagePeriod = "today";
@@ -1881,6 +1879,21 @@ function setLive(ok, label) {
   const live = document.getElementById("live");
   if (dot) dot.className = ok ? "dot" : "dot stale";
   if (live) live.textContent = label;
+}
+
+/** The links to PiDash and PiDiff: with the ports the hub names now, else as the saved report of the project has them. */
+function renderServices() {
+  const services = document.getElementById("services");
+  if (!services || typeof renderServiceNav !== "function") return;
+  const daemons = (currentData && currentData.daemons) || {};
+  const urlOf = (name) => {
+    if (servicePorts[name]) return `http://${window.location.hostname}:${servicePorts[name]}`;
+    const d = daemons[name];
+    return d && d.running ? rewriteLoopbackDaemonUrl(d.url, d.port, d.bind) : "";
+  };
+  const shownRepo = activeRepoEntry();
+  const place = cameFrom && cameFrom.slug === activeRepoSlug ? cameFrom : { worktree: shownRepo && shownRepo.path };
+  renderServiceNav(services, "statuspage", { pidash: urlOf("pidash"), pidiff: urlOf("pidiff") }, place);
 }
 
 function activeRepoEntry() {
@@ -2502,7 +2515,9 @@ async function loadRepoTabs() {
   }
   const reqSeq = ++repoTabsRequestSeq;
   try {
-    const res = await fetch("/repos.json?ts=" + Date.now(), { cache: "no-store" });
+    const place = typeof URLSearchParams === "function" ? new URLSearchParams(loc.search || "") : null;
+    const session = !activeRepoSlug && place && !place.has("repo") && !place.has("project") ? place.get("session") : null;
+    const res = await fetch(`/repos.json?ts=${Date.now()}${session ? `&session=${encodeURIComponent(session)}` : ""}`, { cache: "no-store" });
     if (!res.ok) {
       singleRepoRemoteSessions = null;
       renderSingleRepoTab();
@@ -2512,6 +2527,9 @@ async function loadRepoTabs() {
     if (reqSeq !== repoTabsRequestSeq) return;
     if (payload && payload.auto_refresh) renderAutoRefreshStatus(payload.auto_refresh, "repos");
     const repos = (payload && payload.repos) || [];
+    servicePorts = (payload && payload.services) || {};
+    if (session && payload.session_repo) cameFrom = { slug: payload.session_repo, session, worktree: place.get("worktree") };
+    renderServices();
     hubMode = Boolean(payload && payload.hub);
     const isMulti = Boolean(nav && sidebar && (hubMode || (payload.multi && repos.length > 1)));
     clearServerHubReadyHint();
@@ -2536,7 +2554,7 @@ async function loadRepoTabs() {
       const saved = readStorage(ACTIVE_REPO_KEY);
       const folder = !q && typeof URLSearchParams === "function" ? new URLSearchParams(loc.search || "").get("worktree") : null;
       const byFolder = folder && repos.filter((r) => r.path && `${folder}/`.startsWith(`${r.path}/`)).sort((a, b) => b.path.length - a.path.length)[0];
-      const requested = (m && decodeURIComponent(m[1])) || q || (byFolder && byFolder.slug);
+      const requested = (m && decodeURIComponent(m[1])) || q || payload.session_repo || (byFolder && byFolder.slug);
       if (requested && !slugs.has(requested) && !prevActive) {
         showEmptyRepo(requested);
         setStale(`There is no repo "${requested}" on this Status Page. Pick one from the list.`);
@@ -2572,6 +2590,7 @@ async function loadRepoTabs() {
     }
     renderHubRepoTabs(repos);
     renderRepoNote();
+    renderServices();
   } catch (_e) {
     singleRepoRemoteSessions = null;
     renderSingleRepoTab();
