@@ -83,6 +83,8 @@ export interface DiffSessionController {
   setConnected: (connected: boolean) => void;
   handleMessage: (ev: any) => void;
   switchSession: (session: PiSession) => void;
+  /** Shows a session and, when the link names one, its worktree. */
+  openDeepLink: (target: DeepLinkResolution) => void;
   switchWorktree: (worktree: Worktree) => void;
   switchMode: (mode: DiffMode) => void;
   setCommitFrom: (hash: string) => void;
@@ -1052,6 +1054,7 @@ export function createDiffSessionController(
     setConnected,
     handleMessage,
     switchSession,
+    openDeepLink: (target) => applyDeepLinkResolution(target),
     switchWorktree,
     switchMode,
     setCommitFrom,

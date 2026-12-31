@@ -207,7 +207,8 @@ for (let n = 1; n <= 9; n++) PLACE_KEYS[`session-${n}`] = `Ctrl+${n}`;
 export function loadKeys() {
   try {
     const keys = JSON.parse(loadChoice(KEYS_CHOICE) ?? "null");
-    return keys && typeof keys === "object" ? keys : null;
+    if (!keys || typeof keys !== "object") return null;
+    return Object.fromEntries(Object.entries(keys).filter(([, key]) => typeof key === "string"));
   } catch {
     return null;
   }
@@ -273,6 +274,9 @@ export function attachPlaceKeys(page) {
   }
 
   function onKey(event) {
+    // Inside a shadow tree, too. In a text these keys move the cursor, and another place would drop what the user wrote.
+    const typing = event.composedPath()[0];
+    if (typing?.isContentEditable || /^(INPUT|TEXTAREA|SELECT)$/.test(typing?.tagName ?? "")) return;
     const id = Object.keys(PLACE_KEYS).find((name) => matchesKeybinding(event, keyOf(name)));
     if (!id || document.querySelector("dialog[open]")) return;
     event.preventDefault();

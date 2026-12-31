@@ -1638,12 +1638,13 @@ def _fetch_live_ws_sessions(timeout: float = 0.75) -> list[dict[str, Any]] | Non
     return [s for s in sessions if isinstance(s, dict)] if isinstance(sessions, list) else None
 
 
-def _fetch_service_ports() -> dict[str, int]:
-    """Ports of PiDash and PiDiff, which the hub starts next to this page."""
+def _fetch_service_ports() -> dict[str, int] | None:
+    """Ports of the web pages that run next to this one; ``None`` when the hub does not answer."""
     mod = _load_statuspage_mod()
-    health = mod._probe_pi_ws_health(timeout=0.75) or {}
-    ports = {name: mod._parse_port(health.get(f"{name}Port")) for name in ("pidash", "pidiff")}
-    return {name: port for name, port in ports.items() if port}
+    pages = (mod._probe_pi_ws_health(timeout=0.75) or {}).get("runningPages")
+    if not isinstance(pages, dict):
+        return None
+    return {name: port for name, raw in pages.items() if (port := mod._parse_port(raw))}
 
 
 def _session_repo_slug(sessions: list[dict[str, Any]], targets: list[RepoTarget], session_id: str) -> str:
@@ -2587,7 +2588,7 @@ class StatusPageHandler(BaseHTTPRequestHandler):
             self._send_json(
                 200,
                 {
-                    "services": _fetch_service_ports() if sessions is not None else {},
+                    "services": _fetch_service_ports() if sessions is not None else None,
                     "session_repo": _session_repo_slug(sessions or [], targets, session_id) if session_id else "",
                     "multi": bool(self.server.multi_repo or self.server.hub_mode),
                     "hub": bool(self.server.hub_mode),

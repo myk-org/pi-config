@@ -7,6 +7,7 @@ import { describe, it } from "node:test";
 
 const { JSDOM } = createRequire(import.meta.url)("jsdom") as { JSDOM: new (html: string, options: object) => { window: any } };
 const TEMPLATE = readFileSync(path.resolve(import.meta.dirname, "../../../scripts/statuspage/statuspage.html"), "utf8");
+const SHARED_JS = readFileSync(new URL("../../../extensions/shared/ui/web-ui.js", import.meta.url), "utf8").replace(/^export /gm, "");
 
 type Json = Record<string, any>;
 
@@ -43,7 +44,7 @@ const flush = () => new Promise((resolve) => setTimeout(resolve, 20));
 
 /** Load the page with a fake server; `answers` maps a URL path to its JSON (missing: 404). */
 async function open(repos: Json[], answers: Record<string, Json | (() => Promise<Json>)>, query = "", hubInfo: Json = {}) {
-  const html = TEMPLATE.replace("__DATA__", JSON.stringify(status("example-org/first"))).replace(/__[A-Z_]+__/g, "");
+  const html = TEMPLATE.replace("__DATA__", JSON.stringify(status("example-org/first"))).replace("__SHARED_WEB_UI_JS__", () => SHARED_JS).replace(/__[A-Z_]+__/g, "");
   const calls: string[] = [];
   const onEvent: Record<string, () => void> = {};
   const { window } = new JSDOM(html, {
@@ -55,6 +56,7 @@ async function open(repos: Json[], answers: Record<string, Json | (() => Promise
         close() {}
       };
       w.setInterval = () => 0;
+      w.matchMedia = () => ({ matches: false, addEventListener() {} });
       w.fetch = async (rawUrl: string) => {
         const url = String(rawUrl).split("?")[0]!;
         calls.push(url);
@@ -79,6 +81,13 @@ async function open(repos: Json[], answers: Record<string, Json | (() => Promise
     },
     event: async (name: string) => { onEvent[name]!(); await flush(); },
     press: (key: string) => window.document.activeElement.dispatchEvent(new window.KeyboardEvent("keydown", { key, bubbles: true })),
+    /** The names of the links to other pages that can be followed. */
+    links: () => [...window.document.querySelectorAll("#services a[href]")].map((link: any) => link.textContent),
+    goBack: async (search: string) => {
+      window.history.replaceState(null, "", search);
+      window.dispatchEvent(new window.PopStateEvent("popstate"));
+      await flush();
+    },
     close: () => window.close(),
   };
 }
@@ -178,6 +187,17 @@ describe("Status Page with repos of other machines", () => {
     }, "?session=s-1&worktree=%2Fhome%2Fdev%2Fpeer%2Fworkspace", { session_repo: "second-build-host" });
     t.after(page.close);
     assert.match(page.title(), /example-org\/second/);
+    await page.click('.repo-tab[data-repo-slug="first"]');
+    assert.match(page.title(), /example-org\/first/);
+    await page.goBack("?session=s-1&worktree=%2Fhome%2Fdev%2Fpeer%2Fworkspace");
+    assert.match(page.title(), /example-org\/second/);
+  });
+
+  it("grays out a page that does not run, whatever the saved report says", async (t) => {
+    const daemons = { pidash: { running: true, port: 19190, bind: "0.0.0.0" }, pidiff: { running: true, port: 19290, bind: "0.0.0.0" } };
+    const page = await open([localRepo, remoteRepo("connected")], { "/r/first/status.json": status("example-org/first", { daemons }) }, "", { services: { pidash: 19190 } });
+    t.after(page.close);
+    assert.deepEqual(page.links(), ["PiDash"]);
   });
 
   it("offers to remove a remote repo only when it is not connected", async (t) => {

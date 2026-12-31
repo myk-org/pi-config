@@ -4,18 +4,18 @@ import { createLogger } from "../lib/create-logger";
 
 const log = createLogger("useServiceUrls");
 
-/** Where PiDash and the Status Page are: on the machine of this page, which knows their ports. */
+/** Where PiDash and the Status Page are: on the machine of this page. One that does not run has no address. */
 export function useServiceUrls(connected: boolean): ServiceUrls {
   const [urls, setUrls] = useState<ServiceUrls>({});
   useEffect(() => {
     let live = true;
     const ask = async () => {
       try {
-        const res = await fetch("/api/health", { cache: "no-store" });
+        const res = await fetch("/api/pages", { cache: "no-store" });
         if (!res.ok) return;
-        const { pidashPort, statuspagePort } = await res.json();
+        const { pidash, statuspage } = await res.json();
         const urlOf = (port: unknown) => (typeof port === "number" && port > 0 ? `http://${window.location.hostname}:${port}` : null);
-        if (live) setUrls({ pidash: urlOf(pidashPort), statuspage: urlOf(statuspagePort) });
+        if (live) setUrls({ pidash: urlOf(pidash), statuspage: urlOf(statuspage) });
       } catch (err) {
         log.warn("failed to ask for the other pages", { err: String(err) });
       }

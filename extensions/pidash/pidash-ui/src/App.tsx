@@ -139,7 +139,7 @@ export function App() {
     unarchive: unarchiveSession,
   } = useSidebarSessionFlags();
   const [groupBy, setGroupBy] = useState<SidebarGrouping>(saved.current.sidebarGroupBy === "project" ? "project" : "state");
-  const [overviewOpen, setOverviewOpen] = useState(saved.current.overviewOpen === true && !pendingDeepLinkRef.current);
+  const [overviewOpen, setOverviewOpen] = useState(() => getBrowserLocationSearch() === OVERVIEW_PLACE || (saved.current.overviewOpen === true && !pendingDeepLinkRef.current));
   const sidebarRef = useRef<HTMLDivElement>(null);
 
   useEffect(() => {
@@ -223,19 +223,24 @@ export function App() {
     followPiRef.current = null;
   }, [clearProvisionalDeepLinkTimer]);
 
-  const shownPlace = overviewOpen ? OVERVIEW_PLACE : session && placeOf(session);
-  const selectSession = useCallback((s: SessionInfo) => {
+  /** The address to come back to. A link to a peer or folder stays as it is: later it can mean a newer session. */
+  const shownPlace = () => {
+    if (overviewOpen || !session) return overviewOpen ? OVERVIEW_PLACE : null;
+    const search = getBrowserLocationSearch();
+    return matchDeepLinkSession(sessions, parsePidashDeepLink(search))?.sessionId === session.sessionId ? search : placeOf(session);
+  };
+  const selectSession = (s: SessionInfo) => {
     cancelDeepLink();
-    goToPlace(shownPlace, placeOf(s));
+    if (overviewOpen || s.sessionId !== session?.sessionId) goToPlace(shownPlace(), placeOf(s));
     restoredRef.current = true;
     setOverviewOpen(false);
     // Opening the session that is already watched returns from the overview: close the drawer here too.
     if (typeof window !== "undefined" && window.innerWidth <= 768) setSidebarCollapsed(true);
     watchSession(s);
-  }, [cancelDeepLink, watchSession, shownPlace]);
+  };
   const openOverview = () => {
     cancelDeepLink();
-    goToPlace(shownPlace, OVERVIEW_PLACE);
+    goToPlace(shownPlace(), OVERVIEW_PLACE);
     setOverviewOpen(true);
     if (isMobileViewport) setSidebarCollapsed(true);
   };
@@ -246,7 +251,8 @@ export function App() {
       const search = getBrowserLocationSearch();
       const target = matchDeepLinkSession(sessions, parsePidashDeepLink(search));
       cancelDeepLink();
-      setOverviewOpen(search === OVERVIEW_PLACE);
+      // Also for a session that is gone: the chat of another one must not stand under its address.
+      setOverviewOpen(!target);
       if (target) watchSession(target);
     };
     window.addEventListener("popstate", onBack);

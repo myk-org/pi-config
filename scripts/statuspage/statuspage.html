@@ -1737,9 +1737,11 @@ let hubReposSeq = 0;
 let repoTabsRequestSeq = 0;
 let statusRequestSeq = 0;
 let hubReposSnapshot = null;
-let servicePorts = {};
+let servicePorts = null;
 /** The session of PiDash or PiDiff that opened this page, and its project: the links go back to it. */
 let cameFrom = null;
+/** The address that opened this page and the project it stands for, for Back. */
+let openedPlace = null;
 let lastFaviconReady = null;
 let activeView = "status";
 let usagePeriod = "today";
@@ -1881,13 +1883,13 @@ function setLive(ok, label) {
   if (live) live.textContent = label;
 }
 
-/** The links to PiDash and PiDiff: with the ports the hub names now, else as the saved report of the project has them. */
+/** The links to PiDash and PiDiff: those that run now, or as the saved report of the project has them while the hub never answered. */
 function renderServices() {
   const services = document.getElementById("services");
   if (!services || typeof renderServiceNav !== "function") return;
   const daemons = (currentData && currentData.daemons) || {};
   const urlOf = (name) => {
-    if (servicePorts[name]) return `http://${window.location.hostname}:${servicePorts[name]}`;
+    if (servicePorts) return servicePorts[name] ? `http://${window.location.hostname}:${servicePorts[name]}` : "";
     const d = daemons[name];
     return d && d.running ? rewriteLoopbackDaemonUrl(d.url, d.port, d.bind) : "";
   };
@@ -2527,7 +2529,7 @@ async function loadRepoTabs() {
     if (reqSeq !== repoTabsRequestSeq) return;
     if (payload && payload.auto_refresh) renderAutoRefreshStatus(payload.auto_refresh, "repos");
     const repos = (payload && payload.repos) || [];
-    servicePorts = (payload && payload.services) || {};
+    servicePorts = (payload && payload.services) || servicePorts;
     if (session && payload.session_repo) cameFrom = { slug: payload.session_repo, session, worktree: place.get("worktree") };
     renderServices();
     hubMode = Boolean(payload && payload.hub);
@@ -2564,6 +2566,7 @@ async function loadRepoTabs() {
       }
       const candidate = requested || saved;
       const picked = (candidate && slugs.has(candidate)) ? candidate : (repos[0] ? repos[0].slug : null);
+      if (!prevActive && (session || folder)) openedPlace = { search: loc.search, slug: picked };
       const changed = picked !== prevActive;
       activeRepoSlug = picked;
       if (changed) {
@@ -4243,7 +4246,7 @@ function applyUrlAndStorageState(fromPopstate) {
   let resolvedView = "status";
   if (urlView === "usage" || hasUrlProject || validUrlRange) {
     resolvedView = "usage";
-  } else if (urlView === "status" || urlRepo || (params && params.has("worktree"))) {
+  } else if (urlView === "status" || urlRepo || hasUrlSession || (params && params.has("worktree"))) {
     resolvedView = "status";
   } else if (!fromPopstate && readStorage(ACTIVE_VIEW_KEY) === "usage") {
     resolvedView = "usage";
@@ -4298,6 +4301,8 @@ function applyUrlAndStorageState(fromPopstate) {
     window.matchMedia("(max-width: 768px)").addEventListener("change", applySidebarCollapsed);
   }
   if (typeof window !== "undefined" && typeof window.addEventListener === "function") {
+    // PiDash or PiDiff can have stopped or started since.
+    window.addEventListener("focus", () => { if (multiRepoMode) loadRepoTabs(); });
     window.addEventListener("popstate", () => {
       const prevPeriod = usagePeriod;
       const prevFrom = usageFromDay;
@@ -4315,7 +4320,9 @@ function applyUrlAndStorageState(fromPopstate) {
       } else if (activeView !== "status") {
         setActiveView("status", { updateUrl: false });
       }
-      const repo = nextView === "usage" ? null : new URLSearchParams(window.location.search).get("repo");
+      const search = window.location.search;
+      const linked = openedPlace && openedPlace.search === search ? openedPlace.slug : null;
+      const repo = nextView === "usage" ? null : new URLSearchParams(search).get("repo") || linked;
       if (repo && Array.isArray(hubReposSnapshot) && hubReposSnapshot.some((r) => r.slug === repo)) switchRepo(repo, true);
     });
   }

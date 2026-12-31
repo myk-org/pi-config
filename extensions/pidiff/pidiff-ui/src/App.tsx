@@ -283,6 +283,9 @@ export function RefreshButton({
 
 const SIDEBAR_HIDDEN_KEY = "pidiff-sidebar-hidden";
 
+const placeOf = (session: PiSession, worktree?: Worktree | null) =>
+  `?session=${encodeURIComponent(session.sessionId)}${worktree ? `&worktree=${encodeURIComponent(worktree.path)}` : ""}`;
+
 export function App() {
   const { state, controller } = useDiffSessionController();
   const {
@@ -335,11 +338,13 @@ export function App() {
   useEffect(() => {
     const onBack = () => {
       const target = resolveDeepLinkTarget(sessions, parseDeepLinkParams(window.location.search));
-      if (target) controller.switchSession(target.session);
+      if (target) controller.openDeepLink(target);
+      // Gone: the address follows what is shown.
+      else if (activeSession) window.history.replaceState(null, "", placeOf(activeSession, activeWorktree));
     };
     window.addEventListener("popstate", onBack);
     return () => window.removeEventListener("popstate", onBack);
-  }, [sessions, controller]);
+  }, [sessions, controller, activeSession, activeWorktree]);
 
   const scrollRef = useRef<HTMLDivElement>(null);
   const sidebar = useSidebarWidth();
@@ -423,8 +428,7 @@ export function App() {
     setSidebarOpen(false);
     controller.switchSession(next);
     // A reload stays on the chosen session, and Back returns to the one before.
-    const placeOf = (s: PiSession) => `?session=${encodeURIComponent(s.sessionId)}`;
-    goToPlace(activeSession && placeOf(activeSession), placeOf(next));
+    if (next.sessionId !== activeSession?.sessionId) goToPlace(activeSession && placeOf(activeSession, activeWorktree), placeOf(next));
   };
   const page = {
     word: "session",

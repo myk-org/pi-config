@@ -1,7 +1,7 @@
 /** What the three web pages share, on fake elements: no browser, port or file. */
 import assert from "node:assert/strict";
 import { it } from "node:test";
-import { attachSidebarResize, goToPlace, loadSidebarWidth, loadTheme, renderServiceNav, saveChoice, SIDEBAR_WIDTH } from "../../../extensions/shared/ui/web-ui.js";
+import { attachPlaceKeys, attachSidebarResize, goToPlace, loadSidebarWidth, loadTheme, renderServiceNav, saveChoice, SIDEBAR_WIDTH } from "../../../extensions/shared/ui/web-ui.js";
 
 function fakeGlobal(t: any, name: string, value: unknown) {
   const before = Object.getOwnPropertyDescriptor(globalThis, name);
@@ -94,6 +94,22 @@ it("links the pages in one order, with the session and folder, and without a dea
   assert.equal(links[1].attributes["aria-current"], "page");
   assert.equal(links[2].href, undefined);
   assert.equal(links[2].attributes["aria-disabled"], "true");
+});
+
+it("jumps with the keys, but not while the user writes, and survives a damaged cookie", (t) => {
+  fakeCookies(t, { "pi-keys": encodeURIComponent(JSON.stringify({ "next-session": 5, "prev-session": "Alt+P" })) });
+  let onKey: (event: any) => void = () => {};
+  Object.assign((globalThis as any).document, { addEventListener: (_name: string, listener: any) => { onKey = listener; }, querySelector: () => null });
+  const opened: string[] = [];
+  attachPlaceKeys({ word: "session", places: () => ["a", "b", "c"].map((id) => ({ id, label: id })), current: () => "b", open: (id) => { opened.push(id); } });
+  const press = (key: string, target: object, keys = {}) =>
+    onKey({ key, ctrlKey: false, metaKey: false, altKey: false, shiftKey: false, preventDefault() {}, composedPath: () => [target], ...keys });
+  press("ArrowDown", { tagName: "TEXTAREA" }, { metaKey: true });
+  press("1", { tagName: "DIV", isContentEditable: true }, { ctrlKey: true });
+  assert.deepEqual(opened, []);
+  press("ArrowDown", { tagName: "BODY" }, { ctrlKey: true });
+  press("p", { tagName: "BODY" }, { altKey: true });
+  assert.deepEqual(opened, ["c", "a"]);
 });
 
 it("leaves an address behind that Back can return to", (t) => {

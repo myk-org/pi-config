@@ -63,7 +63,7 @@ PiDash, PiDiff and the Status Page work the same way:
 - **Links:** `PiDash`, `PiDiff` and `Status` at the top of every sidebar open the other page in the same tab and keep the session or project you look at. A page that does not run is grayed out. The links use `?session=<sessionId>&worktree=<folder>`, which all three understand.
 - **Theme and sidebar width:** a choice in one page applies to all three, in this browser. Drag the edge of the sidebar, or focus it and use the arrow keys. A double click brings the default width back. The theme is dark until you switch it.
 - **Back:** the Back button of the browser returns to the previous session or project.
-- **Keys:** `Ctrl+K` finds a session or project, `Ctrl+↑` and `Ctrl+↓` go to the previous and next one, `Ctrl+1` to `Ctrl+9` jump to the first nine. The keyboard button in the sidebar lists them. Change them in PiDash, for all three pages.
+- **Keys:** `Ctrl+K` finds a session or project, `Ctrl+↑` and `Ctrl+↓` go to the previous and next one, `Ctrl+1` to `Ctrl+9` jump to the first nine. The keyboard button in the sidebar lists them. Change them in PiDash, for all three pages. In PiDiff and on the Status Page they do nothing while you write in a text field.
 - **Icons:** the same icon with another line below it. PiDash has a blue line, PiDiff a red and a green one, the Status Page three dots, and a green dot at the top when a pull request is ready.
 
 The theme, the width and the keys are saved in cookies (`pi-theme`, `pi-sidebar-width`, `pi-keys`), because the pages run on three ports of one address and only cookies are shared between ports.
