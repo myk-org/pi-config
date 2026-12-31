@@ -31,9 +31,26 @@ it("redacts raw and percent-encoded characters mixed per Unicode code point", ()
   assert.equal(createApiKeyRedactor("a é")("a\\u0020%C3%A9"), "[REDACTED]");
 });
 
+it("does not decode malformed percent sequences or match partial Unicode code points", () => {
+  const redact = createApiKeyRedactor("a é");
+  for (const input of ["a%20%C3%A", "a%20%C3%28", "a%20%C3é"]) {
+    assert.equal(redact(input), input);
+  }
+  assert.equal(redact("a%20%C3%A9x"), "[REDACTED]x");
+  for (const input of ["a%20%C0%A9", "a%20%E0%80%A9", "a%20%ED%A0%80", "a%20%F4%90%80%80"]) {
+    assert.equal(redact(input), input);
+  }
+  assert.equal(createApiKeyRedactor("😀")("%F0%9F%98%80"), "[REDACTED]");
+});
+
 it("redacts raw, Unicode-escaped, JSON-escaped and percent-encoded key representations", () => {
   const redact = createApiKeyRedactor(key);
   for (const variant of variants) assert.equal(redact(`prefix ${variant} suffix`), "prefix [REDACTED] suffix", variant);
+});
+
+it("redacts mixed JSON and Unicode escapes in the same key", () => {
+  const mixedKey = 'a"é/b'; // pragma: allowlist secret — test sentinel
+  assert.equal(createApiKeyRedactor(mixedKey)('a\\"\\u00E9/b'), "[REDACTED]");
 });
 
 it("bounds API key length before redactor construction", () => {
@@ -136,6 +153,59 @@ it("rejects oversized keys via HTTP without echoing them", async () => {
   }
 });
 
+it("retains original error as cause while sanitizing creation stack", async () => {
+  const store = new SessionStore({
+    runtime: new InMemoryProviderRuntime({
+      ready: true,
+      allowAnyModel: true,
+      sessionFactory: async () => {
+        const err = new Error(`runtime ${key}`);
+        err.stack = `Error: runtime ${key}\n at provider ${variants[0]}`;
+        throw err;
+      },
+    }),
+  });
+  const lines: string[] = [];
+  const old = logger.error;
+  logger.error = (...args) => lines.push(args.join(" "));
+  try {
+    await assert.rejects(store.create({ provider: "bad", model: "bad", systemPrompt: "hi", cwd: "/tmp", apiKey: key }), (error: any) => {
+      assert.ok(error.cause instanceof Error);
+      assert.match(error.cause.stack, /at provider/);
+      assert.ok(!error.message.includes(key));
+      return true;
+    });
+    assert.ok(lines.some(line => line.includes("at provider") && line.includes("[REDACTED]")), lines.join("\n"));
+    assert.ok(lines.every(line => !variants.some(variant => line.includes(variant))));
+  } finally { logger.error = old; await store.disposeAll(); }
+});
+
+it("retains prompt rejection cause and sanitized stack", async () => {
+  const error = new Error(`failed ${key}`);
+  error.stack = `Error: failed ${key}\n at tool ${variants[1]}`;
+  const store = new SessionStore({
+    runtime: new InMemoryProviderRuntime({
+      ready: true,
+      allowAnyModel: true,
+      sessionFactory: () => ({
+        prompt: async () => { throw error; },
+        subscribe: () => () => {},
+        dispose: () => {},
+        abort: async () => {},
+      }),
+    }),
+  });
+  const id = await store.create({ provider: "test", model: "test", systemPrompt: "hi", cwd: "/tmp", apiKey: key });
+  const lines: string[] = [];
+  const old = logger.error;
+  logger.error = (...args) => lines.push(args.join(" "));
+  try {
+    await assert.rejects(store.prompt(id, "hi"), (err: any) => err.cause === error && !err.message.includes(key));
+    assert.ok(lines.some(line => line.includes("at tool") && line.includes("[REDACTED]")), lines.join("\n"));
+    assert.ok(lines.every(line => !variants.some(variant => line.includes(variant))));
+  } finally { logger.error = old; await store.disposeAll(); }
+});
+
 it("HTTP unexpected failures log a sanitized cause stack without exposing it to clients", async () => {
   const blocker = createServer();
   await new Promise<void>(resolve => blocker.listen(0, "127.0.0.1", resolve));
@@ -209,4 +279,34 @@ it("HTTP creation errors redact Unicode escape variants in response and logs", a
     if (offline === undefined) delete process.env.PI_OFFLINE;
     else process.env.PI_OFFLINE = offline;
   }
+});
+
+it("redacts backslash-only escaped keys without requiring percent decoding (#1161)", () => {
+  const secret = 'sk-"\\é/1'; // pragma: allowlist secret — synthetic test sentinel
+  const redact = createApiKeyRedactor(secret);
+
+  const backslashOnly = 'before sk-\\"\\\\\\u00e9/1 and \\n\\t\\u0041 after';
+  assert.equal(redact(backslashOnly), 'before [REDACTED] and \\n\\t\\u0041 after');
+
+  // Backslash that decodes into '%' (\u0025) must still trigger percent decoding.
+  const escapedPercent = 'before sk-\\u0022\\u005c\\u0025C3\\u0025A9/1 after';
+  assert.equal(redact(escapedPercent), 'before [REDACTED] after');
+});
+
+it("redacts mixed-chunk inputs identically across plain and single-escape chunks (#1161)", () => {
+  const secret = 'sk-"\\é/1'; // pragma: allowlist secret — synthetic test sentinel
+  const redact = createApiKeyRedactor(secret);
+
+  const filler = "x".repeat(20_000);
+  const combined =
+    `${filler} ${secret} ` +
+    `${filler} sk-\\"\\\\\\u00E9/1 ` +
+    `${filler} ${secret} ` +
+    `${filler} sk-%22%5C%C3%A9%2F1`;
+  const expected =
+    `${filler} [REDACTED] ` +
+    `${filler} [REDACTED] ` +
+    `${filler} [REDACTED] ` +
+    `${filler} [REDACTED]`;
+  assert.equal(redact(combined), expected);
 });

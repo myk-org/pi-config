@@ -13,8 +13,8 @@ from typing import Any
 
 import pytest
 
-from myk_pi_tools.db import sqlite_helpers
-from myk_pi_tools.db.storage import ReviewDB, create_tables
+from myk_pi_tools.db import sqlite_helpers, storage
+from myk_pi_tools.db.storage import ReviewDB, backfill_titles, create_tables
 
 # Minimal v1 reviews.db schema BEFORE type, quality_label, code_diff, title,
 # schema_meta, and the later indexes were introduced.
@@ -186,6 +186,34 @@ class TestLegacyMigrationParity:
 
 class TestSqliteHelpers:
     """Shared RO/RW connectors, directory perms, and migration guards."""
+
+    def test_backfill_titles_streams_across_multiple_batches(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setattr(storage, "_BACKFILL_BATCH_SIZE", 2)
+        db_path = tmp_path / "batched.db"
+        conn = sqlite3.connect(str(db_path))
+        try:
+            create_tables(conn)
+            conn.execute(
+                "INSERT INTO reviews (pr_number, owner, repo, commit_sha, created_at) "
+                "VALUES (1, 'o', 'r', 'sha', '2026-01-01')"
+            )
+            for idx in range(5):
+                conn.execute(
+                    "INSERT INTO comments (review_id, source, path, line, body, status, title) "
+                    "VALUES (1, 'qodo', 'src/a.py', ?, ?, 'addressed', NULL)",
+                    (idx + 1, f"**Distinct finding title number {idx}**\n\ndetails"),
+                )
+            conn.commit()
+
+            updated = backfill_titles(conn)
+            conn.commit()
+            assert updated == 5
+            titles = [row[0] for row in conn.execute("SELECT title FROM comments ORDER BY id").fetchall()]
+            assert titles == [f"Distinct finding title number {idx}" for idx in range(5)]
+        finally:
+            conn.close()
 
     def test_connect_ro_rejects_writes(self, tmp_path: Path) -> None:
         db_path = tmp_path / "ro.db"

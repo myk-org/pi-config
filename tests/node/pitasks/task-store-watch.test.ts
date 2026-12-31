@@ -1,7 +1,7 @@
 import { after, afterEach, beforeEach, it } from "node:test";
 import assert from "node:assert/strict";
 import { spawn, spawnSync } from "node:child_process";
-import { existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, renameSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, renameSync, rmSync, symlinkSync, writeFileSync, type FSWatcher } from "node:fs";
 import { join } from "node:path";
 import { TaskStore } from "../../../extensions/pitasks/task-store.js";
 import { isolatedChildEnv } from "../helpers/isolated-env.js";
@@ -156,6 +156,22 @@ it("local saves replace the configured symlink without writing its target", asyn
 		writeFileSync(file + ".external", JSON.stringify({ nextId: 2, tasks: [] }));
 		renameSync(file + ".external", file);
 		await waitFor(() => notifications > baseline);
+	} finally { store.close(); }
+});
+
+it("reopen restores notifications after a watcher error", async () => {
+	const file = join(makeTempDir("task-watch-error-"), "tasks.json");
+	const store = new TaskStore(file);
+	let notifications = 0;
+	store.setOnChange(() => { notifications++; });
+	try {
+		// Native resource exhaustion is nondeterministic; inject its error on the real handle.
+		const watcher = (store as unknown as { _watcher: FSWatcher })._watcher;
+		watcher.close();
+		watcher.emit("error", new Error("injected watcher failure"));
+		store.reopen();
+		writeFileSync(file, JSON.stringify({ nextId: 1, tasks: [] }));
+		await waitFor(() => notifications > 0);
 	} finally { store.close(); }
 });
 

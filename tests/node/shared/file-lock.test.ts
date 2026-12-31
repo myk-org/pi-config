@@ -82,6 +82,20 @@ describe("shared file-lock primitives (#1236)", () => {
     }
   });
 
+  it("acquireMtimeFileLock holds contention while fresh", () => {
+    const dir = makeTempDir("file-lock-mtime-");
+    try {
+      const lockFile = path.join(dir, "sweep.lock");
+      const release = acquireMtimeFileLock(lockFile, 60_000);
+      assert.ok(release);
+      assert.equal(acquireMtimeFileLock(lockFile, 60_000), null);
+      release();
+      assert.equal(fs.existsSync(lockFile), false);
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
   it("acquireMtimeFileLock reclaims stale lock", () => {
     const dir = makeTempDir("file-lock-mtime-stale-");
     try {

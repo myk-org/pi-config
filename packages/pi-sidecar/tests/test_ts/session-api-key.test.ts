@@ -167,6 +167,27 @@ describe("session API key", () => {
     }
   });
 
+  const registerGenericOverLegacy = () => {
+    const provider = "vertex-legacy-replaced";
+    const generic = fauxProvider({ provider, models: [{ id: "local" }] });
+    generic.provider.name = "Generic Replacement";
+    const previous = fauxProvider({ provider, models: [] });
+    snapshotLegacyAmbientProviders([{ provider: previous.provider, extensionPath: resolveExt(
+      "SIDECAR_VERTEX_EXTENSION_PATH", "@myk-org/pi-vertex-claude", "index.ts", "packages/pi-vertex-claude/index.ts",
+    ) }], legacyAmbientProviders);
+    runtime.registerNativeProvider(previous.provider);
+    snapshotLegacyAmbientProviders([{ provider: generic.provider, extensionPath: "/other-extension/index.ts" }], legacyAmbientProviders);
+    runtime.registerNativeProvider(generic.provider);
+    return provider;
+  };
+
+  it("reports key capability for an unmarked generic provider replacing a legacy agent and accepts its session key", async () => {
+    const provider = registerGenericOverLegacy();
+    assert.equal((await store.getProviderStatus(provider)).supportsSessionApiKey, true);
+    const id = await store.create({ provider, model: "local", systemPrompt: "hi", cwd, agentDir: cwd, tools: [], apiKey: secret });
+    store.delete(id);
+  });
+
   it("redacts the key in session creation errors and logs", async () => {
     const oldError = logger.error;
     const logs: string[] = [];
@@ -176,6 +197,20 @@ describe("session API key", () => {
         (error: any) => !error.message.includes(secret) && !error.message.includes(escaped) && error.message.includes("[REDACTED]"));
       assert.ok(logs.some((message) => message.includes("[REDACTED]")));
       assert.ok(logs.every((message) => !message.includes(secret) && !message.includes(escaped)));
+    } finally { logger.error = oldError; }
+  });
+
+  it("redacts lowercase percent escapes in rejected model names", async () => {
+    const key = "a/b";
+    const encoded = "a%2fb";
+    const logs: string[] = [];
+    const oldError = logger.error;
+    logger.error = (...args) => { logs.push(args.join(" ")); };
+    try {
+      await assert.rejects(() => store.create({ provider: "test-session-key", model: encoded, systemPrompt: "hi", cwd, apiKey: key }),
+        (error: any) => error.message.includes("[REDACTED]") && !error.message.includes(key) && !error.message.includes(encoded));
+      assert.ok(logs.some((line) => line.includes("[REDACTED]")));
+      assert.ok(logs.every((line) => !line.includes(key) && !line.includes(encoded)));
     } finally { logger.error = oldError; }
   });
 
