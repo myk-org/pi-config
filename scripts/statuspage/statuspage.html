@@ -117,7 +117,6 @@ __SHARED_THEME_CSS__
     background: var(--surface-2); border: 1px solid var(--border);
     border-radius: 999px; padding: 0 5px; line-height: 1.4;
   }
-  .usage-tree-btn .pill, .usage-row-place, .usage-breadcrumb .pill { padding: 0 6px; font-size: 10px; flex: 0 1 auto; overflow-wrap: anywhere; }
   .usage-tree-peers {
     display: flex; flex-direction: column; gap: 2px;
     margin-left: 9px; padding: 2px 0 2px 12px;
@@ -2833,7 +2832,7 @@ function usageProjectName(p) {
 
 function usageProjectPlaceHtml(p) {
   const { place } = usageProjectLabel(p, []);
-  return place ? ` <span class="pill info usage-row-place" data-usage-project-place="${esc(place)}">${esc(place)}</span>` : "";
+  return place ? ` <span class="tab-remote" data-usage-project-place="${esc(place)}" title="${esc(place)}">⇄ ${esc(place.replace("remote · ", ""))}</span>` : "";
 }
 
 function shortDate(iso) {
