@@ -271,6 +271,28 @@ describe("pi-ws-server usage handler", () => {
     }
   });
 
+  it("counts a sandboxed peer for the machine that started it, not for its container (#2419)", () => {
+    const handler = createUsageHandler({ dbPath: null });
+    try {
+      const seenOn = (sessionId: string, connection: Record<string, unknown>) => {
+        handler.onEvent!(
+          { callerRole: "peer", callerSessionId: sessionId, remoteCaller: false, isPeer: true, ...connection } as any,
+          { event: "usage.record", payload: baseRecord({ sessionId, entryId: sessionId }) } as any,
+        );
+        const { projects } = handler.queryUsage({ period: "all" }) as any;
+        const { machine, remote } = projects[0].sessions.find((s: any) => s.session_id === sessionId);
+        return { machine, remote };
+      };
+      const container = { machine: "pi-peer-example", remote: false };
+      assert.deepEqual(seenOn("own", { ...container, token: {} }), container);
+      assert.deepEqual(seenOn("other-pc", { ...container, token: { originMachine: "dev-pc" } }), { machine: "dev-pc", remote: true });
+      const placed = { machine: "build-host", remote: true };
+      assert.deepEqual(seenOn("placed", { ...placed, token: { originMachine: "dev-pc" } }), placed);
+    } finally {
+      handler.close?.();
+    }
+  });
+
   it("counts the turns that a forked session copied only once", () => {
     const handler = createUsageHandler({ dbPath: null });
     try {

@@ -1384,6 +1384,8 @@ export function createUsageHandler(opts: UsageHandlerOptions = {}): UsageDomainH
   function attributionFromContext(ctx: WsHubEventContext, payload: unknown): UsageRecordAttribution | null {
     if (ctx.callerRole !== "peer" || !ctx.callerSessionId) return null;
     const obj = safeJsonParse(payload);
+    // A container only knows its own name as the machine. The hub wrote into its token which machine started it.
+    const origin = ctx.remote === true ? undefined : ctx.token?.originMachine;
     return {
       sessionId: ctx.callerSessionId,
       cwd: cleanString(obj?.cwd ?? ctx.cwd, 4096),
@@ -1391,8 +1393,8 @@ export function createUsageHandler(opts: UsageHandlerOptions = {}): UsageDomainH
       sessionName: cleanString(obj?.sessionName ?? ctx.sessionName, 512),
       isPeer: obj?.isPeer === true || ctx.isPeer === true,
       parentSessionId: cleanString(obj?.parentSessionId ?? ctx.parentSessionId, 512),
-      machine: typeof ctx.machine === "string" ? ctx.machine : null,
-      remote: ctx.remote === true,
+      machine: origin ?? (typeof ctx.machine === "string" ? ctx.machine : null),
+      remote: ctx.remote === true || Boolean(origin),
     };
   }
 

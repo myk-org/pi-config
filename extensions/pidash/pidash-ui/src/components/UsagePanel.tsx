@@ -2,7 +2,9 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Calendar, ChevronDown, ChevronLeft, ChevronRight, ExternalLink, RefreshCw } from "lucide-react";
 import { cn } from "@/lib/utils";
 import { createLogger } from "@/lib/create-logger";
+import { Badge } from "@ui/badge";
 import { CopyButton } from "@ui/copy-button";
+import { usageProjectLabel } from "../../../../shared/ui/web-ui.js";
 import {
   buildCalendarMonthCells,
   buildStatuspageUsageUrl,
@@ -356,6 +358,21 @@ function sessionAttribution(s: UsageSessionRow): string {
   return machine ? `local · ${machine}` : "";
 }
 
+/** The same badge as in the sidebar, for a project that ran on another machine. */
+function ProjectPlace({ project }: { project: UsageProjectRow }) {
+  const { place } = usageProjectLabel(project, []);
+  if (!place) return null;
+  return (
+    <Badge
+      variant="outline"
+      data-testid="usage-project-place"
+      className="text-[10px] px-1 py-0 h-auto whitespace-normal break-all border-sky-500/50 bg-sky-500/10 text-sky-700 dark:text-sky-300"
+    >
+      {place}
+    </Badge>
+  );
+}
+
 function formatTotalsCopy(scopeTitle: string, rangeLabel: string, t: ScopedTotals): string {
   return [
     `Pi Usage — ${scopeTitle} (${rangeLabel})`,
@@ -413,12 +430,13 @@ function formatSessionsCopy(sessions: UsageSessionRow[]): string {
     .join("\n");
 }
 
-function formatProjectsCopy(projects: UsageProjectRow[]): string {
+function formatProjectsCopy(projects: UsageProjectRow[], all: UsageProjectRow[]): string {
   if (!projects.length) return "No project usage recorded.";
   return projects
     .map((p) => {
+      const { name, place } = usageProjectLabel(p, all);
       const lines = [
-        `${p.project_name} (${p.project_key}): ${fmtUsd(p.cost_usd)} | ${p.total_tokens.toLocaleString()} tok | cache ${p.cache_hit_pct.toFixed(1)}% | ${p.turns} turns | ${p.sessions_count} sessions`,
+        `${name}${place ? ` [${place}]` : ""} (${p.project_key}): ${fmtUsd(p.cost_usd)} | ${p.total_tokens.toLocaleString()} tok | cache ${p.cache_hit_pct.toFixed(1)}% | ${p.turns} turns | ${p.sessions_count} sessions`,
       ];
       if (p.models.length > 0) {
         lines.push(`  Models (${p.models.length}):`);
@@ -767,10 +785,10 @@ export function UsagePanel({ session, notify }: Props) {
   };
 
   const projectDisplayName = useMemo(() => {
-    if (activeProject) return activeProject.project_name;
+    if (activeProject) return usageProjectLabel(activeProject, data?.projects ?? []).name;
     if (!selectedProjectKey) return "";
     return selectedProjectKey.split(/[\\/]/).filter(Boolean).pop() ?? selectedProjectKey;
-  }, [activeProject, selectedProjectKey]);
+  }, [activeProject, data, selectedProjectKey]);
 
   const sessionDisplayName = useMemo(() => {
     if (activeSession) return sessionLabel(activeSession);
@@ -959,7 +977,10 @@ export function UsagePanel({ session, notify }: Props) {
     const all = data?.projects ?? [];
     const q = treeFilter.trim().toLowerCase();
     if (!q) return all;
-    return all.filter((p) => `${p.project_name} ${p.project_key}`.toLowerCase().includes(q));
+    return all.filter((p) => {
+      const { name, place } = usageProjectLabel(p, all);
+      return `${name} ${place} ${p.project_key}`.toLowerCase().includes(q);
+    });
   }, [data, treeFilter]);
 
   const topSectionCopyText = useMemo(() => {
@@ -979,12 +1000,12 @@ export function UsagePanel({ session, notify }: Props) {
     if (selectedProjectKey) {
       return formatSessionsCopy((activeProject?.sessions ?? []).slice(0, 5));
     }
-    return formatProjectsCopy(data.projects.slice(0, 5));
+    return formatProjectsCopy(data.projects.slice(0, 5), data.projects);
   }, [data, selectedProjectKey, selectedSessionId, activeProject, activeSession, sessionDisplayName]);
 
   const treeCopyText = useMemo(() => {
     if (!data) return "";
-    return formatProjectsCopy(data.projects);
+    return formatProjectsCopy(data.projects, data.projects);
   }, [data]);
 
   const fullCopyText = useMemo(() => {
@@ -1266,6 +1287,7 @@ export function UsagePanel({ session, notify }: Props) {
             ) : (
               <span className="text-foreground font-semibold break-all">{projectDisplayName}</span>
             )}
+            {activeProject && <ProjectPlace project={activeProject} />}
           </div>
           <button
             type="button"
@@ -1536,7 +1558,9 @@ export function UsagePanel({ session, notify }: Props) {
                       className="w-full text-left p-2.5 hover:bg-accent/20 transition-colors space-y-0.5"
                     >
                       <div className="flex items-center justify-between gap-2">
-                        <span className="font-medium text-foreground break-all">{p.project_name}</span>
+                        <span className="font-medium text-foreground break-all">
+                          {usageProjectLabel(p, data.projects).name} <ProjectPlace project={p} />
+                        </span>
                         <span className="font-mono text-[11px] text-green-500 shrink-0">{fmtUsd(p.cost_usd)}</span>
                       </div>
                       <div className="font-mono text-[10px] text-muted-foreground flex flex-wrap gap-x-2">
@@ -1695,7 +1719,7 @@ export function UsagePanel({ session, notify }: Props) {
                             <button
                               type="button"
                               aria-expanded={isExpanded}
-                              aria-label={`Toggle sessions for ${p.project_name}`}
+                              aria-label={`Toggle sessions for ${usageProjectLabel(p, data.projects).name}`}
                               onClick={() => toggleProjectExpand(p.project_key)}
                               className="p-0.5 rounded text-muted-foreground hover:text-foreground hover:bg-accent/30 shrink-0"
                             >
@@ -1711,7 +1735,9 @@ export function UsagePanel({ session, notify }: Props) {
                                   : "text-muted-foreground hover:text-foreground hover:bg-accent/20",
                               )}
                             >
-                              <span className="break-all">{p.project_name}</span>
+                              <span className="break-all">
+                                {usageProjectLabel(p, data.projects).name} <ProjectPlace project={p} />
+                              </span>
                               <span className="text-green-500 shrink-0">{fmtUsd(p.cost_usd)}</span>
                             </button>
                           </div>
