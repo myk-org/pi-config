@@ -511,8 +511,10 @@ export function createDiffSessionController(
     });
 
     if (!nextConnected) {
+      const waiting = state.loading || state.refreshing;
+      clearLoadingTimer();
       clearRefreshTimer();
-      commitState({ connected: false, refreshing: false });
+      commitState({ connected: false, loading: false, refreshing: false, ...(waiting ? { loadError: NOT_CONNECTED } : {}) });
       return;
     }
 
@@ -535,6 +537,8 @@ export function createDiffSessionController(
         } else {
           maybeProbePendingDeepLinkWorktree(state.activeSession);
         }
+        // The watch above loads only the branch.
+        if (state.loadError === NOT_CONNECTED && state.mode === "commits") compareCommits();
       }
     }
   }
@@ -920,6 +924,8 @@ export function createDiffSessionController(
     if (sent) {
       armLoadingTimer();
       commitState({ loading: true, loadError: "", refreshing: false });
+    } else {
+      commitState({ loadError: NOT_CONNECTED });
     }
     return sent;
   }

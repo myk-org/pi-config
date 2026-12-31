@@ -194,10 +194,25 @@ describe("createDiffSessionController — WebSocket message dispatch & reconnect
     ctrl.setConnected(true);
     assert.deepEqual(shown(), { loading: true, refreshing: false, loadError: "", files: 0 });
 
+    t.mock.timers.tick(50_000);
+    ctrl.setConnected(false);
+    assert.equal(shown().loading, false);
+    assert.match(shown().loadError, /Not connected/, "the connection is lost while loading");
+    ctrl.setConnected(true);
+    t.mock.timers.tick(50_000);
+    assert.equal(shown().loading, true, "a new connection gets the full time");
+
     ctrl.switchMode("commits");
     assert.deepEqual(shown(), { loading: false, refreshing: false, loadError: "", files: 0 }, "nothing loads before two commits are chosen");
     t.mock.timers.tick(120_000);
     assert.equal(shown().loadError, "");
+    ctrl.setCommitFrom("aaa111");
+    ctrl.setCommitTo("bbb222");
+    ctrl.compareCommits();
+    ctrl.setConnected(false);
+    assert.match(shown().loadError, /Not connected/);
+    ctrl.setConnected(true);
+    assert.deepEqual(shown(), { loading: true, refreshing: false, loadError: "", files: 0 }, "the comparison is asked for again");
     ctrl.dispose();
   });
 

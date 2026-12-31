@@ -136,6 +136,8 @@ export interface StartPidiffServerOptions {
   writeLock?: boolean;
   registerSignalHandlers?: boolean;
   isLocalClient?: (remoteAddress: string | undefined, bind: string, localAddress: string | undefined) => boolean;
+  /** For tests: a hub without a connection. */
+  createHubClient?: typeof createWsHubClient;
 }
 
 export interface PidiffServerHandle {
@@ -456,7 +458,7 @@ export async function startPidiffServer(opts: StartPidiffServerOptions = {}): Pr
 
   // ── `pi-ws-server` `/ws/client` connection ────────────────────────
 
-  const wsClient = createWsHubClient({
+  const wsClient = (opts.createHubClient ?? createWsHubClient)({
     url: wsHubUrl,
     token: wsHubToken,
     reconnect: true,
