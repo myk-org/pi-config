@@ -4,6 +4,7 @@
 import { test, describe, it } from "node:test";
 import assert from "node:assert/strict";
 import { rmSync, mkdirSync, writeFileSync, existsSync, readFileSync, utimesSync } from "node:fs";
+import os from "node:os";
 import path from "node:path";
 import fs from "node:fs";
 import { syncBuiltinESMExports } from "node:module";
@@ -20,9 +21,10 @@ import reloadExtension, {
   reloadDonePath,
 } from "../../../extensions/reload-flag/index.js";
 import { clearLogLevelCache } from "../../../extensions/shared/file-logger.js";
-import { makeTempDir } from "../helpers/temp-dirs.js";
+import { useMemoryFileSystem } from "../helpers/memory-file-system.js";
 import { useSupportedPiVersion } from "../helpers/pi-version-env.js";
 
+useMemoryFileSystem();
 useSupportedPiVersion();
 
 type Handler = (event: any, ctx: any) => Promise<void>;
@@ -49,9 +51,12 @@ function register(getPendingNamespaces: () => any[] = () => []): Registered {
 }
 
 function makeCwd(): string {
-  const dir = makeTempDir("reload-flag-");
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "reload-flag-"));
   mkdirSync(path.join(dir, ".pi", "run"), { recursive: true });
   mkdirSync(path.join(dir, ".pi", "tmp"), { recursive: true });
+  // When this process started: that is how a reused PID is noticed.
+  mkdirSync(`/proc/${process.pid}`, { recursive: true });
+  writeFileSync(`/proc/${process.pid}/stat`, `${process.pid} (node) S 1 1 1 0 -1 0 0 0 0 0 0 0 0 0 20 0 1 0 999999 0 0\n`);
   return dir;
 }
 
@@ -265,11 +270,10 @@ describe("reload-flag", () => {
   test("enforces pending ownership: protects live foreign owner, recovers dead/self/reused-PID pending, and handles session replacement", async (t) => {
     const records = captureLogs(t);
     const cwd = makeCwd();
-    const origRead = fs.readFileSync;
-    const fakeStat = `${process.pid} (node) S 1 1 1 0 -1 0 0 0 0 0 0 0 0 0 20 0 1 0 999999 0 0\n`;
-    t.mock.method(fs, "readFileSync", (target: any, ...args: any[]) =>
-      String(target) === `/proc/${process.pid}/stat` ? fakeStat : (origRead as any)(target, ...args));
-    syncBuiltinESMExports();
+    t.mock.method(process, "kill", (pid: number) => {
+      if (pid !== process.pid) throw Object.assign(new Error("ESRCH"), { code: "ESRCH" });
+      return true;
+    });
     try {
       const selfOwner = `${process.pid}:test-session`;
       const foreignOwner = `${process.pid}:other-session`;

@@ -3,13 +3,16 @@ import assert from "node:assert/strict";
 import * as fs from "node:fs";
 import * as path from "node:path";
 import { afterEach, beforeEach, describe, it } from "node:test";
-import { createAgentSession, DefaultResourceLoader, type ExtensionAPI, initTheme, SessionManager, SettingsManager } from "@earendil-works/pi-coding-agent";
+import { InMemoryCredentialStore, InMemoryModelsStore } from "@earendil-works/pi-ai";
+import { createAgentSession, DefaultResourceLoader, type ExtensionAPI, initTheme, ModelRuntime, SessionManager, SettingsManager } from "@earendil-works/pi-coding-agent";
 import { childEnvironment, findCodex, loginMarker } from "../../../extensions/codex-acp/environment.js";
 import { createExtension, type Dependencies, PROVIDER } from "../../../extensions/codex-acp/index.js";
 import { LONG_CONTEXT_WINDOW, toProviderModels } from "../../../extensions/codex-acp/models.js";
 import type { ChatModelConfig } from "../../../extensions/shared/plan-provider.js";
-import { makeTempDir } from "../helpers/temp-dirs.js";
+import { useMemoryFileSystem } from "../helpers/memory-file-system.js";
 import { createFakeCodex, MODELS, type Reply } from "./fake-codex.js";
+
+useMemoryFileSystem();
 
 const savedOffline = process.env.PI_OFFLINE;
 const cleanup: Array<() => void> = [];
@@ -125,15 +128,16 @@ describe("environment", () => {
   });
 
   it("finds the codex named by PI_CODEX_BINARY", () => {
-    const file = path.join(makeTempDir("codex-bin-"), "other");
+    const file = "/opt/codex/other";
+    fs.mkdirSync(path.dirname(file), { recursive: true });
     fs.writeFileSync(file, "", { mode: 0o755 });
     assert.equal(findCodex({ PATH: "", PI_CODEX_BINARY: file }), file);
   });
 
   it("notices a sign-in", () => {
-    const home = makeTempDir("codex-login-");
+    const home = "/srv/dev";
     const before = loginMarker({}, home);
-    fs.mkdirSync(path.join(home, ".codex"));
+    fs.mkdirSync(path.join(home, ".codex"), { recursive: true });
     fs.writeFileSync(path.join(home, ".codex", "auth.json"), "{}");
     assert.notEqual(loginMarker({}, home), before);
   });
@@ -142,9 +146,12 @@ describe("environment", () => {
 describe("in a Pi session", () => {
   async function startPi(replies: Reply[]) {
     const codex = createFakeCodex(replies);
-    const cwd = makeTempDir("codex-live-");
+    const cwd = "/home/dev/project";
     const agentDir = path.join(cwd, "agent");
     const settingsManager = SettingsManager.inMemory();
+    const modelRuntime = await ModelRuntime.create({
+      credentials: new InMemoryCredentialStore(), modelsStore: new InMemoryModelsStore(), modelsPath: null, authPath: path.join(agentDir, "auth.json"),
+    });
     const toolRuns: string[] = [];
     const reports: any[] = [];
     const loader = new DefaultResourceLoader({
@@ -163,7 +170,7 @@ describe("in a Pi session", () => {
       noExtensions: true, noSkills: true, noPromptTemplates: true, noThemes: true, noContextFiles: true,
     });
     await loader.reload();
-    const { session } = await createAgentSession({ cwd, agentDir, resourceLoader: loader, settingsManager, sessionManager: SessionManager.inMemory(cwd), noTools: "builtin" });
+    const { session } = await createAgentSession({ cwd, agentDir, resourceLoader: loader, settingsManager, modelRuntime, sessionManager: SessionManager.inMemory(cwd), noTools: "builtin" });
     cleanup.push(() => session.dispose());
     await session.bindExtensions({ mode: "tui" });
     const model = session.modelRuntime.getModel(PROVIDER, "gpt-6-luna");

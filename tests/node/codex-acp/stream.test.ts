@@ -7,7 +7,10 @@ import { AppServer } from "../../../extensions/codex-acp/app-server.js";
 import { LONG_CONTEXT_WINDOW } from "../../../extensions/codex-acp/models.js";
 import { CodexSessions } from "../../../extensions/codex-acp/stream.js";
 import { isTransientPreStreamError } from "../../../extensions/providers/backup-failover.js";
+import { useMemoryFileSystem } from "../helpers/memory-file-system.js";
 import { createFakeCodex, type Reply } from "./fake-codex.js";
+
+useMemoryFileSystem();
 
 const model = {
   id: "gpt-6-luna", name: "Luna", api: "codex-app-server", provider: "codex-acp", baseUrl: "", reasoning: true, input: ["text"],
