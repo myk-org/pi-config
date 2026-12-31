@@ -532,13 +532,17 @@ describe("evaluateBashPolicy quoting, dangerous commands & workflow guards", () 
 
   describe("follows `>& file` and a target that a command prints (#2393)", () => {
     const S = "pi-config-settings.json";
+    const cwd = "/virtual/project/sub";
     const isRefused = async (command: string) => {
-      const decision = await evaluateBashPolicy({ command, cwd: "/virtual/project", ui: null });
+      const decision = await evaluateBashPolicy({ command, cwd, ui: null });
       return decision.action === "block" && /pi-config-settings blocked/.test(decision.reason);
     };
 
+    const stubProject = (t: any) =>
+      stubFileSystem(t, { "/virtual/project/a.log": `/virtual/project/.pi/${S}` }, { "/virtual/project/.git": "" });
+
     it("blocks a write that can reach the settings file", async (t) => {
-      stubFileSystem(t);
+      stubProject(t);
       for (const command of [
         `echo x >& .pi/${S}`,
         `echo x 1>&.pi/${S}`,
@@ -562,13 +566,32 @@ describe("evaluateBashPolicy quoting, dangerous commands & workflow guards", () 
         "x=$(echo x > $(cat n))",
         "bash -c 'echo x > $(cat n)'",
         "mktemp(){ cat n; }; echo x > `mktemp`",
+        "P=.pi; echo '{fd}>a'; echo x >&$fd",
+        "P=.pi; (exec {fd}>a); echo x >&$fd",
+        "P=.pi; echo x >&$fd; exec {fd}>a",
+        "P=.pi; exec {fd}>&-; echo x >&$fd",
+        "[[ a ]] > $(cat n)",
+        "[[ a ]] && echo x > $(cat n)",
+        "[[ -n $(echo x > $(cat n)) ]]",
+        "[[ $(true && echo x > $(cat n)) ]]",
+        "[[ a && `true && echo x > $(cat n)` ]]",
+        "echo [[ > $(cat n) ]]",
+        "((a > 1)) && echo x > $(cat n)",
+        "((echo x > $(cat n)); ls)",
+        "((a && b)) || echo x > $(cat n)",
+        "[[ a && b ]] && ls && echo x > $(cat n)",
+        "[[ a && (b) ]]; echo x > $(cat n)",
+        "echo $((1 + $(echo x > $(cat n))))",
+        'echo x > "$(git rev-parse --show-toplevel)/a.log"',
+        "echo x > `git rev-parse --show-toplevel`/a.log",
+        'GIT_WORK_TREE=$X; echo x > "$(git rev-parse --show-toplevel)/.pi/a"',
       ]) {
         assert.equal(await isRefused(command), true, command);
       }
     });
 
-    it("allows descriptors, other files and names that can be worked out", async (t) => {
-      stubFileSystem(t);
+    it("allows descriptors, comparisons, other files and names that can be worked out", async (t) => {
+      stubProject(t);
       for (const command of [
         "P=.pi; make >&2",
         "P=.pi; make >& 2",
@@ -583,6 +606,13 @@ describe("evaluateBashPolicy quoting, dangerous commands & workflow guards", () 
         "echo x > log-$(date +%F).txt",
         'echo x > "$(git rev-parse --show-toplevel)/notes.md"',
         "echo x > a$((1 + 2))",
+        '[[ "$a" > "$(cmd)" ]]',
+        "if [[ -n $a && b > $(cmd) ]]; then ls; fi",
+        "((a > $(cmd))) && ls",
+        "while ((a && b > $(cmd))); do ls; done",
+        "echo $((a > $(cmd)))",
+        'P=.pi; [[ "$P" > "$b" ]]; echo $((a > $b))',
+        'echo x > "$(git rev-parse --show-toplevel)/.pi/tmp/a.txt"',
         "echo 'x > $(cat n)'",
         "# starts with `> review[bot]` as text",
       ]) {

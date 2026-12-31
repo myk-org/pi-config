@@ -6,7 +6,7 @@
  * or can be a link to it. Nothing else in the command counts.
  */
 
-import { lstatSync, readdirSync } from "node:fs";
+import { existsSync, lstatSync, readdirSync } from "node:fs";
 import { homedir } from "node:os";
 import { basename, dirname, resolve } from "node:path";
 import {
@@ -45,8 +45,16 @@ interface Word {
   redirect?: string;
 }
 
-/** Splits a command into words that keep their quotes. `inner` gets the commands in `$(…)`, `<(…)` and backticks. */
-function shellWords(text: string, inner?: string[]): Word[] {
+/** While `open`, the text is in `[[ … ]]` or `(( … ))`, where `<` and `>` compare. `compared` counts them. */
+export interface ShellTest {
+  open: boolean;
+  compared: number;
+}
+
+/**
+ * Splits a command into words that keep their quotes. `inner` gets the commands in `$(…)`, `<(…)` and backticks.
+ */
+function shellWords(text: string, inner?: string[], test: ShellTest = { open: false, compared: 0 }): Word[] {
   const words: Word[] = [];
   let raw = "";
   let has = false;
@@ -54,6 +62,8 @@ function shellWords(text: string, inner?: string[]): Word[] {
   let inDouble = false;
   const flush = () => {
     if (has) {
+      if (raw === "[[" && redirect === undefined && words.every((word) => word.redirect === undefined && LEADING_WORDS.has(word.raw))) test.open = true;
+      else if (raw === "]]") test.open = false;
       words.push(redirect === undefined ? { raw } : { raw, redirect });
       redirect = undefined;
     }
@@ -81,13 +91,22 @@ function shellWords(text: string, inner?: string[]): Word[] {
       i = take(Math.min(end + 1, text.length), i);
     } else if (text[i + 1] === "(" && (ch === "$" || (!inDouble && /[<>]/.test(ch)))) {
       const end = findBalancedCommandSubstEnd(text, i);
-      if (end !== -1) inner?.push(text.slice(i + 2, end));
+      const isNumber = ch === "$" && text[i + 2] === "(" && end !== -1 && findBalancedCommandSubstEnd(text, i + 2) === end - 1;
+      if (isNumber) {
+        const arithmetic = { open: true, compared: 0 };
+        shellWords(text.slice(i + 3, end - 1), inner, arithmetic);
+        test.compared += arithmetic.compared;
+      } else if (end !== -1) inner?.push(text.slice(i + 2, end));
       i = take(end === -1 ? i + 2 : end + 1, i);
     } else if (ch === "$" && text[i + 1] === "{") i = take(endOfBraces(text, i + 1), i);
     else if (inDouble) i = take(i + 1, i);
     else if (/[<>]/.test(ch)) {
       if (/^(?:\d+|&)$/.test(raw)) has = false;
       flush();
+      if (test.open) {
+        test.compared++;
+        continue;
+      }
       const op = /^[<>]+[&|]?/.exec(text.slice(i))![0];
       redirect = op;
       i += op.length - 1;
@@ -109,10 +128,10 @@ function endOfBraces(text: string, open: number): number {
   return text.length;
 }
 
-/** Every file that a redirect, `tee` or `sponge` in `text` writes to, as it is written there. */
-export function writtenWords(text: string, runsTee: boolean): string[] {
+/** Every file that a redirect, `tee` or `sponge` in `text` writes to, as it is written there. For `test` see `shellWords`. */
+export function writtenWords(text: string, runsTee: boolean, test?: ShellTest): string[] {
   const inner: string[] = [];
-  const words = shellWords(text, inner);
+  const words = shellWords(text, inner, test);
   const found: string[] = [];
   const tee = runsTee ? words.findIndex(({ raw }) => /^(?:tee|sponge)$/.test(basename(withoutQuoteMarks(raw)))) : -1;
   for (const [i, { raw, redirect }] of words.entries()) {
@@ -167,6 +186,8 @@ export function settingsTargetJudge(command: string, cwd: string, isNested: bool
       const inner: string[] = [];
       const words = shellWords(seg.text, inner).filter((word) => word.redirect === undefined).map((word) => word.raw);
       while (LEADING_WORDS.has(words[0] ?? "")) words.shift();
+      // `exec {fd}>file` puts the number of the new descriptor in `fd`.
+      const descriptor = /^\s*exec\s+\{(\w+)\}(?:[<>](?!&-)|<<)/.exec(seg.text)?.[1];
       const end = seg.start + seg.text.length;
       const add = (name: string, raw: string, counts: boolean) => {
         assigned.set(name, [...(assigned.get(name) ?? []), raw]);
@@ -174,6 +195,7 @@ export function settingsTargetJudge(command: string, cwd: string, isNested: bool
           setAt.set(name, [...(setAt.get(name) ?? []), { end, conditional: seg.conditional, inChain: seg.backgrounded === true }]);
         }
       };
+      if (descriptor) add(descriptor, "10", true);
       const declares = DECLARING_WORDS.has(words[0] ?? "");
       if (declares) words.shift();
       const isAssignment = declares || words.every((word) => ASSIGNMENT_RE.test(word));
@@ -240,6 +262,8 @@ export function settingsTargetJudge(command: string, cwd: string, isNested: bool
     return process.env[name] === undefined ? [[""]] : UNKNOWN;
   };
 
+  /** The folders the command can be in, or null when one of them is not known. A `cd` can fail. */
+  let folders: string[] | null = null;
   const valuesOf = new Map<string, readonly Value[]>();
   const lookUp = (name: string): readonly Value[] => {
     const known = valuesOf.get(name);
@@ -254,8 +278,6 @@ export function settingsTargetJudge(command: string, cwd: string, isNested: bool
       if (name === "HOME") values = [[homedir()]];
       else if (name === "PWD") values = [["."]];
       else if (NUMBER_VARS.has(name)) values = [[PART]];
-      // `exec {fd}>file` puts the number of the descriptor in `fd`.
-      else if (new RegExp(`\\{${name}\\}[<>]`).test(plain)) values = [["10"]];
     } else if (
       countAssignments(name) === (assignmentCount.get(name) ?? 0)
     ) {
@@ -287,7 +309,10 @@ export function settingsTargetJudge(command: string, cwd: string, isNested: bool
     if (program === "pwd" && args.length === 0) return [["."]];
     if (program === "basename" || program === "seq" || program === "uuidgen") return [[PART]];
     if (program === "date" && !/\/|%[Dxc]|[$`]/.test(plainArgs)) return [[PART]];
-    if (program === "git" && /^rev-parse(?: --short(?:=\d+)?| --verify| -q)* [\w.~^-]+$/.test(plainArgs)) return [[PART]];
+    if (program === "git" && plainArgs === "rev-parse --show-toplevel") {
+      return folders === null || /(?<!\w)GIT_\w*=/.test(plain) ? UNKNOWN : folders.map((folder) => [repositoryOf(folder)]);
+    }
+    if (program === "git" && /^rev-parse(?: --short(?:=\d+)?| --verify| -q)* [\w.~^][\w.~^-]*$/.test(plainArgs)) return [[PART]];
     return UNKNOWN;
   };
 
@@ -376,8 +401,7 @@ export function settingsTargetJudge(command: string, cwd: string, isNested: bool
     return values.map(joined);
   }
 
-  /** The folders the command can be in, or null when one of them is not known. A `cd` can fail. */
-  const folders = ((): string[] | null => {
+  folders = ((): string[] | null => {
     const seen = withoutArgumentWords(plain).match(/(?<![\w./-])(?:cd|pushd|popd)(?![\w=:./-])|--chdir|\benv\b[^;&|\n]*\s-\w*C/g)?.length ?? 0;
     if (seen !== cdWords.length) return null;
     const found = new Set([cwd]);
@@ -551,6 +575,14 @@ function staysInBlock(between: string, inChain: boolean): boolean {
     else if (open.pop() === undefined) return false;
   }
   return true;
+}
+
+/** The top folder of the Git repository around `folder`, or an empty text, as `git` prints it. */
+function repositoryOf(folder: string): string {
+  for (let at = realpathNearestExisting(folder) ?? folder; ; at = dirname(at)) {
+    if (existsSync(resolve(at, ".git"))) return at;
+    if (at === dirname(at)) return "";
+  }
 }
 
 const limited = (values: Value[]): Value[] => {
