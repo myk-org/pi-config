@@ -127,22 +127,6 @@ describe("Overview (#2357)", () => {
   });
 });
 
-describe("Overview link to PiDiff (#2370)", () => {
-  const link = async (pidiff: object) => {
-    globalThis.fetch = (async () => ({ ok: true, json: async () => ({ pidiff }) })) as any;
-    const container = await render(Overview, {
-      byState: byState([session("one")]), activeCwd: null, statsRevision: "", connected: true, hasSession: true, hotkeysPaused: false,
-      onOpen: () => {}, onAnswer: () => {}, send: () => {}, onMessage: () => () => {},
-    });
-    return elements(container, "a").find((a) => a.textContent.trim() === "PiDiff");
-  };
-
-  it("opens the list of sessions, and is gone while PiDiff is off", async () => {
-    assert.match((await link({ running: true, port: 19290, bind: "0.0.0.0" }))?.getAttribute("href") ?? "", /:19290\/\?view=sessions$/);
-    assert.equal(await link({ running: false, port: null }), undefined);
-  });
-});
-
 describe("HubStatus card (#2357)", () => {
   it("is collapsed until its header is clicked", async () => {
     const service = "running";

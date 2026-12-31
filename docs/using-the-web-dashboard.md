@@ -76,7 +76,7 @@ The theme, the width and the keys are saved in cookies (`pi-theme`, `pi-sidebar-
 /pidiff start
 ```
 
-1. The status line shows a clickable `pi-diff` label in Git repositories. It opens the page directly on your session, as do the `diff` links in PiDash and Discord. The **PiDiff** button on the PiDash overview opens the page with the list of all sessions and none chosen (`?view=sessions`). Podman peers have a `🐳` badge.
+1. The status line shows a clickable `pi-diff` label in Git repositories. It opens the page directly on your session, as do the `diff` links in PiDash and Discord. Add `?view=sessions` to the address to see all sessions with none chosen. Podman peers have a `🐳` badge.
 2. The sidebar has the list of sessions (also of other projects), the changed files with search, and your pending comments. At the bottom is the switch between light and dark. On a phone, the menu button opens the sidebar.
 3. Read the diffs side by side or unified. Click a line number to write a comment. **Edit** changes it in place. **Resolve** and **Delete** take it off the list, so it is not published. Each branch, worktree, and Podman peer is a tab at the top, and **Commits** compares two commits. The **View** menu has the code theme, the font size, and the other display options. **Copy** on a file copies its changes as a patch. When the changes cannot be loaded, the page says why, and **Refresh** tries again.
 4. Once you publish review comments from the web UI, they are automatically injected into your TUI session as formatted instructions. The active agent will read the comments and begin resolving them.

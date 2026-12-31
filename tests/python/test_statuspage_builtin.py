@@ -2239,8 +2239,6 @@ def test_statuspage_html_rewrites_loopback_daemon_links_to_browser_hostname() ->
             "const fs = require('node:fs');\n"
             "new Function(fs.readFileSync(0, 'utf8'))();\n"
             "process.stdout.write(JSON.stringify({\n"
-            "  pidash_href: (nodes['pidash-link'] || {}).href || '',\n"
-            "  pidash_display: ((nodes['pidash-link'] || {}).style || {}).display || '',\n"
             "  coms_peers: (nodes['coms-peers'] || {}).innerHTML || '',\n"
             "  prs: (nodes.prs || {}).innerHTML || '',\n"
             "}));\n"
@@ -2256,21 +2254,19 @@ def test_statuspage_html_rewrites_loopback_daemon_links_to_browser_hostname() ->
         return json.loads(proc.stdout)
 
     lan = _run_with_hostname("10.20.30.198")
-    assert lan["pidash_href"] == "http://10.20.30.198:19190"
     assert "http://10.20.30.198:19190/?session=s1&amp;peer=peer-1&amp;project=acme" in lan["coms_peers"]
     assert "http://10.20.30.198:19290/?worktree=" in lan["prs"]
 
     ipv6 = _run_with_hostname("2001:db8::1")
-    assert ipv6["pidash_href"] == "http://[2001:db8::1]:19190"
     assert "http://[2001:db8::1]:19190/?session=s1" in ipv6["coms_peers"]
     assert "http://[2001:db8::1]:19290/?worktree=" in ipv6["prs"]
 
     ipv6_lb = _run_with_hostname("::1")
-    assert ipv6_lb["pidash_href"] == "http://[::1]:19190"
+    assert "http://[::1]:19190/?session=s1" in ipv6_lb["coms_peers"]
     assert "http://[::1]:19290/?worktree=" in ipv6_lb["prs"]
 
     local = _run_with_hostname("localhost")
-    assert local["pidash_href"] == "http://127.0.0.1:19190"
+    assert "http://127.0.0.1:19190/?session=s1" in local["coms_peers"]
     assert "http://localhost:19290/?worktree=" in local["prs"]
 
     # Bind-aware resolution: loopback-bound daemon hidden on remote browser; concrete bind IP respected
@@ -2292,7 +2288,7 @@ def test_statuspage_html_rewrites_loopback_daemon_links_to_browser_hostname() ->
         },
     }
     binds_out = _run_with_hostname("10.20.30.198", m.group(1).replace("__DATA__", json.dumps(payload_binds)))
-    assert binds_out["pidash_display"] == "none"
+    assert "19190" not in binds_out["coms_peers"]
     assert "http://100.64.9.9:19290/?worktree=" in binds_out["prs"]
 
     # Expanded IPv6 loopback and IPv4-mapped loopback binds are also hidden on remote browsers
@@ -2315,7 +2311,7 @@ def test_statuspage_html_rewrites_loopback_daemon_links_to_browser_hostname() ->
             },
         }
         lb_out = _run_with_hostname("10.20.30.198", m.group(1).replace("__DATA__", json.dumps(payload_lb)))
-        assert lb_out["pidash_display"] == "none"
+        assert "19190" not in lb_out["coms_peers"]
         assert "19290" not in lb_out["prs"]
 
 
