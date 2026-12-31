@@ -29,7 +29,8 @@ No test suite may depend on ambient environment variables for asserted behavior:
 ### Test files must end on their own
 
 Never run the tests with `--test-force-exit`: a test process then exits before all its results are sent, and the run passes without them.
-`scripts/run-guarded-tests.mjs` refuses the option. When a test file does not end, close what keeps it open (a timer, a server, a child process).
+`scripts/run-guarded-tests.mjs` refuses the option, and a test file that exits with unsent results for another reason (such as `process.exit()`) fails.
+When a test file does not end, close what keeps it open (a timer, a server, a child process).
 The guarded run stops after 20 minutes and names the test files that still run.
 
 ### Mechanical Test Isolation

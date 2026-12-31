@@ -24,6 +24,7 @@ import {
   findLeftoverProcessesWithPs,
   supportsPrivateNetwork,
 } from "../../../scripts/run-guarded-tests.mjs";
+import { failOnUnsentResults } from "../../../scripts/fail-on-unsent-results.mjs";
 import { fileURLToPath, pathToFileURL } from "node:url";
 
 const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../../..");
@@ -787,17 +788,37 @@ describe("test temp-tree repo-root ceiling (issue #1659)", () => {
   });
 
   it("refuses the option that loses test results (#2389)", () => {
-    let errOut = "";
-    let started = false;
-    const exitCode = runGuardedTests(["node", "--test", "--test-force-exit", "a.test.ts"], {
-      cwd: "/virtual/project",
-      env: {},
-      stderr: { write: (s: string) => { errOut += s; return true; } },
-      spawnSyncFn: () => { started = true; return { status: 0 } as any; },
-    });
-    assert.equal(exitCode, 2);
-    assert.equal(started, false);
-    assert.match(errOut, /--test-force-exit loses test results/);
+    for (const option of ["--test-force-exit", "--test_force_exit"]) {
+      let errOut = "";
+      let started = false;
+      const exitCode = runGuardedTests(["node", "--test", option, "a.test.ts"], {
+        cwd: "/virtual/project",
+        env: {},
+        stderr: { write: (s: string) => { errOut += s; return true; } },
+        spawnSyncFn: () => { started = true; return { status: 0 } as any; },
+      });
+      assert.equal(exitCode, 2, option);
+      assert.equal(started, false, option);
+      assert.match(errOut, /--test-force-exit loses test results/);
+    }
+  });
+
+  it("fails a test file that exits with unsent results (#2389)", () => {
+    for (const [unsent, expected] of [[0, undefined], [512, 1]] as const) {
+      let exit = () => {};
+      let errOut = "";
+      const proc = {
+        argv: ["node", "a.test.ts"],
+        exitCode: undefined as number | undefined,
+        stdout: { writableLength: unsent },
+        stderr: { write: (s: string) => { errOut += s; } },
+        on: (_event: "exit", handler: () => void) => { exit = handler; },
+      };
+      failOnUnsentResults(proc);
+      exit();
+      assert.equal(proc.exitCode, expected);
+      assert.equal(errOut.includes("a.test.ts: exited with 512 bytes"), unsent > 0);
+    }
   });
 
   function runPastTheLimit(left: Array<{ pid: number; command: string }> | null) {
