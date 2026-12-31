@@ -486,7 +486,7 @@ export async function restartOutdatedHub(
         moved = true;
       } catch (error) {
         log.error("old_services_replace_failed", { error: String(error) });
-        say(`The services of the older pi-config could not be replaced by the new one: ${error instanceof Error ? error.message : String(error)} Try /pi-service on.`, "error");
+        say(`The services of the older pi-config could not be replaced by the new one: ${(error instanceof Error ? error.message : String(error)).replace(/\.?$/, ".")} Try /pi-service on.`, "error");
       }
     }
     const { running, port, remote } = await execute("status", ctx);

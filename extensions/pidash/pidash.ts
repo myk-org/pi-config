@@ -3264,14 +3264,12 @@ export function registerPidash(
       return;
     }
     const nextClient = payload?.client ?? null;
-    if (client.connected) {
-      if (!attachedSharedHubClient || !nextClient || attachedSharedHubClient === nextClient) {
-        return;
-      }
+    const replaced = attachedSharedHubClient !== null && nextClient !== null && attachedSharedHubClient !== nextClient;
+    if (client.connected && !replaced) return;
+    if (replaced) {
       attachedSharedHubClient = null;
+      // Also an attempt that still waits: a hub that refused this session never answers it.
       client.disconnect();
-    } else if (attachedSharedHubClient && nextClient && attachedSharedHubClient !== nextClient) {
-      attachedSharedHubClient = null;
     }
     if (ctx && isLiveExtensionCtx(ctx) && canConnectCtx(ctx)) {
       void client.connect(ctx);

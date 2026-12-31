@@ -39,7 +39,7 @@ async function statusText(): Promise<string> {
   const reason = state === "running" ? "" : serviceTarget().enabled ? " (/pi-service on starts it)" : " (this machine uses the hub of another machine, pi_ws_remote_url)";
   const missing = variablesTheServiceLacks();
   return [
-    `The service is on. The hub is ${state}${reason}. It runs PiDash, PiDiff and the Status Page.`,
+    `The service is on. The hub is ${state}${reason}.${state === "running" ? " It runs PiDash, PiDiff and the Status Page." : ""}`,
     ...(missing.length > 0 ? [`Set in this shell, but missing or different for the service: ${missing.join(", ")}. /pi-service env gives them to the service.`] : []),
   ].join("\n");
 }

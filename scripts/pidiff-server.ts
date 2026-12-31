@@ -1300,6 +1300,7 @@ if (isDirectExecution()) {
         slog.info("pidiff_server_already_running", { port, bind });
         process.exit(0);
       }
+      process.stderr.write(`Port ${port} is already in use by another program.\n`);
     }
     slog.error("pidiff_server_fatal", { error: err?.message ?? String(err) });
     process.exit(1);

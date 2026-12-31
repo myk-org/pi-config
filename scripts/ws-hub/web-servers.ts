@@ -7,7 +7,7 @@ import { type ChildProcess, execFileSync, spawn } from "node:child_process";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
-import { getSetting } from "../../extensions/orchestrator/project-settings.ts";
+import { clearSettingsCache, getSetting } from "../../extensions/orchestrator/project-settings.ts";
 import { isPidAlive } from "../../extensions/shared/file-lock.ts";
 import { findJitiPath } from "../../extensions/shared/find-jiti.ts";
 import { createLogger } from "../../extensions/shared/logger.ts";
@@ -187,7 +187,11 @@ function realDeps(): WebServersDeps {
   }
 
   return {
-    portOf: (name) => Number(getSetting(os.homedir(), `${name}_port`)),
+    portOf(name) {
+      // A restart follows a changed port at once, and the cache still has the old one.
+      clearSettingsCache();
+      return Number(getSetting(os.homedir(), `${name}_port`));
+    },
     now: () => Date.now(),
     isTurnedOff: (name) => fs.existsSync(marker(name)),
     setTurnedOff(name, off) {
