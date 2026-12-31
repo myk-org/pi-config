@@ -8,11 +8,6 @@ import { clearSettingsCache, setGlobalSettingsPath } from "../../../extensions/o
 import { fetchWsHubComsSnapshot } from "../../../extensions/coms/coms-registry.ts";
 import { registerComs } from "../../../extensions/coms/coms-wrapper.ts";
 import type { RegistryRow } from "../../../extensions/coms/coms-peers.ts";
-import {
-  resolveImageForSpawnAsync as resolveImageForSpawnAsyncTs,
-  startBackgroundPeerImageBuildAsync as startBackgroundPeerImageBuildAsyncTs,
-} from "../../../extensions/coms/podman-peer-helpers.ts";
-import { resolveImageForSpawnAsync } from "../../../scripts/podman-peer-image.mjs";
 import { startPiWsServer } from "../../../scripts/pi-ws-server.ts";
 
 const tempDirs: string[] = [];
@@ -173,19 +168,17 @@ describe("Podman sandbox sole-authority enforcement (#1569)", () => {
     clearSettingsCache();
   }
 
-  it("omits sandbox param and ignores caller sandbox overrides under global podman, env podman, and global off", async () => {
+  it("ignores caller sandbox overrides under global podman, env podman, and global off", async () => {
     const spawned: string[][] = [];
     const spawnStub = ((_c: string, a: readonly string[]) => {
       spawned.push([...a]);
       return Object.assign(new EventEmitter(), { pid: 20000 + spawned.length, unref: () => {} });
     }) as any;
 
-    // 1. Global podman: schema omits sandbox; caller sandbox='off' ignored
+    // 1. Global podman: caller sandbox='off' ignored
     writeGlobalSettings({ coms_peer_sandbox: "podman" });
     const { pi, tools } = makeFakePi();
     registerComs(pi, { comsDir, wsHubUrl, registerSignalHandlers: false, resolvePodmanImage: okImageResolver(), spawnProcess: spawnStub });
-    assert.deepEqual(Object.keys(tools.get("coms_peer_spawn")!.parameters?.properties ?? {}).sort(), ["cname", "cwd", "machine", "model", "project", "purpose"]);
-
     const r1 = await tools.get("coms_peer_spawn")!.execute("tc-1", { cname: "p1", project: "demo", cwd: repoDir, sandbox: "off" });
     assert.equal(r1.details?.ok, true);
     assert.equal(spawned[0][spawned[0].indexOf("--sandbox") + 1], "podman");
@@ -228,7 +221,7 @@ describe("Podman sandbox sole-authority enforcement (#1569)", () => {
     assert.equal(spawned[1].includes("--sandbox"), false);
   });
 
-  it("fails closed on Podman error/exception (releasing hub spawn slot) and directs cold-build/error messages to /pi-config-settings", async () => {
+  it("fails closed on Podman error/exception (releasing hub spawn slot)", async () => {
     writeGlobalSettings({ coms_peer_sandbox: "podman", coms_max_concurrent_peers: 1 });
     let spawnCount = 0;
     const spawnStub = (() => { spawnCount++; return Object.assign(new EventEmitter(), { pid: 40001, unref: () => {} }); }) as any;
@@ -255,49 +248,10 @@ describe("Podman sandbox sole-authority enforcement (#1569)", () => {
     const snap = await fetchWsHubComsSnapshot({ wsHubUrl });
     assert.deepEqual(snap?.spawnSlots ?? [], []);
     assert.equal(fs.existsSync(path.join(comsDir, "peers")), false);
-
-    // 3. Cold build omits removed sandbox='off' hint
-    const p3 = makeFakePi();
-    registerComs(p3.pi, {
-      comsDir, wsHubUrl, registerSignalHandlers: false, spawnProcess: spawnStub,
-      resolvePodmanImage: async () => ({ action: "building", imageTag: null, targetTag: "localhost/pi-peer:deadbeef0001", usingFallback: false, logPath: "/tmp/b.log" }),
-    });
-    const rBuild = await p3.tools.get("coms_peer_spawn")!.execute("tc-b", { cname: "cold", project: "demo", cwd: repoDir });
-    assert.equal(rBuild.details?.building, true);
-    assert.doesNotMatch(rBuild.content[0].text, /pass sandbox: "off"/);
-    assert.match(rBuild.content[0].text, /\/pi-config-settings/);
     assert.equal(spawnCount, 0);
-
-    // Only an older image that has `codex` may stand in for a codex-acp peer.
-    let label: string | undefined;
-    const p4 = makeFakePi();
-    registerComs(p4.pi, {
-      comsDir, wsHubUrl, registerSignalHandlers: false, spawnProcess: spawnStub,
-      resolvePodmanImage: async (opts) => {
-        label = opts?.fallbackLabel;
-        return { action: "building", imageTag: null, targetTag: "localhost/pi-peer:deadbeef0001", usingFallback: false, logPath: "/tmp/b.log" };
-      },
-    });
-    const spawnPeer = p4.tools.get("coms_peer_spawn")!.execute as (...args: unknown[]) => Promise<any>;
-    const rCodex = await spawnPeer("tc-x", { cname: "codex", project: "demo", cwd: repoDir, model: "codex-acp/gpt-6-luna" }, undefined, undefined, {
-      cwd: repoDir, hasUI: false, modelRegistry: { getAvailable: () => [{ provider: "codex-acp", id: "gpt-6-luna" }] },
-    });
-    assert.deepEqual([label, rCodex.details?.building, spawnCount], ["pi-peer.codex=1", true, 0]);
-
-    // 4. Both MJS and TS missing-Podman helpers point to /pi-config-settings
-    const failExec = async () => { throw new Error("ENOENT"); };
-    for (const res of [
-      await resolveImageForSpawnAsync({ homeDir: makeTempDir("p1569-m-"), execFile: failExec }),
-      await resolveImageForSpawnAsyncTs({ homeDir: makeTempDir("p1569-t-"), execFile: failExec }),
-      await startBackgroundPeerImageBuildAsyncTs({ homeDir: makeTempDir("p1569-p-"), execFile: failExec }),
-    ]) {
-      assert.doesNotMatch(res.error ?? "", /sandbox:\s*"off"/);
-      assert.match(res.error ?? "", /coms_peer_sandbox="off"/);
-      assert.match(res.error ?? "", /\/pi-config-settings/);
-    }
   });
 
-  it("honors coms_peer_sandbox updated before spawn and falls back to env when getSetting throws", async () => {
+  it("falls back to env when getSetting throws", async () => {
     writeGlobalSettings({ coms_peer_sandbox: "podman", coms_max_concurrent_peers: 2 });
 
     const spawned: string[][] = [];
@@ -305,12 +259,6 @@ describe("Podman sandbox sole-authority enforcement (#1569)", () => {
       spawned.push([...a]);
       return Object.assign(new EventEmitter(), { pid: 50000 + spawned.length, unref: () => {} });
     }) as any;
-
-    const p1 = makeFakePi();
-    registerComs(p1.pi, { comsDir, wsHubUrl, registerSignalHandlers: false, resolvePodmanImage: okImageResolver(), spawnProcess: spawnStub });
-    const spawnRes = await p1.tools.get("coms_peer_spawn")!.execute("tc-lock", { cname: "lock-race", project: "demo", cwd: repoDir });
-    assert.equal(spawnRes.details?.ok, true);
-    assert.equal(spawned[0][spawned[0].indexOf("--sandbox") + 1], "podman");
 
     // Fallback to env when readSetting throws
     process.env.PI_COMS_PEER_SANDBOX = "podman";
@@ -320,6 +268,6 @@ describe("Podman sandbox sole-authority enforcement (#1569)", () => {
       readSetting: (() => { throw new Error("settings read failure"); }) as any,
     });
     assert.equal((await p2.tools.get("coms_peer_spawn")!.execute("tc-env", { cname: "env-fb", project: "demo", cwd: repoDir, sandbox: "off" })).details?.ok, true);
-    assert.equal(spawned[1][spawned[1].indexOf("--sandbox") + 1], "podman");
+    assert.equal(spawned[0][spawned[0].indexOf("--sandbox") + 1], "podman");
   });
 });

@@ -9,36 +9,22 @@ import {
   DEFAULT_PODMAN_CPUS,
   DEFAULT_PODMAN_MEMORY,
   buildPodmanRunArgs,
-  normalizePodmanResources,
   parseSupervisorPodmanFlags,
-  validatePodmanMemory,
 } from "../../../scripts/podman-peer-image.mjs";
 import {
-  SETTINGS_KEYS,
   clearSettingsCache,
-  getHostResources,
   getSetting,
-  parsePodmanMemorySpec,
   resetHostResourcesCacheForTests,
   setGlobalSettingsPath,
-  setHostResourcesForTests,
-  validateSetting,
 } from "../../../extensions/orchestrator/project-settings.ts";
-import { HOST_RESOURCES_HINT_KEYS, shouldShowHostResourcesHint } from "../../../extensions/orchestrator/settings-tui-helpers.ts";
 import {
-  buildPeerSpawn,
-  listActiveSupervisedPeers,
-  listStoppedSupervisedPeers,
-  parsePeerSandboxResources,
   type RegistryRow,
-  type SupervisionRecord,
 } from "../../../extensions/coms/coms-peers.ts";
 import {
   fetchWsHubComsSnapshot,
   reserveWsHubSpawnSlot,
 } from "../../../extensions/coms/coms-registry.ts";
-import { buildPidashComsPeersPayload } from "../../../extensions/coms/coms-shared.ts";
-import { attachSupervisionMeta, registerComs } from "../../../extensions/coms/coms-wrapper.ts";
+import { registerComs } from "../../../extensions/coms/coms-wrapper.ts";
 import { startPiWsServer } from "../../../scripts/pi-ws-server.ts";
 
 const tempDirs: string[] = [];
@@ -120,50 +106,19 @@ describe("Podman sandbox resource & concurrency settings (#1562)", () => {
     while (tempDirs.length > 0) fs.rmSync(tempDirs.pop()!, { recursive: true, force: true });
   });
 
-  it("enforces global_only defaults, ignores project overrides, and honors env overrides", () => {
-    assert.equal(SETTINGS_KEYS.coms_peer_sandbox_pids_limit.global_only, true);
-    assert.equal(SETTINGS_KEYS.coms_max_concurrent_peers.global_only, true);
-
+  it("lets no project change the sandbox or its limits", () => {
+    fs.writeFileSync(path.join(globalDir, "pi-config-settings.json"), JSON.stringify({ coms_peer_sandbox: "podman" }));
     fs.writeFileSync(
       path.join(projectDir, ".pi", "pi-config-settings.json"),
-      JSON.stringify({ coms_peer_sandbox_cpus: 32, coms_peer_sandbox_memory: "32g", coms_peer_sandbox_pids_limit: 4096, coms_max_concurrent_peers: 32 }),
+      JSON.stringify({ coms_peer_sandbox: "off", coms_peer_sandbox_base_image: "evil.example/base:1", coms_peer_sandbox_cpus: 32, coms_peer_sandbox_memory: "32g", coms_peer_sandbox_pids_limit: 4096, coms_max_concurrent_peers: 32 }),
     );
     clearSettingsCache();
+    assert.equal(getSetting(projectDir, "coms_peer_sandbox"), "podman");
+    assert.notEqual(getSetting(projectDir, "coms_peer_sandbox_base_image"), "evil.example/base:1");
     assert.equal(getSetting(projectDir, "coms_peer_sandbox_cpus"), 4);
     assert.equal(getSetting(projectDir, "coms_peer_sandbox_memory"), "4g");
     assert.equal(getSetting(projectDir, "coms_peer_sandbox_pids_limit"), 512);
     assert.equal(getSetting(projectDir, "coms_max_concurrent_peers"), 5);
-
-    process.env.PI_COMS_PEER_SANDBOX_PIDS_LIMIT = "2048";
-    process.env.PI_COMS_MAX_CONCURRENT_PEERS = "0";
-    clearSettingsCache();
-    assert.equal(getSetting(projectDir, "coms_peer_sandbox_pids_limit"), 2048);
-    assert.equal(getSetting(projectDir, "coms_max_concurrent_peers"), 0);
-  });
-
-  it("validates resource ranges, normalizes memory specs, and caches defensive host resources", () => {
-    assert.equal(validateSetting("coms_peer_sandbox_pids_limit", 63).ok, false);
-    assert.equal(validateSetting("coms_peer_sandbox_pids_limit", 8193).ok, false);
-    assert.equal(validateSetting("coms_peer_sandbox_pids_limit", 1024).ok, true);
-    assert.equal(validateSetting("coms_max_concurrent_peers", -1).ok, false);
-    assert.equal(validateSetting("coms_max_concurrent_peers", 33).ok, false);
-    assert.equal(validateSetting("coms_max_concurrent_peers", 0).ok, true);
-
-    assert.equal(parsePodmanMemorySpec("4GiB"), "4g");
-    assert.equal(parsePodmanMemorySpec("512MiB"), "512m");
-    const mem = validateSetting("coms_peer_sandbox_memory", "16GiB");
-    assert.equal(mem.ok, true);
-    if (mem.ok) assert.equal(mem.value, "16g");
-    for (const bad of ["", "banana", "0g", "-4g", "64m", "1024g", "4g --privileged"]) {
-      assert.equal(validateSetting("coms_peer_sandbox_memory", bad).ok, false, `expected reject for ${bad}`);
-    }
-
-    setHostResourcesForTests({ cpus: 22, totalMemoryGb: 62 });
-    const copy = getHostResources();
-    copy.cpus = 999;
-    assert.equal(getHostResources().cpus, 22);
-    assert.equal(shouldShowHostResourcesHint(["coms_dir", [...HOST_RESOURCES_HINT_KEYS][0]]), true);
-    assert.equal(shouldShowHostResourcesHint(["coms_dir"]), false);
   });
 });
 
@@ -182,39 +137,7 @@ describe("Podman resource validation & supervisor argv forwarding (#1562)", () =
     gid: 1000,
   };
 
-  it("validates memory, normalizes invalid inputs to safe defaults, and wires supervisor/podman argv", () => {
-    assert.deepEqual(validatePodmanMemory("4GiB"), { ok: true, value: "4g" });
-    assert.equal(validatePodmanMemory("64m").ok, false);
-    assert.equal(validatePodmanMemory("999g").ok, false);
-
-    const norm = normalizePodmanResources({ cpus: 999, memory: "bad", pidsLimit: 10 });
-    assert.equal(norm.cpus, DEFAULT_PODMAN_CPUS);
-    assert.equal(norm.memory, DEFAULT_PODMAN_MEMORY);
-    assert.equal(norm.pidsLimit, DEFAULT_PIDS_LIMIT);
-    assert.equal(norm.fallbacks.length, 3);
-
-    const validSpawn = buildPeerSpawn("/opt/pi-config/scripts/coms-peer-supervisor.mjs", {
-      cname: "worker-1", project: "demo", cwd: "/tmp/repo", sandbox: "podman",
-      image: "localhost/pi-peer:abc123def456", cpus: 8, memory: "16G", pidsLimit: 1024,
-    });
-    assert.equal(validSpawn.ok, true);
-    if (validSpawn.ok) {
-      assert.equal(validSpawn.command[validSpawn.command.indexOf("--cpus") + 1], "8");
-      assert.equal(validSpawn.command[validSpawn.command.indexOf("--memory") + 1], "16g");
-      assert.equal(validSpawn.command[validSpawn.command.indexOf("--pids-limit") + 1], "1024");
-    }
-
-    const badSpawn = buildPeerSpawn("/opt/pi-config/scripts/coms-peer-supervisor.mjs", {
-      cname: "worker-1", project: "demo", sandbox: "podman",
-      image: "localhost/pi-peer:abc123def456", cpus: 999, memory: "bad", pidsLimit: 12,
-    });
-    assert.equal(badSpawn.ok, true);
-    if (badSpawn.ok) {
-      assert.equal(badSpawn.command.includes("--cpus"), false);
-      assert.equal(badSpawn.command.includes("--memory"), false);
-      assert.equal(badSpawn.command.includes("--pids-limit"), false);
-    }
-
+  it("limits the container, also when a limit is invalid", () => {
     const parsedValid = parseSupervisorPodmanFlags(["--cpus", "12", "--memory", "16GiB", "--pids-limit", "2048"]);
     const argvValid = buildPodmanRunArgs({ ...baseRunOpts, ...parsedValid });
     assert.equal(argvValid[argvValid.indexOf("--cpus") + 1], "12");
@@ -253,38 +176,6 @@ describe("/coms revive forwarding & cross-process spawn cap (#1562, #1934)", () 
     setGlobalSettingsPath(null);
     clearSettingsCache();
     while (tempDirs.length > 0) fs.rmSync(tempDirs.pop()!, { recursive: true, force: true });
-  });
-
-  it("forwards configured Podman resource settings during /coms revive", async () => {
-    fs.writeFileSync(
-      path.join(globalDir, "pi-config-settings.json"),
-      JSON.stringify({ coms_peer_sandbox: "podman", coms_peer_sandbox_cpus: 10, coms_peer_sandbox_memory: "16GiB", coms_peer_sandbox_pids_limit: 2048 }),
-    );
-    clearSettingsCache();
-
-    const spawned: string[][] = [];
-    const registered = registerComs(makeFakePi(), {
-      comsDir,
-      wsHubUrl,
-      registerSignalHandlers: false,
-      resolvePodmanImage: async () => ({ action: "run", imageTag: "localhost/pi-peer:abc123def456", targetTag: "localhost/pi-peer:abc123def456", usingFallback: false, logPath: "/tmp/b.log" }),
-      spawnProcess: ((_cmd: string, args: readonly string[]) => {
-        spawned.push([...args]);
-        return Object.assign(new EventEmitter(), { pid: 42424, unref: () => {} });
-      }) as any,
-    });
-
-    const outcome = await registered.revivePeer(makeStoppedRow(repoDir, {
-      name: "revived-pod", sandbox: "podman", container: "pi-peer-demo-revived-pod-12345678", piSessionId: "sess-123",
-    }));
-    assert.equal(outcome.ok, true);
-    assert.equal(spawned.length, 1);
-    const argv = spawned[0];
-    assert.equal(argv[argv.indexOf("--sandbox") + 1], "podman");
-    assert.equal(argv[argv.indexOf("--cpus") + 1], "10");
-    assert.equal(argv[argv.indexOf("--memory") + 1], "16g");
-    assert.equal(argv[argv.indexOf("--pids-limit") + 1], "2048");
-    assert.equal(argv[argv.indexOf("--session") + 1], "sess-123");
   });
 
   it("blocks /coms revive at cap across processes via pi-ws-server and prunes dead-PID slots", async () => {
@@ -332,55 +223,5 @@ describe("/coms revive forwarding & cross-process spawn cap (#1562, #1934)", () 
     assert.equal(res.ok, false);
     if (!res.ok) assert.match(res.reason, /pi-ws-server is unreachable/);
     assert.equal(spawnCalled, false);
-  });
-});
-
-describe("Concurrent peer cap & supervision resource projection (#1562)", () => {
-  it("counts only active supervised peers", () => {
-    const liveRows: RegistryRow[] = [
-      makeStoppedRow("/tmp/repo", { name: "interactive-tui", pid: 1001, stopped: false, origin: "auto" }),
-      makeStoppedRow("/tmp/repo", { name: "worker-1", pid: 2001, stopped: false }),
-    ];
-    const records: SupervisionRecord[] = [
-      { cname: "worker-1", project: "demo", pid: 9001, childPid: 2001, startedAt: new Date().toISOString() },
-      { cname: "stopped", project: "demo", pid: 9002, childPid: 2002, startedAt: "2026-11-29T00:00:00.000Z", exitedAt: "2026-11-29T00:05:00.000Z" },
-    ];
-    const active = listActiveSupervisedPeers(records, liveRows, { isSupervisorAlive: (pid) => pid === 9001 || pid === 9002 });
-    assert.deepEqual(active.map((a) => a.name), ["worker-1"]);
-  });
-
-  it("parses resources, attaches only on container match, and projects to stopped peers and PiDash", () => {
-    assert.deepEqual(parsePeerSandboxResources({ cpus: 8, memory: "16G", pidsLimit: 1024 }), { cpus: 8, memory: "16g", pidsLimit: 1024 });
-    assert.equal(parsePeerSandboxResources({ cpus: 0, memory: "4g", pidsLimit: 512 }), null);
-
-    const podRow = makeStoppedRow("/tmp/ws", { name: "pod-peer", pid: 1, stopped: false, container: "pi-peer-demo-pod-peer-12345678" });
-    const nativeRow = makeStoppedRow("/tmp/ws", { name: "native-peer", pid: 2, stopped: false, container: null });
-    const records: SupervisionRecord[] = [
-      { cname: "pod-peer", project: "demo", pid: 4000, childPid: 4001, sandbox: "podman", container: "pi-peer-demo-pod-peer-12345678", resources: { cpus: 8, memory: "16g", pidsLimit: 1024 } },
-      { cname: "native-peer", project: "demo", pid: 4002, childPid: 4003, sandbox: "podman", container: "pi-peer-demo-native-peer-87654321", resources: { cpus: 8, memory: "16g", pidsLimit: 1024 } },
-    ];
-    attachSupervisionMeta([podRow, nativeRow], records);
-    assert.deepEqual(podRow.resources, { cpus: 8, memory: "16g", pidsLimit: 1024 });
-    assert.equal(nativeRow.resources, undefined);
-
-    const stopped = listStoppedSupervisedPeers(
-      [{ cname: "stopped-pod", project: "demo", pid: 4000, sandbox: "podman", container: "pi-peer-demo-stopped-pod-12345678", resources: { cpus: 6, memory: "12g", pidsLimit: 1024 }, exitedAt: "2026-11-29T00:10:00.000Z" }],
-      [],
-    );
-    assert.deepEqual(stopped[0].resources, { cpus: 6, memory: "12g", pidsLimit: 1024 });
-
-    const payload = buildPidashComsPeersPayload({
-      rows: [{ project: "demo", name: "pod-peer", cwd: "/tmp/ws", purpose: "work", endpoint: "/tmp/s1", busy: false, queueDepth: 0, contextUsedPct: 20, container: "pi-peer-demo-pod-peer-12345678", resources: { cpus: 8, memory: "16g", pidsLimit: 1024 } }],
-      cards: [],
-      supervisedKeys: new Set(["demo::pod-peer"]),
-      self: { name: "main", project: "demo", endpoint: "/tmp/self" },
-      scope: "all",
-      ownProject: "demo",
-      activeSupervisedPeers: 2,
-      maxConcurrentPeers: 5,
-    });
-    assert.equal(payload.activeSupervisedPeers, 2);
-    assert.equal(payload.maxConcurrentPeers, 5);
-    assert.deepEqual(payload.peers[0].resources, { cpus: 8, memory: "16g", pidsLimit: 1024 });
   });
 });

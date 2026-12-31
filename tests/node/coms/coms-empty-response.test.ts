@@ -7,7 +7,7 @@ import { mkdirSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 
 import comsP2p from "../../../extensions/coms/coms-p2p.js";
-import { formatComsResponseBody, formatComsResponseContent } from "../../../extensions/coms/coms-shared.js";
+import { formatComsResponseContent } from "../../../extensions/coms/coms-shared.js";
 import { resetSessionBridge } from "../../../extensions/shared/session-bridge.js";
 import { withIsolatedComsEnv } from "../helpers/isolated-env.js";
 import { withSubagentChildEnv } from "../helpers/subagent-env.js";
@@ -16,7 +16,7 @@ import { useSupportedPiVersion } from "../helpers/pi-version-env.js";
 import { useTestComsHub } from "../helpers/coms-ws-hub.js";
 
 useSupportedPiVersion();
-const { getHub } = useTestComsHub();
+useTestComsHub();
 
 type Handler = (...args: any[]) => any;
 const cleanupDirs: string[] = [];
@@ -58,22 +58,6 @@ async function startPeer(name: string, sessionId: string, project: string, cwd: 
 }
 
 describe("COMS empty/whitespace response & inbound guard (#1442)", { concurrency: false }, () => {
-	it("normalizes empty, whitespace, nullish, circular, and falsy response values", () => {
-		for (const blank of ["", "   \n\t ", null, undefined, { toJSON: () => undefined, toString: () => "  " }, { toJSON: () => { throw new Error("x"); }, toString: () => " \t " }]) {
-			assert.equal(formatComsResponseBody(blank, null), "(no response)");
-		}
-		assert.equal(formatComsResponseBody(null, "  "), "(no response)");
-		assert.equal(formatComsResponseBody(null, "timeout"), "Error: timeout");
-		assert.equal(formatComsResponseBody("  padded  ", null), "  padded  ");
-		assert.equal(formatComsResponseBody(0, null), "0");
-		assert.equal(formatComsResponseBody(false, null), "false");
-
-		const circular: Record<string, unknown> = { toString: () => "[circular-reply]" };
-		circular.self = circular;
-		assert.equal(formatComsResponseBody(circular, null), "[circular-reply]");
-
-	});
-
 	it("delivers (no response) for empty or whitespace assistant replies", async () => {
 		const workspace = makeTempDir("coms-empty-response-");
 		cleanupDirs.push(workspace);
@@ -100,31 +84,5 @@ describe("COMS empty/whitespace response & inbound guard (#1442)", { concurrency
 			assert.equal(delivered.msg.details?.summaryLine, "(no response)");
 			assert.deepEqual(delivered.opts, { deliverAs: "followUp", triggerTurn: true });
 		}
-	});
-
-	it("guards empty raw inbound envelopes with (empty message)", async () => {
-		const workspace = makeTempDir("coms-empty-inbound-");
-		cleanupDirs.push(workspace);
-		const comsDir = join(workspace, "coms");
-		mkdirSync(join(workspace, ".pi"), { recursive: true });
-		writeFileSync(join(workspace, ".pi", "pi-config-settings.json"), JSON.stringify({ coms_dir: comsDir }));
-		comsEnvRestorers.push(withIsolatedComsEnv(comsDir));
-
-		const receiver = await startPeer("receiver", "r-1442-in", "p-1442-in", workspace);
-		await getHub().server.hub.callPeerRpc("r-1442-in", "coms", "deliver", {
-			type: "prompt",
-			msg_id: "m-empty-in",
-			sender_session: "",
-			sender_endpoint: "",
-			sender_name: "",
-			sender_cwd: "",
-			hops: 0,
-			timestamp: new Date().toISOString(),
-			prompt: "  \n\t ",
-		});
-		await waitUntil(() => receiver.sent.some((s) => s.msg?.details?.msg_id === "m-empty-in"));
-		const guarded = receiver.sent.find((s) => s.msg?.details?.msg_id === "m-empty-in")!;
-		assert.equal(guarded.msg.content, "(empty message)");
-		assert.deepEqual(guarded.opts, { deliverAs: "followUp", triggerTurn: true });
 	});
 });

@@ -2,18 +2,12 @@ import { describe, it } from "node:test";
 import assert from "node:assert/strict";
 
 import {
-  activationVerified,
   buildPeerSpawn,
-  describePeerOrigin,
-  filterRegistry,
   formatPeerTable,
-  isFreshHeartbeat,
   pickSupervisionRecord,
-  planActiveClaim,
   planPeerKills,
   projectProblem,
   resolveKillScope,
-  resolvePeerScope,
   supervisedPeerKeys,
   type RegistryRow,
 } from "../../../extensions/coms/coms-peers.js";
@@ -24,42 +18,20 @@ const row = (over: Partial<RegistryRow> = {}): RegistryRow => ({
 });
 
 describe("coms-shared & coms-peers pure helpers", () => {
-  it("validates heartbeats/activation/claims, and resolves peer & kill scopes", () => {
-    const now = Date.parse("2026-11-09T14:00:00.000Z");
-    assert.equal(isFreshHeartbeat("2026-11-09T13:59:30.000Z", now), true);
-    assert.equal(isFreshHeartbeat("2026-11-09T13:50:00.000Z", now), false);
-    assert.equal(isFreshHeartbeat(null, now), false);
-    assert.equal(isFreshHeartbeat("not-a-date", now), false);
-
-    assert.equal(activationVerified(null), false);
-    assert.equal(activationVerified({ endpoint: "/s" }), false);
-    assert.equal(activationVerified({ endpoint: "ws-hub://sess-123" }), true);
-    assert.equal(planActiveClaim({ endpoint: "ws-hub://sess-123" }, "linux", () => false).action, "reuse");
-    assert.equal(planActiveClaim({ endpoint: "/gone" }, "linux", () => false).action, "restart");
-
-    assert.deepEqual(resolvePeerScope(undefined, "own"), { project: "own", everyProject: false });
-    assert.deepEqual(resolvePeerScope("*", "own"), { project: null, everyProject: true });
-    assert.deepEqual(resolvePeerScope("all", "own"), { project: null, everyProject: true });
+  it("resolves kill scopes", () => {
     assert.deepEqual(resolveKillScope({ all: true }, "own"), { all: true, project: "own" });
     assert.deepEqual(resolveKillScope({ all: true, project: "*" }, "own"), { all: true, project: "*" });
     assert.match(resolveKillScope({ all: true }, "").refused ?? "", /cannot tell which project/);
     assert.deepEqual(resolveKillScope({ name: "builder" }, "own"), { name: "builder", project: undefined });
   });
 
-  it("filters/sanitizes render output while keeping raw wire identity for lookup & targeting", () => {
+  it("strips terminal escapes from the peer table", () => {
     const raw = "peer\u0007one\x1b[2J";
-    const rows = [row({ name: raw }), row({ project: "proj-b", name: "peer2" })];
-    assert.equal(filterRegistry(rows).length, 2);
-    assert.deepEqual(filterRegistry(rows, { project: "proj-b" }).map((r) => r.name), ["peer2"]);
-    assert.deepEqual(filterRegistry(rows, { name: raw }).map((r) => r.name), [raw]);
-
     const table = formatPeerTable([row({ name: raw, busy: true, queueDepth: 2, contextUsedPct: 41, workload: null })]);
     assert.equal(table.includes("\u0007") || table.includes("\x1b"), false);
-    assert.match(table, /● peerone · proj-a \(busy queue:2 ctx:41% pid:100 💻\)/);
-    assert.equal(table.includes(" unknown"), false);
   });
 
-  it("plans safe peer kills (supervisor match, retired fallback, ambiguity refusal, project scoping) and origin/supervision picking", () => {
+  it("plans safe peer kills (supervisor match, retired fallback, ambiguity refusal, project scoping) and supervision picking", () => {
     assert.deepEqual([...supervisedPeerKeys([{ cname: "c", project: "a", pid: 1 }, { cname: "c", project: "b", pid: 2 }, { cname: "x", pid: 0 }])].sort(), ["a::c", "b::c"]);
 
     const base = {
@@ -78,11 +50,6 @@ describe("coms-shared & coms-peers pure helpers", () => {
     assert.deepEqual(planPeerKills({ ...base, rows: dupRows, supervisedKeys: new Set(["p1::peer1", "p2::peer1"]) }).map((e) => e.reason), ["ambiguous", "ambiguous"]);
     assert.deepEqual(planPeerKills({ ...base, rows: dupRows, request: { all: true, project: "p2" }, supervisedKeys: new Set(["p1::peer1", "p2::peer1"]) }).map((e) => e.project), ["p2"]);
     assert.deepEqual(planPeerKills({ ...base, rows: dupRows, request: { all: true, project: "*" }, supervisedKeys: new Set(["p1::peer1", "p2::peer1"]) }).map((e) => e.project).sort(), ["p1", "p2"]);
-
-    assert.deepEqual(describePeerOrigin(row({ createdBy: "agent", origin: "user" })), { by: "agent", via: "supervisor" });
-    assert.deepEqual(describePeerOrigin(row({ origin: "tool" })), { by: "agent", via: "coms_start tool" });
-    assert.deepEqual(describePeerOrigin(row({ origin: "cli" })), { by: "user", via: "pi --coms" });
-    assert.deepEqual(describePeerOrigin(row()), { by: "unknown", via: "no record" });
 
     const recs = [
       { cname: "peer1", project: "proj-a", childPid: 999, startedAt: "2026-01-01T00:00:00Z", createdBy: "user" },

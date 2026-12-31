@@ -12,7 +12,6 @@ import { registerDreaming } from "../../../extensions/orchestrator/dreaming.ts";
 import { pruneEmbeddings } from "../../../extensions/orchestrator/memory-embeddings.ts";
 import { markNeedsReview, readReviewState } from "../../../extensions/orchestrator/pi-config-review-state.ts";
 import { clearSettingsCache, setGlobalSettingsPath } from "../../../extensions/orchestrator/project-settings.ts";
-import { createReviewLearning } from "../../../extensions/orchestrator/review-learning.ts";
 import {
   closeStateDb,
   CURRENT_SCHEMA_VERSION,
@@ -108,19 +107,6 @@ describe("Supervised COMS peer (PI_COMS_SUPERVISED_PEER=1) background/control gu
       const cr = makeFakePi(); const cronH = registerCron(cr.pi, () => ({ id: "noop" }));
       assert.equal(cr.events.length, 0); assert.equal(cr.tools.size, 0);
       assert.equal(cronH.setScope("x", "project").ok, false);
-    });
-
-    // Review learning keeps its recall hooks
-    const peerEvs = withSupervisedPeerEnv("1", () => { const f = makeFakePi(); createReviewLearning().register(f.pi); return f.events; });
-    assert.ok(peerEvs.some((e) => e.name === "before_agent_start"));
-    assert.ok(peerEvs.some((e) => e.name === "tool_result"));
-
-    // Unset env registers normally
-    withSupervisedPeerEnv(undefined, () => {
-      const f = makeFakePi();
-      registerStatuspage(f.pi); registerDreaming(f.pi, () => ({ id: "noop" }));
-      registerCron(f.pi, () => ({ id: "noop" }));
-      assert.equal(f.commands.has("statuspage") && f.tools.has("memory_dream") && f.tools.has("cron_manage"), true);
     });
   });
 

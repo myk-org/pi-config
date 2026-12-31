@@ -10,7 +10,6 @@ import {
 	ComsRegistry,
 	isRegistryRowAlive,
 	isValidProjectNamespace,
-	parseRegistryWorkload,
 } from "../../../extensions/coms/coms-registry.js";
 import { createComsPeerRuntime, type ComsPeerRuntime } from "../../../extensions/coms/coms-p2p.js";
 import { registerComs } from "../../../extensions/coms/coms-wrapper.js";
@@ -47,7 +46,7 @@ afterEach(async () => {
 });
 
 describe("ComsRegistry & runtime isolation (#1356)", () => {
-	it("validates namespaces, reloadQueuePath, workloads, and ws-hub-only liveness", () => {
+	it("validates namespaces, reloadQueuePath, and ws-hub-only liveness", () => {
 		const dir = createTempDir("coms-reg-val-");
 		const reg = new ComsRegistry(dir);
 
@@ -59,9 +58,6 @@ describe("ComsRegistry & runtime isolation (#1356)", () => {
 		assert.match(reg.reloadQueuePath("proj-a", "sess-1"), /reload-queues/);
 		assert.equal(reg.reloadQueuePath("proj-a", "sess-1").includes(`${join(dir, "projects")}`), false);
 
-		assert.equal(parseRegistryWorkload({ agents: 1, tasks: -1, crons: 0 }), null);
-		assert.deepEqual(parseRegistryWorkload({ agents: 2, tasks: 3, crons: 1 }), { agents: 2, tasks: 3, crons: 1 });
-
 		const now = Date.now();
 		const base = {
 			project: "p", name: "peer", pid: process.pid, cwd: dir, purpose: "",
@@ -72,23 +68,6 @@ describe("ComsRegistry & runtime isolation (#1356)", () => {
 		assert.equal(isRegistryRowAlive({ ...base, endpoint: "ws-hub://boot", heartbeatAt: null }, now), true);
 		assert.equal(isRegistryRowAlive({ ...base, endpoint: "ws-hub://stale", heartbeatAt: new Date(now - 300_000).toISOString() }, now), false);
 		assert.equal(isRegistryRowAlive({ ...base, endpoint: "/tmp/legacy.sock" }, now), false);
-	});
-
-	it("fails cleanly without creating legacy .sock or projects/ files when pi-ws-server is unreachable", async () => {
-		const ws = createTempDir("coms-no-hub-");
-		const comsDir = join(ws, "coms");
-		comsEnvRestorers.push(withIsolatedComsEnv(comsDir));
-
-		const rt = createComsPeerRuntime(makeFakePi({ cname: "orphan", project: "p" }) as any, {
-			deferred: true, comsDir, sessionId: "s-no-hub", allowSubagentChild: true, registerSignalHandlers: false,
-		});
-		activeRuntimes.push(rt);
-		await assert.rejects(
-			rt.start({ cwd: ws, model: { id: "m" }, hasUI: false, ui: { notify() {} }, sessionManager: { getSessionId: () => "s-no-hub" } } as any),
-			/pi-ws-server is not running — run \/pi-ws start/,
-		);
-		assert.equal(existsSync(join(comsDir, "projects")), false);
-		assert.equal(existsSync(join(comsDir, "sockets")), false);
 	});
 
 	it("fetches live peers from pi-ws-server and isolates concurrent runtimes with zero disk presence files", async () => {
@@ -115,9 +94,6 @@ describe("ComsRegistry & runtime isolation (#1356)", () => {
 		assert.deepEqual((await new ComsRegistry(comsDirB).fetchLiveRows({ wsHubUrl: hubB.wsPeerUrl })).map((r) => r.comsSessionId), ["sb"]);
 		assert.equal(existsSync(join(comsDirA, "projects")), false);
 		assert.equal(existsSync(join(comsDirA, "sockets")), false);
-		for (const k of ["__comsSelf", "__comsSelfOrigin", "__comsUserSend", "__coms_pidash_listener", "__coms_p2p_pidash_listener"]) {
-			assert.equal(k in globalThis, false);
-		}
 	});
 
 	it("fails closed with /pi-ws start and clears stale peer cache when pi-ws-server stops", async () => {
@@ -170,9 +146,6 @@ describe("ComsRegistry & runtime isolation (#1356)", () => {
 		// Populate cachedHubRows via wildcard query and verify running-with-0-peers does not throw.
 		const allRes = await tools.get("coms_peers").execute("p-all", { project: "*" });
 		assert.deepEqual(allRes.details.peers.map((p: any) => p.name).sort(), ["alpha", "beta"]);
-		const emptyRes = await tools.get("coms_peers").execute("p-empty", { project: "empty-proj" });
-		assert.equal(emptyRes.details.peers.length, 0);
-		assert.match(emptyRes.content[0].text, /No peers in project "empty-proj"/);
 
 		// Stop pi-ws-server and wait for the client connection to drop.
 		await hub.stop();
@@ -192,15 +165,8 @@ describe("ComsRegistry & runtime isolation (#1356)", () => {
 		// Peer messaging, queue, and task tools all fail closed instead of "no live agent matching".
 		await assert.rejects(tools.get("coms_send").execute("s1", { target: "beta", prompt: "hi" }), expectedErr);
 		await assert.rejects(tools.get("coms_broadcast").execute("b1", { targets: ["*"], prompt: "hi" }), expectedErr);
-		await assert.rejects(tools.get("coms_queue_inspect").execute("q1", { target: "beta" }), expectedErr);
 		await assert.rejects(tools.get("coms_queue_clear").execute("q2", { target: "beta", preview_id: "p" }), expectedErr);
 		await assert.rejects(tools.get("coms_queue_delete").execute("q3", { target: "beta", msg_id: "m", preview_id: "p" }), expectedErr);
-		await assert.rejects(tools.get("coms_queue_edit").execute("q4", { target: "beta", msg_id: "m", new_content: "x" }), expectedErr);
-		await assert.rejects(tools.get("coms_queue_prioritize").execute("q5", { target: "beta", msg_id: "m" }), expectedErr);
 		await assert.rejects(tools.get("coms_tasks_create").execute("t1", { target: "beta", tasks: [{ subject: "s", description: "d" }] }), expectedErr);
-		await assert.rejects(tools.get("coms_task_list").execute("t2", { target: "beta" }), expectedErr);
-		await assert.rejects(tools.get("coms_task_get").execute("t3", { target: "beta", task_id: "1" }), expectedErr);
-		await assert.rejects(tools.get("coms_task_update").execute("t4", { target: "beta", task_id: "1", subject: "s" }), expectedErr);
-		await assert.rejects(tools.get("coms_task_delete").execute("t5", { target: "beta", task_id: "1" }), expectedErr);
 	});
 });

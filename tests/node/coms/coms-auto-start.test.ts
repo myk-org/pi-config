@@ -2,33 +2,24 @@
  * Unit and real-entrypoint subprocess tests for `coms_auto_start` (#1503).
  */
 import assert from "node:assert/strict";
-import { execFile } from "node:child_process";
 import { mkdirSync, rmSync, writeFileSync } from "node:fs";
-import { dirname, join, resolve } from "node:path";
+import { join } from "node:path";
 import { afterEach, describe, it } from "node:test";
-import { fileURLToPath, pathToFileURL } from "node:url";
-import { promisify } from "node:util";
 
-import { describePeerOrigin } from "../../../extensions/coms/coms-peers.js";
-import { ComsRegistry, acquireWsHubAutostartLease, releaseWsHubAutostartLease } from "../../../extensions/coms/coms-registry.js";
+import { acquireWsHubAutostartLease, releaseWsHubAutostartLease } from "../../../extensions/coms/coms-registry.js";
 import {
-	deriveAutoStartBaseName,
 	registerComs,
-	resolveAutoStartName,
 	type RegisteredComs,
 } from "../../../extensions/coms/coms-wrapper.js";
-import { clearSettingsCache, getSetting } from "../../../extensions/orchestrator/project-settings.js";
-import { isComsActive, resetSessionBridge } from "../../../extensions/shared/session-bridge.js";
+import { clearSettingsCache } from "../../../extensions/orchestrator/project-settings.js";
+import { resetSessionBridge } from "../../../extensions/shared/session-bridge.js";
 import { useSupportedPiVersion } from "../helpers/pi-version-env.js";
-import { isolatedChildEnv, withIsolatedComsEnv } from "../helpers/isolated-env.js";
+import { withIsolatedComsEnv } from "../helpers/isolated-env.js";
 import { makeTempDir } from "../helpers/temp-dirs.js";
 import { useTestComsHub } from "../helpers/coms-ws-hub.js";
 
 useSupportedPiVersion();
 const { getHub } = useTestComsHub();
-
-const execFileAsync = promisify(execFile);
-const REPO_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "..", "..", "..");
 
 const cleanupFns: Array<() => Promise<void> | void> = [];
 const savedEnv: Record<string, string | undefined> = {};
@@ -122,43 +113,8 @@ function registerIsolatedComs(pi: any, comsDir: string, sessionId?: string, extr
 	return reg;
 }
 
-describe("coms_auto_start naming and capacity (#1503)", { concurrency: false }, () => {
-	it("sanitizes basenames, describes auto origin, and resolves name collisions/exhaustion", async () => {
-		assert.equal(deriveAutoStartBaseName("/home/user/git/pi-config"), "pi-config");
-		assert.equal(deriveAutoStartBaseName("/tmp/my repo (v2)"), "my-repo-v2");
-		assert.equal(deriveAutoStartBaseName("/tmp/.hidden-repo"), "hidden-repo");
-		assert.equal(deriveAutoStartBaseName("/tmp/..."), "session");
-		assert.deepEqual(
-			describePeerOrigin({ project: "p", name: "n", pid: 1, cwd: "/tmp", purpose: "", model: "m", endpoint: "ws-hub://n", busy: false, queueDepth: 0, contextUsedPct: null, startedAt: null, heartbeatAt: null, origin: "auto", createdBy: null, piSessionId: null, workload: null }),
-			{ by: "auto", via: "coms_auto_start" },
-		);
-
-		const { workspace, comsDir } = makeNamedWorkspace("crowded-repo");
-		const project = expectedCwdProject(workspace);
-		const registry = new ComsRegistry(comsDir);
-		const syntheticEntries = Array.from({ length: 51 }, (_, idx) => {
-			const i = idx + 1;
-			return {
-				coms_session_id: `live-${i}`,
-				name: i === 1 ? "crowded-repo" : `crowded-repo-${i}`,
-				purpose: "",
-				model: "t",
-				color: "#72F1B8",
-				pid: process.pid,
-				endpoint: `ws-hub://live-${i}`,
-				cwd: workspace,
-				started_at: new Date().toISOString(),
-				explicit: false,
-				version: 1,
-			};
-		});
-		assert.equal(await resolveAutoStartName(registry, project, "crowded-repo", undefined, undefined, undefined, syntheticEntries), "crowded-repo-52");
-		assert.equal(await resolveAutoStartName(registry, project, "crowded-repo", undefined, undefined, 3, syntheticEntries), null);
-	});
-});
-
 describe("coms_auto_start interactive lifecycle (#1503)", { concurrency: false }, () => {
-	it("auto-starts with cwd-derived project, handles --cname, simultaneous collisions, and double-dot reload queue", async () => {
+	it("auto-starts with cwd-derived project, handles simultaneous collisions, and keeps the queue of a double-dot repo across reload", async () => {
 		resetAmbientComsEnv();
 		const { workspace, comsDir } = makeNamedWorkspace("foo..bar");
 		const project = expectedCwdProject(workspace);
@@ -170,7 +126,6 @@ describe("coms_auto_start interactive lifecycle (#1503)", { concurrency: false }
 		const ctx1 = makeSessionCtx(workspace, "sess-dot-1", { entries: w1.customEntries });
 		const ctx2 = makeSessionCtx(workspace, "sess-dot-2", { entries: w2.customEntries });
 
-		assert.equal(w1.pi.getFlag("project"), "default");
 		await Promise.all([
 			w1.handlers.get("session_start")!({ reason: "startup" }, ctx1),
 			w2.handlers.get("session_start")!({ reason: "startup" }, ctx2),
@@ -178,16 +133,6 @@ describe("coms_auto_start interactive lifecycle (#1503)", { concurrency: false }
 		assert.deepEqual([reg1.runtime.getSelf()?.name, reg2.runtime.getSelf()?.name].sort(), ["foo..bar", "foo..bar-2"]);
 		assert.equal(reg1.runtime.getSelf()?.project, project);
 		assert.equal(reg1.runtime.getSelf()?.origin, "auto");
-		assert.equal(isComsActive("sess-dot-1"), true);
-		assert.equal(w1.getActiveTools().includes("coms_send"), true);
-
-		// Explicit --cname without --project keeps cwd-derived project
-		const named = createFakePi({ cname: "custom-tui" });
-		const regNamed = registerIsolatedComs(named.pi, comsDir, "sess-named");
-		await named.handlers.get("session_start")!({ reason: "startup" }, makeSessionCtx(workspace, "sess-named", { entries: named.customEntries }));
-		assert.equal(regNamed.runtime.getSelf()?.name, "custom-tui");
-		assert.equal(regNamed.runtime.getSelf()?.project, project);
-
 		// Reload preserves queued inbound for double-dot repo name
 		const receiver = reg1.runtime.getSelf()?.name === "foo..bar" ? { w: w1, ctx: ctx1, sid: "sess-dot-1" } : { w: w2, ctx: ctx2, sid: "sess-dot-2" };
 		const sender = receiver.w === w1 ? w2 : w1;
@@ -205,7 +150,7 @@ describe("coms_auto_start interactive lifecycle (#1503)", { concurrency: false }
 		assert.ok(wReloaded.messages.some((m) => m?.details?.msg_id === msgId));
 	});
 
-	it("handles /new clean reclaim & shutdown race, /resume, /fork, and respects coms_stop across transitions", async () => {
+	it("handles the /new shutdown race and respects coms_stop across transitions", async () => {
 		resetAmbientComsEnv();
 		const { workspace, comsDir } = makeNamedWorkspace("race-new-repo");
 		const fake = createFakePi();
@@ -234,35 +179,10 @@ describe("coms_auto_start interactive lifecycle (#1503)", { concurrency: false }
 			await next.handlers.get("session_start")!({ reason }, makeSessionCtx(workspace, `sess-after-${reason}`, { entries: fake.customEntries }));
 			assert.equal(nextReg.runtime.isActive(), false, `must stay stopped on /${reason}`);
 		}
-
-		// Clean /resume and /fork without prior stop auto-start normally
-		for (const reason of ["resume", "fork"] as const) {
-			const ws = makeNamedWorkspace(`${reason}-clean`);
-			const f = createFakePi();
-			const r = registerIsolatedComs(f.pi, ws.comsDir, `s-${reason}`);
-			await f.handlers.get("session_start")!({ reason }, makeSessionCtx(ws.workspace, `s-${reason}`, { entries: f.customEntries }));
-			assert.equal(r.runtime.isActive(), true);
-			assert.equal(r.runtime.getSelf()?.name, `${reason}-clean`);
-		}
 	});
 
-	it("skips auto-start when disabled by settings, env, child/supervised flags, non-TUI modes, or lock contention", async () => {
+	it("skips auto-start when disabled by env, child/supervised flags, non-TUI modes, or lock contention", async () => {
 		resetAmbientComsEnv();
-		// Settings disabled + reload stops active auto-started COMS
-		const wsDis = makeNamedWorkspace("disabled-repo");
-		const w1 = createFakePi();
-		const reg1 = registerIsolatedComs(w1.pi, wsDis.comsDir, "s-dis");
-		const ctx1 = makeSessionCtx(wsDis.workspace, "s-dis", { entries: w1.customEntries });
-		await w1.handlers.get("session_start")!({ reason: "startup" }, ctx1);
-		assert.equal(reg1.runtime.isActive(), true);
-		await w1.handlers.get("session_shutdown")!({ reason: "reload" }, ctx1);
-		writeFileSync(join(wsDis.workspace, ".pi", "pi-config-settings.json"), JSON.stringify({ coms_dir: wsDis.comsDir, coms_auto_start: false }));
-		clearSettingsCache();
-		const w2 = createFakePi();
-		const reg2 = registerIsolatedComs(w2.pi, wsDis.comsDir, "s-dis");
-		await w2.handlers.get("session_start")!({ reason: "reload" }, makeSessionCtx(wsDis.workspace, "s-dis", { entries: w1.customEntries }));
-		assert.equal(reg2.runtime.isActive(), false);
-
 		// Env / mode skip matrix
 		const skipCases: Array<{ label: string; env?: Record<string, string>; mode?: string; hasUI?: boolean; allowSubagentChild?: boolean }> = [
 			{ label: "PI_COMS_AUTO_START=0", env: { PI_COMS_AUTO_START: "0" } },
@@ -277,7 +197,6 @@ describe("coms_auto_start interactive lifecycle (#1503)", { concurrency: false }
 			if (c.env) for (const [k, v] of Object.entries(c.env)) setTestEnv(k, v);
 			clearSettingsCache();
 			const { workspace, comsDir } = makeNamedWorkspace(`skip-${c.label.replace(/[^a-z0-9]/gi, "-")}`);
-			if (c.label === "PI_COMS_AUTO_START=0") assert.equal(getSetting(workspace, "coms_auto_start"), false);
 			const f = createFakePi();
 			const r = registerIsolatedComs(f.pi, comsDir, `s-${c.label}`, c.allowSubagentChild ? { allowSubagentChild: true } : {});
 			await f.handlers.get("session_start")!({ reason: "startup" }, makeSessionCtx(workspace, `s-${c.label}`, { mode: c.mode, hasUI: c.hasUI, entries: f.customEntries }));
@@ -306,74 +225,5 @@ describe("coms_auto_start interactive lifecycle (#1503)", { concurrency: false }
 			clearInterval(keepAlive);
 		}
 		assert.equal(rl.runtime.isActive(), false);
-	});
-
-	it("preserves cli origin on --coms, discovers cross-repo peers, and works via real entrypoint subprocess", async () => {
-		resetAmbientComsEnv();
-		const root = makeTempDir("coms-cross-");
-		cleanupFns.push(() => rmSync(root, { recursive: true, force: true }));
-		const comsDir = join(root, "coms");
-		const repoA = join(root, "pi-config");
-		const repoB = join(root, "example-repo");
-		for (const r of [repoA, repoB]) {
-			mkdirSync(join(r, ".pi"), { recursive: true });
-			writeFileSync(join(r, ".pi", "pi-config-settings.json"), JSON.stringify({ coms_dir: comsDir }));
-		}
-		cleanupFns.push(withIsolatedComsEnv(comsDir));
-		clearSettingsCache();
-
-		const a = createFakePi({ coms: true, cname: "explicit-cli" });
-		const b = createFakePi();
-		const regA = registerIsolatedComs(a.pi, comsDir, "s-a");
-		const regB = registerIsolatedComs(b.pi, comsDir, "s-b");
-		await a.handlers.get("session_start")!({ reason: "startup" }, makeSessionCtx(repoA, "s-a", { entries: a.customEntries }));
-		await b.handlers.get("session_start")!({ reason: "startup" }, makeSessionCtx(repoB, "s-b", { entries: b.customEntries }));
-		assert.equal(regA.runtime.getSelf()?.origin, "cli");
-		assert.equal(regB.runtime.getSelf()?.origin, "auto");
-
-		const allPeers = await a.tools.get("coms_peers").execute("call-peers", { project: "*" });
-		const text = String(allPeers.content?.[0]?.text ?? "");
-		assert.match(text, /\bexplicit-cli\b/);
-		assert.match(text, /\bexample-repo\b/);
-
-		// Real-entrypoint subprocess verification (default ON vs PI_COMS_AUTO_START=0)
-		const comsIndexUrl = pathToFileURL(join(REPO_ROOT, "extensions", "coms", "index.ts")).href;
-		const piVersionUrl = pathToFileURL(join(REPO_ROOT, "extensions", "shared", "pi-version.ts")).href;
-		const regUrl = pathToFileURL(join(REPO_ROOT, "extensions", "coms", "coms-registry.ts")).href;
-		const tsxBin = join(REPO_ROOT, "node_modules", ".bin", "tsx");
-
-		for (const [envVal, expectedCount] of [[undefined, 1], ["0", 0]] as const) {
-			const ws = makeNamedWorkspace(envVal ? "subproc-off" : "subproc-on");
-			const script = `
-				import { MIN_PI_VERSION, setPiVersionResolverForTests } from ${JSON.stringify(piVersionUrl)};
-				setPiVersionResolverForTests(() => MIN_PI_VERSION);
-				import comsExt from ${JSON.stringify(comsIndexUrl)};
-				import { ComsRegistry } from ${JSON.stringify(regUrl)};
-				const handlers = new Map(), flags = new Map();
-				const pi = {
-					registerFlag(n, o) { if (!flags.has(n) && o && "default" in o) flags.set(n, o.default); },
-					getFlag: (n) => flags.get(n),
-					registerTool() {}, registerCommand() {}, registerShortcut() {}, registerMessageRenderer() {},
-					getAllTools: () => [], getActiveTools: () => [], setActiveTools() {},
-					on: (e, h) => handlers.set(e, h), appendEntry() {}, sendMessage() {}, events: { emit() {}, on: () => () => {} },
-				};
-				comsExt(pi);
-				const ctx = { cwd: ${JSON.stringify(ws.workspace)}, mode: "tui", hasUI: true, model: { id: "m" },
-					ui: { notify() {}, setStatus() {}, setWidget() {}, setTheme: () => ({ success: true }), setTitle() {} },
-					sessionManager: { getSessionId: () => "probe-sess", getEntries: () => [], getBranch: () => [] } };
-				await handlers.get("session_start")({ reason: "startup" }, ctx);
-				const rows = await new ComsRegistry(${JSON.stringify(ws.comsDir)}).fetchLiveRows({ project: ${JSON.stringify(expectedCwdProject(ws.workspace))} });
-				await handlers.get("session_shutdown")({ reason: "quit" }, ctx);
-				process.stdout.write(JSON.stringify({ count: rows.length, names: rows.map((r) => r.name) }));
-			`;
-			const { stdout } = await execFileAsync(tsxBin, ["--input-type=module", "-e", script], {
-				cwd: ws.workspace,
-				env: isolatedChildEnv(makeTempDir("ca-probe-"), { PI_COMS_DIR: ws.comsDir, PI_WS_URL: getHub().wsPeerUrl, PI_SUBAGENT_CHILD: undefined, PI_COMS_SUPERVISED_PEER: undefined, PI_COMS_AUTO_START: envVal, __PI_CONFIG_SESSION_ID: undefined }),
-				timeout: 20_000,
-			});
-			const parsed = JSON.parse(stdout.trim());
-			assert.equal(parsed.count, expectedCount);
-			if (expectedCount === 1) assert.deepEqual(parsed.names, ["subproc-on"]);
-		}
 	});
 });

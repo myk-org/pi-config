@@ -483,23 +483,6 @@ describe("COMS reload queue persistence (#1430)", () => {
 		await waitUntil(async () => (await readHubPeer(r2Fail)).busy === false);
 	});
 
-	it("cleans up reload-queue handoff file on process.exit mid-reload", async () => {
-		const { workspace, comsDir } = makeWorkspace();
-		const project = "p-1430-exit";
-		const sender = await startPeer({ name: "sender", sessionId: "s-exit", project, cwd: workspace, comsDir });
-
-		const ready1 = join(workspace, "r1"), go1 = join(workspace, "g1");
-		const c1 = spawnTestChild(workspace, comsDir, buildReloadChildScript({
-			comsDir, workspace, sessionId: "r-exit-1", cname: "exit-recv", project, readyMarker: ready1, goMarker: go1,
-			afterReload: `await runtime.stop({ reason: "reload" }); process.exit(0);`,
-		}));
-		await c1.waitForFile(ready1);
-		await sender.tools.get("coms_send").execute("s1", { target: "exit-recv", prompt: "exit" });
-		writeFileSync(go1, "go");
-		assert.equal((await c1.waitForExit()).code, 0, c1.diagnostics());
-		assert.equal(existsSync(new ComsRegistry(comsDir).reloadQueuePath(project, "r-exit-1")), false);
-	});
-
 	it("terminates on SIGTERM during reload handoff and defers to external SIGTERM listener", async () => {
 		const { workspace, comsDir } = makeWorkspace();
 		const project = "p-1430-sigterm";

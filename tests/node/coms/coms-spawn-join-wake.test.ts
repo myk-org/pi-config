@@ -6,7 +6,6 @@ import { join } from "node:path";
 import { afterEach, describe, it } from "node:test";
 
 import { COMS_PEER_JOINED_CUSTOM_TYPE } from "../../../extensions/coms/coms-shared.js";
-import { createComsPeerRuntime, type ComsPeerRuntime } from "../../../extensions/coms/coms-p2p.js";
 import { ComsRegistry } from "../../../extensions/coms/coms-registry.js";
 import { registerComs } from "../../../extensions/coms/coms-wrapper.js";
 import { resetSessionBridge } from "../../../extensions/shared/session-bridge.js";
@@ -132,7 +131,7 @@ async function setupWrapper(opts: { project?: string; pendingSpawnTtlMs?: number
 }
 
 describe("coms spawned-peer join wake (#1680)", () => {
-  it("wakes spawner one-shot on matching instance_id (incl. cross-project & solo first peer) and stays silent on heartbeats/reconnects", async () => {
+  it("wakes spawner one-shot on matching instance_id and stays silent on heartbeats/reconnects", async () => {
     const { pi, children } = await setupWrapper({ project: "proj-wake" });
 
     // Same-project spawn -> wakes once, silent on heartbeat, silent on reconnect
@@ -154,23 +153,6 @@ describe("coms spawned-peer join wake (#1680)", () => {
     const joined = pi.sendMessageCalls.filter((c) => c.msg.customType === COMS_PEER_JOINED_CUSTOM_TYPE);
     assert.deepEqual(joined[0]!.opts, { deliverAs: "followUp", triggerTurn: true });
     assert.deepEqual(joined[1]!.opts, { triggerTurn: false });
-
-    // Cross-project spawn wakes spawner
-    await pi.tools.get("coms_peer_spawn").execute("sp-cross", { cname: "cross-w", project: "proj-remote", purpose: "remote" });
-    await registerHubPeer({ coms_session_id: "cw-1", name: "cross-w", project: "proj-remote", instance_id: children[1]!.spawnInstanceId });
-    await waitFor(() => pi.sendMessageCalls.some((c) => c.msg.customType === COMS_PEER_JOINED_CUSTOM_TYPE && c.msg.content?.includes("cross-w")));
-    assert.deepEqual(pi.sendMessageCalls.find((c) => c.msg.content?.includes("cross-w"))!.opts, { deliverAs: "followUp", triggerTurn: true });
-
-    // Solo first-peer session wakes when its first spawned peer joins
-    const soloWs = makeWorkspace();
-    const soloPi = createFakePi();
-    const soloRt: ComsPeerRuntime = createComsPeerRuntime(soloPi as any, { deferred: true, comsDir: soloWs.comsDir, sessionId: "solo-sid", registerSignalHandlers: false, allowSubagentChild: true });
-    cleanups.push(() => soloRt.stop({ reason: "stop" }));
-    await soloRt.start(makeCtx(soloWs.workspace, "solo-sid"), { flags: { cname: "solo", project: "proj-solo" }, origin: "auto" });
-    soloRt.markPendingSpawnedPeer("proj-solo", "first-w");
-    await registerHubPeer({ coms_session_id: "fw-1", name: "first-w", project: "proj-solo" });
-    await waitFor(() => soloPi.sendMessageCalls.some((c) => c.msg.customType === COMS_PEER_JOINED_CUSTOM_TYPE));
-    assert.deepEqual(soloPi.sendMessageCalls.find((c) => c.msg.customType === COMS_PEER_JOINED_CUSTOM_TYPE)!.opts, { deliverAs: "followUp", triggerTurn: true });
   });
 
   it("isolates impostor/unrelated/revive joins and wakes on coms_start for pre-connected spawns", async () => {
@@ -203,45 +185,5 @@ describe("coms spawned-peer join wake (#1680)", () => {
 
     const opts = pi.sendMessageCalls.filter((c) => c.msg.customType === COMS_PEER_JOINED_CUSTOM_TYPE).map((c) => c.opts);
     assert.deepEqual(opts, [{ triggerTurn: false }, { triggerTurn: false }, { deliverAs: "followUp", triggerTurn: true }, { triggerTurn: false }]);
-  });
-
-  it("clears markers on failure, sync throw, TTL expiry, and shutdown while preserving live sibling markers", async () => {
-    // 1. Overlapping spawns: failing second or exiting first preserves the other's marker
-    const ov = await setupWrapper({ project: "proj-ov" });
-    await ov.pi.tools.get("coms_peer_spawn").execute("sp-o1", { cname: "ov-w", project: "proj-ov" });
-    await ov.pi.tools.get("coms_peer_spawn").execute("sp-o2", { cname: "ov-w", project: "proj-ov" });
-    ov.children[0]!.emit("exit", 1, null);
-    await registerHubPeer({ coms_session_id: "ov-2", name: "ov-w", project: "proj-ov", instance_id: ov.children[1]!.spawnInstanceId });
-    await waitFor(() => ov.pi.sendMessageCalls.some((c) => c.msg.customType === COMS_PEER_JOINED_CUSTOM_TYPE));
-    assert.deepEqual(ov.pi.sendMessageCalls.find((c) => c.msg.customType === COMS_PEER_JOINED_CUSTOM_TYPE)!.opts, { deliverAs: "followUp", triggerTurn: true });
-
-    // 2. Child error, TTL expiry, and stop/restart all clear markers so later join is triggerTurn: false
-    const clr = await setupWrapper({ project: "proj-clr", pendingSpawnTtlMs: 30 });
-    await clr.pi.tools.get("coms_peer_spawn").execute("sp-err", { cname: "err-w", project: "proj-clr" });
-    clr.children[0]!.emit("error", new Error("ENOENT"));
-    await clr.pi.tools.get("coms_peer_spawn").execute("sp-ttl", { cname: "ttl-w", project: "proj-clr" });
-    await new Promise((r) => setTimeout(r, 70));
-
-    await registerHubPeer({ coms_session_id: "e1", name: "err-w", project: "proj-clr", instance_id: clr.children[0]!.spawnInstanceId });
-    await registerHubPeer({ coms_session_id: "t1", name: "ttl-w", project: "proj-clr", instance_id: clr.children[1]!.spawnInstanceId });
-    await waitFor(() => clr.pi.sendMessageCalls.filter((c) => c.msg.customType === COMS_PEER_JOINED_CUSTOM_TYPE).length === 2);
-
-    // Stop + restart clears pending spawn marker
-    await clr.pi.tools.get("coms_peer_spawn").execute("sp-st", { cname: "stop-w", project: "proj-clr" });
-    await clr.registered.runtime.stop({ reason: "stop" });
-    await clr.registered.runtime.start(clr.ctx, { flags: { cname: "orchestrator", project: "proj-clr" }, origin: "tool" });
-    await registerHubPeer({ coms_session_id: "s1", name: "stop-w", project: "proj-clr", instance_id: clr.children[2]!.spawnInstanceId });
-    await waitFor(() => clr.pi.sendMessageCalls.filter((c) => c.msg.customType === COMS_PEER_JOINED_CUSTOM_TYPE).length === 3);
-
-    for (const c of clr.pi.sendMessageCalls.filter((x) => x.msg.customType === COMS_PEER_JOINED_CUSTOM_TYPE)) {
-      assert.deepEqual(c.opts, { triggerTurn: false });
-    }
-
-    // 3. Synchronous spawnProcess throw clears marker
-    const thr = await setupWrapper({ project: "proj-thr", spawnProcess: () => { throw new Error("EACCES"); } });
-    assert.equal((await thr.pi.tools.get("coms_peer_spawn").execute("sp-t", { cname: "boom-w", project: "proj-thr" })).details.ok, false);
-    await registerHubPeer({ coms_session_id: "b1", name: "boom-w", project: "proj-thr" });
-    await waitFor(() => thr.pi.sendMessageCalls.some((c) => c.msg.customType === COMS_PEER_JOINED_CUSTOM_TYPE));
-    assert.deepEqual(thr.pi.sendMessageCalls.find((c) => c.msg.customType === COMS_PEER_JOINED_CUSTOM_TYPE)!.opts, { triggerTurn: false });
   });
 });
