@@ -64,9 +64,6 @@ export const STRIP_ENV_KEYS = Object.freeze([
   "PI_AFK_LOCAL_ACTIVE",
   "PI_AFK_LOCAL_REASON",
   "PI_AFK_LOCAL_ACTIVATED_AT",
-  "PI_OUTSIDE_CWD_ACCESS",
-  "PI_CWD_BOUNDARY_MODE",
-  "PI_CWD_BOUNDARY_ROOT",
   // Set by the Pi session that runs the tests.
   "PI_MODEL",
   "PI_PRIMARY_MODEL",

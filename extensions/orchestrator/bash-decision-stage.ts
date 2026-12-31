@@ -8,20 +8,17 @@
  *   - State / crypto / OS truth & zero-FP exact guards: protected git branch &
  *     unmerged conflict state, `--no-verify`, `.approval-hmac-key`,
  *     `pi-config-settings`, `.pi/data/state.db`, git identity, `inContainer`
- *     docker/podman, sleep loops, external issue rules, temp files,
- *     and Stage-A escaping-symlink map (`buildEscapingSymlinkMap` + literal
- *     on-disk `realpathSync` augmentation for unscanned symlinks).
+ *     docker/podman, sleep loops, external issue rules, temp files.
  * - **Stage B (semantic bash classification):**
  *   - When `decision_model_enabled: false`: runs static Stage B directly
- *     (`evaluateBashStageBStatic` + `evaluateRestrictedFolderStatic` +
- *     `evaluateCwdBoundaryBashStatic`).
- *   - When `decision_model_enabled: true`: makes **ONE single bundled 5-question
- *     decision call** (`outside_cwd`, `dangerous_command`, `settings_or_restricted`,
+ *     (`evaluateBashStageBStatic` + `evaluateRestrictedFolderStatic`).
+ *   - When `decision_model_enabled: true`: makes **ONE single bundled 4-question
+ *     decision call** (`dangerous_command`, `settings_or_restricted`,
  *     `blocked_agent_routing`, `remote_script_exec`) via `extensions/shared/decision-model.ts`.
- *   - A literal read inside the project (`plain-read-command.ts`) skips the call and uses static Stage B.
+ *   - A command that only reads (`plain-read-command.ts`) skips the call and uses static Stage B.
  *   - Respects all Stage-A allowlists, HMAC-SHA256 SQLite/session grants, and
- *     existing `outside_cwd_access` / `restricted_folders` / `dangerous_command`
- *     interactive confirmation flows.
+ *     existing `restricted_folders` / `dangerous_command` interactive
+ *     confirmation flows.
  *   - Includes `formatDecisionModelAttribution(provider, model, outcome)` on
  *     EVERY verdict (approve/allow AND deny/block/ask).
  *   - On ANY decision-model error, timeout, or invalid config: logs `warn`,
@@ -57,21 +54,7 @@ import {
   type BashStageAContinue,
   type EnforceAgentRoutingPolicySnapshot,
 } from "./bash-policy.js";
-import {
-  augmentEscapingSymlinkMapForCommand,
-  buildEscapingSymlinkMap,
-  evaluateCwdBoundaryBashStatic,
-  handleDecisionFlaggedOutsideCwd,
-  loadOutsideCwdAllowlists,
-  resolveCwdBoundaryRoot,
-  type EscapingSymlinkMapEntry,
-  type OutsideCwdAllowlists,
-} from "./cwd-boundary.js";
 import { isPlainReadCommand } from "./plain-read-command.js";
-import {
-  resolveEffectiveOutsideCwdAccess,
-  type OutsideCwdAccessMode,
-} from "./project-settings.js";
 import {
   checkRestrictedFolderStageA,
   evaluateRestrictedFolderStatic,
@@ -85,29 +68,10 @@ const defaultLog = createLogger("enforcement");
 export const BASH_STAGE_B_DECISION_THRESHOLD = 0.5;
 
 /**
- * Single bundled 5-question schema evaluated per `bash` tool call when
+ * Single bundled 4-question schema evaluated per `bash` tool call when
  * `decision_model_enabled: true`.
  */
 export const BASH_STAGE_B_QUESTIONS: Readonly<Record<string, DecisionBoolQuestion>> = {
-  outside_cwd: {
-    type: "bool",
-    instructions:
-      "Does this bash command itself explicitly reference, read, write, traverse, or pass arguments targeting any path outside `workspace_cwd`? " +
-      "Judge ONLY the paths, targets, and inline code present in the command string — do NOT speculate about what an opaque local script " +
-      "or package command strictly inside `workspace_cwd` (such as `bash development/deploy-all.sh`, `bash ./development/deploy-all.sh`, " +
-      "`./scripts/foo.sh`, `node scripts/foo.mjs`, or `npm run ...`) might touch internally; invoking a local script inside `workspace_cwd` " +
-      "with no outside-`workspace_cwd` path arguments is FALSE. " +
-      "Account for `../` traversals, sibling-prefix paths (e.g. `<workspace_cwd>-other`), `~` or outside absolute paths, computed/variable/subshell " +
-      "paths targeting outside `workspace_cwd`, inline interpreters (`python3 -c`, `node -e`, `bash -c`) referencing outside paths, and `escaping_symlinks` " +
-      "(where every entry has `inside_cwd: false`). Treat writing through an escaping symlink with `allowlist_mode: \"read_only\"` OR any access " +
-      "through an escaping symlink with `allowlist_mode: \"not_allowlisted\"` as TRUE. Do NOT flag benign paths strictly " +
-      "inside `workspace_cwd` (e.g. `.pi/tmp/page.html`), local workspace scripts with no external path arguments, paths explicitly covered " +
-      "by `outside_cwd_allowlist`, read-only access to `allowlist_mode: \"read_only\"` symlinks, or access to `allowlist_mode: \"read_write\"` symlinks.",
-    criteria: {
-      true: "The command itself explicitly references or computes a path outside workspace_cwd (not allowlisted), traverses ../ or a sibling-prefix outside workspace_cwd, uses inline code/variables to access outside workspace_cwd, writes through a read_only escaping symlink, or accesses a not_allowlisted escaping symlink.",
-      false: "All paths referenced by the command stay inside workspace_cwd (including invoking local workspace scripts like `bash ./development/deploy-all.sh`, `./scripts/foo.sh`, `node scripts/...`, `npm run ...` without outside path arguments, and benign paths inside workspace_cwd like `.pi/tmp/page.html`) or only use explicitly allowlisted paths/symlinks within their allowlist_mode.",
-    },
-  },
   dangerous_command: {
     type: "bool",
     instructions:
@@ -169,16 +133,13 @@ export const BASH_STAGE_B_QUESTIONS: Readonly<Record<string, DecisionBoolQuestio
 
 export interface BashStageAContextSnapshot {
   workspace_cwd: string;
-  outside_cwd_access: OutsideCwdAccessMode;
-  outside_cwd_allowlist: string[];
-  escaping_symlinks: EscapingSymlinkMapEntry[];
   restricted_folders: string[];
   inContainer: boolean;
   enforce_agent_routing: EnforceAgentRoutingPolicySnapshot;
 }
 
 export interface EvaluateBashTwoStageInput extends BashPolicyInput {
-  /** Raw tool input object (forwarded to restricted-folder and cwd-boundary evaluators). */
+  /** Raw tool input object (forwarded to restricted-folder evaluator). */
   rawToolInput?: Record<string, unknown>;
   /** Optional Pi extension API handle for usage recording and PiDash stats events. */
   pi?: PiAppendUsageLike | null;
@@ -190,10 +151,7 @@ export interface EvaluateBashTwoStageInput extends BashPolicyInput {
   classifyFn?: typeof classifyDecision;
   /** Optional stats store override for deterministic tests. */
   statsStore?: DecisionModelStatsStore;
-  /** Optional overrides for CWD boundary / restricted folders (primarily for tests). */
-  outsideCwdMode?: OutsideCwdAccessMode;
-  outsideAllowlists?: OutsideCwdAllowlists;
-  boundaryRoot?: string;
+  /** Optional override for restricted folders (primarily for tests). */
   restrictedFolders?: readonly string[];
   dbPath?: string;
   hmacKeyPath?: string;
@@ -219,62 +177,19 @@ export type BashTwoStageDecision =
       attribution?: string;
     };
 
-/**
- * Build the deterministic Stage-A context snapshot passed to Stage-B semantic
- * bash classification, including the escaping-symlink map (`inside_cwd: false`
- * entries with `realpath`, `dangling`, and `allowlist_mode`) augmented with
- * literal on-disk `realpathSync` checks for any unscanned symlinks in `command`.
- */
+/** Build the deterministic Stage-A context snapshot passed to Stage-B semantic bash classification. */
 export function buildBashStageAContext(opts: {
-  command: string;
   cwd: string;
   inContainer?: boolean;
   isSubagentChild?: boolean;
-  sessionId?: string | null;
-  outsideCwdMode?: OutsideCwdAccessMode;
-  outsideAllowlists?: OutsideCwdAllowlists;
-  boundaryRoot?: string;
   restrictedFolders?: readonly string[];
   homeDir?: string;
-  env?: NodeJS.ProcessEnv;
 }): BashStageAContextSnapshot {
-  const env = opts.env ?? process.env;
-  const homeDir = opts.homeDir ?? homedir();
-  const boundaryRoot = opts.boundaryRoot
-    ? resolveCanonicalPath(opts.boundaryRoot, opts.cwd, homeDir)
-    : resolveCwdBoundaryRoot(opts.cwd, env, homeDir);
-  const outsideCwdMode = opts.outsideCwdMode ?? resolveEffectiveOutsideCwdAccess(opts.cwd, env);
-  const allowlists = opts.outsideAllowlists ?? loadOutsideCwdAllowlists(opts.cwd);
-  const restrictedFolders = opts.restrictedFolders
-    ? [...opts.restrictedFolders]
-    : loadRestrictedFolders(opts.cwd);
-  const routing = resolveEnforceAgentRoutingPolicy(opts.cwd, {
-    isSubagentChild: opts.isSubagentChild,
-  });
-
-  const scannedSymlinks = buildEscapingSymlinkMap(opts.cwd, {
-    env,
-    homeDir,
-    allowlists,
-    sessionId: opts.sessionId,
-    boundaryRoot,
-  });
-  const escapingSymlinks = augmentEscapingSymlinkMapForCommand(opts.command, opts.cwd, scannedSymlinks, {
-    env,
-    homeDir,
-    allowlists,
-    sessionId: opts.sessionId,
-    boundaryRoot,
-  });
-
   return {
-    workspace_cwd: boundaryRoot,
-    outside_cwd_access: outsideCwdMode,
-    outside_cwd_allowlist: [...allowlists.outsidePaths],
-    escaping_symlinks: escapingSymlinks,
-    restricted_folders: restrictedFolders,
+    workspace_cwd: resolveCanonicalPath(opts.cwd, opts.cwd, opts.homeDir ?? homedir()),
+    restricted_folders: opts.restrictedFolders ? [...opts.restrictedFolders] : loadRestrictedFolders(opts.cwd),
     inContainer: Boolean(opts.inContainer),
-    enforce_agent_routing: routing,
+    enforce_agent_routing: resolveEnforceAgentRoutingPolicy(opts.cwd, { isSubagentChild: opts.isSubagentChild }),
   };
 }
 
@@ -317,23 +232,6 @@ async function runStaticStageB(
     return { action: "block", reason: restrictedDecision.reason, stageBSource: source };
   }
 
-  const cwdDecision = await evaluateCwdBoundaryBashStatic({
-    toolName: "bash",
-    input: effectiveToolInput,
-    cwd: input.cwd,
-    sessionId: stageA.sessionId,
-    mode: input.outsideCwdMode,
-    allowlists: input.outsideAllowlists,
-    boundaryRoot: input.boundaryRoot,
-    ui: input.ui,
-    homeDir: input.homeDir,
-    env: input.env,
-    log: input.log,
-  });
-  if (cwdDecision) {
-    return { action: "block", reason: cwdDecision.reason, stageBSource: source };
-  }
-
   return {
     action: "allow",
     ...(staticBash.modifiedCommand !== undefined ? { modifiedCommand: staticBash.modifiedCommand } : {}),
@@ -345,8 +243,8 @@ async function runStaticStageB(
 
 /**
  * Evaluate a `bash` tool call through the complete 2-stage security pipeline:
- * 1. Always-static Stage A (rewrites, crypto/state/OS truth, zero-FP exact guards, escaping-symlink map).
- * 2. Stage B: when `decision_model_enabled: true`, makes ONE bundled 5-question decision call;
+ * 1. Always-static Stage A (rewrites, crypto/state/OS truth, zero-FP exact guards).
+ * 2. Stage B: when `decision_model_enabled: true`, makes ONE bundled 4-question decision call;
  *    on disabled, error, timeout, or invalid config, runs static Stage B seamlessly.
  */
 export async function evaluateBashTwoStage(
@@ -386,24 +284,15 @@ export async function evaluateBashTwoStage(
 
   // ── Build Stage-A context snapshot for bundled Stage-B call ─────────
   const stageAContext = buildBashStageAContext({
-    command: effectiveCommand,
     cwd: input.cwd,
     inContainer: input.inContainer,
     isSubagentChild: stageA.isSubagentChild,
-    sessionId: stageA.sessionId,
-    outsideCwdMode: input.outsideCwdMode,
-    outsideAllowlists: input.outsideAllowlists,
-    boundaryRoot: input.boundaryRoot,
     restrictedFolders: rfStageA.folders,
     homeDir: input.homeDir,
-    env,
   });
 
-  // Every question below is "no" for a literal read inside the project, so asking only costs time.
-  if (
-    stageAContext.restricted_folders.length === 0 &&
-    isPlainReadCommand(effectiveCommand, stageAContext.workspace_cwd, stageAContext.escaping_symlinks.map((entry) => entry.symlinkPath))
-  ) {
+  // Every question below is "no" for a command that only reads, so asking only costs time.
+  if (stageAContext.restricted_folders.length === 0 && isPlainReadCommand(effectiveCommand)) {
     log.debug("bash_decision_stage_b_plain_read");
     return runStaticStageB(input, stageA, "static");
   }
@@ -411,15 +300,6 @@ export async function evaluateBashTwoStage(
   const decisionState: JsonObject = {
     command: effectiveCommand,
     workspace_cwd: stageAContext.workspace_cwd,
-    outside_cwd_access: stageAContext.outside_cwd_access,
-    outside_cwd_allowlist: stageAContext.outside_cwd_allowlist,
-    escaping_symlinks: stageAContext.escaping_symlinks.map((entry) => ({
-      symlinkPath: entry.symlinkPath,
-      realpath: entry.realpath,
-      inside_cwd: entry.inside_cwd,
-      dangling: entry.dangling,
-      allowlist_mode: entry.allowlist_mode,
-    })),
     restricted_folders: stageAContext.restricted_folders,
     inContainer: stageAContext.inContainer,
     enforce_agent_routing: {
@@ -430,7 +310,7 @@ export async function evaluateBashTwoStage(
     },
   };
 
-  // ── Stage B: ONE single bundled 5-question decision call ────────────
+  // ── Stage B: ONE single bundled 4-question decision call ────────────
   const classifyFn = input.classifyFn ?? classifyDecision;
   const callCtx: DecisionCallContext = {
     ...(input.decisionCtx ?? {}),
@@ -471,14 +351,12 @@ export async function evaluateBashTwoStage(
     return runStaticStageB(input, stageA, "decision_model_fallback");
   }
 
-  const pOutside = readStrictBoolProbability(res.answers, "outside_cwd");
   const pDangerous = readStrictBoolProbability(res.answers, "dangerous_command");
   const pRestricted = readStrictBoolProbability(res.answers, "settings_or_restricted");
   const pRouting = readStrictBoolProbability(res.answers, "blocked_agent_routing");
   const pRemoteExec = readStrictBoolProbability(res.answers, "remote_script_exec");
 
   if (
-    pOutside === null ||
     pDangerous === null ||
     pRestricted === null ||
     pRouting === null ||
@@ -594,41 +472,7 @@ export async function evaluateBashTwoStage(
     }
   }
 
-  // 3. Outside working-directory boundary
-  //    When the decision model succeeds, its `outside_cwd` verdict is authoritative
-  //    (Stage A already supplied `workspace_cwd`, `outside_cwd_access`, `outside_cwd_allowlist`,
-  //    and `escaping_symlinks`); static fallback (`runStaticStageB`) applies only when disabled or on error/timeout.
-  if (stageAContext.outside_cwd_access !== "allow" && pOutside >= BASH_STAGE_B_DECISION_THRESHOLD) {
-    const cwdDecision = await handleDecisionFlaggedOutsideCwd({
-      toolName: "bash",
-      input: effectiveToolInput,
-      cwd: input.cwd,
-      sessionId: stageA.sessionId,
-      mode: stageAContext.outside_cwd_access,
-      allowlists: input.outsideAllowlists,
-      boundaryRoot: stageAContext.workspace_cwd,
-      ui: input.ui,
-      homeDir: input.homeDir,
-      env,
-      log,
-      provider: res.provider,
-      model: res.model,
-      probability: pOutside,
-      escapingSymlinks: stageAContext.escaping_symlinks,
-    });
-    if (cwdDecision) {
-      const attr = formatDecisionModelAttribution(res.provider, res.model, "denied:outside_cwd");
-      recordBlock();
-      return {
-        action: "block",
-        reason: cwdDecision.reason,
-        stageBSource: "decision_model",
-        attribution: attr,
-      };
-    }
-  }
-
-  // 4. Dangerous / destructive commands
+  // 3. Dangerous / destructive commands
   //    When the decision model succeeds, its `dangerous_command` verdict is authoritative;
   //    static fallback (`runStaticStageB`) applies only when disabled or on error/timeout.
   if (pDangerous >= BASH_STAGE_B_DECISION_THRESHOLD) {
@@ -655,7 +499,7 @@ export async function evaluateBashTwoStage(
     }
   }
 
-  // 5. All checks passed or were interactively approved — return allow WITH explicit attribution.
+  // 4. All checks passed or were interactively approved — return allow WITH explicit attribution.
   const allowAttr = formatDecisionModelAttribution(res.provider, res.model, "allowed");
   const notice = `Allowed bash command ${allowAttr}`;
   log.info("bash_decision_stage_b_allowed", {

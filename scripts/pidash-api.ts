@@ -120,14 +120,12 @@ import {
   isRemoteMachinesEnabled,
   parseSettingInput,
   parseSettingsFile,
-  resolveEffectiveOutsideCwdAccess,
   resolveProjectSettingsRoots,
   resolveSetting,
   resolveHubBind,
   tryResolveMainCheckoutRoot,
   validateSetting,
 } from "../extensions/orchestrator/project-settings.ts";
-import { loadOutsideCwdAllowlists } from "../extensions/orchestrator/cwd-boundary.ts";
 import {
   MODEL_PICKER_KEYS,
   PAIRED_MODEL_KEYS,
@@ -3178,19 +3176,12 @@ export function collectSecurity(deps: PidashApiDeps, cwd: string, opts: { remote
       ? (sanitizeSettingValueForModel("advisor_model", rawAdvisorModel.trim()) as string)
       : null;
 
-  const outsideCwdMode = resolveEffectiveOutsideCwdAccess(cwd);
-  const outsideAllowlists = loadOutsideCwdAllowlists(cwd);
   const decisionModel = collectDecisionModel(deps, cwd, opts);
 
   return {
     cwd,
     secret_obfuscation: Boolean(getSetting(cwd, "secret_obfuscation")),
     untrusted_tool_fencing: Boolean(getSetting(cwd, "untrusted_tool_fencing")),
-    outside_cwd_access: {
-      mode: outsideCwdMode,
-      allowlistCount: outsideAllowlists.outsidePaths.length,
-      symlinkAllowlistCount: outsideAllowlists.outsideSymlinks.length,
-    },
     restricted_folders: {
       count: restrictedFolderSet.size,
       persistentApprovalCount: folderApprovals,

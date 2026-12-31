@@ -29,18 +29,12 @@ Ancestor reads never trigger legacy `.jsonc` migration (only `cwd` itself and it
 a symlink inside `X` pointing to an external path walks from the real target and never inherits
 `X`'s settings. Project-scope writes (`getSettingsPath`, `getFilePathForScope`, `updateSetting`,
 `/pi-config-settings`, `settings_set`) and repository-level security readers (`tool_permissions`,
-`restricted_folders`, `dangerous_command_allowlist`, `outside_cwd_allowlist`) stay unified on
+`restricted_folders`, `dangerous_command_allowlist`) stay unified on
 `resolveRepoRoot(cwd)/.pi/pi-config-settings.json` so saved security rules always apply, a
 subfolder adding an unrelated key cannot drop repo protections, and writes never mutate enclosing
 parent repositories or blocked stop directories.
 
-**Security exception (`outside_cwd_access`):** resolves with most-restrictive-wins
-precedence (`deny > ask > allow`) across global and all enclosing project layers (plus inherited
-`PI_CWD_BOUNDARY_MODE` in subagent/peer children) so neither a project nor a nested repository can
-weaken a stricter parent or global restriction. Its paired allowlists (`outside_cwd_allowlist` for external paths and
-`outside_symlinks_cwd_allowlist` for symlinks inside `cwd`) are agent-edit protected,
-and honor global entries plus **untracked** project settings only (mirroring
-`dangerous_command_allowlist`). When a global value is deep-equal to the schema default and neither project nor env
+When a global value is deep-equal to the schema default and neither project nor env
 overrides it, resolvers report source `D` rather than `G` so TUI/PiDash badges and `only_overrides`
 filters stay focused on real overrides.
 

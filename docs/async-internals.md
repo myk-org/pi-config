@@ -109,9 +109,9 @@ parent registers the spawn with `pi-ws-server` (`confirm.*` RPC over `ws://`/`ws
   titles (1024 chars, `\n` preserved) and options (8 max, 256 chars each), re-check `hasInteractiveTui(parentCtx)`
   and `getAfkState(parentCtx)` live both before AND after opening each dialog, prefix titles with
   `[Subagent: <agentName> · <mode> · <cwd>]`, and render through `bridgedUi.select(..., { blockedKind: "permission" })`
-  (TUI + PiDash + Discord + voice). When a child attaches validated `persistAllowlist` metadata (strictly allowlisted
-  keys `dangerous_command_allowlist`, `outside_cwd_allowlist`, or `outside_symlinks_cwd_allowlist` with entries
-  visibly shown in the prompt title) and the human selects one of those mapped `"Always allow"` options, the parent
+  (TUI + PiDash + Discord + voice). When a child attaches validated `persistAllowlist` metadata (only for the
+  key `dangerous_command_allowlist`, with entries visibly shown in the prompt title) and the human selects one of
+  those mapped `"Always allow"` options, the parent
   persists the allowlist entry under its own interactive TUI authority using the token's registered `cwd` and returns
   `persisted` alongside `value`, keeping direct headless child allowlist writes hard-blocked (`reason: "forbidden"`).
   Child disconnects abort the active dialog without wedging queued prompts.

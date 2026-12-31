@@ -863,94 +863,6 @@ describe("async subagent confirmation bridge gating (#1879)", () => {
     }
   });
 
-  it("persists outside_cwd_allowlist and outside_symlinks_cwd_allowlist via parent TUI authority (#1991)", async () => {
-    const tmpDir = makeTempDir("scb-persist-cwd-");
-    const gitEnv = isolatedGitEnv();
-    execFileSync("git", ["init", "-b", "main"], { cwd: tmpDir, env: gitEnv, stdio: "ignore" });
-    fs.writeFileSync(path.join(tmpDir, "README.md"), "hello\n");
-    execFileSync("git", ["add", "README.md"], { cwd: tmpDir, env: gitEnv, stdio: "ignore" });
-    execFileSync("git", ["commit", "-m", "init"], { cwd: tmpDir, env: gitEnv, stdio: "ignore" });
-
-    clearSettingsCache();
-    clearTrackedSettingsCache();
-
-    const { pi } = createMockPi();
-    const { ctx } = createInteractiveCtx(tmpDir, "parent-persist-cwd");
-    const wsClient = await connectParentPeer("parent-persist-cwd", tmpDir);
-
-    let nextChoice = "Always Allow Path (add to outside_cwd_allowlist)";
-    const bridge = createSubagentConfirmBridgeServer(pi, {
-      getLiveCtx: () => ctx,
-      parentEnv: {},
-      wsClient,
-      wsClientUrl: `${wsBaseUrl}/ws/client`,
-      bridgedUi: createMockBridgedUi(async () => nextChoice),
-    });
-    openBridges.push(bridge);
-
-    const issued = bridge.issueToken({ agentName: "worker", mode: "sync", cwd: tmpDir });
-    await bridge.whenReady();
-
-    const childUi = createParentConfirmBridgeUi({
-      env: { PI_SUBAGENT_CHILD: "1", ...issued.env },
-      selectTimeoutMs: 5_000,
-    })!;
-
-    let persistedPath: SelectPersistResult | null = null;
-    const outsidePath = "/tmp/outside-bridge-target/file.txt";
-    const choice1 = await childUi.select(
-      `🔒 Outside working directory access\nTool: read\nTarget: ${outsidePath}\nWorking dir: ${tmpDir}`,
-      ["Deny", "Allow Once", "Always Allow Path (add to outside_cwd_allowlist)"],
-      {
-        persistAllowlist: {
-          key: "outside_cwd_allowlist",
-          options: {
-            "Always Allow Path (add to outside_cwd_allowlist)": {
-              scope: "project",
-              entry: outsidePath,
-            },
-          },
-        },
-        onPersisted: (res) => {
-          persistedPath = res;
-        },
-      },
-    );
-    assert.equal(choice1, "Always Allow Path (add to outside_cwd_allowlist)");
-    assert.deepEqual(persistedPath, { attempted: true, ok: true, scope: "project" });
-
-    nextChoice = "Always Allow Symlink (add to outside_symlinks_cwd_allowlist)";
-    let persistedLink: SelectPersistResult | null = null;
-    const pinnedLink = "docs/ext-link -> /tmp/outside-link-target";
-    const choice2 = await childUi.select(
-      `🔒 Symlink inside cwd points outside working directory\nTool: read\nSymlink: ${pinnedLink}\nTarget: /tmp/outside-link-target/a.md\nWorking dir: ${tmpDir}`,
-      ["Deny", "Allow Once", "Always Allow Symlink (add to outside_symlinks_cwd_allowlist)"],
-      {
-        persistAllowlist: {
-          key: "outside_symlinks_cwd_allowlist",
-          options: {
-            "Always Allow Symlink (add to outside_symlinks_cwd_allowlist)": {
-              scope: "project",
-              entry: pinnedLink,
-            },
-          },
-        },
-        onPersisted: (res) => {
-          persistedLink = res;
-        },
-      },
-    );
-    assert.equal(choice2, "Always Allow Symlink (add to outside_symlinks_cwd_allowlist)");
-    assert.deepEqual(persistedLink, { attempted: true, ok: true, scope: "project" });
-
-    const saved = JSON.parse(
-      fs.readFileSync(path.join(tmpDir, ".pi", "pi-config-settings.json"), "utf8"),
-    );
-    assert.ok(saved.outside_cwd_allowlist.includes(outsidePath));
-    assert.ok(saved.outside_symlinks_cwd_allowlist.includes(pinnedLink));
-    issued.revoke();
-  });
-
   it("never triggers parent persistence when user selects an unmapped option like Allow once or Deny (#1991)", async () => {
     const tmpDir = makeTempDir("scb-persist-unmapped-");
     const gitEnv = isolatedGitEnv();
@@ -1211,32 +1123,6 @@ describe("async subagent confirmation bridge gating (#1879)", () => {
     }
   });
 
-  it("rejects parent-directory substitution on Always Allow Path option (#1991)", async () => {
-    const fixture = await setupPersistBridgeFixture("scb-rej-parentdir-", "parent-rej-parentdir", (_t, opts) => opts[0]);
-    try {
-      const choice = await fixture.childUi.select(
-        `🔒 Outside working directory access\nTool: read\nTarget: /tmp/outside-dir/file.txt\nWorking dir: ${fixture.tmpDir}`,
-        ["Deny", "Allow Once", "Always Allow Path (add to outside_cwd_allowlist)"],
-        {
-          persistAllowlist: {
-            key: "outside_cwd_allowlist",
-            options: {
-              "Always Allow Path (add to outside_cwd_allowlist)": {
-                scope: "project",
-                entry: "/tmp/outside-dir",
-              },
-            },
-          },
-        },
-      );
-      assert.equal(choice, undefined);
-      assert.equal(fixture.getDialogCount(), 0);
-      assert.equal(fs.existsSync(path.join(fixture.tmpDir, ".pi", "pi-config-settings.json")), false);
-    } finally {
-      fixture.issued.revoke();
-    }
-  });
-
   it("persists batch dangerous_command_allowlist entries for Always allow all of the above (#1991)", async () => {
     const batchOpt = "Always allow all of the above (this project)";
     const fixture = await setupPersistBridgeFixture("scb-batch-ok-", "parent-batch-ok", () => batchOpt);
@@ -1319,31 +1205,6 @@ describe("async subagent confirmation bridge gating (#1879)", () => {
         savedCount: 0,
         failedCount: 2,
       });
-    } finally {
-      fixture.issued.revoke();
-    }
-  });
-
-  it("rejects batch entries array on outside_cwd_allowlist fail-closed (#1991)", async () => {
-    const fixture = await setupPersistBridgeFixture("scb-batch-cwd-", "parent-batch-cwd", (_t, opts) => opts[0]);
-    try {
-      const choice = await fixture.childUi.select(
-        `🔒 Outside working directory access\nTool: read\nTarget: /tmp/outside-dir/file.txt\nWorking dir: ${fixture.tmpDir}`,
-        ["Deny", "Allow Once", "Always Allow Path (add to outside_cwd_allowlist)"],
-        {
-          persistAllowlist: {
-            key: "outside_cwd_allowlist",
-            options: {
-              "Always Allow Path (add to outside_cwd_allowlist)": {
-                scope: "project",
-                entries: ["/tmp/outside-dir/file.txt"],
-              },
-            },
-          },
-        },
-      );
-      assert.equal(choice, undefined);
-      assert.equal(fixture.getDialogCount(), 0);
     } finally {
       fixture.issued.revoke();
     }

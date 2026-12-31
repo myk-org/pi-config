@@ -592,11 +592,7 @@ export function buildCategoryItems(
             const listTitle =
               key === "restricted_folders"
                 ? `${key} — folders`
-                : key === "outside_cwd_allowlist"
-                  ? `${key} — paths`
-                  : key === "outside_symlinks_cwd_allowlist"
-                    ? `${key} — symlinks`
-                    : `${key} — patterns`;
+                : `${key} — patterns`;
             return new StringListSubmenu(
               listTitle,
               scopeList,

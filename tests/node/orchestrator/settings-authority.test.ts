@@ -10,7 +10,6 @@ import { join } from "node:path";
 import { afterEach, beforeEach, describe, it } from "node:test";
 import { WebSocket } from "ws";
 import { addDangerousAllowlistEntry } from "../../../extensions/orchestrator/bash-policy.js";
-import { addOutsideCwdAllowlistEntry } from "../../../extensions/orchestrator/cwd-boundary.js";
 import {
   bindSettingsAuthorityWriters,
   clearSettingsCache,
@@ -745,12 +744,6 @@ describe("unified settings mutation authority (#1941)", () => {
   it("rejects addDangerousAllowlistEntry inside headless subagent session", () => {
     process.env.PI_SUBAGENT_CHILD = "1";
     const res = addDangerousAllowlistEntry(projectDir, "sudo reboot", "project");
-    assert.equal(res.ok, false);
-  });
-
-  it("rejects addOutsideCwdAllowlistEntry inside headless subagent session", () => {
-    process.env.PI_SUBAGENT_CHILD = "1";
-    const res = addOutsideCwdAllowlistEntry(projectDir, "outside_cwd_allowlist", "/tmp/outside-dir");
     assert.equal(res.ok, false);
   });
 

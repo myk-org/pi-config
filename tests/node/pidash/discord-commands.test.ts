@@ -890,9 +890,9 @@ describe("autocomplete helpers (#1843)", () => {
   });
 
   it("filters setting keys for /settings autocomplete", () => {
-    const keyChoices = filterSettingKeyChoices("outside_cwd");
-    assert.ok(keyChoices.some((c) => c.value === "outside_cwd_access"));
-    assert.equal(keyChoices.find((c) => c.value === "outside_cwd_access")?.name.includes("🔒"), false);
+    const keyChoices = filterSettingKeyChoices("enforce_agent");
+    assert.ok(keyChoices.some((c) => c.value === "enforce_agent_routing"));
+    assert.equal(keyChoices.find((c) => c.value === "enforce_agent_routing")?.name.includes("🔒"), false);
   });
 
   it("filters setting categories for /settings autocomplete", () => {
@@ -983,21 +983,21 @@ describe("response formatters (#1843)", () => {
       fs.mkdirSync(piDir, { recursive: true });
       fs.writeFileSync(
         path.join(piDir, "pi-config-settings.json"),
-        JSON.stringify({ outside_cwd_access: "deny" }),
+        JSON.stringify({ enforce_agent_routing: "off" }),
         "utf8",
       );
-      const keyView = formatSettingsResponse(tmpDir, { key: "outside_cwd_access", sessionName: "demo" });
+      const keyView = formatSettingsResponse(tmpDir, { key: "enforce_agent_routing", sessionName: "demo" });
       assert.doesNotMatch(keyView, /terminal-only|🔒/);
       assert.match(keyView, /Read-only/);
       assert.match(keyView, /PiDash Settings/);
-      const choices = filterSettingKeyChoices("outside_cwd_access");
-      assert.ok(choices.some((c) => c.value === "outside_cwd_access" && !c.name.includes("🔒")));
+      const choices = filterSettingKeyChoices("enforce_agent_routing");
+      assert.ok(choices.some((c) => c.value === "enforce_agent_routing" && !c.name.includes("🔒")));
     } finally {
       fs.rmSync(tmpDir, { recursive: true, force: true });
     }
   });
 
-  it("names both sources and unioned effective entries when global + untracked project define outside_cwd_allowlist (#1866)", () => {
+  it("names both sources and unioned effective entries when global + untracked project define dangerous_command_allowlist (#1866)", () => {
     const projDir = makeTempDir("discord-settings-union-proj-");
     const globalDir = makeTempDir("discord-settings-union-global-");
     try {
@@ -1005,23 +1005,23 @@ describe("response formatters (#1843)", () => {
       fs.mkdirSync(path.join(projDir, ".pi"), { recursive: true });
       fs.writeFileSync(
         path.join(projDir, ".pi", "pi-config-settings.json"),
-        JSON.stringify({ outside_cwd_allowlist: ["/srv/project-x"] }),
+        JSON.stringify({ dangerous_command_allowlist: ["/srv/project-x"] }),
         "utf8",
       );
       setGlobalSettingsPath(path.join(globalDir, "pi-config-settings.json"));
       fs.writeFileSync(
         path.join(globalDir, "pi-config-settings.json"),
-        JSON.stringify({ outside_cwd_allowlist: ["/srv/global-a"] }),
+        JSON.stringify({ dangerous_command_allowlist: ["/srv/global-a"] }),
         "utf8",
       );
       clearSettingsCache();
 
-      const keyView = formatSettingsResponse(projDir, { key: "outside_cwd_allowlist", sessionName: "demo" });
+      const keyView = formatSettingsResponse(projDir, { key: "dangerous_command_allowlist", sessionName: "demo" });
       assert.match(keyView, /\[project \+ global\]/);
       assert.match(keyView, /\["\/srv\/global-a","\/srv\/project-x"\]/);
 
       const summaryView = formatSettingsResponse(projDir, { sessionName: "demo" });
-      assert.match(summaryView, /\*\*\[project \+ global\]\*\* `outside_cwd_allowlist`/);
+      assert.match(summaryView, /\*\*\[project \+ global\]\*\* `dangerous_command_allowlist`/);
       assert.match(summaryView, /\["\/srv\/global-a","\/srv\/project-x"\]/);
     } finally {
       setGlobalSettingsPath(null);
