@@ -12,12 +12,8 @@
  */
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
-import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { createLogger } from "../../../extensions/shared/logger.ts";
-
-const log = createLogger("packaging-test");
 
 // tests/node/packaging -> repo root
 const repoRoot = join(fileURLToPath(new URL(".", import.meta.url)), "..", "..", "..");
@@ -37,18 +33,15 @@ const PUBLISHED_MANIFESTS = [
 	"packages/pi-vertex-claude/package.json",
 ];
 
-describe("published package lockfiles", () => {
+describe("published package lockfiles", async () => {
 	for (const manifestPath of PUBLISHED_MANIFESTS) {
-		const manifest = JSON.parse(
-			readFileSync(join(repoRoot, manifestPath), "utf-8"),
-		) as Manifest;
+		const manifest = (await import(join(repoRoot, manifestPath), { with: { type: "json" } })).default as Manifest;
 
 		it(`${manifest.name} publishes no lockfile`, () => {
 			const shipped = (manifest.files ?? []).filter((entry) => {
 				const bare = entry.replace(/^!/, "").replace(/^\.\//, "");
 				return LOCKFILES.includes(bare);
 			});
-			log.debug("checked manifest files for lockfiles", { manifestPath, shipped });
 			assert.deepEqual(
 				shipped,
 				[],

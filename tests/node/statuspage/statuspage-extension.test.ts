@@ -1,10 +1,10 @@
 import assert from "node:assert/strict";
-import childProcess, { execFileSync } from "node:child_process";
+import childProcess from "node:child_process";
 import { EventEmitter } from "node:events";
 import * as fs from "node:fs";
-import * as http from "node:http";
+import http from "node:http";
 import { createRequire, syncBuiltinESMExports } from "node:module";
-import * as os from "node:os";
+import os from "node:os";
 import * as path from "node:path";
 import { afterEach, beforeEach, describe, it } from "node:test";
 import {
@@ -28,7 +28,30 @@ import {
   tryResolveMainCheckoutRoot,
   validateSetting,
 } from "../../../extensions/orchestrator/project-settings.ts";
-import { isolatedGitEnv } from "../helpers/isolated-env.ts";
+import { stubHttpRequests } from "../helpers/hub-without-port.ts";
+import { useMemoryFileSystem } from "../helpers/memory-file-system.ts";
+
+const { JSDOM } = createRequire(import.meta.url)("jsdom") as {
+  JSDOM: new (
+    html: string,
+    options?: { url?: string; runScripts?: string; beforeParse?: (window: Record<string, unknown>) => void },
+  ) => { window: any };
+};
+const STATUSPAGE_HTML = fs.readFileSync(path.resolve(import.meta.dirname, "../../../scripts/statuspage/statuspage.html"), "utf8");
+
+// A machine without network addresses of its own.
+os.networkInterfaces = () => ({});
+useMemoryFileSystem();
+
+/** `git` that knows these folders and their common git folder. It fails everywhere else, like the real one. */
+function fakeGit(t: any, commonDirs: Record<string, string>): void {
+  t.mock.method(childProcess, "execFileSync", (program: string, args: string[], { cwd }: { cwd: string }) => {
+    const commonDir = program === "git" && args[0] === "rev-parse" && args.at(-1) === "--git-common-dir" && commonDirs[cwd];
+    if (!commonDir) throw Object.assign(new Error("fatal: not a git repository"), { status: 128 });
+    return `${commonDir}\n`;
+  });
+  syncBuiltinESMExports();
+}
 
 function makeFakePi() {
   const commands = new Map<string, any>();
@@ -315,10 +338,10 @@ describe("extensions/statuspage", () => {
     assert.equal(info?.slug, null);
   });
 
-  it("skips auto-registering inside temp directories even with .git", async () => {
+  it("skips auto-registering inside temp directories even with .git", async (t) => {
     const tmpRepo = fs.mkdtempSync(path.join(os.tmpdir(), "statuspage-tmp-git-"));
     try {
-      execFileSync("git", ["init", "-q"], { cwd: tmpRepo, env: isolatedGitEnv(), stdio: "ignore" });
+      fakeGit(t, { [tmpRepo]: path.join(tmpRepo, ".git") });
       assert.equal(isInsideTempDir(tmpRepo), true);
       assert.equal(findGitRepoRoot(tmpRepo), path.resolve(tmpRepo));
 
@@ -342,13 +365,15 @@ describe("extensions/statuspage", () => {
     }
   });
 
-  it("classifies temp roots, rejects empty .git, resolves linked worktrees and freshly inited repos", () => {
+  it("classifies temp roots, rejects empty .git, resolves linked worktrees and freshly inited repos", (t) => {
     assert.equal(isInsideTempDir("/workspace/real-project"), false);
     assert.equal(isInsideTempDir("/tmp-other/real-project"), false);
     assert.equal(isInsideTempDir("/tmp/ephemeral-project"), true);
 
     const fakeRepo = fs.mkdtempSync(path.join(os.tmpdir(), "statuspage-fake-git-"));
     const base = fs.mkdtempSync(path.join(os.tmpdir(), "statuspage-wt-test-"));
+    const commonDirs: Record<string, string> = {};
+    fakeGit(t, commonDirs);
     try {
       fs.mkdirSync(path.join(fakeRepo, ".git"));
       assert.equal(findGitRepoRoot(fakeRepo), null);
@@ -356,23 +381,13 @@ describe("extensions/statuspage", () => {
       const freshDir = path.join(tmpDir, "freshly-inited");
       fs.mkdirSync(freshDir);
       assert.equal(tryResolveMainCheckoutRoot(freshDir), null);
-      execFileSync("git", ["init", "-q"], { cwd: freshDir, env: isolatedGitEnv(), stdio: "ignore" });
+      commonDirs[freshDir] = path.join(freshDir, ".git");
       assert.equal(findGitRepoRoot(freshDir), fs.realpathSync(freshDir));
 
       const mainRepo = path.join(base, "main-repo");
       const wtDir = path.join(base, "linked-wt");
-      fs.mkdirSync(mainRepo);
-      const gitEnv = isolatedGitEnv({
-        GIT_AUTHOR_NAME: "Test",
-        GIT_AUTHOR_EMAIL: "test@example.com",
-        GIT_COMMITTER_NAME: "Test",
-        GIT_COMMITTER_EMAIL: "test@example.com",
-      });
-      execFileSync("git", ["init", "-q", "-b", "main"], { cwd: mainRepo, env: gitEnv, stdio: "ignore" });
-      fs.writeFileSync(path.join(mainRepo, "a.txt"), "hi\n", "utf8");
-      execFileSync("git", ["add", "a.txt"], { cwd: mainRepo, env: gitEnv, stdio: "ignore" });
-      execFileSync("git", ["commit", "-q", "-m", "init"], { cwd: mainRepo, env: gitEnv, stdio: "ignore" });
-      execFileSync("git", ["worktree", "add", "-q", "-b", "feat/wt", wtDir], { cwd: mainRepo, env: gitEnv, stdio: "ignore" });
+      fs.mkdirSync(wtDir);
+      commonDirs[wtDir] = path.join(mainRepo, ".git");
       assert.equal(findGitRepoRoot(wtDir), path.resolve(mainRepo));
     } finally {
       fs.rmSync(fakeRepo, { recursive: true, force: true });
@@ -380,10 +395,10 @@ describe("extensions/statuspage", () => {
     }
   });
 
-  it("auto-registers a real git repository outside temp roots on session_start", async () => {
+  it("auto-registers a git repository outside temp roots on session_start", async (t) => {
     const realRepo = path.join(tmpDir, "real-project");
     fs.mkdirSync(realRepo);
-    execFileSync("git", ["init", "-q"], { cwd: realRepo, env: isolatedGitEnv(), stdio: "ignore" });
+    fakeGit(t, { [realRepo]: path.join(realRepo, ".git") });
     const expectedRoot = fs.realpathSync(realRepo);
 
     const { pi, handlers, emitted } = makeFakePi();
@@ -438,14 +453,6 @@ describe("extensions/statuspage", () => {
   });
 
   it("clears the rendered status report when the last hub repo is pruned", async () => {
-    const _require = createRequire(import.meta.url);
-    const { JSDOM } = _require("jsdom") as {
-      JSDOM: new (
-        html: string,
-        options?: { url?: string; runScripts?: string; beforeParse?: (window: Record<string, unknown>) => void },
-      ) => { window: any };
-    };
-    const htmlPath = path.resolve(import.meta.dirname, "../../../scripts/statuspage/statuspage.html");
     const initialData = {
       generated_at: "2026-12-03T12:00:00Z",
       repo: "acme/deleted-app",
@@ -460,8 +467,7 @@ describe("extensions/statuspage", () => {
       attention: [],
       summary: { open: 1, qodo_approved: 1, failing_check: 0, ready_for_user: 1 },
     };
-    const html = fs
-      .readFileSync(htmlPath, "utf8")
+    const html = STATUSPAGE_HTML
       .replace("__TITLE__", "acme/deleted-app — PR status")
       .replace("__FAVICON__", "")
       .replace("__SHARED_THEME_CSS__", "")
@@ -527,14 +533,6 @@ describe("extensions/statuspage", () => {
   });
 
   it("renders collapsible zero-state cards for empty running-agents, coms-peers, open-issues, and merged sections", async () => {
-    const _require = createRequire(import.meta.url);
-    const { JSDOM } = _require("jsdom") as {
-      JSDOM: new (
-        html: string,
-        options?: { url?: string; runScripts?: string; beforeParse?: (window: Record<string, unknown>) => void },
-      ) => { window: any };
-    };
-    const htmlPath = path.resolve(import.meta.dirname, "../../../scripts/statuspage/statuspage.html");
     const initialData = {
       generated_at: "2026-12-06T10:00:00Z",
       repo: "acme/empty-sections",
@@ -549,8 +547,7 @@ describe("extensions/statuspage", () => {
       attention: [],
       summary: { open: 0, qodo_approved: 0, failing_check: 0, ready_for_user: 0 },
     };
-    const html = fs
-      .readFileSync(htmlPath, "utf8")
+    const html = STATUSPAGE_HTML
       .replace("__TITLE__", "acme/empty-sections — PR status")
       .replace("__FAVICON__", "")
       .replace("__SHARED_THEME_CSS__", "")
@@ -648,14 +645,6 @@ describe("extensions/statuspage", () => {
   });
 
   it("displays Auto: 10m / Auto: off indicator next to Refresh and live-updates via SSE auto_refresh events", async () => {
-    const _require = createRequire(import.meta.url);
-    const { JSDOM } = _require("jsdom") as {
-      JSDOM: new (
-        html: string,
-        options?: { url?: string; runScripts?: string; beforeParse?: (window: Record<string, unknown>) => void },
-      ) => { window: any };
-    };
-    const htmlPath = path.resolve(import.meta.dirname, "../../../scripts/statuspage/statuspage.html");
     const initialData = {
       generated_at: "2026-12-14T12:00:00Z",
       repo: "acme/demo",
@@ -670,8 +659,7 @@ describe("extensions/statuspage", () => {
       attention: [],
       summary: { open: 0, qodo_approved: 0, failing_check: 0, ready_for_user: 0 },
     };
-    const html = fs
-      .readFileSync(htmlPath, "utf8")
+    const html = STATUSPAGE_HTML
       .replace("__TITLE__", "acme/demo — PR status")
       .replace("__FAVICON__", "")
       .replace("__SHARED_THEME_CSS__", "")
@@ -786,14 +774,6 @@ describe("extensions/statuspage", () => {
   });
 
   it("refreshes Usage tab after the daemon completes its first auto-refresh tick", async () => {
-    const _require = createRequire(import.meta.url);
-    const { JSDOM } = _require("jsdom") as {
-      JSDOM: new (
-        html: string,
-        options?: { url?: string; runScripts?: string; beforeParse?: (window: Record<string, unknown>) => void },
-      ) => { window: any };
-    };
-    const htmlPath = path.resolve(import.meta.dirname, "../../../scripts/statuspage/statuspage.html");
     const initialData = {
       generated_at: "2026-12-14T12:00:00Z",
       repo: "acme/demo",
@@ -808,8 +788,7 @@ describe("extensions/statuspage", () => {
       attention: [],
       summary: { open: 0, qodo_approved: 0, failing_check: 0, ready_for_user: 0 },
     };
-    const html = fs
-      .readFileSync(htmlPath, "utf8")
+    const html = STATUSPAGE_HTML
       .replace("__TITLE__", "acme/demo — PR status")
       .replace("__FAVICON__", "")
       .replace("__SHARED_THEME_CSS__", "")
@@ -905,14 +884,6 @@ describe("extensions/statuspage", () => {
   });
 
   it("resets auto-refresh version tracking after a daemon restart and ignores a delayed /repos.json from the previous daemon", async () => {
-    const _require = createRequire(import.meta.url);
-    const { JSDOM } = _require("jsdom") as {
-      JSDOM: new (
-        html: string,
-        options?: { url?: string; runScripts?: string; beforeParse?: (window: Record<string, unknown>) => void },
-      ) => { window: any };
-    };
-    const htmlPath = path.resolve(import.meta.dirname, "../../../scripts/statuspage/statuspage.html");
     const initialData = {
       generated_at: "2026-12-14T12:00:00Z",
       repo: "acme/demo",
@@ -927,8 +898,7 @@ describe("extensions/statuspage", () => {
       attention: [],
       summary: { open: 0, qodo_approved: 0, failing_check: 0, ready_for_user: 0 },
     };
-    const html = fs
-      .readFileSync(htmlPath, "utf8")
+    const html = STATUSPAGE_HTML
       .replace("__TITLE__", "acme/demo — PR status")
       .replace("__FAVICON__", "")
       .replace("__SHARED_THEME_CSS__", "")
@@ -1051,12 +1021,6 @@ describe("extensions/statuspage", () => {
     dom.window.close();
   });
 
-  const { JSDOM } = createRequire(import.meta.url)("jsdom") as {
-    JSDOM: new (
-      html: string,
-      options?: { url?: string; runScripts?: string; beforeParse?: (window: Record<string, unknown>) => void },
-    ) => { window: any };
-  };
   const renderStatuspageTemplate = (): string => {
     const initialData = {
       generated_at: "2026-12-14T12:00:00Z",
@@ -1075,8 +1039,7 @@ describe("extensions/statuspage", () => {
         pidash: { running: true, url: "http://127.0.0.1:19190", port: 19190, bind: "127.0.0.1" },
       },
     };
-    return fs
-      .readFileSync(path.resolve(import.meta.dirname, "../../../scripts/statuspage/statuspage.html"), "utf8")
+    return STATUSPAGE_HTML
       .replace("__TITLE__", "acme/demo — PR status")
       .replace("__FAVICON__", "")
       .replace("__SHARED_THEME_CSS__", "")
@@ -1941,8 +1904,9 @@ describe("extensions/statuspage", () => {
     assert.equal(resolveRemoteStatuspageTarget("not a url", 47145), null);
   });
 
-  it("discovers the ports of the hub's other pages from pi-ws-server health", async () => {
-    const server = http.createServer((req, res) => {
+  it("discovers the ports of the hub's other pages from pi-ws-server health", async (t) => {
+    t.mock.method(http, "get", (options: any, onResponse: any) => http.request(options, onResponse).end());
+    t.after(stubHttpRequests(t.mock, (req, res) => {
       if (req.url === "/api/health") {
         res.writeHead(200, { "Content-Type": "application/json" });
         res.end(JSON.stringify({ status: "ok", service: "pi-ws-server", statuspagePort: 47999, pidiffPort: 70000 }));
@@ -1950,17 +1914,10 @@ describe("extensions/statuspage", () => {
       }
       res.writeHead(404);
       res.end();
-    });
-    await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", () => resolve()));
-    const address = server.address();
-    const port = typeof address === "object" && address ? address.port : 0;
-    try {
-      const hub = { host: "127.0.0.1", port, secure: false };
-      assert.equal(await fetchHubPort("statuspagePort", hub), 47999);
-      assert.equal(await fetchHubPort("pidiffPort", hub), null, "not a port");
-    } finally {
-      await new Promise<void>((resolve) => server.close(() => resolve()));
-    }
+    }));
+    const hub = { host: "192.0.2.10", port: 19190, secure: false };
+    assert.equal(await fetchHubPort("statuspagePort", hub), 47999);
+    assert.equal(await fetchHubPort("pidiffPort", hub), null, "not a port");
   });
 
   it("uses the address of a hub with a name, because the pages of its machine refuse names", async () => {

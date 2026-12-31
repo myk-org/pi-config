@@ -3,20 +3,24 @@ import assert from "node:assert/strict";
 import * as path from "node:path";
 import { afterEach, beforeEach, describe, it } from "node:test";
 import { setTimeout as sleep } from "node:timers/promises";
+import { InMemoryCredentialStore, InMemoryModelsStore } from "@earendil-works/pi-ai";
 import {
   createAgentSession,
   createEventBus,
   DefaultResourceLoader,
   type ExtensionAPI,
   initTheme,
+  ModelRuntime,
   SessionManager,
   SettingsManager,
 } from "@earendil-works/pi-coding-agent";
 import { claudeOptions, type LoginStatus } from "../../../extensions/claude-sdk/environment.js";
 import { createExtension, type Dependencies, PROVIDER } from "../../../extensions/claude-sdk/index.js";
 import type { ChatModelConfig, ModelCache } from "../../../extensions/shared/plan-provider.js";
-import { makeTempDir } from "../helpers/temp-dirs.js";
+import { useMemoryFileSystem } from "../helpers/memory-file-system.js";
 import { createFakeClaude, type Reply } from "./fake-claude.js";
+
+useMemoryFileSystem();
 
 const savedOffline = process.env.PI_OFFLINE;
 const cleanup: Array<() => void> = [];
@@ -271,9 +275,12 @@ it("drops the kept limits when the provider stays off", async () => {
 describe("in a Pi session", () => {
   async function startPi(replies: Reply[]) {
     const claude = createFakeClaude(replies);
-    const cwd = makeTempDir("claude-sdk-live-");
+    const cwd = "/home/dev/project";
     const agentDir = path.join(cwd, "agent");
     const settingsManager = SettingsManager.inMemory();
+    const modelRuntime = await ModelRuntime.create({
+      credentials: new InMemoryCredentialStore(), modelsStore: new InMemoryModelsStore(), modelsPath: null, authPath: path.join(agentDir, "auth.json"),
+    });
     const toolRuns: string[] = [];
     const loader = new DefaultResourceLoader({
       cwd, agentDir, settingsManager,
@@ -291,7 +298,7 @@ describe("in a Pi session", () => {
     });
     await loader.reload();
     const { session } = await createAgentSession({
-      cwd, agentDir, resourceLoader: loader, settingsManager, sessionManager: SessionManager.inMemory(cwd), noTools: "builtin",
+      cwd, agentDir, resourceLoader: loader, settingsManager, modelRuntime, sessionManager: SessionManager.inMemory(cwd), noTools: "builtin",
     });
     cleanup.push(() => session.dispose());
     await session.bindExtensions({ mode: "tui" });
