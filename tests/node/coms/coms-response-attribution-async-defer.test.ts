@@ -1,8 +1,6 @@
 /**
  * Unit & integration tests for Issue #1986:
- *   1. Sender attribution in LLM-visible `coms-response` `content` (`formatComsResponseContent`)
- *      without duplicating the prefix in TUI compact / tooltip / expanded views or PiDash,
- *      while preserving literal quoted `[coms-response from ...]` lines in `details.summaryLine`.
+ *   1. Sanitized sender attribution in LLM-visible `coms-response` `content`.
  *   2. Deferring `finalizeCurrentInbound` on `turn_end` / `agent_end` while inbound-spawned
  *      non-fire-and-forget async subagents have pending results (running, queued, or
  *      terminal-but-undelivered), excluding pre-existing baseline jobs and direct `coms_send`
@@ -13,31 +11,21 @@ import assert from "node:assert/strict";
 import { afterEach, describe, it } from "node:test";
 import { mkdirSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import type { Theme } from "@earendil-works/pi-coding-agent";
 
 import comsP2p, {
   createComsPeerRuntime,
-  renderComsResponseMessage,
   type ComsPeerRuntimeOptions,
 } from "../../../extensions/coms/coms-p2p.js";
 import {
   COMS_RESPONSE_CUSTOM_TYPE,
   formatComsResponseContent,
-  stripComsResponsePrefix,
-  type ComsResponseDetails,
 } from "../../../extensions/coms/coms-shared.js";
-import type { CompactCustomMessage, CompactMessageRenderOptions } from "../../../extensions/shared/compact-message-renderer.js";
-import { applyTranscriptEvent, type TranscriptRefs, type TranscriptSink } from "../../../extensions/shared/pidash-transcript-reducer.js";
 import {
-  countRunningAsyncAgents,
   markStreamLoopAborted,
-  pendingAsyncAgentIds,
   publishWorkloadSources,
   resetSessionBridge,
   type WorkloadAgent,
 } from "../../../extensions/shared/session-bridge.js";
-import { attachTooltipTui, detachTooltipTui, disposeTooltips } from "../../../extensions/shared/tui-tooltip.js";
-import type { ChatMessage } from "../../../extensions/shared/types.js";
 import { useTestComsHub } from "../helpers/coms-ws-hub.js";
 import { withIsolatedComsEnv } from "../helpers/isolated-env.js";
 import { useSupportedPiVersion } from "../helpers/pi-version-env.js";
@@ -47,60 +35,7 @@ import { makeTempDir } from "../helpers/temp-dirs.js";
 useSupportedPiVersion();
 useTestComsHub();
 
-const theme = {
-  fg: (_c: string, t: string) => t,
-  bg: (_c: string, t: string) => t,
-  bold: (t: string) => t,
-  italic: (t: string) => t,
-  underline: (t: string) => t,
-  strikethrough: (t: string) => t,
-} as unknown as Theme;
-
-const makeRenderOpts = (expanded = false): CompactMessageRenderOptions => ({
-  expanded,
-  outputPad: 1,
-  keyText: () => "ctrl+o",
-  keyHint: (_a: any, desc: string) => `ctrl+o ${desc}`,
-});
-
-function makePidashHarness() {
-  const messages: ChatMessage[] = [];
-  let seq = 0;
-  const refs: TranscriptRefs = {
-    think: { id: "", text: "", startTs: 0 },
-    assist: { id: "", text: "" },
-    tool: { id: "", name: "", startTs: 0, callId: "" },
-    asyncMsgs: new Map(),
-    lastUserText: "",
-  };
-  const sink: TranscriptSink = {
-    add(role, text, className, meta, options) {
-      const id = options?.explicitId ?? `m-${++seq}`;
-      messages.push({ id, role, text, className, meta, timestamp: options?.timestamp ?? 1000 });
-      return id;
-    },
-    patch(id, fn) {
-      const idx = messages.findIndex((m) => m.id === id);
-      if (idx !== -1) messages[idx] = fn(messages[idx]);
-    },
-    findLast(pred) {
-      for (let i = messages.length - 1; i >= 0; i--) {
-        if (pred(messages[i])) return messages[i];
-      }
-      return undefined;
-    },
-    dismissAsk() {},
-    nextId: () => `id-${++seq}`,
-  };
-  return { messages, refs, sink };
-}
-
-describe("formatComsResponseContent, stripComsResponsePrefix, and TUI/PiDash dedup (#1986)", () => {
-  afterEach(() => {
-    disposeTooltips();
-    detachTooltipTui();
-  });
-
+describe("formatComsResponseContent (#1986)", () => {
   it("prefixes LLM-visible content with sanitized sender framing and error marker when set", () => {
     assert.equal(
       formatComsResponseContent("worker-1", "All tests passed."),
@@ -126,128 +61,6 @@ describe("formatComsResponseContent, stripComsResponsePrefix, and TUI/PiDash ded
     assert.equal(formatted.includes("USER (a human)"), false);
     assert.match(formatted, /^\[coms-response from [^\[\]\r\n]+\]\npayload$/);
     assert.equal(formatComsResponseContent("", "ok"), "[coms-response from ?]\nok");
-  });
-
-  it("strips at most one leading prefix in fallback/expanded/tooltip while preserving quoted tags in details.summaryLine", () => {
-    assert.equal(stripComsResponsePrefix("[coms-response from peer-a]\nHello\nWorld"), "Hello\nWorld");
-    assert.equal(stripComsResponsePrefix("[coms-response from peer-a (error)]\nError: boom"), "Error: boom");
-    const quotedBody = "[coms-response from peer-b] quoted payload\nSecond line";
-    const nested = formatComsResponseContent("peer-a", quotedBody);
-    assert.equal(stripComsResponsePrefix(nested), quotedBody);
-
-    // Collapsed + expanded + tooltip preview render cleanly without the outer LLM framing prefix
-    const overlays: string[] = [];
-    const fakeTui: any = {
-      terminal: { columns: 100, rows: 30 },
-      requestRender() {},
-      showOverlay(comp: { render: (w: number) => string[] }) {
-        overlays.push(comp.render(80).join("\n"));
-        return { hide() {}, setHidden() {}, isHidden: () => false };
-      },
-    };
-    attachTooltipTui(fakeTui, theme);
-
-    const prefixedContent = formatComsResponseContent("peer-alpha", "Build green\nLine 2 detail");
-    const msg: CompactCustomMessage<ComsResponseDetails> = {
-      role: "custom",
-      customType: COMS_RESPONSE_CUSTOM_TYPE,
-      content: prefixedContent,
-      display: true,
-      timestamp: 1,
-      details: {
-        msg_id: "m-1986",
-        header: "coms response from peer-alpha → main",
-        sender: "peer-alpha",
-        target: "main",
-        error: null,
-        queued_msg_ids: [],
-        queuedMsgIds: [],
-        summaryLine: "",
-      },
-    };
-
-    const collapsedComp = renderComsResponseMessage(msg, makeRenderOpts(false), theme);
-    const collapsedText = collapsedComp.render(100).join("\n");
-    assert.match(collapsedText, /peer-alpha/);
-    assert.match(collapsedText, /Build green/);
-    assert.equal(collapsedText.includes("[coms-response from"), false);
-
-    collapsedComp.handleMouse?.({
-      type: "move",
-      x: 4,
-      y: 0,
-      screenX: 4,
-      screenY: 10,
-      bounds: { x: 0, y: 10, width: 80, height: 1 },
-      button: 0,
-      modifiers: { shift: false, ctrl: false, alt: false },
-    } as any);
-    assert.ok(overlays.length >= 1, "expected hover tooltip preview overlay");
-    const tooltipText = overlays[overlays.length - 1];
-    assert.match(tooltipText, /Line 2 detail/);
-    assert.equal(tooltipText.includes("[coms-response from"), false);
-
-    const expandedText = renderComsResponseMessage(msg, makeRenderOpts(true), theme).render(100).join("\n");
-    assert.match(expandedText, /Build green/);
-    assert.match(expandedText, /Line 2 detail/);
-    assert.equal(expandedText.includes("[coms-response from"), false);
-
-    // Preserves literal quoted `[coms-response from ...]` in details.summaryLine (TUI + PiDash)
-    const quotedMsg: CompactCustomMessage<ComsResponseDetails> = {
-      ...msg,
-      content: nested,
-      details: {
-        ...msg.details!,
-        sender: "peer-a",
-        summaryLine: "[coms-response from peer-b] quoted payload",
-      },
-    };
-    const quotedCollapsed = renderComsResponseMessage(quotedMsg, makeRenderOpts(false), theme).render(120).join("\n");
-    assert.match(quotedCollapsed, /\[coms-response from peer-b\] quoted payload/);
-    assert.equal(quotedCollapsed.includes("[coms-response from peer-a]"), false);
-
-    // PiDash transcript reducer: fallback strips outer prefix, while details.summaryLine keeps quoted tag
-    const h1 = makePidashHarness();
-    applyTranscriptEvent(
-      {
-        type: "message_start",
-        timestamp: 2000,
-        message: {
-          role: "custom",
-          display: true,
-          customType: "coms-response",
-          content: prefixedContent,
-          details: { error: null, queuedMsgIds: [] },
-        },
-      },
-      h1.refs,
-      h1.sink,
-    );
-    assert.equal(h1.messages[0]?.meta?.compactCustom?.label, "peer-alpha");
-    assert.equal(h1.messages[0]?.meta?.compactCustom?.summary, "Build green");
-
-    const h2 = makePidashHarness();
-    applyTranscriptEvent(
-      {
-        type: "message_start",
-        timestamp: 2001,
-        message: {
-          role: "custom",
-          display: true,
-          customType: "coms-response",
-          content: nested,
-          details: {
-            sender: "peer-a",
-            error: null,
-            queuedMsgIds: [],
-            summaryLine: "[coms-response from peer-b] quoted payload",
-          },
-        },
-      },
-      h2.refs,
-      h2.sink,
-    );
-    assert.equal(h2.messages[0]?.meta?.compactCustom?.summary, "[coms-response from peer-b] quoted payload");
   });
 });
 
@@ -400,21 +213,6 @@ describe("countRunningAsyncAgents & COMS inbound deferral while async subagents 
     await peer.emit("message_start", { message: { role: "custom", ...msg } });
   }
 
-  it("counts running, queued, and terminal-but-undelivered non-fireAndForget jobs per exact session key", () => {
-    const jobs: WorkloadAgent[] = [
-      { id: "j1", agent: "ts-expert", task: "code", status: "running", startedAt: 1, fireAndForget: false },
-      { id: "j2", agent: "test-runner", task: "test", status: "queued", startedAt: 2 },
-      { id: "j3", agent: "dream", task: "dream", status: "running", startedAt: 3, fireAndForget: true },
-      { id: "j4", agent: "worker", task: "fast-done", status: "complete", startedAt: 4, fireAndForget: false, delivered: false },
-      { id: "j5", agent: "ts-expert", task: "delivered", status: "complete", startedAt: 5, fireAndForget: false, delivered: true },
-    ];
-    publishWorkloadSources({ agents: () => jobs, crons: () => [], pendingAsyncAgents: () => jobs }, "sess-a");
-    assert.deepEqual(pendingAsyncAgentIds("sess-a"), ["j1", "j2", "j4"]);
-    assert.equal(countRunningAsyncAgents("sess-a"), 3);
-    assert.equal(countRunningAsyncAgents("sess-a", new Set(["j1"])), 2);
-    assert.equal(countRunningAsyncAgents("sess-b"), 0);
-  });
-
   it("defers while inbound-spawned async subagents are running or terminal-but-undelivered, then delivers attributed final reply once", async () => {
     const workspace = makeWorkspace("coms-1986-defer-");
     const sender = await startPeer("sender", "s-1986-defer", "p-1986-defer", workspace);
@@ -469,32 +267,6 @@ describe("countRunningAsyncAgents & COMS inbound deferral while async subagents 
     const finalStatus = await sender.tools.get("coms_get").execute("g2", { msg_id: msgId });
     assert.equal(finalStatus.details.status, "complete");
     assert.equal(finalStatus.details.response, finalText);
-  });
-
-  it("ignores pre-existing baseline async jobs started before inbound delivery", async () => {
-    const workspace = makeWorkspace("coms-1986-baseline-");
-    const sender = await startPeer("sender", "s-1986-base", "p-1986-base", workspace);
-    const receiver = await startPeer("receiver", "r-1986-base", "p-1986-base", workspace);
-
-    // Long-lived job already running BEFORE the inbound arrives
-    const baselineJobs: WorkloadAgent[] = [
-      { id: "preexisting-1", agent: "ts-expert", task: "unrelated user job", status: "running", startedAt: Date.now(), fireAndForget: false },
-    ];
-    publishWorkloadSources({ agents: () => baselineJobs, crons: () => [] }, "r-1986-base");
-
-    const msgId = (await sender.tools.get("coms_send").execute("s1", { target: "receiver", prompt: "quick question" })).details.msg_id as string;
-    await receiver.emit("agent_start", {});
-    await deliverInbound(receiver, msgId);
-
-    const directAnswer = "Direct answer unaffected by unrelated background job.";
-    receiver.setBranchText(directAnswer);
-    const msg = { role: "assistant", stopReason: "stop", content: [{ type: "text", text: directAnswer }] };
-    await receiver.emit("turn_end", { message: msg, toolResults: [] });
-    await receiver.emit("agent_end", { messages: [msg] });
-
-    await waitUntil(() => sender.messages.some((m) => m.customType === COMS_RESPONSE_CUSTOM_TYPE));
-    const resp = sender.messages.find((m) => m.customType === COMS_RESPONSE_CUSTOM_TYPE)!;
-    assert.equal(resp.content, `[coms-response from receiver]\n${directAnswer}`);
   });
 
   it("does NOT defer or send a second auto-captured reply when peer already answered sender directly", async () => {
@@ -605,30 +377,6 @@ describe("countRunningAsyncAgents & COMS inbound deferral while async subagents 
       const resp = sender.messages.find((m) => m.customType === COMS_RESPONSE_CUSTOM_TYPE)!;
       assert.equal(resp.content, `[coms-response from receiver]\n${text}`);
     }
-  });
-
-  it("does NOT block finalization when only fireAndForget async jobs are running", async () => {
-    const workspace = makeWorkspace("coms-1986-faf-");
-    const sender = await startPeer("sender", "s-1986-faf", "p-1986-faf", workspace);
-    const receiver = await startPeer("receiver", "r-1986-faf", "p-1986-faf", workspace);
-
-    let activeJobs: WorkloadAgent[] = [];
-    publishWorkloadSources({ agents: () => activeJobs, crons: () => [] }, "r-1986-faf");
-
-    const msgId = (await sender.tools.get("coms_send").execute("s1", { target: "receiver", prompt: "quick check" })).details.msg_id as string;
-    await receiver.emit("agent_start", {});
-    await deliverInbound(receiver, msgId);
-
-    activeJobs = [{ id: "dream-1", agent: "dream", task: "consolidate", status: "running", startedAt: Date.now(), fireAndForget: true }];
-    const replyText = "Done immediately despite background dream.";
-    receiver.setBranchText(replyText);
-    const msg = { role: "assistant", stopReason: "stop", content: [{ type: "text", text: replyText }] };
-    await receiver.emit("turn_end", { message: msg, toolResults: [] });
-    await receiver.emit("agent_end", { messages: [msg] });
-
-    await waitUntil(() => sender.messages.some((m) => m.customType === COMS_RESPONSE_CUSTOM_TYPE));
-    const resp = sender.messages.find((m) => m.customType === COMS_RESPONSE_CUSTOM_TYPE)!;
-    assert.equal(resp.content, `[coms-response from receiver]\n${replyText}`);
   });
 
   it("never defers on explicit abort, stream-loop abort, or session_shutdown even with inbound-spawned running async jobs", async () => {

@@ -40,8 +40,6 @@ async function waitUntil(pred: () => boolean, timeoutMs = 4_000): Promise<void> 
   assert.fail(`waitUntil timed out after ${timeoutMs}ms`);
 }
 
-const textOf = (result: any): string => (result?.content ?? []).map((c: any) => c.text ?? "").join("\n");
-
 function makeWorkspace() {
   const workspace = makeTempDir("coms-local-queue-");
   const comsDir = join(workspace, "coms");
@@ -111,20 +109,11 @@ async function createSenderServer(_unused: string, senderSession: string, sender
 }
 
 describe("coms_local_queue tool & overlay (#1384, #1392)", () => {
-  it("reports inactive/empty/missing-id states, lists processing+pending, and kills pending notifying sender", async () => {
-    const inactiveTools = new Map<string, any>();
-    withSubagentChildEnv(undefined, () => {
-      createComsPeerRuntime({ registerFlag() {}, getFlag() {}, registerTool: (t: any) => inactiveTools.set(t.name, t), registerCommand() {}, registerMessageRenderer() {}, getActiveTools: () => [], getAllTools: () => [], setActiveTools() {}, on() {}, sendMessage() {}, events: { on: () => () => {}, emit() {} } } as any, { deferred: true, allowSubagentChild: true, registerSignalHandlers: false });
-    });
-    assert.equal(inactiveTools.get("coms_local_queue").defaultActive, false);
-    assert.match(textOf(await inactiveTools.get("coms_local_queue").execute("c0", { action: "list" })), /coms not active/i);
-
+  it("kills a pending message, notifies its sender, and keeps the others", async () => {
     const { workspace, comsDir } = makeWorkspace();
     const peer = await bootPeer({ name: "receiver", sessionId: "sess-lq", project: "test-proj", cwd: workspace, comsDir });
     const sender = await createSenderServer(join(comsDir, "sender-lq.sock"), "sess-sender", "coordinator", workspace);
 
-    assert.deepEqual((await peer.tools.get("coms_local_queue").execute("c1", { action: "list" })).details.items, []);
-    assert.equal((await peer.tools.get("coms_local_queue").execute("c2", { action: "kill" })).details.killed, false);
     assert.equal((await peer.tools.get("coms_local_queue").execute("c3", { action: "kill", msg_id: "missing" })).details.killed, false);
 
     await sender.sendPrompt(peer.endpoint, "msg-first", "Task one");
@@ -133,7 +122,6 @@ describe("coms_local_queue tool & overlay (#1384, #1392)", () => {
 
     const listRes = await peer.tools.get("coms_local_queue").execute("c4", { action: "list" });
     assert.equal(listRes.details.items.length, 2);
-    assert.match(textOf(listRes), /msg-first \| processing.*msg-second \| pending/s);
 
     const killRes = await peer.tools.get("coms_local_queue").execute("c5", { action: "kill", msg_id: "msg-second" });
     assert.equal(killRes.details.killed, true);

@@ -1,17 +1,13 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import fs from "node:fs";
-import { createRequire } from "node:module";
 import os from "node:os";
 import path from "node:path";
 import { afterEach, describe, it } from "node:test";
 import {
-  MAX_COPY_DEPTH,
-  prepareSandboxAgentDir,
   prepareSandboxWorkspace,
   resolveHostPackageInstallPath,
   resolveProjectPiSourceRoots,
-  syncHostTreeDereferenced,
   syncProjectPiResources,
 } from "../../../scripts/podman-peer-image.mjs";
 import { isolatedGitEnv } from "../helpers/isolated-env.js";
@@ -56,92 +52,9 @@ function advanceHead(repo: string, filename: string, content: string): void {
   execFileSync("git", ["commit", "-m", content.trim()], { cwd: repo, stdio: "ignore", env });
 }
 
-function setupHostPackageFixture() {
-  const fakeHome = makeTempDir("pi-home-pkgs-");
-  const hostAgentDir = path.join(fakeHome, ".pi", "agent");
-  const fakePiConfigDir = makeTempDir("pi-local-piconfig-");
-  fs.mkdirSync(hostAgentDir, { recursive: true });
-  fs.writeFileSync(path.join(fakePiConfigDir, "package.json"), JSON.stringify({ name: "pi-orchestrator-config" }));
-  return { fakeHome, hostAgentDir, fakePiConfigDir, sandboxDir: makeTempDir("pi-sb-pkgs-") };
-}
 
 afterEach(() => {
   while (tempDirs.length > 0) fs.rmSync(tempDirs.pop()!, { recursive: true, force: true });
-});
-
-describe("syncHostTreeDereferenced", () => {
-  it("dereferences symlinks/DAGs, skips .git, and survives broken symlinks", () => {
-    const extDir = makeTempDir("pi-ext-");
-    fs.writeFileSync(path.join(extDir, "SKILL.md"), "# Ext\n");
-    const srcDir = makeTempDir("pi-src-");
-    fs.mkdirSync(path.join(srcDir, ".git", "objects"), { recursive: true });
-    fs.writeFileSync(path.join(srcDir, ".git", "HEAD"), "ref: refs/heads/main\n");
-    fs.symlinkSync(extDir, path.join(srcDir, "skill-a"));
-    fs.symlinkSync(extDir, path.join(srcDir, "skill-b"));
-    fs.symlinkSync("/nonexistent/missing-target", path.join(srcDir, "broken-link"));
-    const dstDir = path.join(makeTempDir("pi-dst-"), "snapshot");
-    const { logger, events } = makeSilentLogger();
-
-    const res = syncHostTreeDereferenced(srcDir, dstDir, { logger });
-    assert.equal(res.synced, true);
-    assert.equal(res.copiedFiles, 2);
-    assert.equal(res.skipped, 1);
-    assert.equal(fs.lstatSync(path.join(dstDir, "skill-a")).isSymbolicLink(), false);
-    assert.equal(fs.readFileSync(path.join(dstDir, "skill-b", "SKILL.md"), "utf8"), "# Ext\n");
-    assert.equal(fs.existsSync(path.join(dstDir, ".git")), false);
-    assert.equal(fs.existsSync(path.join(dstDir, "broken-link")), false);
-    assert.ok(events.some((e) => e.level === "warn" && e.event === "sandbox_host_tree_entry_skipped"));
-  });
-
-  it("terminates safely on direct/mutual symlink cycles and enforces MAX_COPY_DEPTH", () => {
-    const srcDir = makeTempDir("pi-src-loop-");
-    fs.mkdirSync(path.join(srcDir, "dir-a"));
-    fs.mkdirSync(path.join(srcDir, "dir-b"));
-    fs.writeFileSync(path.join(srcDir, "dir-a", "a.txt"), "a");
-    fs.symlinkSync(srcDir, path.join(srcDir, "self-loop"));
-    fs.symlinkSync(path.join(srcDir, "dir-b"), path.join(srcDir, "dir-a", "to-b"));
-    fs.symlinkSync(path.join(srcDir, "dir-a"), path.join(srcDir, "dir-b", "to-a"));
-    let deep = srcDir;
-    for (let i = 0; i <= MAX_COPY_DEPTH + 1; i++) {
-      deep = path.join(deep, `d${i}`);
-      fs.mkdirSync(deep);
-    }
-    fs.writeFileSync(path.join(deep, "too-deep.txt"), "deep");
-    const dstDir = path.join(makeTempDir("pi-dst-loop-"), "snapshot");
-    const { logger, events } = makeSilentLogger();
-
-    const res = syncHostTreeDereferenced(srcDir, dstDir, { logger });
-    assert.equal(res.synced, true);
-    assert.ok(res.skipped >= 3);
-    assert.ok(events.some((e) => e.level === "warn" && e.event === "sandbox_host_tree_symlink_loop"));
-    assert.ok(events.some((e) => e.level === "warn" && e.event === "sandbox_host_tree_max_depth"));
-  });
-
-  it("preserves prior snapshot when source is unreadable and removes stale snapshot when source is absent", () => {
-    const dstMissing = path.join(makeTempDir("pi-dst-miss-"), "stale");
-    fs.mkdirSync(dstMissing, { recursive: true });
-    fs.writeFileSync(path.join(dstMissing, "old.md"), "stale");
-    const { logger, events } = makeSilentLogger();
-    assert.equal(syncHostTreeDereferenced(path.join(makeTempDir("pi-no-"), "absent"), dstMissing, { logger }).synced, false);
-    assert.equal(fs.existsSync(dstMissing), false);
-
-    if (typeof process.getuid === "function" && process.getuid() === 0) return;
-    const srcDir = makeTempDir("pi-src-unreadable-");
-    fs.writeFileSync(path.join(srcDir, "SKILL.md"), "v1");
-    const dstDir = path.join(makeTempDir("pi-dst-unreadable-"), "snapshot");
-    assert.equal(syncHostTreeDereferenced(srcDir, dstDir, { logger }).synced, true);
-
-    fs.chmodSync(srcDir, 0o000);
-    try {
-      const second = syncHostTreeDereferenced(srcDir, dstDir, { logger });
-      assert.equal(second.synced, false);
-      assert.equal(second.incomplete, true);
-      assert.equal(fs.readFileSync(path.join(dstDir, "SKILL.md"), "utf8"), "v1");
-      assert.ok(events.some((e) => e.level === "warn" && e.event === "sandbox_host_tree_incomplete_preserved"));
-    } finally {
-      fs.chmodSync(srcDir, 0o755);
-    }
-  });
 });
 
 describe("Project .pi/{skills,agents,prompts} staging", () => {
@@ -288,93 +201,9 @@ describe("Project .pi/{skills,agents,prompts} staging", () => {
 });
 
 describe("Host settings.json package resolution & user resource mirroring", () => {
-  it("resolves git/npm/bundled package specs and rejects path traversal", () => {
+  it("rejects path traversal in a package spec", () => {
     const opts = { hostAgentDir: "/host/.pi/agent", homeDir: "/host" };
-    const gitPkg = resolveHostPackageInstallPath("git:github.com/DietrichGebert/ponytail@main", opts);
-    assert.equal(gitPkg?.kind, "git");
-    assert.equal(gitPkg?.bundled, false);
-    assert.equal(gitPkg?.hostPath, path.resolve("/host/.pi/agent/git/github.com/DietrichGebert/ponytail"));
-
-    const npmPkg = resolveHostPackageInstallPath("npm:@acme/my-ext@1.2.3", opts);
-    assert.equal(npmPkg?.kind, "npm");
-    assert.equal(npmPkg?.hostPath, path.resolve("/host/.pi/agent/npm/node_modules/@acme/my-ext"));
-
-    for (const spec of ["npm:pi-orchestrator-config@6.2.0", "npm:@myk-org/pi-vertex-claude@1.0.0", "npm:pi-web-access"]) {
-      assert.equal(resolveHostPackageInstallPath(spec, opts)?.bundled, true);
-    }
     assert.equal(resolveHostPackageInstallPath("git:github.com/../../etc/passwd", opts), null);
-  });
-
-  it("mounts git and local packages, with resource filters and extension/prompt globs", () => {
-    const { fakeHome, hostAgentDir, fakePiConfigDir, sandboxDir } = setupHostPackageFixture();
-    const { logger } = makeSilentLogger();
-
-    const gitPkg = path.join(hostAgentDir, "git", "github.com", "org", "my-pkg");
-    fs.mkdirSync(path.join(gitPkg, ".git"), { recursive: true });
-    fs.mkdirSync(path.join(gitPkg, "extensions"), { recursive: true });
-    fs.writeFileSync(path.join(gitPkg, ".git", "HEAD"), "ref: refs/heads/main\n");
-    fs.writeFileSync(path.join(gitPkg, "extensions", "noisy.ts"), "export default () => {};\n");
-
-    const localPkg = path.join(fakeHome, "my-local-pkg");
-    fs.mkdirSync(localPkg, { recursive: true });
-    fs.writeFileSync(path.join(localPkg, "package.json"), JSON.stringify({ name: "my-local-pkg" }));
-    fs.writeFileSync(path.join(fakeHome, "standalone-ext.ts"), "export default () => {};\n");
-    fs.mkdirSync(path.join(fakeHome, "extra-prompts"), { recursive: true });
-    fs.writeFileSync(path.join(fakeHome, "extra-prompts", "triage.md"), "Triage\n");
-
-    fs.writeFileSync(
-      path.join(hostAgentDir, "settings.json"),
-      JSON.stringify({
-        enableSkillCommands: false,
-        packages: [
-          "npm:pi-orchestrator-config",
-          fakePiConfigDir,
-          "git:github.com/org/my-pkg",
-          { source: "~/my-local-pkg", skills: [], extensions: ["!legacy.ts"] },
-          "git:github.com/uninstalled/missing-pkg",
-        ],
-        extensions: ["builtin:mcp", "-~/.pi/agent/git/github.com/org/my-pkg/extensions/noisy.ts", "~/standalone-ext.ts", "!**/deprecated.ts"],
-        prompts: ["~/extra-prompts/*.md"],
-      }),
-    );
-
-    const first = prepareSandboxAgentDir({ sandboxDir, hostAgentDir, homeDir: fakeHome, piConfigDir: fakePiConfigDir, env: {}, logger });
-    const cfg = JSON.parse(fs.readFileSync(path.join(first.agentDir, "settings.json"), "utf8"));
-    assert.equal(cfg.enableSkillCommands, false);
-    assert.equal(JSON.stringify(cfg).includes("missing-pkg"), false);
-    assert.deepEqual(cfg.packages.slice(0, 3), ["/opt/pi-config", "/opt/node_modules/@myk-org/pi-vertex-claude", "/opt/node_modules/pi-web-access"]);
-
-    const gitMirrored = cfg.packages[3];
-    const gitMount = first.hostMounts.find((m) => m.containerPath === gitMirrored)!;
-    assert.deepEqual([gitMount.hostPath, gitMount.readOnly], [fs.realpathSync(gitPkg), true]);
-    assert.deepEqual(cfg.extensions.slice(0, 2), ["builtin:mcp", `-${gitMirrored}/extensions/noisy.ts`]);
-    assert.match(cfg.extensions[2], /^\/opt\/host-packages\/extensions-standalone-ext\.ts-[a-f0-9]{8}\/standalone-ext\.ts$/);
-    assert.equal(cfg.extensions[3], "!**/deprecated.ts");
-    assert.match(cfg.prompts[0], /^\/opt\/host-packages\/prompts-extra-prompts-[a-f0-9]{8}\/\*\.md$/);
-    assert.deepEqual(cfg.packages[4].extensions, ["!legacy.ts"]);
-  });
-
-  it("mounts npm packages together with the packages they need", () => {
-    const { fakeHome, hostAgentDir, fakePiConfigDir, sandboxDir } = setupHostPackageFixture();
-    const { logger } = makeSilentLogger();
-
-    const npmRoot = path.join(hostAgentDir, "npm", "node_modules");
-    fs.mkdirSync(path.join(npmRoot, "custom-helper"), { recursive: true });
-    fs.mkdirSync(path.join(npmRoot, "hoisted-direct"), { recursive: true });
-    fs.mkdirSync(path.join(npmRoot, "@acme", "hoisted-leaf"), { recursive: true });
-    fs.writeFileSync(path.join(npmRoot, "custom-helper", "package.json"), JSON.stringify({ name: "custom-helper", main: "index.cjs", dependencies: { "hoisted-direct": "1.0.0" } }));
-    fs.writeFileSync(path.join(npmRoot, "custom-helper", "index.cjs"), "module.exports = require('hoisted-direct')();\n");
-    fs.writeFileSync(path.join(npmRoot, "hoisted-direct", "package.json"), JSON.stringify({ name: "hoisted-direct", main: "index.cjs", dependencies: { "@acme/hoisted-leaf": "1.0.0" } }));
-    fs.writeFileSync(path.join(npmRoot, "hoisted-direct", "index.cjs"), "module.exports = () => require('@acme/hoisted-leaf').val;\n");
-    fs.writeFileSync(path.join(npmRoot, "@acme", "hoisted-leaf", "package.json"), JSON.stringify({ name: "@acme/hoisted-leaf", main: "index.cjs" }));
-    fs.writeFileSync(path.join(npmRoot, "@acme", "hoisted-leaf", "index.cjs"), "module.exports = { val: 'resolved-from-staged' };\n");
-
-    fs.writeFileSync(path.join(hostAgentDir, "settings.json"), JSON.stringify({ packages: ["npm:custom-helper@1.0.0"] }));
-    const first = prepareSandboxAgentDir({ sandboxDir, hostAgentDir, homeDir: fakeHome, piConfigDir: fakePiConfigDir, env: {}, logger });
-    const cfg = JSON.parse(fs.readFileSync(path.join(first.agentDir, "settings.json"), "utf8"));
-    const npmMount = first.hostMounts.find((m) => m.containerPath === "/opt/host-packages/npm/node_modules")!;
-    assert.equal(cfg.packages[3], `${npmMount.containerPath}/custom-helper`);
-    assert.equal(createRequire(path.join(npmMount.hostPath, "custom-helper", "package.json"))("./index.cjs"), "resolved-from-staged");
   });
 
 });

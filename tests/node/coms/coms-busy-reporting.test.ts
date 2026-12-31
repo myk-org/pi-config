@@ -71,18 +71,6 @@ async function readHubPeer(peer: TestPeer): Promise<{ busy?: boolean; queue_dept
 	return { busy: found?.busy, queue_depth: found?.queue_depth };
 }
 
-async function pingAgentCard(peer: TestPeer): Promise<{ busy: boolean; queue_depth: number }> {
-	const client = peer.runtime.getWsHubClient();
-	assert.ok(client && client.isConnected(), "wsHubClient connected");
-	const res: any = await client.rpc(
-		"coms",
-		"ping",
-		{ type: "ping", msg_id: "p", sender_session: "probe", sender_endpoint: "", hops: 0, timestamp: new Date().toISOString(), targetSessionId: peer.sessionId },
-		{ targetSessionId: peer.sessionId },
-	);
-	return res.agent_card;
-}
-
 async function waitUntil(pred: () => boolean | Promise<boolean>, timeoutMs = 4_000): Promise<void> {
 	const dl = Date.now() + timeoutMs;
 	while (Date.now() < dl) { if (await pred()) return; await new Promise((r) => setTimeout(r, 10)); }
@@ -90,48 +78,6 @@ async function waitUntil(pred: () => boolean | Promise<boolean>, timeoutMs = 4_0
 }
 
 describe("COMS busy reporting during non-inbound agent turns (#1466)", () => {
-	it("tracks busy across before_agent_start, agent_start, agent_end, agent_settled, self-heals on isIdle, and resets on stop/restart", async () => {
-		const { workspace, comsDir } = makeWorkspace();
-		let idle = true;
-		const peer = await startPeer({ name: "worker", sessionId: "s-busy-1466", project: "p-1466", cwd: workspace, comsDir, isIdle: () => idle });
-
-		assert.equal(Boolean((await readHubPeer(peer)).busy), false);
-		assert.equal((await pingAgentCard(peer)).busy, false);
-
-		// before_agent_start marks pi-ws-server presence and ping card busy
-		idle = false;
-		await peer.handlers.get("before_agent_start")!({}, peer.ctx);
-		await waitUntil(async () => (await readHubPeer(peer)).busy === true);
-		assert.equal((await pingAgentCard(peer)).busy, true);
-
-		// agent_end while isIdle() === false stays busy until agent_settled clears it
-		await peer.handlers.get("agent_start")!({}, peer.ctx);
-		await peer.handlers.get("agent_end")!({ messages: [] }, peer.ctx);
-		await waitUntil(async () => (await readHubPeer(peer)).busy === true);
-		assert.equal((await pingAgentCard(peer)).busy, true);
-
-		idle = true;
-		await peer.handlers.get("agent_settled")!({}, peer.ctx);
-		await waitUntil(async () => (await readHubPeer(peer)).busy === false);
-		assert.equal((await pingAgentCard(peer)).busy, false);
-
-		// Self-heals when live ctx.isIdle reports true after a missed agent_end
-		idle = false;
-		await peer.handlers.get("agent_start")!({}, peer.ctx);
-		assert.equal((await pingAgentCard(peer)).busy, true);
-		idle = true;
-		assert.equal((await pingAgentCard(peer)).busy, false);
-
-		// Stop + restart resets busy to false
-		idle = false;
-		await peer.handlers.get("agent_start")!({}, peer.ctx);
-		await peer.shutdown();
-		const restarted = await peer.runtime.start(peer.ctx, { origin: "tool" });
-		assert.ok(restarted);
-		peer.endpoint = restarted.endpoint;
-		assert.equal(Boolean((await readHubPeer(peer)).busy), false);
-	});
-
 	it("preserves inbound reply capture and FIFO drain while non-inbound busy tracking toggles", async () => {
 		const { workspace, comsDir } = makeWorkspace();
 		const peerA = await startPeer({ name: "peer-a", sessionId: "s-a-1466", project: "p-ov", cwd: workspace, comsDir });

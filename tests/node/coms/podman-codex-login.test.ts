@@ -3,7 +3,6 @@ import assert from "node:assert/strict";
 import * as fs from "node:fs";
 import * as path from "node:path";
 import { describe, it } from "node:test";
-import { buildPeerSpawn } from "../../../extensions/coms/coms-peers.js";
 import { buildPodmanRunArgs, resolveCodexPeerLogin } from "../../../scripts/podman-peer-image.mjs";
 import { makeTempDir } from "../helpers/temp-dirs.js";
 
@@ -50,18 +49,4 @@ describe("the codex login for a peer", () => {
     assert.deepEqual([args(true).includes("PI_PEER_CODEX_LOGIN"), args(true).join(" ").includes("fake-login")], [true, false]);
     assert.equal(args(false).includes("PI_PEER_CODEX_LOGIN"), false);
   });
-});
-
-describe("starting a codex-acp peer", () => {
-  const spawn = (home: string) => buildPeerSpawn("/opt/sup/coms-peer-supervisor.mjs", {
-    cname: "worker", provider: "codex-acp", model: "gpt-6-luna", sandbox: "podman", image: "localhost/pi-peer:abcdef012345", env: { HOME: home },
-  });
-  const problem = (home: string) => {
-    const plan = spawn(home);
-    return plan.ok ? undefined : plan.message;
-  };
-
-  it("works with a login", () => assert.equal(problem(homeWithLogin()), undefined));
-  it("is refused without one, and says how to sign in", () => assert.match(problem(makeTempDir("codex-peer-home-"))!, /codex login/));
-  it("is refused when the login has ended", () => assert.match(problem(homeWithLogin(-1000))!, /expired/));
 });

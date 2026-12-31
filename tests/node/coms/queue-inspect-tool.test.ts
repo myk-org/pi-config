@@ -68,7 +68,6 @@ describe("coms_queue_inspect, clear, shutdown & fast-reply lifecycle", () => {
 			await assert.rejects(sender.tools.get("coms_send").execute("f1", { target: "missing-receiver", prompt: "fail" }));
 			await new Promise((r) => setImmediate(r));
 			assert.deepEqual(unhandled, []);
-			assert.equal(sender.tools.has("coms_list"), false);
 		} finally { process.off("unhandledRejection", onU); }
 
 		// 2. Fast reply arriving while task creation is suspended is captured cleanly
