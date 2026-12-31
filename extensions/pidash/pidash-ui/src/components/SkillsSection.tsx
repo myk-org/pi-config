@@ -13,6 +13,8 @@ export interface SkillApiEntry {
   adoptable: boolean;
   adopted: boolean;
   requireBeforeWork: boolean;
+  /** Adopted, but not improved with the current version of the skill-builder skill. */
+  outdated: boolean;
 }
 
 export interface SkillsApiData {
@@ -25,6 +27,9 @@ export interface SkillsApiData {
   adopted: string[];
   unmarkedAdoptable: string[];
   requireBeforeWork: string[];
+  builderVersion: number | null;
+  outdatedCount: number;
+  outdated: string[];
 }
 
 export function formatSkillsCopyText(data: SkillsApiData | null): string {
@@ -45,6 +50,7 @@ function normalizeSkillEntry(raw: unknown): SkillApiEntry | null {
     adoptable: Boolean(r.adoptable),
     adopted: Boolean(r.adopted),
     requireBeforeWork: Boolean(r.requireBeforeWork),
+    outdated: Boolean(r.outdated),
   };
 }
 
@@ -102,6 +108,7 @@ export function SkillsSection({ activeCwd }: { activeCwd?: string | null } = {})
       const requireBeforeWork = Array.isArray(raw.requireBeforeWork)
         ? raw.requireBeforeWork.filter((s): s is string => typeof s === "string")
         : loaded.filter((s) => s.requireBeforeWork).map((s) => s.name);
+      const outdated = loaded.filter((s) => s.outdated).map((s) => s.name);
 
       setData({
         cwd: typeof raw.cwd === "string" ? raw.cwd : activeCwd ?? "",
@@ -122,6 +129,9 @@ export function SkillsSection({ activeCwd }: { activeCwd?: string | null } = {})
         adopted,
         unmarkedAdoptable,
         requireBeforeWork,
+        builderVersion: typeof raw.builderVersion === "number" ? raw.builderVersion : null,
+        outdatedCount: outdated.length,
+        outdated,
       });
     } catch (err) {
       if (seq !== requestSeqRef.current || controller.signal.aborted) return;
@@ -211,6 +221,7 @@ export function SkillsSection({ activeCwd }: { activeCwd?: string | null } = {})
               {" · "}Adopted: <span className="font-mono text-foreground">{data.adoptedCount}</span>
               {" · "}Require before work:{" "}
               <span className="font-mono text-foreground">{data.requireBeforeWorkCount}</span>
+              {" · "}Outdated: <span className="font-mono text-foreground">{data.outdatedCount}</span>
             </div>
           )}
 
@@ -233,6 +244,15 @@ export function SkillsSection({ activeCwd }: { activeCwd?: string | null } = {})
                     {skill.adopted && (
                       <span className="px-1 py-0.5 rounded border border-green-500/30 bg-green-500/10 text-green-600 dark:text-green-400">
                         adopted
+                      </span>
+                    )}
+                    {skill.outdated && (
+                      <span
+                        data-badge="outdated"
+                        title={`Not improved with skill-builder version ${data.builderVersion}`}
+                        className="px-1 py-0.5 rounded border border-amber-500/30 bg-amber-500/10 text-amber-600 dark:text-amber-400"
+                      >
+                        outdated
                       </span>
                     )}
                     {skill.requireBeforeWork && (

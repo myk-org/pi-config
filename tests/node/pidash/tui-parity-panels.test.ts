@@ -2131,6 +2131,7 @@ describe("SkillsSection (#2058)", () => {
         adoptable: true,
         adopted: true,
         requireBeforeWork: true,
+        outdated: true,
       },
       {
         name: "lint-guide",
@@ -2139,6 +2140,7 @@ describe("SkillsSection (#2058)", () => {
         adoptable: true,
         adopted: false,
         requireBeforeWork: false,
+        outdated: false,
       },
       {
         name: "release-checklist-with-a-very-long-untruncated-identifier",
@@ -2147,11 +2149,15 @@ describe("SkillsSection (#2058)", () => {
         adoptable: false,
         adopted: false,
         requireBeforeWork: false,
+        outdated: false,
       },
     ],
     adopted: ["team-workflow"],
     unmarkedAdoptable: ["lint-guide"],
     requireBeforeWork: ["team-workflow"],
+    builderVersion: 1,
+    outdatedCount: 1,
+    outdated: ["team-workflow"],
   });
 
   it("formatSkillsCopyText returns fallback when skills data is null", () => {
@@ -2248,6 +2254,8 @@ describe("SkillsSection (#2058)", () => {
       assert.match(text, /Total:\s*3/);
       assert.match(text, /Adopted:\s*1/);
       assert.match(text, /Require before work:\s*1/);
+      assert.match(text, /Outdated:\s*1/);
+      assert.equal(elements(details, "span").filter((s) => s.getAttribute("data-badge") === "outdated").length, 1);
       assert.ok(text.includes("team-workflow"));
       assert.ok(text.includes("lint-guide"));
       assert.ok(text.includes("release-checklist-with-a-very-long-untruncated-identifier"));

@@ -67,7 +67,13 @@ import { readLastLogSweep, type LogSweepResult } from "../extensions/shared/log-
 import { createLogger } from "../extensions/shared/logger.ts";
 import { extractAgentDirFromArgv, normalizeAgentDir } from "../extensions/shared/pi-agent-dir-parser.mjs";
 import { MIN_PI_VERSION, getPiVersion } from "../extensions/shared/pi-version.ts";
-import { hasRequireBeforeWork, readFrontmatterBlock } from "../extensions/shared/skill-frontmatter.ts";
+import {
+  BUILDER_VERSION_KEY,
+  hasRequireBeforeWork,
+  readFrontmatterBlock,
+  readFrontmatterNumber,
+  SKILL_BUILDER_TAG,
+} from "../extensions/shared/skill-frontmatter.ts";
 import { tryResolveTargetPeerImageSync } from "../extensions/shared/podman-image-target.ts";
 import {
   buildRemoteMachineImageStatusView,
@@ -2677,8 +2683,15 @@ export function collectSkills(deps: PidashApiDeps, cwd: string) {
       adoptable: boolean;
       adopted: boolean;
       requireBeforeWork: boolean;
+      outdated: boolean;
     }
   >();
+  let builderVersion: number | null = null;
+  try {
+    builderVersion = readFrontmatterNumber(readFrontmatterBlock(path.join(packageSkillsDir, "skill-builder", "SKILL.md")), BUILDER_VERSION_KEY);
+  } catch (err: any) {
+    log.debug("skill_builder_read_failed", { error: String(err?.message ?? err) });
+  }
 
   for (const root of roots) {
     let entries: fs.Dirent[];
@@ -2710,6 +2723,7 @@ export function collectSkills(deps: PidashApiDeps, cwd: string) {
         adoptable,
         adopted,
         requireBeforeWork,
+        outdated: adopted && builderVersion !== null && (readFrontmatterNumber(content, SKILL_BUILDER_TAG) ?? 0) < builderVersion,
       });
     }
   }
@@ -2718,6 +2732,7 @@ export function collectSkills(deps: PidashApiDeps, cwd: string) {
   const adopted = loaded.filter((s) => s.adopted).map((s) => s.name);
   const unmarkedAdoptable = loaded.filter((s) => s.adoptable && !s.adopted).map((s) => s.name);
   const requireBeforeWorkNames = loaded.filter((s) => s.requireBeforeWork).map((s) => s.name);
+  const outdated = loaded.filter((s) => s.outdated).map((s) => s.name);
 
   return {
     cwd,
@@ -2729,6 +2744,9 @@ export function collectSkills(deps: PidashApiDeps, cwd: string) {
     adopted,
     unmarkedAdoptable,
     requireBeforeWork: requireBeforeWorkNames,
+    builderVersion,
+    outdatedCount: outdated.length,
+    outdated,
   };
 }
 

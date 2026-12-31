@@ -4,7 +4,7 @@
  * Non-blocking skill maintenance: `/adopt-skill` marks any non-package loaded skill
  * (`skill-maintenance: auto`), brand-new `.pi/skills/<name>/SKILL.md` writes auto-adopt,
  * adopted skills steer mid-turn on failure, and edits record provenance + a one-line
- * turn summary. No `write`/`edit` or `bash` tool call is ever blocked.
+ * turn summary. The check for outdated skills is in `skill-builder-gate.test.ts`.
  */
 
 import { describe, it, afterEach } from "node:test";
@@ -1061,15 +1061,14 @@ describe("registerSkillMaintenance", () => {
     emit("turn_end", {}, ctx);
   });
 
-  it("registers nothing when PI_SUBAGENT_CHILD=1 (#1864)", () => {
+  it("registers no command and no tool when PI_SUBAGENT_CHILD=1 (#1864)", () => {
     invalidateSkillMaintenanceCache();
-    const { pi, handlers, commands, tools } = createMockPi(() => []);
+    const { pi, commands, tools } = createMockPi(() => []);
 
     withSubagentChildEnv("1", () => {
       registerSkillMaintenance(pi);
     });
 
-    assert.equal(handlers.size, 0, "expected zero event listeners registered for subagent child");
     assert.equal(commands.size, 0, "expected /adopt-skill not registered for subagent child");
     assert.equal(tools.size, 0, "expected skill_adopt not registered for subagent child");
   });

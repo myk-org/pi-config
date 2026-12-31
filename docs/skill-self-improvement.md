@@ -3,8 +3,7 @@
 A skill is an instruction file a future session reads instead of rediscovering a workflow. It rots when
 the code it documents moves: a renamed flag, a deleted script, a step that now fails.
 
-Skill maintenance keeps your adopted skills true while you work, without a background model call or
-blocking tool guards:
+Skill maintenance keeps your adopted skills true while you work, without a background model call:
 
 - Pi's built-in `pi.getCommands()` supplies every skill loaded into the session (project `.pi/skills/` and
   `.agents/skills/`, user-global `~/.pi/agent/skills/` and `~/.agents/skills/`, and symlinked shared skills),
@@ -13,7 +12,8 @@ blocking tool guards:
 - while you use an adopted skill, a failed step triggers one mid-turn steer nudge to fix it;
 - `write`/`edit`/`multi_edit` skill changes across all scopes (plus direct `.pi/skills/` tree diffs) are
   recorded in `.pi/data/skill-review.jsonl` and summarized in one line at turn end;
-- no `write`/`edit` or `bash` calls are ever blocked.
+- a skill that does not follow the current rules for skills is
+  [improved before it is changed](#outdated-skills-are-improved-first).
 
 ## The Marker
 
@@ -53,6 +53,45 @@ prepends the instruction that tells an agent what adoption asks of it:
 Shipped package skills (`origin === "package"`, paths under `node_modules/.../skills/`, or symlinks pointing
 to a registered package skill) are excluded from `/adopt-skill`. Re-running on a maintained skill answers
 *already maintained*.
+
+## Outdated Skills Are Improved First
+
+The bundled `skill-builder` skill holds the rules for good skills. It has a version, and each skill that was created or
+improved with it records that version in its frontmatter:
+
+```markdown
+---
+name: searxng
+description: Search with the local SearXNG instance. Use for web search.
+skill-maintenance: auto
+skill-builder: 1
+---
+```
+
+Before an agent changes a file of an adopted skill, Pi compares the two:
+
+| `skill-builder` in the skill | What happens |
+| --- | --- |
+| Same as the builder, or newer | The change goes on |
+| Missing or older | The first change is refused, and the agent gets the builder's instructions. It improves the skill, finishes with `skill_adopt(action="improved", name="<name>")`, and then makes its change |
+
+- **Once per skill:** after the refusal, the skill is open for the rest of the session. The improvement costs time and tokens,
+  but only once for each skill and builder version.
+- **The version is written by code only:** `skill_adopt(action="improved")` first runs the builder's `skillstat.py --check`,
+  which fails for a broken frontmatter, a wrong name, a missing description or a missing file of the skill. A version that an
+  agent writes itself is put back.
+- **Unfinished work:** when an agent changed an opened skill and ends without the last step, it gets one message to finish.
+- **New skills** are open at once and finish with the same call.
+- **Subagents,** and so the dream pass, cannot improve a skill. They are refused and report it to the main session.
+- **Not checked:** skills without `skill-maintenance: auto`, skills of packages, skills that are a single file, and every
+  skill when `skill-builder` is not loaded. `/adopt-skill`, removing a skill, and Git commands such as `git pull` stay free.
+
+> [!NOTE]
+> Shell commands are checked by their text: redirects, `tee`, `sed -i`, `cp`, `mv` and similar, and inline Python or Node
+> code. A script that builds the path itself, or that is already on disk, is not recognized.
+
+The version of the builder goes up only when its rules for skills change, not with each release. PiDash shows an `outdated`
+badge in the **Skills** details, and `GET /api/skills` has `builderVersion`, `outdated` and `outdatedCount`.
 
 ## Mid-Turn Nudge
 

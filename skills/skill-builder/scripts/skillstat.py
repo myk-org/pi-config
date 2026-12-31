@@ -3,6 +3,7 @@
 
 skillstat.py PATH...          a skill folder, or a folder of skills
 skillstat.py --use PATH...    also how many sessions read each skill in the last 30 days (Pi and Claude Code logs)
+skillstat.py --check PATH...  exit code 1 when the frontmatter is broken or a file of the skill is missing
 """
 
 import argparse
@@ -14,6 +15,7 @@ import time
 
 HOME = pathlib.Path.home()
 LOGS = (HOME / ".pi/agent/sessions", HOME / ".claude/projects")
+OWN_FILES = tuple(f"missing: {folder}/" for folder in ("scripts", "references", "areas"))
 # Words at the start of a shell line that are no programs to look for.
 SHELL = set(
     "if then else elif fi for while do done case esac function return exit export local set unset cd echo test"
@@ -104,9 +106,17 @@ def usage(names: list[str]) -> dict[str, int]:
     return count
 
 
+def is_error(problem: str) -> bool:
+    """Something in the skill itself. Other paths and programs may exist only on another machine."""
+    if problem.startswith("no such program"):
+        return False
+    return not problem.startswith("missing: ") or problem.startswith(OWN_FILES)
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--use", action="store_true")
+    ap.add_argument("--check", action="store_true")
     ap.add_argument("paths", nargs="+")
     args = ap.parse_args()
     found = skills(args.paths)
@@ -117,6 +127,7 @@ def main() -> int:
         f"{'skill':34} {'SKILL.md':>9} {'~tokens':>8} {'descr.':>7} {'other files':>12}"
         + (f" {'sessions/30d':>13}" if args.use else "")
     )
+    failed = False
     for folder in found:
         text = (folder / "SKILL.md").read_text(errors="replace")
         size = len(text.encode())
@@ -128,10 +139,11 @@ def main() -> int:
         )
         for problem in problems(folder, text):
             print(f"    ! {problem}")
+            failed = failed or is_error(problem)
     names = [f.name for f in found]
     if args.use and (twice := sorted({n for n in names if names.count(n) > 1})):
         print(f"Same name in two folders, so their sessions are counted together: {', '.join(twice)}")
-    return 0
+    return int(args.check and failed)
 
 
 if __name__ == "__main__":

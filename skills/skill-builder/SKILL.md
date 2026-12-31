@@ -1,6 +1,7 @@
 ---
 name: skill-builder
 description: "Create and improve skills. Use when asked to create or save a skill, keep a workflow for later, or improve, optimize, clean up or shorten a SKILL.md ('/create-skill', '/improve-skill')."
+builder-version: 1
 ---
 
 # Build skills
@@ -23,7 +24,8 @@ after it was loaded, and each step it describes costs a model turn. The last one
 4. **Write `SKILL.md`**, and a script for steps that always go the same way.
 5. **Check:** `python3 <this folder>/scripts/skillstat.py <skill folder>` shows the size, missing files and unknown
    programs. Run every command that changes nothing.
-6. **Tell the user** the path, and that `/reload` makes the skill available.
+6. **Finish:** `skill_adopt(action="improved", name="<name>")` runs this check and records the builder's version in the skill.
+7. **Tell the user** the path, and that `/reload` makes the skill available.
 
 ```markdown
 ---
@@ -50,6 +52,8 @@ skill-maintenance: auto
   skill must always run. No double quotes inside the quoted value.
 - **`skill-maintenance: auto`** lets agents correct the skill when it is wrong. For an existing skill use
   `skill_adopt(action="adopt", name="<name>")` or `/adopt-skill`.
+- **`skill-builder: <number>`** is written by `skill_adopt` only. An adopted skill without the current number must be
+  improved before it can be changed.
 - **At most 80 lines:** exact commands, choices, dangers, checks. No background or history. Put what only some runs need
   into `references/<topic>.md`, and say when to read it.
 - **No secrets:** replace keys, tokens and passwords by `$ENV_VAR` or `<API_KEY>`. Skills are plain text.

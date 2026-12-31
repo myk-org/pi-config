@@ -69,6 +69,9 @@ preference is never dropped silently. When you are not sure that something is st
 3. If you can, let a cheap model use the new skill in a real, harmless task. If it picks the wrong command or asks what the
    text should have answered, fix the text and try again.
 
+4. Finish with `skill_adopt(action="improved", name="<name>")`. It runs the check and records the builder's version. When it
+   reports a problem, fix that and call it again.
+
 ## 7. Report
 
 A table: skill, size before and after, what a script does now, model steps saved. Then the wrong facts that you corrected,
