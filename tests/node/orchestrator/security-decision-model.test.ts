@@ -911,7 +911,7 @@ describe("Security hardening fixes from Qodo PR #1861 review (#1856)", () => {
     const ws = trackTempDir("sec-clear-danger-");
 
     const cleared = await evaluateBashTwoStage({
-      command: "rm -rf /tmp/demo",
+      command: "rm -rf /var/demo",
       cwd: ws,
       inContainer: false,
       comsContainerName: "",
