@@ -63,6 +63,7 @@ const DEFAULT_PORT = 19290;
 const WS_OPEN = 1;
 const BROWSER_PING_MS = 30_000;
 const CLOSE_GRACE_MS = 500;
+/** The page waits longer than this (DEFAULT_REQUEST_TIMEOUT_MS in diff-session-controller.ts). */
 const DIFF_RPC_TIMEOUT_MS = 45_000;
 const HYDRATE_FILE_CONCURRENCY = 8;
 
@@ -135,6 +136,8 @@ export interface StartPidiffServerOptions {
   writeLock?: boolean;
   registerSignalHandlers?: boolean;
   isLocalClient?: (remoteAddress: string | undefined, bind: string, localAddress: string | undefined) => boolean;
+  /** For tests: a hub without a connection. */
+  createHubClient?: typeof createWsHubClient;
 }
 
 export interface PidiffServerHandle {
@@ -455,7 +458,7 @@ export async function startPidiffServer(opts: StartPidiffServerOptions = {}): Pr
 
   // ── `pi-ws-server` `/ws/client` connection ────────────────────────
 
-  const wsClient = createWsHubClient({
+  const wsClient = (opts.createHubClient ?? createWsHubClient)({
     url: wsHubUrl,
     token: wsHubToken,
     reconnect: true,
@@ -620,6 +623,12 @@ export async function startPidiffServer(opts: StartPidiffServerOptions = {}): Pr
     };
   }
 
+  /** Without it the page takes a failed load for "No changes". */
+  function sendDiffError(ws: any, mode: "branch" | "commits", cwd: string, expectedGen: number, err: any): void {
+    if (ws.readyState !== WS_OPEN || (browserRequestGen.get(ws) ?? 0) !== expectedGen) return;
+    safeBrowserSend(ws, { type: "diff_error", mode, cwd, error: err?.message ?? String(err) });
+  }
+
   async function sendBranchDiffAndCommits(
     ws: any,
     targetSessionId: string,
@@ -642,6 +651,7 @@ export async function startPidiffServer(opts: StartPidiffServerOptions = {}): Pr
         worktreePath: worktreePath ?? null,
         error: err?.message ?? String(err),
       });
+      sendDiffError(ws, "branch", displayCwd, expectedGen, err);
       if (err?.code === "peer_offline") {
         activeHubSessionIds.delete(targetSessionId);
         bumpSessionGen(targetSessionId);
@@ -1079,6 +1089,7 @@ export async function startPidiffServer(opts: StartPidiffServerOptions = {}): Pr
               targetSessionId: target.session.sessionId,
               error: err?.message ?? String(err),
             });
+            sendDiffError(ws, resolved.mode, displayCwd, gen, err);
             if (err?.code === "peer_offline") {
               activeHubSessionIds.delete(target.session.sessionId);
               bumpSessionGen(target.session.sessionId);

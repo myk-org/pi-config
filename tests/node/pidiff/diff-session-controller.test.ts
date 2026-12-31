@@ -163,6 +163,59 @@ describe("createDiffSessionController — WebSocket message dispatch & reconnect
     ctrl.dispose();
   });
 
+  it("shows why changes are missing instead of an empty diff", (t) => {
+    t.mock.timers.enable({ apis: ["setTimeout"] });
+    let online = true;
+    const ctrl = createDiffSessionController({ send: () => online });
+    const shown = () => { const { loading, refreshing, loadError, diffData } = ctrl.getState(); return { loading, refreshing, loadError, files: diffData.files.length }; };
+    const diff = { type: "diff_update", mode: "branch", cwd: "/repo/main", branch: "main", unstaged: [{ name: "a.ts", status: "added", oldContents: "", newContents: "1" }] };
+    ctrl.setConnected(true);
+    ctrl.handleMessage({ type: "sessions-list", sessions: [makeSession()] });
+
+    t.mock.timers.tick(46_000);
+    assert.equal(shown().loading, true, "the server may still wait for the session");
+    t.mock.timers.tick(20_000);
+    assert.equal(shown().loading, false);
+    assert.match(shown().loadError, /No answer yet/);
+    ctrl.handleMessage(diff);
+    assert.deepEqual(shown(), { loading: false, refreshing: false, loadError: "", files: 1 }, "a late answer still counts");
+
+    ctrl.refresh();
+    ctrl.handleMessage({ type: "diff_error", mode: "branch", cwd: "/repo/other", error: "not ours" });
+    assert.equal(shown().refreshing, true, "an error of another folder is not ours");
+    ctrl.handleMessage({ type: "diff_error", mode: "branch", cwd: "/repo/main", error: "timed out" });
+    assert.deepEqual(shown(), { loading: false, refreshing: false, loadError: "The changes could not be loaded: timed out", files: 1 });
+
+    online = false;
+    ctrl.setConnected(false);
+    ctrl.switchWorktree(WORKTREE_A);
+    assert.match(shown().loadError, /Not connected/);
+    online = true;
+    ctrl.setConnected(true);
+    assert.deepEqual(shown(), { loading: true, refreshing: false, loadError: "", files: 0 });
+
+    t.mock.timers.tick(50_000);
+    ctrl.setConnected(false);
+    assert.equal(shown().loading, false);
+    assert.match(shown().loadError, /Not connected/, "the connection is lost while loading");
+    ctrl.setConnected(true);
+    t.mock.timers.tick(50_000);
+    assert.equal(shown().loading, true, "a new connection gets the full time");
+
+    ctrl.switchMode("commits");
+    assert.deepEqual(shown(), { loading: false, refreshing: false, loadError: "", files: 0 }, "nothing loads before two commits are chosen");
+    t.mock.timers.tick(120_000);
+    assert.equal(shown().loadError, "");
+    ctrl.setCommitFrom("aaa111");
+    ctrl.setCommitTo("bbb222");
+    ctrl.compareCommits();
+    ctrl.setConnected(false);
+    assert.match(shown().loadError, /Not connected/);
+    ctrl.setConnected(true);
+    assert.deepEqual(shown(), { loading: true, refreshing: false, loadError: "", files: 0 }, "the comparison is asked for again");
+    ctrl.dispose();
+  });
+
   it("restores session watch before worktree watch only on disconnected-to-connected edge and clears refreshing on disconnect", () => {
     const sent: object[] = [];
     const ctrl = createDiffSessionController({ send: (m) => { sent.push(m); return true; } });
