@@ -538,8 +538,10 @@ describe("evaluateBashPolicy quoting, dangerous commands & workflow guards", () 
       return decision.action === "block" && /pi-config-settings blocked/.test(decision.reason);
     };
 
-    const stubProject = (t: any) =>
-      stubFileSystem(t, { "/virtual/project/a.log": `/virtual/project/.pi/${S}` }, { "/virtual/project/.git": "" });
+    const stubProject = (t: any) => {
+      stubFileSystem(t, { "/virtual/project/a.log": `/virtual/project/.pi/${S}`, "/virtual/project/link-12": `/virtual/project/.pi/${S}` }, { "/virtual/project/.git": "" });
+      (fs.readdirSync as any).mock.mockImplementation((folder: string) => (folder === "/virtual/project" ? ["link-12"] : []));
+    };
 
     it("blocks a write that can reach the settings file", async (t) => {
       stubProject(t);
@@ -569,6 +571,7 @@ describe("evaluateBashPolicy quoting, dangerous commands & workflow guards", () 
         "P=.pi; echo '{fd}>a'; echo x >&$fd",
         "P=.pi; (exec {fd}>a); echo x >&$fd",
         "P=.pi; echo x >&$fd; exec {fd}>a",
+        "exec {fd}>a; P=.pi; echo x > ../link-$fd",
         "P=.pi; exec {fd}>&-; echo x >&$fd",
         "[[ a ]] > $(cat n)",
         "[[ a ]] && echo x > $(cat n)",
@@ -584,7 +587,7 @@ describe("evaluateBashPolicy quoting, dangerous commands & workflow guards", () 
         "echo $((1 + $(echo x > $(cat n))))",
         'echo x > "$(git rev-parse --show-toplevel)/a.log"',
         "echo x > `git rev-parse --show-toplevel`/a.log",
-        'GIT_WORK_TREE=$X; echo x > "$(git rev-parse --show-toplevel)/.pi/a"',
+        'echo x > "$(git rev-parse --show-toplevel)/.pi/a"',
       ]) {
         assert.equal(await isRefused(command), true, command);
       }
@@ -612,7 +615,6 @@ describe("evaluateBashPolicy quoting, dangerous commands & workflow guards", () 
         "while ((a && b > $(cmd))); do ls; done",
         "echo $((a > $(cmd)))",
         'P=.pi; [[ "$P" > "$b" ]]; echo $((a > $b))',
-        'echo x > "$(git rev-parse --show-toplevel)/.pi/tmp/a.txt"',
         "echo 'x > $(cat n)'",
         "# starts with `> review[bot]` as text",
       ]) {

@@ -28,11 +28,12 @@ import {
 import { LEGACY_SETTINGS_FILENAME, SETTINGS_FILENAMES } from "./project-settings.js";
 import { escapeRegExp, realpathNearestExisting } from "./utils.js";
 
-/** Text that is not known. `PART` has no `/`. `NEW` is a `PART` that `mktemp` made up, so nothing had that name before. */
+/** Text that is not known. `PART` has no `/`. `NEW` is a `PART` that `mktemp` made up, so nothing had that name before. `NUMBER` is a whole number. */
 const ANY = Symbol("any");
 const PART = Symbol("part");
 const NEW = Symbol("new");
-type Piece = string | typeof ANY | typeof PART | typeof NEW;
+const NUMBER = Symbol("number");
+type Piece = string | typeof ANY | typeof PART | typeof NEW | typeof NUMBER;
 type Value = readonly Piece[];
 
 const UNKNOWN: readonly Value[] = [[ANY]];
@@ -195,7 +196,7 @@ export function settingsTargetJudge(command: string, cwd: string, isNested: bool
           setAt.set(name, [...(setAt.get(name) ?? []), { end, conditional: seg.conditional, inChain: seg.backgrounded === true }]);
         }
       };
-      if (descriptor) add(descriptor, "10", true);
+      if (descriptor) add(descriptor, "$$", true);
       const declares = DECLARING_WORDS.has(words[0] ?? "");
       if (declares) words.shift();
       const isAssignment = declares || words.every((word) => ASSIGNMENT_RE.test(word));
@@ -277,7 +278,7 @@ export function settingsTargetJudge(command: string, cwd: string, isNested: bool
     } else if (!words) {
       if (name === "HOME") values = [[homedir()]];
       else if (name === "PWD") values = [["."]];
-      else if (NUMBER_VARS.has(name)) values = [[PART]];
+      else if (NUMBER_VARS.has(name)) values = [[NUMBER]];
     } else if (
       countAssignments(name) === (assignmentCount.get(name) ?? 0)
     ) {
@@ -310,7 +311,8 @@ export function settingsTargetJudge(command: string, cwd: string, isNested: bool
     if (program === "basename" || program === "seq" || program === "uuidgen") return [[PART]];
     if (program === "date" && !/\/|%[Dxc]|[$`]/.test(plainArgs)) return [[PART]];
     if (program === "git" && plainArgs === "rev-parse --show-toplevel") {
-      return folders === null || /(?<!\w)GIT_\w*=/.test(plain) ? UNKNOWN : folders.map((folder) => [repositoryOf(folder)]);
+      // Settings of Git can name another folder.
+      return [...(folders ?? []).map((folder) => [repositoryOf(folder)]), ...UNKNOWN];
     }
     if (program === "git" && /^rev-parse(?: --short(?:=\d+)?| --verify| -q)* [\w.~^][\w.~^-]*$/.test(plainArgs)) return [[PART]];
     return UNKNOWN;
@@ -362,7 +364,7 @@ export function settingsTargetJudge(command: string, cwd: string, isNested: bool
           const end = findBalancedCommandSubstEnd(raw, i);
           if (end === -1) return UNKNOWN;
           const isNumber = raw[i + 2] === "(" && findBalancedCommandSubstEnd(raw, i + 2) === end - 1;
-          const output: readonly Value[] = isNumber ? [[PART]] : outputOf(raw.slice(i + 2, end));
+          const output: readonly Value[] = isNumber ? [[NUMBER]] : outputOf(raw.slice(i + 2, end));
           append(isStart || output.every((value) => value[0] !== ".") ? output : UNKNOWN);
           i = end;
         } else if (next === "{") {
@@ -374,7 +376,8 @@ export function settingsTargetJudge(command: string, cwd: string, isNested: bool
           append(name === "PWD" && !isStart ? UNKNOWN : lookUp(name));
           i += name.length;
         } else if (/[$#?!-]/.test(next)) {
-          append([[PART]]);
+          // `$!` can be empty.
+          append([[/[$#?]/.test(next) ? NUMBER : PART]]);
           i++;
         } else if (/[\d@*]/.test(next)) {
           append(UNKNOWN);
@@ -499,7 +502,7 @@ export function settingsTargetJudge(command: string, cwd: string, isNested: bool
           path = resolve(path, parts.join(""));
           continue;
         }
-        const fits = new RegExp(`^${parts.map((piece) => (typeof piece === "string" ? escapeRegExp(piece) : ".*")).join("")}$`, "s");
+        const fits = new RegExp(`^${parts.map((piece) => (typeof piece === "string" ? escapeRegExp(piece) : piece === NUMBER ? "-?\\d+" : ".*")).join("")}$`, "s");
         const names = namesIn(path);
         if (names === null) return true;
         return names.filter((name) => fits.test(name)).some((name) => {
@@ -533,6 +536,8 @@ export function settingsTargetJudge(command: string, cwd: string, isNested: bool
     if (last === undefined) return name === "";
     const front = value.slice(0, -1);
     if (last === ANY) return true;
+    // The names have no digits.
+    if (last === NUMBER) return false;
     if (typeof last !== "string") {
       for (let used = 0; used <= name.length; used++) if (canHaveName(front, name.slice(0, name.length - used))) return true;
       return false;
