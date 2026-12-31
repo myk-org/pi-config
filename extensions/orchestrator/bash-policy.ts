@@ -15541,6 +15541,17 @@ export async function evaluateBashStageA(input: BashPolicyInput): Promise<BashSt
           if (priorFileWriteTexts.length > 0) {
             // `bash other.sh` does not run the text that went to `notes.md`.
             const scriptFile = expandedTokens[effectiveCmdIdx + 1] ?? "";
+            const checkedFile = expandedTokens[effectiveCmdIdx + 2] ?? "";
+            // `bash -n file` only checks the syntax. `bash -n +n file` runs it, and `BASH_ENV` names a file that runs first.
+            const onlyChecksSyntax =
+              scriptFile === "-n" &&
+              cmdWord !== "eval" &&
+              !isSourceOrDot &&
+              !isXargsExec &&
+              isCertain &&
+              /^[\w./]/.test(checkedFile) &&
+              isStaticPath(checkedFile) &&
+              !/ENV\+?=/.test(plainText);
             const runsOtherScript =
               SHELL_WORDS.has(cmdWord) &&
               cmdWord !== "eval" &&
@@ -15560,7 +15571,7 @@ export async function evaluateBashStageA(input: BashPolicyInput): Promise<BashSt
               }
               const fileHit = checkProtectedSecurityStorage(written, vars, depth + 1);
               // The file this shell writes its own output to is not what it runs.
-              const isNotRun = runsOtherScript || writeIdx >= earlierWriteCount;
+              const isNotRun = onlyChecksSyntax || runsOtherScript || writeIdx >= earlierWriteCount;
               if (fileHit && !(fileHit === "settings" && isNotRun)) return fileHit;
             }
           }

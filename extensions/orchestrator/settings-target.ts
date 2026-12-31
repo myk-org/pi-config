@@ -691,12 +691,22 @@ function withoutUnusedFunctions(text: string, own: string): string {
     const rest = left.slice(0, match.index) + left.slice(end);
     const plain = maskQuotedRegions(rest);
     const isOrdered = !RUNS_ELSEWHERE.test(plain) && !LOOPS.test(plain);
-    const callers = withoutQuoteMarks(`${isOrdered ? rest.split(WRITER)[0] : rest}\n${own}`);
-    // Code that is not visible can call any function, and Bash itself calls `command_not_found_handle`.
-    const canRun = callers.includes(name) || /(?:^|[;&|({\n]|\b(?:do|then|else)\s)[ \t]*[$`]/.test(callers) || name.endsWith("_handle");
+    const callers = [isOrdered ? rest.split(WRITER)[0]! : rest, own, ...innerCommands(own)].join("\n").replaceAll(WRITER, "");
+    // Bash itself calls `command_not_found_handle`.
+    const canRun = withoutQuoteMarks(callers).includes(name) || name.endsWith("_handle") || unquotedSegments(callers).some((seg) => hidesCall(seg.text));
     if (!canRun) left = rest;
   }
   return left;
+}
+
+/** True when `command` can call a function without its name in the text, as `$x`, `trap "$x" DEBUG` and `. file` can. */
+function hidesCall(command: string): boolean {
+  const words = shellWords(command, []).filter(({ raw, redirect }) => redirect === undefined && raw !== "{" && raw !== "}").map((word) => word.raw);
+  while (ASSIGNMENT_RE.test(words[0] ?? "")) words.shift();
+  if (words.length === 0) return false;
+  const program = withoutQuoteMarks(words[0]!);
+  if (!/^[\w./:@%+~-]+$/.test(program) || program === "." || program === "source") return true;
+  return (SHELL_STATE_WORDS.has(program) || /[()]/.test(command)) && /[$`{*?[]/.test(words.join(" "));
 }
 
 function innerCommands(text: string): string[] {

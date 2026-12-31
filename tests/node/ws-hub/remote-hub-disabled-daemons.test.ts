@@ -151,7 +151,8 @@ describe("a session with a remote hub (#2135)", () => {
   async function connected() {
     const session = startSession(REMOTE);
     await session.emit("session_start", { reason: "startup" });
-    await settle();
+    const isRegistered = () => session.sockets[0]?.sent.some((frame) => frame.includes('"register"'));
+    for (let i = 0; i < 125 && !isRegistered(); i++) await settle();
     return session;
   }
   function assertStillConnected(session: Awaited<ReturnType<typeof connected>>) {

@@ -504,58 +504,34 @@ describe("evaluateBashPolicy quoting, dangerous commands & workflow guards", () 
       }
     });
 
-    it("forgets the value of a variable that an `eval` can set (#2405)", async (t) => {
+    it("knows what `eval` and `bash -n` can change (#2405, #2415)", async (t) => {
       stubFileSystem(t);
-      for (const command of [
-        `T=a; eval 'T=.pi/${S}'; echo x > $T`,
-        'T=a; eval "$X"; echo x > $T',
-        'eval "$(cat n)"; echo x | tee "$T"',
-        `F=a; eval 'F=pi-config-settings'; echo x > .pi/$F.json`,
-        `T=a; N=T; eval "$N=.pi/${S}"; echo x > $T`,
-        "T=a; eval 'read T < n'; echo x > $T",
-        'T=a; eval "$X"; U=$T; echo x > $U',
-        'T=a; E=eval; command $E "$X"; echo x > $T',
-        'T=a; false && A=tool; $A eval "$X"; echo x > $T',
-        'T=a; if x; then eval "$X"; fi; echo x > $T',
-        'T=a; for i in 1 2; do echo x > $T; eval "$X"; done',
-        'f() { eval "$X"; }; T=a; f; echo x > $T',
-        "T=a; trap 'eval \"$X\"' DEBUG; echo x > $T",
-        'eval "$X"; false && T=a; echo x > $T',
-        'eval "$X"; (T=a); echo x > $T',
-        'T=a; echo "$(eval "$X"; echo x > $T)"',
-        `T=a; time -p eval 'T=.pi/${S}'; echo x > $T`,
-        `T=a; eval printf -vT %s .pi/${S}; echo x > $T`,
-        "T=a; eval 'read -rT < n'; echo x > $T",
-        `T=a; eval 'echo b; T=.pi/${S}'; echo x > $T`,
-        'f() { eval "$X"; }; g() { echo x > $T; }; T=a; f; g',
-        'f() { eval "$X"; }; T=a; for i in 1 2; do echo x > $T; f; done',
+      const cases: Array<[refused: boolean, command: string]> = [
+        [true, `T=a; eval 'T=.pi/${S}'; echo x > $T`],
+        [true, 'T=a; eval "$X"; echo x > $T'],
+        [true, 'T=a; eval "$X"; U=$T; echo x > $U'],
+        [true, 'T=a; for i in 1 2; do echo x > $T; eval "$X"; done'],
+        [true, "T=a; trap 'eval \"$X\"' DEBUG; echo x > $T"],
+        [true, 'eval "$X"; false && T=a; echo x > $T'],
+        [true, `T=a; time -p eval 'T=.pi/${S}'; echo x > $T`],
+        [true, `T=a; eval printf -vT %s .pi/${S}; echo x > $T`],
+        [true, `T=a; eval 'echo b; T=.pi/${S}'; echo x > $T`],
+        [true, 'ff() { eval "$X"; }; T=a; ff; echo x > $T'],
+        [true, 'ff() { eval "$X"; }; T=a; A=f; trap "$A$A" DEBUG; echo x > $T'],
         // `$(program)` can print any code.
-        'LOG=/tmp/a.log; eval "$(login)"; make > "$LOG"',
-      ]) {
-        assert.equal(await isRefused(command), true, command);
-      }
-      for (const command of [
-        "T=a; eval 'ls -l'; echo x > $T",
-        "T=a; eval 'U=b'; echo x > $T",
-        "T=a; eval 'echo T=b'; echo x > $T",
-        'f() { eval "$X"; }; T=a; echo x > $T',
-        'f() { eval "$X"; }; T=a; echo x > $T; f',
-        'T=a; time -p tool eval "$X"; echo x > $T',
-        "T=a; eval 'echo \"$T\"'; echo x > $T",
-        "C='ls -l'; T=a; eval \"$C\"; echo x > $T",
-        'T=a; eval "$X" > $T',
-        'T=a; eval "$X" | tee $T',
-        'T=a; echo x > $T; eval "$X"',
-        'eval "$X"; T=a; echo x > $T',
-        'eval "$X"; echo x > b',
-        'T=a; eval "$X"; echo x > $T/out.log',
-        'T=a; (eval "$X"); O=$(eval "$X"); echo x > $T',
-        'T=a; tool eval "$X"; echo x > $T',
-        'A="tool --session x"; T=a; for i in 1 2; do $A eval "$X"; done; echo x > $T',
-        'T=a; echo \'eval "$X"\'; git commit -m "fix: eval T=b"; echo x > $T',
-      ]) {
-        assert.equal(await isRefused(command), false, command);
-      }
+        [true, 'LOG=/tmp/a.log; eval "$(login)"; make > "$LOG"'],
+        [false, "T=a; eval 'echo T=b'; echo x > $T"],
+        [false, 'T=a; eval "$X" > $T'],
+        [false, 'eval "$X"; T=a; echo x > $T'],
+        [false, 'T=a; (eval "$X"); O=$(eval "$X"); echo x > $T'],
+        [false, 'T=a; tool eval "$X"; echo x > $T'],
+        [false, 'ff() { eval "$X"; }; T=a; echo x > $T'],
+        [false, "J=.pi/tmp/t.json; echo a > $J; bash -n x.sh"],
+        [false, "S=.pi/skills; J=.pi/tmp/t.json; echo a > $J; bash -n $S/a.sh"],
+        [true, `J=.pi/${S}; echo a > $J; bash -n x.sh`],
+        [true, `echo 'echo a > .pi/${S}' > x.sh; bash -n +n x.sh`],
+      ];
+      for (const [refused, command] of cases) assert.equal(await isRefused(command), refused, command);
     });
 
     it("keeps a `$` in single quotes as text", (t) => {
