@@ -10,6 +10,7 @@ import { existsSync, lstatSync, readdirSync } from "node:fs";
 import { homedir } from "node:os";
 import { basename, dirname, resolve } from "node:path";
 import {
+  BASH_MANAGED_VAR_RE,
   findBalancedCommandSubstEnd,
   getProtectedSettingsTargets,
   makesLinks,
@@ -23,6 +24,7 @@ import {
   unquotedSegments,
   withoutArgumentWords,
   withCommandVarValues,
+  withoutHeredocOpeners,
   withoutQuoteMarks,
 } from "./bash-policy.js";
 import { LEGACY_SETTINGS_FILENAME, SETTINGS_FILENAMES } from "./project-settings.js";
@@ -170,7 +172,10 @@ export interface SettingsTargetJudge {
 
 /** `isNested` is for a script that another shell runs: its variables can come from the outside. */
 export function settingsTargetJudge(command: string, cwd: string, isNested: boolean): SettingsTargetJudge {
-  const script = stripUnquotedShellComments(stripHeredocBodiesPreservingOpeners(preprocessAnsiCQuotes(command)).stripped);
+  const script = withCommandVarValues(
+    withoutHeredocOpeners(stripUnquotedShellComments(stripHeredocBodiesPreservingOpeners(preprocessAnsiCQuotes(command)).stripped)),
+    true,
+  );
   /** What each variable is set to, as it is written. */
   const assigned = new Map<string, string[]>();
   const assignmentCount = new Map<string, number>();
@@ -194,9 +199,10 @@ export function settingsTargetJudge(command: string, cwd: string, isNested: bool
       // `exec {fd}>file` puts the number of the new descriptor in `fd`.
       const descriptor = /^\s*exec\s+\{(\w+)\}(?:[<>](?!&-)|<<)/.exec(seg.text)?.[1];
       const end = seg.start + seg.text.length;
+      const isPiped = /(?<!\|)\|&?\s*$/.test(text.slice(0, seg.start)) || /^\|(?!\|)/.test(text.slice(end));
       const add = (name: string, raw: string, counts: boolean) => {
         assigned.set(name, [...(assigned.get(name) ?? []), raw]);
-        if (counts && !isInner) {
+        if (counts && !isInner && !isPiped) {
           setAt.set(name, [...(setAt.get(name) ?? []), { end, conditional: seg.conditional, inChain: seg.backgrounded === true }]);
         }
       };
@@ -235,17 +241,6 @@ export function settingsTargetJudge(command: string, cwd: string, isNested: bool
   readCommands(script, false);
 
   const plain = withoutQuoteMarks(visible);
-  // `Q=/bin/tool; $Q read x` runs the tool, or `read x` where the assignment did not run.
-  visible = visible.replace(
-    /(^|[;&|({\n]|(?<![\w-])(?:do|then|else)\s)([ \t]*)\$(?:(\w+)|\{(\w+)\})([ \t][^;&|\n]*)/g,
-    (all, before: string, space: string, bare: string | undefined, braced: string | undefined, rest: string) => {
-      const name = (bare ?? braced)!;
-      const values = (assigned.get(name) ?? []).map((value) => /^(["']?)([\w./:@%+,=~ -]+)\1$/.exec(value)?.[2]);
-      const isSure = values.length > 0 && !values.includes(undefined) && countAssignments(name) === values.length;
-      return isSure ? before + [...values, ""].map((value) => `${space}${value}${rest}`).join("\n") : all;
-    },
-  );
-  const hidesAssignments = HIDES_ASSIGNMENTS.test(withoutArgumentWords(withoutQuoteMarks(withCommandVarValues(visible))));
   const setByName = [...withoutArgumentWords(plain).matchAll(SETS_NAMED)].map((match) => ` ${match[1]} `).join("");
   const isSetByName = (name: string): boolean => new RegExp(`(?<![\\w$/.-]|\\$\\{)${name}(?!\\w)`).test(setByName);
   const isRedefined = (program: string): boolean =>
@@ -267,6 +262,18 @@ export function settingsTargetJudge(command: string, cwd: string, isNested: bool
     return process.env[name] === undefined ? [[""]] : UNKNOWN;
   };
 
+  // `Q=/bin/tool; $Q read x` runs the tool, or `read x` where the assignment did not run.
+  visible = visible.replace(
+    /(^|[;&|({\n]|(?<![\w-])(?:do|then|else)\s)([ \t]*)\$(?:(\w+)|\{(\w+)\})([ \t][^;&|\n]*)/g,
+    (all, before: string, space: string, bare: string | undefined, braced: string | undefined, rest: string) => {
+      const name = (bare ?? braced)!;
+      const values = (assigned.get(name) ?? []).map((value) => /^(["']?)([\w./:@%+,=~ -]+)\1$/.exec(value)?.[2]);
+      const isSure = values.length > 0 && !isSetByName(name) && !BASH_MANAGED_VAR_RE.test(name) && !values.includes(undefined) && countAssignments(name) === values.length;
+      return isSure ? before + [...values, ...(valueWithoutAssignment(name).length > 0 ? [""] : [])].map((value) => `${space}${value}${rest}`).join("\n") : all;
+    },
+  );
+  const hidesAssignments = HIDES_ASSIGNMENTS.test(withoutArgumentWords(withoutQuoteMarks(withCommandVarValues(visible))));
+
   /** The folders the command can be in, or null when one of them is not known. A `cd` can fail. */
   let folders: string[] | null = null;
   const valuesOf = new Map<string, readonly Value[]>();
@@ -277,7 +284,7 @@ export function settingsTargetJudge(command: string, cwd: string, isNested: bool
     valuesOf.set(name, UNKNOWN);
     const words = assigned.get(name);
     let values: readonly Value[] = UNKNOWN;
-    if (hidesAssignments || isSetByName(name) || plain.includes(`{${name}:=`)) {
+    if (hidesAssignments || isSetByName(name) || (words && BASH_MANAGED_VAR_RE.test(name)) || plain.includes(`{${name}:=`)) {
       values = UNKNOWN;
     } else if (!words) {
       if (name === "HOME") values = [[homedir()]];
