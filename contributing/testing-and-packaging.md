@@ -5,11 +5,14 @@ invariants, and local docs preview.
 
 ## Workspace Test Suites & Sidecar Checks
 
-- **Core suites:** `tox`, `uv run --group tests pytest`, `npx tsx --test tests/node/**/*.test.ts`, and
+- **Core suites:** `tox`, `uv run --group tests pytest`,
+  `node scripts/run-guarded-tests.mjs node --import tsx --test --test-concurrency=4 "tests/node/**/*.test.ts"`, and
   `npm run typecheck` (strict across all 8 TypeScript projects including `tests/node/**/*.ts` via
   `tsconfig.tests.json`; test-only: `npm run typecheck:tests`).
 - **pi-sidecar (`packages/pi-sidecar/`):** Required whenever changing `extensions/{providers,shared}/`:
-  run `npx tsx --test packages/pi-sidecar/tests/test_ts/*.test.ts`, preserve shared types and re-exports
+  run
+  `node scripts/run-guarded-tests.mjs node --import tsx --test --test-concurrency=4 "packages/pi-sidecar/tests/test_ts/*.test.ts"`,
+  preserve shared types and re-exports
   consumed by `packages/pi-sidecar/src/sessions.ts`, and run `.pi/skills/sidecar-test/` before release.
   Full HTTP and Python API contracts live in `packages/pi-sidecar/README.md`,
   `packages/pi-sidecar/CONSUMER-GUIDE.md`, and `docs/pi-sidecar.md`.

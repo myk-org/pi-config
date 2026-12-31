@@ -112,7 +112,7 @@ tox
 uv run --group tests pytest
 
 # Node tests
-npx tsx --test tests/node/**/*.test.ts
+node scripts/run-guarded-tests.mjs node --import tsx --test --test-concurrency=4 "tests/node/**/*.test.ts"
 
 # AST architecture boundary gate (enforces layer import boundaries via scripts/check-architecture.mjs)
 npm run check:arch
