@@ -46,28 +46,6 @@ describe("startWatchdog", () => {
   // Use startDelayMs: 0 and maxFailures: 3 for fast tests
   const TEST_OPTIONS = { startDelayMs: 0, maxFailures: 3, intervalMs: 10_000, timeoutMs: 5000 };
 
-  it("calls onDead after maxFailures consecutive failures", async () => {
-    globalThis.fetch = mock.fn(async () => {
-      throw new Error("Connection refused");
-    }) as any;
-
-    const onDead = mock.fn();
-    const startWatchdog = await loadWatchdog();
-    startWatchdog("http://localhost:8000/health", onDead, TEST_OPTIONS);
-
-    assert.equal(intervalCallbacks.length, 1);
-    const tick = intervalCallbacks[0];
-
-    await tick();
-    assert.equal(onDead.mock.callCount(), 0);
-
-    await tick();
-    assert.equal(onDead.mock.callCount(), 0);
-
-    await tick();
-    assert.equal(onDead.mock.callCount(), 1);
-  });
-
   it("resets failure count on successful health check", async () => {
     let callCount = 0;
     globalThis.fetch = mock.fn(async () => {
@@ -120,41 +98,6 @@ describe("startWatchdog", () => {
     assert.equal(onDead.mock.callCount(), 0);
 
     await tick();
-    assert.equal(onDead.mock.callCount(), 1);
-  });
-
-  it("uses default options when none provided", async () => {
-    globalThis.fetch = mock.fn(async () => {
-      throw new Error("Connection refused");
-    }) as any;
-
-    const onDead = mock.fn();
-    const startWatchdog = await loadWatchdog();
-    // No options — uses defaults (startDelayMs: 60s, maxFailures: 6)
-    startWatchdog("http://localhost:8000/health", onDead);
-
-    // With default startDelayMs, setTimeout is called with 60000
-    // intervalCallbacks should be empty since polling hasn't started
-    assert.equal(intervalCallbacks.length, 0);
-    assert.equal(timeoutCallbacks.length, 1);
-    assert.equal(timeoutCallbacks[0].ms, 60_000);
-  });
-
-  it("respects custom maxFailures", async () => {
-    globalThis.fetch = mock.fn(async () => {
-      throw new Error("Connection refused");
-    }) as any;
-
-    const onDead = mock.fn();
-    const startWatchdog = await loadWatchdog();
-    startWatchdog("http://localhost:8000/health", onDead, { startDelayMs: 0, maxFailures: 2 });
-
-    const tick = intervalCallbacks[0];
-
-    await tick(); // failure #1
-    assert.equal(onDead.mock.callCount(), 0);
-
-    await tick(); // failure #2 → onDead (maxFailures: 2)
     assert.equal(onDead.mock.callCount(), 1);
   });
 

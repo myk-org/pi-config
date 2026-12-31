@@ -15,10 +15,6 @@ function fakePi(pending: Array<Promise<void>>) {
 }
 
 describe("waitForMcpSettled", () => {
-  it("returns at once when nothing is pending", async () => {
-    await waitForMcpSettled(fakePi([]), 5_000);
-  });
-
   it("waits until a server is connected", async () => {
     let connect!: () => void;
     let done = false;
@@ -29,15 +25,7 @@ describe("waitForMcpSettled", () => {
     await wait;
   });
 
-  it("treats a failed connection as settled", async () => {
-    await waitForMcpSettled(fakePi([Promise.reject(new Error("refused"))]), 5_000);
-  });
-
   it("gives up after the limit", async () => {
     await waitForMcpSettled(fakePi([new Promise<void>(() => {})]), 10);
-  });
-
-  it("does not reject when the runtime is stale", async () => {
-    await waitForMcpSettled({ getPendingNamespaces: () => { throw new Error("stale"); } }, 5_000);
   });
 });

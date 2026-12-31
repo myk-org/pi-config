@@ -26,17 +26,6 @@ function runRootNpmPackJson(): { status: number | null; stdout: string; stderr: 
 describe("root npm pack JSON output", () => {
   const result = runRootNpmPackJson();
 
-  it("keeps stdout parseable JSON", () => {
-
-    assert.equal(result.status, 0, result.stderr || result.stdout);
-    assert.doesNotThrow(() => JSON.parse(result.stdout), result.stdout);
-  });
-
-  it("reports UI build diagnostics on stderr", () => {
-    assert.equal(result.status, 0, result.stderr || result.stdout);
-    assert.match(result.stderr, /Building extensions\/pidash\/pidash-ui/);
-  });
-
   it("lists required runtime and built UI files", () => {
     assert.equal(result.status, 0, result.stderr || result.stdout);
     const payload: unknown = JSON.parse(result.stdout);

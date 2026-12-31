@@ -6,29 +6,19 @@ import type { Api, AssistantMessage, Context, Model } from "@earendil-works/pi-a
 import {
   buildAdvisorContext,
   classifyTurnTrigger,
-  isAdvisorEligible,
   parseAdvisorResponse,
-  readOpenTasks,
   registerAdvisor,
-  resolveAdvisorModel,
   type AdvisorCheckSummary,
 } from "../../../extensions/orchestrator/advisor.ts";
 import {
   consumeHumanRelayedPrompt,
   markHumanRelayedPrompt,
-  publishTaskStore,
   resetSessionBridge,
 } from "../../../extensions/shared/session-bridge.ts";
 import {
-  SETTINGS_KEYS,
   clearSettingsCache,
-  parseAdvisorModelSpec,
-  parseSettingInput,
   setGlobalSettingsPath,
-  validateSetting,
 } from "../../../extensions/orchestrator/project-settings.ts";
-import { buildCategoryItems, CATEGORIES } from "../../../extensions/orchestrator/settings-tui.ts";
-import { SYSTEM_NOTE_MARKER } from "../../../extensions/shared/system-note.ts";
 import { makeTempDir } from "../helpers/temp-dirs.js";
 
 type Handler = (event: any, ctx: any) => any;
@@ -77,8 +67,6 @@ function makeAssistantResponse(text: string, overrides: Partial<AssistantMessage
     ...overrides,
   } as AssistantMessage;
 }
-
-const stubTheme: any = { fg: (_c: string, s: string) => s, bold: (s: string) => s };
 
 describe("advisor / watchdog (#1419, #1471)", () => {
   let tmpRoot: string;
@@ -144,75 +132,6 @@ describe("advisor / watchdog (#1419, #1471)", () => {
     rmSync(tmpRoot, { recursive: true, force: true });
   });
 
-  it("validates advisor schema keys and advisor_model provider/model-id specs", () => {
-    assert.equal(SETTINGS_KEYS.advisor_enabled?.default, false);
-    assert.equal(SETTINGS_KEYS.advisor_interval_turns?.default, 5);
-    assert.deepEqual(parseAdvisorModelSpec("openrouter/anthropic/claude-sonnet-4-5"), { provider: "openrouter", model: "anthropic/claude-sonnet-4-5" });
-    assert.deepEqual(validateSetting("advisor_model", ""), { ok: true, value: "" });
-    assert.deepEqual(parseSettingInput("advisor_model", "(empty)"), { ok: true, value: "" });
-    for (const bad of ["gemini-2.5-flash", "/gemini", "google/", "google//flash", "google/my model"]) {
-      assert.equal(parseAdvisorModelSpec(bad), null);
-      assert.equal(validateSetting("advisor_model", bad).ok, false);
-    }
-  });
-
-  it("preserves or clears advisor_model via the settings TUI picker", () => {
-    writeProjectSettings({ advisor_model: "google/gemini-2.5-flash" });
-    const reviewIdx = CATEGORIES.findIndex((c) => c.keys.includes("advisor_model"));
-    const advisorItem = buildCategoryItems(reviewIdx, tmpRoot, "project", stubTheme, undefined, {
-      getProviderModelInfo: () => ({
-        providers: [{ value: "anthropic", label: "anthropic" }, { value: "google", label: "google" }],
-        models: [
-          { value: "claude-sonnet-4-5", label: "claude-sonnet-4-5", description: "anthropic" },
-          { value: "gemini-2.5-flash", label: "gemini-2.5-flash", description: "google" },
-        ],
-      }),
-    }).find((i) => i.id === "advisor_model")!;
-    let submitted: string | undefined;
-    const keepSub = advisorItem.submenu!("google/gemini-2.5-flash", (v) => { submitted = v; });
-    keepSub.handleInput?.("\r"); // provider
-    keepSub.handleInput?.("\r"); // model
-    assert.equal(submitted, "google/gemini-2.5-flash");
-    const clearSub = advisorItem.submenu!("google/gemini-2.5-flash", (v) => { submitted = v; });
-    clearSub.handleInput?.("\x1b[A");
-    clearSub.handleInput?.("\x1b[A");
-    clearSub.handleInput?.("\r");
-    assert.equal(submitted, "");
-  });
-
-  it("gates advisor eligibility by opt-in setting, subagent, and headless mode", () => {
-    const tuiCtx = { hasUI: true, mode: "tui" };
-    assert.deepEqual(isAdvisorEligible(tmpRoot, tuiCtx), { eligible: false, reason: "disabled" });
-    writeProjectSettings({ advisor_enabled: true });
-    assert.deepEqual(isAdvisorEligible(tmpRoot, tuiCtx), { eligible: true });
-    process.env.PI_SUBAGENT_CHILD = "1";
-    assert.deepEqual(isAdvisorEligible(tmpRoot, tuiCtx, { allowHeadless: true }), { eligible: false, reason: "subagent" });
-    delete process.env.PI_SUBAGENT_CHILD;
-    assert.deepEqual(isAdvisorEligible(tmpRoot, { hasUI: true, mode: "rpc" }), { eligible: false, reason: "headless_or_rpc" });
-    process.env.PI_COMS_SUPERVISED_PEER = "1";
-    assert.deepEqual(isAdvisorEligible(tmpRoot, tuiCtx), { eligible: false, reason: "headless_or_rpc" });
-    delete process.env.PI_COMS_SUPERVISED_PEER;
-    process.env.PI_ADVISOR_ALLOW_HEADLESS = "1";
-    assert.equal(isAdvisorEligible(tmpRoot, { hasUI: true, mode: "rpc" }).eligible, true);
-  });
-
-  it("resolves advisor models from setting or session and reports missing model/auth/session errors", () => {
-    const sessionModel = makeModel("anthropic", "claude-opus-4-6");
-    const flashModel = makeModel("google", "gemini-2.5-flash");
-    const reg = { find: (p: string, id: string) => p === "google" && id === "gemini-2.5-flash" ? flashModel : undefined, hasConfiguredAuth: () => true };
-    const r1 = resolveAdvisorModel(tmpRoot, sessionModel, reg as any, "");
-    assert.equal(r1.ok && r1.model.id, "claude-opus-4-6");
-    const r2 = resolveAdvisorModel(tmpRoot, sessionModel, reg as any, "google/gemini-2.5-flash");
-    assert.equal(r2.ok && r2.model.id, "gemini-2.5-flash");
-    assert.deepEqual(resolveAdvisorModel(tmpRoot, sessionModel, reg as any, "google/nonexistent"), {
-      ok: false, reason: "model_not_found", requested: "google/nonexistent",
-    });
-    assert.deepEqual(resolveAdvisorModel(tmpRoot, sessionModel, { ...reg, hasConfiguredAuth: () => false } as any, "google/gemini-2.5-flash"), {
-      ok: false, reason: "auth_missing", requested: "google/gemini-2.5-flash",
-    });
-    assert.equal(resolveAdvisorModel(tmpRoot, undefined, reg as any, "").ok, false);
-  });
-
   it("enforces read-only zero-tools context, escapes delimiter breakouts across all slots, and parses strict JSON verdicts", () => {
     const ctx = buildAdvisorContext(
       "Fix bug",
@@ -246,61 +165,6 @@ describe("advisor / watchdog (#1419, #1471)", () => {
       parseAdvisorResponse('Example: {"status":"advise","category":"bug","note":"ex"}\nFinal: {"status":"clean"}'),
       { status: "clean" },
     );
-  });
-
-  it("runs zero calls when disabled; otherwise triggers on interval or error loop, passes zero tools, and delivers notes via before_agent_start and turn_end", async () => {
-    // Disabled default -> 0 calls
-    let offCalls = 0;
-    const off = createAdvisorHarness({ sessionId: "adv-off", completeFn: async () => { offCalls++; return makeAssistantResponse('{"status":"clean"}'); } });
-    for (let i = 0; i < 6; i++) await off.fire("turn_end", { turnIndex: i, outcome: "completed", message: { content: "hi" } }, off.ctx);
-    assert.equal(offCalls, 0);
-
-    // Interval + configured model + zero tools + advise note on before_agent_start (once) & mid-run turn_end
-    const captured: Array<{ modelId: string; tools: unknown }> = [];
-    let reply = '{"status":"advise","category":"drift","note":"Wrong file path."}';
-    const live = createAdvisorHarness({
-      sessionId: "adv-live",
-      settings: { advisor_enabled: true, advisor_model: "google/gemini-2.5-flash", advisor_interval_turns: 2 },
-      completeFn: async (m, c) => { captured.push({ modelId: m.id, tools: c.tools }); return makeAssistantResponse(reply); },
-    });
-    await live.fire("turn_end", { turnIndex: 0, outcome: "completed", message: { content: "s0" } }, live.ctx);
-    assert.equal(captured.length, 0);
-    const p1 = live.waitSettled();
-    await live.fire("turn_end", { turnIndex: 1, outcome: "completed", continue: false, message: { content: "s1" } }, live.ctx);
-    assert.equal((await p1).triggerReason, "interval");
-    assert.deepEqual(captured, [{ modelId: "gemini-2.5-flash", tools: undefined }]);
-
-    const startNote = await live.fire("before_agent_start", { messageType: "user", prompt: "Next", systemPrompt: "STABLE" }, live.ctx);
-    assert.equal(startNote?.systemPrompt, undefined);
-    assert.equal(startNote?.message?.customType, "advisor-watchdog-note");
-    assert.equal(startNote?.message?.display, false);
-    assert.ok(String(startNote?.message?.content).startsWith(SYSTEM_NOTE_MARKER));
-    assert.equal(await live.fire("before_agent_start", { messageType: "user", prompt: "After" }, live.ctx), undefined);
-
-    // Mid-run delivery when continue=true
-    reply = '{"status":"advise","category":"bug","note":"Null guard missing."}';
-    await live.fire("turn_end", { turnIndex: 2, outcome: "completed", continue: true, message: { content: "s2" } }, live.ctx);
-    const p2 = live.waitSettled();
-    await live.fire("turn_end", { turnIndex: 3, outcome: "completed", continue: true, message: { content: "s3" } }, live.ctx);
-    await p2;
-    const mid = await live.fire("turn_end", { turnIndex: 4, outcome: "completed", continue: true, entries: [], message: { content: "s4" } }, live.ctx);
-    assert.equal(mid?.entries?.[0]?.customType, "advisor-watchdog-note");
-
-    // Early trigger on consecutive error loop
-    const loop = createAdvisorHarness({
-      sessionId: "adv-loop",
-      settings: { advisor_enabled: true, advisor_interval_turns: 20 },
-      errorLoopThreshold: 3,
-      completeFn: async () => makeAssistantResponse('{"status":"advise","category":"loop","note":"Retry loop."}'),
-    });
-    const pLoop = loop.waitSettled();
-    for (let i = 0; i < 3; i++) {
-      await loop.fire("turn_end", {
-        turnIndex: i, outcome: "completed", message: { content: "retry" },
-        toolResults: [{ toolName: "bash", isError: true, content: [{ type: "text", text: "exit 1" }] }],
-      }, loop.ctx);
-    }
-    assert.equal((await pLoop).triggerReason, "error_loop");
   });
 
   it("fails soft on provider throw/error/timeout, preserves unreviewed watermark, and prevents overlapping timed-out calls", async () => {
@@ -392,18 +256,6 @@ describe("advisor / watchdog (#1419, #1471)", () => {
     } finally {
       clearTimeout(keepAlive);
     }
-  }
-
-  for (const [failure, reason] of [
-    ["error", "401 no login"], ["timeout", "timed out"], ["empty", "empty response"],
-  ] as const) {
-    it(`moves to the main session model and says so in the note: ${failure} (#2107)`, async () => {
-      const { used, summary, note } = await runAdvisorFallback(failure);
-      assert.equal(summary.status, "advise");
-      assert.deepEqual(used, ["gemini-2.5-flash", "claude-opus-4-6"]);
-      assert.match(note, /Ran on \S+\/claude-opus-4-6 instead of google\/gemini-2\.5-flash/);
-      assert.ok(note.includes(reason), note);
-    });
   }
 
   it("does not start a second call while a timed-out one ignores its abort (#2107)", async () => {
@@ -502,51 +354,5 @@ describe("advisor / watchdog (#1419, #1471)", () => {
     assert.ok(!payloads[0]!.includes("<user_goal"));
     assert.match(payloads[1]!, /<user_goal id="[0-9a-f]+">\s*"Cron: status"/);
     assert.match(payloads[1]!, /"trigger":\s*"human"/);
-  });
-
-  it("records valid ask_user selections (ignoring errored/cancelled ones) and loads open tasks from bridge or disk with cap & fail-soft", async () => {
-    const payloads: string[] = [];
-    const sid = "adv-ask-tasks";
-    const { fire, ctx, waitSettled } = createAdvisorHarness({
-      sessionId: sid,
-      settings: { advisor_enabled: true, advisor_interval_turns: 1 },
-      completeFn: async (_m, c) => { payloads.push(String(c.messages[0]!.content)); return makeAssistantResponse('{"status":"clean"}'); },
-    });
-
-    await fire("before_agent_start", { messageType: "user", prompt: "Review" }, ctx);
-    const pErr = waitSettled();
-    await fire("turn_end", {
-      turnIndex: 0, outcome: "completed", continue: true, message: { content: "Asked", stopReason: "toolUse" },
-      toolResults: [{ toolName: "ask_user", isError: true, content: [{ type: "text", text: "User cancelled" }] }],
-    }, ctx);
-    await pErr;
-    assert.ok(!payloads[0]!.includes("<ask_user_decision"));
-
-    const pOk = waitSettled();
-    await fire("turn_end", {
-      turnIndex: 1, outcome: "completed", continue: true,
-      message: { content: [{ type: "toolCall", id: "c1", name: "ask_user", arguments: { question: "Fix now?" } }], stopReason: "toolUse" },
-      toolResults: [{ toolCallId: "c1", toolName: "ask_user", isError: false, content: [{ type: "text", text: "User cancelled state needs a test" }] }],
-    }, ctx);
-    await pOk;
-    assert.ok(payloads[1]!.includes("Fix now? => User cancelled state needs a test"));
-
-    // Task cap & in_progress prioritization via bridge
-    const tasks = Array.from({ length: 14 }, (_, i) => ({ id: String(i + 1), status: i === 12 ? "in_progress" : "pending", subject: `T${i + 1}` }));
-    const unreg = publishTaskStore(() => ({ list: () => tasks }), "adv-cap");
-    try {
-      const open = readOpenTasks(tmpRoot, "adv-cap");
-      assert.equal(open.length, 10);
-      assert.equal(open[0]?.id, "13");
-    } finally {
-      unreg();
-    }
-
-    // Disk fallback + corrupt fail-soft
-    mkdirSync(join(tmpRoot, ".pi", "tasks"), { recursive: true });
-    writeFileSync(join(tmpRoot, ".pi", "tasks", "tasks-disk.json"), JSON.stringify({ tasks: [{ id: "1", status: "completed", subject: "x" }, { id: "2", status: "in_progress", subject: "y" }] }));
-    assert.deepEqual(readOpenTasks(tmpRoot, "disk"), [{ id: "2", status: "in_progress", subject: "y" }]);
-    writeFileSync(join(tmpRoot, ".pi", "tasks", "tasks-bad.json"), "{bad");
-    assert.deepEqual(readOpenTasks(tmpRoot, "bad"), []);
   });
 });

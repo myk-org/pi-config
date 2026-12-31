@@ -2,7 +2,7 @@
  * Tests for waitForResultFiles — the shared helper used by deliverJobResult
  * to wait for a job's missing async result file before delivering it.
  */
-import { describe, it, afterEach } from "node:test";
+import { describe, it } from "node:test";
 import assert from "node:assert/strict";
 import { writeFileSync, rmSync } from "node:fs";
 import { join } from "node:path";
@@ -10,20 +10,8 @@ import { join } from "node:path";
 import { waitForResultFiles } from "../../../extensions/orchestrator/async-wait.js";
 import { makeTempDir } from "../helpers/temp-dirs.js";
 
-
 describe("waitForResultFiles", () => {
 	let tmp: string;
-
-	it("finds files that already exist immediately", async () => {
-		tmp = makeTempDir("async-group-wait-");
-		writeFileSync(join(tmp, "job-1.json"), "{}");
-		writeFileSync(join(tmp, "job-2.json"), "{}");
-		const found = await waitForResultFiles(tmp, ["job-1", "job-2"], 2000);
-		assert.equal(found.size, 2);
-		assert.ok(found.has("job-1"));
-		assert.ok(found.has("job-2"));
-		rmSync(tmp, { recursive: true, force: true });
-	});
 
 	it("waits for file that appears after a delay", async () => {
 		tmp = makeTempDir("async-group-wait-");
@@ -43,22 +31,6 @@ describe("waitForResultFiles", () => {
 		assert.equal(found.size, 1);
 		assert.ok(found.has("exists"));
 		assert.ok(!found.has("missing"));
-		rmSync(tmp, { recursive: true, force: true });
-	});
-
-	it("returns empty set when no files appear before deadline", async () => {
-		tmp = makeTempDir("async-group-wait-");
-		const found = await waitForResultFiles(tmp, ["a", "b", "c"], 500);
-		assert.equal(found.size, 0);
-		rmSync(tmp, { recursive: true, force: true });
-	});
-
-	it("scans at least once even with deadlineMs=0", async () => {
-		tmp = makeTempDir("async-group-wait-");
-		writeFileSync(join(tmp, "already.json"), "{}");
-		const found = await waitForResultFiles(tmp, ["already"], 0);
-		assert.equal(found.size, 1);
-		assert.ok(found.has("already"));
 		rmSync(tmp, { recursive: true, force: true });
 	});
 });

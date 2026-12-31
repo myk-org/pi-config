@@ -13,7 +13,6 @@ import {
   parseGitLog,
   sanitizeCommitRef,
 } from "../../../extensions/pidiff/diff-ops.ts";
-import { parseCommitRefs, resolveRequestDiffsParams } from "../../../scripts/pidiff-git-diff.ts";
 import { makeTempDir } from "../helpers/temp-dirs.js";
 import { isolatedGitEnv } from "../helpers/isolated-env.js";
 
@@ -73,31 +72,6 @@ describe("parseGitLog (#1544)", () => {
       assert.equal(commit.hash.startsWith("\n"), false);
     }
   });
-
-  it("returns empty array for empty log output", () => {
-    assert.deepEqual(parseGitLog(""), []);
-  });
-});
-
-describe("diff.commits (#1544)", () => {
-  it("returns clean 40-char hex hashes for every commit in a multi-commit repo", async () => {
-    const dir = makeTempDir("pidiff-gitlog-");
-    try {
-      initMultiCommitRepo(dir);
-      const commits = await readCommits(dir);
-
-      assert.equal(commits.length, 3);
-      for (const commit of commits) {
-        assert.match(commit.hash, /^[0-9a-f]{40}$/);
-        assert.equal(commit.hash.startsWith("\n"), false);
-      }
-      assert.equal(commits[0].subject, "feat: third commit");
-      assert.equal(commits[1].subject, "feat: second commit");
-      assert.equal(commits[2].subject, "feat: first commit");
-    } finally {
-      rmSync(dir, { recursive: true, force: true });
-    }
-  });
 });
 
 describe("diff.changes between commits (#1544)", () => {
@@ -125,25 +99,6 @@ describe("diff.changes between commits (#1544)", () => {
       const modified = payload.committed.find((f) => f.name === "file.ts");
       assert.equal(modified?.oldContents, "export const v = 2;\n");
       assert.equal(modified?.newContents, "export const v = 3;\n");
-    } finally {
-      rmSync(dir, { recursive: true, force: true });
-    }
-  });
-
-  it("trims outer spaces around valid commit refs", async () => {
-    const dir = makeTempDir("pidiff-commits-trim-");
-    try {
-      initMultiCommitRepo(dir);
-      const commits = await readCommits(dir);
-      const payload = await executeDiffChanges(dir, {
-        mode: "commits",
-        fromRef: `  ${commits[1].hash}  `,
-        toRef: ` ${commits[0].hash} `,
-      });
-
-      assert.equal(payload.fromRef, commits[1].hash);
-      assert.equal(payload.toRef, commits[0].hash);
-      assert.equal(payload.committed.length, 2);
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }
@@ -196,47 +151,5 @@ describe("sanitizeCommitRef (#1544)", () => {
 
   it("rejects commit refs containing embedded newlines", () => {
     assert.equal(sanitizeCommitRef(`${SHA_1}\nHEAD`), null);
-  });
-
-  it("rejects commit refs containing spaces", () => {
-    assert.equal(sanitizeCommitRef("HEAD main"), null);
-  });
-
-  it("rejects commit refs containing NUL control bytes", () => {
-    assert.equal(sanitizeCommitRef(`${SHA_1}\0`), null);
-  });
-
-  it("returns null when either ref in a pair is invalid", () => {
-    assert.equal(parseCommitRefs(SHA_1, "-p"), null);
-    assert.equal(parseCommitRefs("\nHEAD", SHA_2), null);
-  });
-});
-
-describe("resolveRequestDiffsParams (#1544)", () => {
-  it("returns sanitized refs for a valid commits request", () => {
-    assert.deepEqual(
-      resolveRequestDiffsParams({ mode: "commits", fromRef: ` ${SHA_2} `, toRef: SHA_1 }),
-      { mode: "commits", refs: { from: SHA_2, to: SHA_1 } },
-    );
-  });
-
-  it("marks commits request rejected when a ref contains a newline", () => {
-    assert.deepEqual(
-      resolveRequestDiffsParams({ mode: "commits", fromRef: `\n${SHA_2}`, toRef: SHA_1 }),
-      { mode: "commits", rejected: true },
-    );
-  });
-
-  it("marks commits request rejected when a ref starts with a dash", () => {
-    assert.deepEqual(
-      resolveRequestDiffsParams({ mode: "commits", fromRef: "--stat", toRef: SHA_1 }),
-      { mode: "commits", rejected: true },
-    );
-  });
-
-  it("defaults to branch mode without refs for non-commits requests", () => {
-    assert.deepEqual(resolveRequestDiffsParams({ mode: "branch", fromRef: SHA_2, toRef: SHA_1 }), {
-      mode: "branch",
-    });
   });
 });

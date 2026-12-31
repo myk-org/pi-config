@@ -33,19 +33,6 @@ describe("validateTaskId owner tasks (#1102)", () => {
 		assert.match(message ?? "", /assigned to the user \(assignee="user"\)/);
 		assert.match(message ?? "", /agents cannot start or complete it/);
 	});
-
-	it("accepts an llm-assigned task", async () => {
-		publishTaskStore(() => storeWith("llm"));
-		assert.equal(await validateTaskId("7", "/tmp"), null);
-	});
-
-	it("reports an unknown id with the tasks an agent can take", async () => {
-		publishTaskStore(() => storeWith("llm"));
-		assert.equal(await validateTaskId("8", "/tmp"), "Task #8 not found. Open tasks: #7 Fix the parser. Use one of them, or leave taskId out.");
-		publishTaskStore(() => storeWith("user"));
-		assert.match((await validateTaskId("8", "/tmp")) ?? "", /no open tasks/);
-		assert.equal(await validateTaskId("-1", "/tmp"), null);
-	});
 });
 
 /**

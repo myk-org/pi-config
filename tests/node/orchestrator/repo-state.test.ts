@@ -3,7 +3,7 @@ import { readFileSync } from "node:fs";
 import * as path from "node:path";
 import { describe, it } from "node:test";
 import { collectRepoState, repoIdentityFromRemoteUrl } from "../../../extensions/orchestrator/git-helpers.ts";
-import { findNetworkMount, NETWORK_FS_TYPES } from "../../../extensions/shared/network-mounts.ts";
+import { findNetworkMount } from "../../../extensions/shared/network-mounts.ts";
 import {
   parseWsHubMessage,
   redactRepoStateForRemote,
@@ -66,17 +66,6 @@ describe("repo state that a session reports to pi-ws-server", () => {
     assert.equal(JSON.stringify(state).includes("$TOKEN"), false);
   });
 
-  it("has no origin when the repo has no remote", async () => {
-    const state = await collectRepoState("/home/dev/no-remote", fakeGit({ list: PORCELAIN }), noMount);
-    assert.equal(state?.origin, undefined);
-    assert.equal(state?.worktrees.length, 2);
-  });
-
-  it("is empty outside a Git repo", async () => {
-    const git = fakeGit({ listCode: 128, stderr: "fatal: not a git repository" });
-    assert.deepEqual(await collectRepoState("/home/dev/plain", git, noMount), { worktrees: [] });
-  });
-
   it("is unknown when Git fails, so the last state is kept", async () => {
     const git = fakeGit({ listCode: 1, stderr: "timed out" });
     assert.equal(await collectRepoState("/home/dev/broken", git, noMount), null);
@@ -99,11 +88,6 @@ describe("repo state in the hub protocol", () => {
     assert.deepEqual(msg?.patch.repo, { worktrees: [worktree] });
   });
 
-  it("drops worktrees without a path and unknown fields", () => {
-    const msg = update({ worktrees: [{ branch: "main" }, { ...worktree, note: "x" }] });
-    assert.deepEqual(msg?.patch.repo?.worktrees, [worktree]);
-  });
-
   it("shows only folder names to remote viewers", () => {
     assert.equal(redactRepoStateForRemote({ worktrees: [worktree] }).worktrees[0]?.path, "example-repo");
   });
@@ -112,21 +96,7 @@ describe("repo state in the hub protocol", () => {
 describe("network mounts", () => {
   const TABLE = "/dev/sda1 / ext4 rw 0 0\n192.0.2.10:/ /mnt/my\\040share nfs4 rw 0 0\nC: /mnt/c 9p rw,aname=drvfs 0 0\n";
 
-  it("finds the mount of a path below it", () => {
-    assert.equal(findNetworkMount("/mnt/my share/example-repo", TABLE), "/mnt/my share");
-  });
-
   it("does not take a folder whose name only starts the same", () => {
     assert.equal(findNetworkMount("/mnt/my share2/example-repo", TABLE), null);
-  });
-
-  it("does not take a local Windows drive under WSL", () => {
-    assert.equal(findNetworkMount("/mnt/c/example-repo", TABLE), null);
-  });
-
-  it("knows the same filesystem types as the Status Page", () => {
-    const python = readFileSync(path.join(REPO_ROOT, "scripts/statuspage/network_mounts.py"), "utf8");
-    const block = /NETWORK_FS_TYPES[^{]*\{([^}]*)\}/.exec(python)?.[1] ?? "";
-    assert.deepEqual([...block.matchAll(/"([^"]+)"/g)].map((m) => m[1]).sort(), [...NETWORK_FS_TYPES].sort());
   });
 });

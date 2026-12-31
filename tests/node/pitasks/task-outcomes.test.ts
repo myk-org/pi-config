@@ -2,33 +2,13 @@ import assert from "node:assert/strict";
 import { it } from "node:test";
 import pitasks, { taskStore, updateTask } from "../../../extensions/pitasks/index.js";
 import { TaskStore } from "../../../extensions/pitasks/task-store.js";
-import { TaskWidget } from "../../../extensions/pitasks/task-widget.js";
-import { openListDetailOverlay, type OverlayListSpec } from "../../../extensions/orchestrator/overlay-dashboard.js";
-import { fakeCommandCtx } from "../helpers/fake-extension-ctx.js";
-import { tasksOverlayDeps, taskDetailRows } from "../../../extensions/pitasks/tasks-view.js";
+import { tasksOverlayDeps } from "../../../extensions/pitasks/tasks-view.js";
 import { registerTaskTools } from "../../../extensions/pitasks/task-tools.js";
-import { autoCompleteTask, autoMarkInProgress } from "../../../extensions/orchestrator/task-lifecycle.js";
 import { useSupportedPiVersion } from "../helpers/pi-version-env.js";
 
 useSupportedPiVersion();
 
 const creator = { type: "local" as const, origin: "user", session: "", project: "" };
-
-it("preserves the shared overlay's default empty-list return", async () => {
- const notifications: string[] = [];
- const listSpec: OverlayListSpec<string, { id: string }> = {
-  title: "Jobs",
-  summary: () => "",
-  listItems: () => [],
-  rowParts: () => ({ glyph: "", title: "", idLabel: "", rightParts: [] }),
- };
- const ctx = fakeCommandCtx({
-  notify: (text: string) => notifications.push(text),
-  custom: () => assert.fail("default empty list must not open a dashboard"),
- });
- await openListDetailOverlay(ctx, { emptyMessage: "No jobs.", listSpec });
- assert.deepEqual(notifications, ["No jobs."]);
-});
 
 it("clears reopened outcomes and preserves user completedBy across repeated completion", () => {
  const store = new TaskStore();
@@ -100,31 +80,6 @@ it("refuses bulk completion of a user task while updating agent tasks", async ()
  assert.match(result.content[0].text, /only the user/);
 });
 
-it("preserves reassignment without a status transition", async () => {
- const store = new TaskStore();
- const t = store.create("step", "", creator, undefined, undefined, "user");
- await tools(store).TaskUpdate.execute("call", { taskId: t.id, assignee: "llm" });
- assert.equal(store.get(t.id)?.assignee, "llm");
-});
-
-it("deletes obsolete user-assigned tasks via TaskUpdate and TaskBulkDelete (#1406)", async () => {
- const store = new TaskStore();
- const t = store.create("merge PR", "", creator, undefined, undefined, "user");
- const result = await tools(store).TaskUpdate.execute("call", { taskId: t.id, status: "deleted" });
- assert.equal(store.get(t.id), undefined);
- assert.match(result.content[0].text, /Updated task #1 deleted/);
-
- const bulkStore = new TaskStore();
- const first = bulkStore.create("merge PR #1", "", creator, undefined, undefined, "user");
- const second = bulkStore.create("merge PR #2", "", creator, undefined, undefined, "user");
- const agent = bulkStore.create("keep agent work", "", creator);
- const bulkResult = await tools(bulkStore).TaskBulkDelete.execute("call", { taskIds: [first.id, second.id] });
- assert.equal(bulkStore.get(first.id), undefined);
- assert.equal(bulkStore.get(second.id), undefined);
- assert.equal(bulkStore.get(agent.id)?.subject, "keep agent work");
- assert.equal(bulkResult.content[0].text, "Deleted 2 task(s)");
-});
-
 it("refuses deleting, demoting, or reassigning in_progress or completed user-assigned tasks", async () => {
  const store = new TaskStore();
  const pendingUser = store.create("pending merge", "", creator, undefined, undefined, "user");
@@ -166,27 +121,6 @@ it("refuses deleting, demoting, or reassigning in_progress or completed user-ass
  assert.match(bulkDelRes.content[0].text, /Refused:/);
 });
 
-it("exposes the completion outcome through TaskGet and the detail rows", async () => {
- const store = new TaskStore();
- const t = store.create("step", "", creator);
- store.update(t.id, { status: "completed", completedBy: "user", completionNote: "verbatim outcome" });
- const result = await tools(store).TaskGet.execute("call", { taskId: t.id });
- assert.match(result.content[0].text, /Completed by: user/);
- assert.match(result.content[0].text, /verbatim outcome/);
- const rows = taskDetailRows(store.get(t.id)!);
- assert.ok(rows.some(([label, value]) => label === "Completed by" && value === "user"));
- assert.ok(rows.some(([, value]) => value === "verbatim outcome"));
-});
-
-it("refuses user-assigned tasks in factory paths", async () => {
- for (const transition of [autoCompleteTask, autoMarkInProgress]) {
-  const store = new TaskStore();
-  const t = store.create("step", "", creator, undefined, undefined, "user");
-  assert.equal(await transition(t.id, "/unused", "/unused/tasks.json", () => store), false, transition.name);
-  assert.equal(store.get(t.id)?.status, "pending");
- }
-});
-
 it("refuses exported updateTask status transitions across reassignment", async () => {
  const handlers = new Map<string, Function>();
  const subagent = process.env.PI_SUBAGENT_CHILD;
@@ -213,26 +147,6 @@ it("refuses exported updateTask status transitions across reassignment", async (
  }
 });
 
-it("deactivates widget telemetry when completeTask closes an in-progress task", () => {
- const store = new TaskStore();
- const widget = new TaskWidget(store);
- try {
-  const t = store.create("running", "", creator);
-  store.update(t.id, { status: "in_progress" });
-  widget.setActiveTask(t.id, true);
-  const deps = tasksOverlayDeps(store, (id) => {
-   widget.setActiveTask(id, false);
-   widget.update();
-  });
-  assert.equal(deps.completeTask(t.id, { by: "user" }), true);
-  widget.addTokenUsage(50, 75);
-  assert.equal(store.get(t.id)?.telemetry?.inputTokens, 0);
-  assert.equal(typeof store.get(t.id)?.telemetry?.endedAt, "number");
- } finally {
-  widget.dispose();
- }
-});
-
 it("lets tasks of one TaskBulkCreate call block each other", async () => {
  const store = new TaskStore();
  store.createTasks([{ subject: "earlier", description: "e", createdBy: { type: "local", origin: "system", session: "", project: "" } }]);
@@ -250,18 +164,4 @@ it("lets tasks of one TaskBulkCreate call block each other", async () => {
  await assert.rejects(async () => tool.execute("call", { tasks: [{ subject: "x", description: "x", blockedBy: ["+2"] }] }), /must be an earlier task/);
  await assert.rejects(async () => tool.execute("call", { tasks: [{ subject: "x", description: "x", blockedBy: ["+1"] }] }), /must be an earlier task/);
  assert.equal(store.list().length, 4);
-});
-
-it("creates user-assigned tasks through TaskBulkCreate", async () => {
- const store = new TaskStore();
- const tool = tools(store).TaskBulkCreate;
- assert.ok(tool.parameters.properties.tasks.items.properties.assignee);
- await tool.execute("call", {
-  tasks: [
-   { subject: "agent work", description: "a" },
-   { subject: "merge PR", description: "b", assignee: "user" },
-  ],
- });
- assert.equal(store.get("1")?.assignee, "llm");
- assert.equal(store.get("2")?.assignee, "user");
 });

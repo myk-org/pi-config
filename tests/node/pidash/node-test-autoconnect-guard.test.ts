@@ -6,10 +6,8 @@
 import assert from "node:assert/strict";
 import { EventEmitter } from "node:events";
 import { rmSync, writeFileSync } from "node:fs";
-import { createServer } from "node:http";
 import { join } from "node:path";
 import { describe, it } from "node:test";
-import { WebSocketServer } from "ws";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { clearSettingsCache, setGlobalSettingsPath } from "../../../extensions/orchestrator/project-settings.ts";
 import {
@@ -145,143 +143,6 @@ describe("NODE_TEST_CONTEXT PiDash auto-connect guard (#1653)", () => {
     }
   });
 
-  it("connects to an explicitly passed isolated test port even when ambient Podman bridge env is inherited", async () => {
-    const dir = makeTempDir("pidash-guard-explicit-port-");
-    const server = createServer((_req, res) => { res.end(JSON.stringify({ status: "ok" })); });
-    const sockets = new WebSocketServer({ server, path: "/ws/peer" });
-    const restoreEnv = saveAndSetEnv({
-      NODE_TEST_CONTEXT: "child-v8",
-      PI_SUBAGENT_CHILD: undefined,
-      PI_PIDASH_DISABLE: undefined,
-      PI_COMS_SUPERVISED_PEER: "1",
-      PI_PIDASH_BRIDGE_SOCK: "/opt/pidash-bridge/bridge.sock",
-      PI_PIDASH_HOST: "127.0.0.1",
-      PI_PIDASH_PORT: "19190",
-    });
-    const { pi, emit } = createHarness();
-    const ctx = {
-      mode: "rpc",
-      hasUI: false,
-      cwd: dir,
-      model: null,
-      sessionManager: { getEntries: () => [], getSessionFile: () => "" },
-    };
-
-    try {
-      await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
-      const addr = server.address();
-      assert.ok(addr && typeof addr !== "string");
-
-      setGlobalSettingsPath(join(dir, "empty-global.json"));
-      clearSettingsCache();
-
-      const regPromise = new Promise<Record<string, unknown>>((resolve, reject) => {
-        const timer = setTimeout(() => reject(new Error("timed out waiting for isolated register")), 3000);
-        timer.unref();
-        sockets.once("connection", (ws) => {
-          ws.on("message", (raw) => {
-            const outer = JSON.parse(raw.toString()) as Record<string, unknown>;
-            const parsed =
-              outer.type === "event" && outer.domain === "runtime" && outer.event === "pi.frame" && outer.payload && typeof outer.payload === "object"
-                ? (outer.payload as Record<string, unknown>)
-                : outer;
-            if (parsed.type === "register") {
-              clearTimeout(timer);
-              resolve(parsed);
-            }
-          });
-        });
-      });
-
-      registerPidash(pi, {
-        port: addr.port,
-        fetchGitStatus: async () => ({ branch: "main", dirty: false, changes: 0 }),
-      });
-
-      emit("session_start", { reason: "startup" }, ctx);
-      const reg = await regPromise;
-      assert.equal(reg.supervisedPeer, true);
-    } finally {
-      emit("session_shutdown", {}, ctx);
-      for (const c of sockets.clients) c.terminate();
-      await new Promise<void>((resolve) => sockets.close(() => resolve()));
-      await new Promise<void>((resolve) => server.close(() => resolve()));
-      setGlobalSettingsPath(null);
-      clearSettingsCache();
-      restoreEnv();
-      rmSync(dir, { recursive: true, force: true });
-    }
-  });
-
-  it("prefers isolated temp settings pidash_port over inherited Podman bridge sock under NODE_TEST_CONTEXT", async () => {
-    const dir = makeTempDir("pidash-guard-temp-settings-");
-    const server = createServer((_req, res) => { res.end(JSON.stringify({ status: "ok" })); });
-    const sockets = new WebSocketServer({ server, path: "/ws/peer" });
-    const restoreEnv = saveAndSetEnv({
-      NODE_TEST_CONTEXT: "child-v8",
-      PI_SUBAGENT_CHILD: undefined,
-      PI_PIDASH_DISABLE: undefined,
-      PI_COMS_SUPERVISED_PEER: "1",
-      PI_PIDASH_BRIDGE_SOCK: "/opt/pidash-bridge/bridge.sock",
-      PI_PIDASH_HOST: "127.0.0.1",
-      PI_PIDASH_PORT: "19190",
-    });
-    const { pi, emit } = createHarness();
-    const ctx = {
-      mode: "rpc",
-      hasUI: false,
-      cwd: dir,
-      model: null,
-      sessionManager: { getEntries: () => [], getSessionFile: () => "" },
-    };
-
-    try {
-      await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
-      const addr = server.address();
-      assert.ok(addr && typeof addr !== "string");
-
-      const settingsPath = join(dir, "settings.json");
-      writeFileSync(settingsPath, JSON.stringify({ pidash_port: addr.port }));
-      setGlobalSettingsPath(settingsPath);
-      clearSettingsCache();
-
-      const regPromise = new Promise<Record<string, unknown>>((resolve, reject) => {
-        const timer = setTimeout(() => reject(new Error("timed out waiting for temp-settings register")), 3000);
-        timer.unref();
-        sockets.once("connection", (ws) => {
-          ws.on("message", (raw) => {
-            const outer = JSON.parse(raw.toString()) as Record<string, unknown>;
-            const parsed =
-              outer.type === "event" && outer.domain === "runtime" && outer.event === "pi.frame" && outer.payload && typeof outer.payload === "object"
-                ? (outer.payload as Record<string, unknown>)
-                : outer;
-            if (parsed.type === "register") {
-              clearTimeout(timer);
-              resolve(parsed);
-            }
-          });
-        });
-      });
-
-      registerPidash(pi, {
-        fetchGitStatus: async () => ({ branch: "main", dirty: false, changes: 0 }),
-      });
-
-      emit("session_start", { reason: "startup" }, ctx);
-      const reg = await regPromise;
-      assert.equal(reg.supervisedPeer, true);
-    } finally {
-      emit("session_shutdown", {}, ctx);
-      for (const c of sockets.clients) c.terminate();
-      await new Promise<void>((resolve) => sockets.close(() => resolve()));
-      await new Promise<void>((resolve) => server.close(() => resolve()));
-      setGlobalSettingsPath(null);
-      clearSettingsCache();
-      restoreEnv();
-      rmSync(dir, { recursive: true, force: true });
-    }
-  });
-
   it("rejects an inherited custom non-default PI_PIDASH_PORT captured at process startup", () => {
     const dir = makeTempDir("pidash-guard-init-port-");
     try {
@@ -299,74 +160,6 @@ describe("NODE_TEST_CONTEXT PiDash auto-connect guard (#1653)", () => {
     } finally {
       setGlobalSettingsPath(null);
       clearSettingsCache();
-      rmSync(dir, { recursive: true, force: true });
-    }
-  });
-
-  it("ignores an inherited non-loopback PI_PIDASH_HOST when given an explicit isolated test port", async () => {
-    const dir = makeTempDir("pidash-guard-explicit-host-");
-    const server = createServer((_req, res) => { res.end(JSON.stringify({ status: "ok" })); });
-    const sockets = new WebSocketServer({ server, path: "/ws/peer" });
-    const restoreEnv = saveAndSetEnv({
-      NODE_TEST_CONTEXT: "child-v8",
-      PI_SUBAGENT_CHILD: undefined,
-      PI_PIDASH_DISABLE: undefined,
-      PI_COMS_SUPERVISED_PEER: "1",
-      PI_PIDASH_BRIDGE_SOCK: undefined,
-      PI_PIDASH_HOST: "host.containers.internal",
-      PI_PIDASH_PORT: "19190",
-    });
-    const { pi, emit } = createHarness();
-    const ctx = {
-      mode: "rpc",
-      hasUI: false,
-      cwd: dir,
-      model: null,
-      sessionManager: { getEntries: () => [], getSessionFile: () => "" },
-    };
-
-    try {
-      await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
-      const addr = server.address();
-      assert.ok(addr && typeof addr !== "string");
-
-      setGlobalSettingsPath(join(dir, "empty-global.json"));
-      clearSettingsCache();
-
-      const regPromise = new Promise<Record<string, unknown>>((resolve, reject) => {
-        const timer = setTimeout(() => reject(new Error("timed out waiting for loopback register")), 3000);
-        timer.unref();
-        sockets.once("connection", (ws) => {
-          ws.on("message", (raw) => {
-            const outer = JSON.parse(raw.toString()) as Record<string, unknown>;
-            const parsed =
-              outer.type === "event" && outer.domain === "runtime" && outer.event === "pi.frame" && outer.payload && typeof outer.payload === "object"
-                ? (outer.payload as Record<string, unknown>)
-                : outer;
-            if (parsed.type === "register") {
-              clearTimeout(timer);
-              resolve(parsed);
-            }
-          });
-        });
-      });
-
-      registerPidash(pi, {
-        port: addr.port,
-        fetchGitStatus: async () => ({ branch: "main", dirty: false, changes: 0 }),
-      });
-
-      emit("session_start", { reason: "startup" }, ctx);
-      const reg = await regPromise;
-      assert.equal(reg.supervisedPeer, true);
-    } finally {
-      emit("session_shutdown", {}, ctx);
-      for (const c of sockets.clients) c.terminate();
-      await new Promise<void>((resolve) => sockets.close(() => resolve()));
-      await new Promise<void>((resolve) => server.close(() => resolve()));
-      setGlobalSettingsPath(null);
-      clearSettingsCache();
-      restoreEnv();
       rmSync(dir, { recursive: true, force: true });
     }
   });

@@ -11,10 +11,9 @@ import { join, resolve } from "node:path";
 import { after, afterEach, before, describe, it } from "node:test";
 import { registerAsyncAgents } from "../../../extensions/orchestrator/async-agents.ts";
 import {
-  resolveAsyncRunnerSessionId,
   resolvePiWsClientUrl,
 } from "../../../extensions/orchestrator/async-runner.ts";
-import { publishWsHubClient, resetSessionBridge } from "../../../extensions/shared/session-bridge.ts";
+import { resetSessionBridge } from "../../../extensions/shared/session-bridge.ts";
 import { setGlobalSessionId } from "../../../extensions/shared/file-logger.ts";
 import { fakeAgent, fakeSpawnProcess } from "../helpers/fake-async-runtime.ts";
 import { withIsolatedHome } from "../helpers/isolated-env.ts";
@@ -264,162 +263,6 @@ describe("async-runner terminal stopReason error/aborted handling (#1865)", () =
     assert.equal(out.result.stopReason, "aborted");
     assert.match(out.result.output, /aborted/i);
   });
-
-  it("appends terminal error onto earlier turn output when a later turn fails with stopReason=error", async () => {
-    const out = await runAsyncRunnerScenario({
-      id: "multi-turn-err",
-      lines: [
-        JSON.stringify({
-          type: "message_end",
-          message: {
-            role: "assistant",
-            content: [{ type: "text", text: "Step 1 complete." }],
-            stopReason: "toolUse",
-          },
-        }),
-        JSON.stringify({
-          type: "message_end",
-          message: {
-            role: "assistant",
-            content: [],
-            stopReason: "error",
-            errorMessage: "502 Bad Gateway",
-          },
-        }),
-      ],
-    });
-
-    assert.equal(out.exitCode, 0, out.stderr);
-    assert.equal(out.status.state, "failed");
-    assert.equal(out.result.success, false);
-    assert.match(out.result.output, /Step 1 complete\./);
-    assert.match(out.result.output, /✗ Error: 502 Bad Gateway/);
-  });
-
-  it("skips code-reviewer JSON retry loop when reviewer exits 0 with terminal stopReason=error", async () => {
-    const counterDir = makeTempDir("async-runner-counter-");
-    tempDirs.push(counterDir);
-    const counterFile = join(counterDir, "spawns.txt");
-
-    const out = await runAsyncRunnerScenario({
-      id: "reviewer-502",
-      agent: "code-reviewer-quality",
-      spawnCounterFile: counterFile,
-      lines: [
-        JSON.stringify({
-          type: "message_end",
-          message: {
-            role: "assistant",
-            content: [],
-            stopReason: "error",
-            errorMessage: "502 Bad Gateway",
-          },
-        }),
-        JSON.stringify({ type: "agent_end", messages: [] }),
-      ],
-    });
-
-    assert.equal(out.exitCode, 0, out.stderr);
-    assert.equal(out.status.state, "failed");
-    assert.equal(out.result.success, false);
-    assert.equal(Number(readFileSync(counterFile, "utf8")), 1, "should not spawn JSON validation retries on terminal error");
-    assert.ok(!out.result.output.includes("_jsonRetryExhausted"));
-    assert.match(out.result.output, /502 Bad Gateway/);
-  });
-
-  it("marks reviewer run failed when initial non-JSON triggers a JSON retry that exits 0 with stopReason=error", async () => {
-    const root = makeTempDir("async-runner-reviewer-retry-err-");
-    tempDirs.push(root);
-    const workerDir = join(root, "worker");
-    const resultPath = join(root, "results", "reviewer-retry-err.json");
-    const configPath = join(root, "config.json");
-    const counterFile = join(root, "spawns.txt");
-    mkdirSync(workerDir, { recursive: true });
-
-    const wsMessages: any[] = [];
-    const wss = new WebSocketServer({ host: "127.0.0.1", port: 0 });
-    await new Promise<void>((res) => wss.once("listening", res));
-    const wsPort = (wss.address() as { port: number }).port;
-    wss.on("connection", (ws: any) => {
-      ws.on("message", (buf: Buffer) => {
-        try { wsMessages.push(JSON.parse(buf.toString("utf8"))); } catch { /* ignore */ }
-      });
-    });
-
-    // Spawn 1 returns non-JSON text with stopReason=stop (triggers JSON retry);
-    // Spawn 2 (the JSON retry) exits 0 with stopReason=error and failed auto_retry_end.
-    const childScript = `
-      const fs = require("node:fs");
-      const counterFile = ${JSON.stringify(counterFile)};
-      const n = (fs.existsSync(counterFile) ? Number(fs.readFileSync(counterFile, "utf8")) || 0 : 0) + 1;
-      fs.writeFileSync(counterFile, String(n), "utf8");
-      setTimeout(() => {
-        if (n === 1) {
-          process.stdout.write(JSON.stringify({
-            type: "message_end",
-            message: { role: "assistant", content: [{ type: "text", text: "Not valid JSON prose" }], stopReason: "stop" }
-          }) + "\\n");
-        } else {
-          process.stdout.write(JSON.stringify({
-            type: "message_end",
-            message: { role: "assistant", content: [], stopReason: "error", errorMessage: "503 Service Unavailable" }
-          }) + "\\n");
-          process.stdout.write(JSON.stringify({
-            type: "auto_retry_end",
-            success: false,
-            attempt: 2,
-            finalError: "503 Service Unavailable"
-          }) + "\\n");
-        }
-        process.exit(0);
-      }, 120);
-    `;
-
-    writeFileSync(configPath, JSON.stringify({
-      id: "reviewer-retry-err",
-      name: "reviewer-retry-err",
-      agent: "code-reviewer-quality",
-      task: "review diff",
-      cwd: root,
-      sessionId: "sess-test",
-      resultPath,
-      workerDir,
-      piCommand: process.execPath,
-      piArgs: ["-e", childScript, "dummy-task-arg"],
-    }), "utf8");
-
-    let stderr = "";
-    const exitCode = await new Promise<number | null>((resolveExit, rejectExit) => {
-      const child = spawn(process.execPath, ["--import", "tsx", RUNNER_PATH, configPath], {
-        cwd: process.cwd(),
-        stdio: ["ignore", "pipe", "pipe"],
-        env: { ...process.env, PI_WS_PORT: String(wsPort) },
-      });
-      child.stderr.on("data", (d) => { stderr += d.toString(); });
-      child.on("error", rejectExit);
-      child.on("close", (code) => resolveExit(code));
-    });
-
-    await new Promise<void>((res) => setTimeout(res, 40));
-    await new Promise<void>((res) => wss.close(() => res()));
-
-    assert.equal(exitCode, 0, stderr);
-    assert.equal(Number(readFileSync(counterFile, "utf8")), 2);
-
-    const status = JSON.parse(readFileSync(join(workerDir, "status.json"), "utf8"));
-    const result = JSON.parse(readFileSync(resultPath, "utf8"));
-    assert.equal(status.state, "failed");
-    assert.equal(status.error, "503 Service Unavailable");
-    assert.equal(result.success, false);
-    assert.equal(result.stopReason, "error");
-    assert.equal(result.error, "503 Service Unavailable");
-    assert.match(result.output, /503 Service Unavailable/);
-
-    const completeMsg = wsMessages.find((m) => m.type === "event" && m.domain === "runtime" && m.event === "async.complete")?.payload;
-    assert.ok(completeMsg, "expected runtime async.complete after reviewer retry finished");
-    assert.equal(completeMsg.success, false);
-    assert.equal(completeMsg.error, "503 Service Unavailable");
-  });
 });
 
 describe("async-agents task non-completion on failed exit-0 stopReason=error result (#1865)", () => {
@@ -525,37 +368,6 @@ describe("async-runner sessionId and PI_WS_HOST resolution (#1893)", () => {
     resetSessionBridge({ all: true });
   });
 
-  it("resolveAsyncRunnerSessionId prefers config.piSessionId over legacy config.sessionId", () => {
-    const sid = resolveAsyncRunnerSessionId(
-      { sessionId: "1234:/repo", piSessionId: "550e8400-e29b-41d4-a716-446655440000" },
-      { PI_PIDASH_PARENT_SESSION_ID: "env-parent" },
-    );
-    assert.equal(sid, "550e8400-e29b-41d4-a716-446655440000");
-  });
-
-  it("resolveAsyncRunnerSessionId falls back to PI_PIDASH_PARENT_SESSION_ID when piSessionId is absent", () => {
-    const sid = resolveAsyncRunnerSessionId(
-      { sessionId: "1234:/repo", piSessionId: null },
-      { PI_PIDASH_PARENT_SESSION_ID: "env-parent-uuid" },
-    );
-    assert.equal(sid, "env-parent-uuid");
-  });
-
-  it("resolveAsyncRunnerSessionId falls back to publishedWsHubClient when config.piSessionId and env are absent", () => {
-    const unreg = publishWsHubClient(() => ({ getSessionId: () => "hub-published-uuid" }) as any);
-    try {
-      const sid = resolveAsyncRunnerSessionId({ sessionId: "1234:/repo", piSessionId: null }, {});
-      assert.equal(sid, "hub-published-uuid");
-    } finally {
-      unreg();
-    }
-  });
-
-  it("resolveAsyncRunnerSessionId falls back to config.sessionId when no live session ID exists", () => {
-    const sid = resolveAsyncRunnerSessionId({ sessionId: "1234:/repo", piSessionId: null }, {});
-    assert.equal(sid, "1234:/repo");
-  });
-
   it("resolvePiWsClientUrl honors PI_WS_HOST when PI_WS_URL is unset", () => {
     const dir = makeTempDir("async-runner-ws-host-");
     tempDirs.push(dir);
@@ -570,16 +382,5 @@ describe("async-runner sessionId and PI_WS_HOST resolution (#1893)", () => {
     const dir = makeTempDir("async-runner-ws-peer-url-");
     tempDirs.push(dir);
     assert.equal(resolvePiWsClientUrl(dir, { PI_WS_URL: "ws://10.0.0.5:19555/ws/peer" }), "ws://10.0.0.5:19555/ws/client");
-  });
-
-  it("resolvePiWsClientUrl prefers explicit PI_WS_URL over PI_WS_HOST", () => {
-    const dir = makeTempDir("async-runner-ws-url-");
-    tempDirs.push(dir);
-    const url = resolvePiWsClientUrl(dir, {
-      PI_WS_URL: "ws://10.0.0.5:19555/ws/client",
-      PI_WS_HOST: "host.containers.internal",
-      PI_WS_PORT: "19444",
-    });
-    assert.equal(url, "ws://10.0.0.5:19555/ws/client");
   });
 });

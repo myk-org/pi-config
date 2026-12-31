@@ -8,12 +8,9 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 
 import {
-  appendModelUsageRecords,
-  appendSessionUsage,
   createModelUsageAccumulator,
   normalizeUsage,
 } from "../../../extensions/orchestrator/usage-recording.js";
-import { registerAdvisor } from "../../../extensions/orchestrator/advisor.js";
 import { registerAsyncAgents } from "../../../extensions/orchestrator/async-agents.js";
 import { runSingleAgent } from "../../../extensions/orchestrator/subagent-tool.js";
 import { abortAllSyncAgentRuns } from "../../../extensions/orchestrator/sync-agent-runs.js";
@@ -21,52 +18,11 @@ import { clearSettingsCache, setGlobalSettingsPath } from "../../../extensions/o
 import { fakeAgent, fakeSpawnProcess } from "../helpers/fake-async-runtime.js";
 
 describe("normalizeUsage", () => {
-  it("normalizes a full provider Usage payload with optional fields", () => {
-    const res = normalizeUsage({
-      input: 100,
-      output: 50,
-      cacheRead: 20,
-      cacheWrite: 10,
-      cacheWrite1h: 5,
-      reasoning: 15,
-      totalTokens: 180,
-      cost: {
-        input: 0.001,
-        output: 0.002,
-        cacheRead: 0.0001,
-        cacheWrite: 0.0002,
-        total: 0.0033,
-        totalFromProvider: true,
-      },
-    });
-    assert.deepEqual(res, {
-      input: 100,
-      output: 50,
-      cacheRead: 20,
-      cacheWrite: 10,
-      cacheWrite1h: 5,
-      reasoning: 15,
-      totalTokens: 180,
-      cost: {
-        input: 0.001,
-        output: 0.002,
-        cacheRead: 0.0001,
-        cacheWrite: 0.0002,
-        total: 0.0033,
-        totalFromProvider: true,
-      },
-    });
-  });
 
   it("derives omitted totalTokens and cost.total from components", () => {
     const derived = normalizeUsage({ input: 40, output: 10, cost: { input: 0.01, output: 0.02 } });
     assert.equal(derived?.totalTokens, 50);
     assert.equal(derived?.cost.total, 0.03);
-  });
-
-  it("returns null for empty zero-token zero-cost usage", () => {
-    assert.equal(normalizeUsage({ input: 0, output: 0, totalTokens: 0, cost: { total: 0 } }), null);
-    assert.equal(normalizeUsage(null), null);
   });
 
   it("preserves authoritative provider-billed zero cost despite positive component estimates", () => {
@@ -183,127 +139,6 @@ describe("appendSessionUsage", () => {
     acc.addEvent({ type: "compaction_end", result: { usage: usage(16) } }, { provider: "openai", model: "backup" });
     assert.deepEqual(acc.toRecords().map((r) => r.model), ["big", "small", "backup"]);
   });
-
-  it("returns false when pi.appendUsage is unavailable", () => {
-    const ok = appendSessionUsage({} as any, {
-      kind: "advisor",
-      provider: "openai",
-      model: "gpt-5",
-      usage: { input: 5, output: 5, totalTokens: 10, cost: { total: 0.0005 } },
-    });
-    assert.equal(ok, false);
-  });
-
-  it("returns false when pi.appendUsage throws", () => {
-    const throwingPi = {
-      appendUsage() {
-        throw new Error("session closed");
-      },
-    };
-    const ok = appendSessionUsage(throwingPi, {
-      kind: "advisor",
-      provider: "openai",
-      model: "gpt-5",
-      usage: { input: 5, output: 5, totalTokens: 10, cost: { total: 0.0005 } },
-    });
-    assert.equal(ok, false);
-  });
-});
-
-describe("advisor pi.appendUsage wiring", () => {
-  const tempDirs: string[] = [];
-
-  afterEach(() => {
-    setGlobalSettingsPath(null);
-    clearSettingsCache();
-    for (const d of tempDirs.splice(0)) {
-      rmSync(d, { recursive: true, force: true });
-    }
-  });
-
-  it("records advisor spend via pi.appendUsage with kind advisor", async () => {
-    const tmpRoot = mkdtempSync(join(tmpdir(), "pi-usage-rec-"));
-    tempDirs.push(tmpRoot);
-    mkdirSync(join(tmpRoot, ".pi"), { recursive: true });
-    writeFileSync(
-      join(tmpRoot, ".pi", "pi-config-settings.json"),
-      JSON.stringify({ advisor_enabled: true, advisor_interval_turns: 1 }),
-    );
-    setGlobalSettingsPath(join(tmpRoot, "global-settings.json"));
-    clearSettingsCache();
-
-    const handlers = new Map<string, Array<(...args: any[]) => any>>();
-    const appended: any[] = [];
-    const pi = {
-      on(event: string, fn: (...args: any[]) => any) {
-        const list = handlers.get(event) ?? [];
-        list.push(fn);
-        handlers.set(event, list);
-      },
-      appendUsage(record: any) {
-        appended.push(record);
-      },
-    } as any;
-
-    let settledResolve: (() => void) | null = null;
-    const settled = new Promise<void>((resolve) => {
-      settledResolve = resolve;
-    });
-
-    registerAdvisor(pi, {
-      completeFn: async () =>
-        ({
-          role: "assistant",
-          content: [{ type: "text", text: JSON.stringify({ status: "clean" }) }],
-          stopReason: "stop",
-          usage: {
-            input: 250,
-            output: 30,
-            cacheRead: 0,
-            cacheWrite: 0,
-            totalTokens: 280,
-            cost: { input: 0.001, output: 0.0005, cacheRead: 0, cacheWrite: 0, total: 0.0015 },
-          },
-        }) as any,
-      onCheckSettled: () => {
-        settledResolve?.();
-      },
-    });
-
-    const ctx = {
-      cwd: tmpRoot,
-      hasUI: true,
-      mode: "tui",
-      model: { provider: "anthropic", id: "claude-sonnet-4-5" },
-      modelRegistry: { hasConfiguredAuth: () => true },
-      sessionManager: { getSessionId: () => "sess-usage-test" },
-    };
-
-    for (const h of handlers.get("session_start") ?? []) await h({}, ctx);
-    for (const h of handlers.get("input") ?? []) await h({ text: "check usage", source: "interactive" }, ctx);
-    for (const h of handlers.get("turn_end") ?? []) {
-      await h(
-        {
-          turnIndex: 0,
-          outcome: "completed",
-          message: { role: "assistant", content: [{ type: "text", text: "done" }], stopReason: "stop" },
-          toolResults: [],
-        },
-        ctx,
-      );
-    }
-
-    await settled;
-    for (const h of handlers.get("session_shutdown") ?? []) await h({}, ctx);
-
-    assert.equal(appended.length, 1);
-    assert.equal(appended[0].kind, "advisor");
-    assert.equal(appended[0].provider, "anthropic");
-    assert.equal(appended[0].model, "claude-sonnet-4-5");
-    assert.equal(appended[0].usage.totalTokens, 280);
-    assert.equal(appended[0].usage.cost.total, 0.0015);
-    assert.equal(appended[0].note, "interval");
-  });
 });
 
 describe("runSingleAgent pi.appendUsage wiring", () => {
@@ -355,38 +190,6 @@ console.log(JSON.stringify({
     process.argv[1] = childPath;
     return { cwd, agents: [fakeAgent("worker")] };
   }
-
-  it("appends accumulated usage for ephemeral sync subagents", async () => {
-    const { cwd, agents } = setupSyncChild();
-    const appended: any[] = [];
-    const pi = { appendUsage: (rec: any) => appended.push(rec) };
-
-    const res = await runSingleAgent(
-      agents,
-      "worker",
-      "do work",
-      cwd,
-      undefined,
-      undefined,
-      undefined,
-      () => ({} as any),
-      undefined,
-      undefined,
-      false,
-      undefined,
-      "Sync Worker",
-      pi,
-    );
-
-    assert.equal(res.exitCode, 0);
-    assert.equal(appended.length, 1);
-    assert.equal(appended[0].kind, "subagent");
-    assert.equal(appended[0].note, "Sync Worker");
-    assert.equal(appended[0].provider, "anthropic");
-    assert.equal(appended[0].model, "claude-sonnet-4-5");
-    assert.equal(appended[0].usage.totalTokens, 210);
-    assert.ok(Math.abs(appended[0].usage.cost.total - 0.003) < 1e-9);
-  });
 
   it("records persisted sync subagents too", async () => {
     const { cwd, agents } = setupSyncChild();

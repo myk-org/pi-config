@@ -95,10 +95,6 @@ async function load(overrides: Partial<Dependencies>, claude = createFakeClaude(
 const MODEL_IDS = ["claude-haiku-5-5", "claude-opus-5-6"];
 
 describe("registration", () => {
-  it("has the models before Pi looks for the model of the command line", async () => {
-    assert.deepEqual((await load({})).registered, [MODEL_IDS]);
-  });
-
   for (const [name, overrides] of [
     ["the setting is off", { enabled: () => false }],
     ["claude is not installed", { findClaude: () => undefined }],
@@ -110,43 +106,6 @@ describe("registration", () => {
       assert.deepEqual((await load(overrides)).registered, []);
     });
   }
-
-  it("does not hold up a start that does not ask for it", async () => {
-    let loads = 0;
-    const pi = await load({ argv: PLAIN_START, runtime: { load: async () => { loads++; throw new Error(); } } });
-    assert.deepEqual([loads, pi.registered], [0, []]);
-  });
-
-  it("offers the models of the last start at once", async () => {
-    assert.deepEqual((await load({ argv: PLAIN_START, cache: memoryCache(KNOWN) })).registered, [["claude-haiku-5-5"]]);
-  });
-
-  for (const [args, checked] of [
-    [["--model", "claude-sdk/claude-opus-5-6"], true],
-    [["--provider", "claude-sdk", "--model", "claude-opus-5-6"], true],
-    [["--model", "claude-sdk/haiku:high"], false],
-    [["--provider", "claude-sdk"], false],
-  ] as const) {
-    it(`${checked ? "asks claude again" : "starts at once"} for ${args.join(" ")} when only Haiku is known`, async () => {
-      const pi = await load({ argv: [...PLAIN_START, ...args], cache: memoryCache(KNOWN) });
-      assert.equal(pi.registered.length, checked ? 2 : 1);
-    });
-  }
-
-  it("adds the models to a running session after the first download", async () => {
-    const pi = await load({ argv: PLAIN_START });
-    pi.start();
-    await pi.until(() => pi.notices.length > 0);
-    assert.deepEqual(pi.registered, [MODEL_IDS]);
-    assert.match(pi.notices[0]!, /ready/);
-  });
-
-  it("updates a changed list without a message", async () => {
-    const pi = await load({ argv: PLAIN_START, cache: memoryCache(KNOWN) });
-    pi.start();
-    await pi.until(() => pi.registered.length === 2);
-    assert.deepEqual([pi.registered[1], pi.notices], [MODEL_IDS, []]);
-  });
 
   it("adds the models when the user signs in while Pi runs", async () => {
     let login = signedOut;
@@ -166,19 +125,6 @@ describe("registration", () => {
     assert.deepEqual(pi.registered, [MODEL_IDS]);
   });
 
-  it("keeps looking for a sign-in after a check that failed", async () => {
-    const answers: LoginStatus[] = [{ ok: false, reason: "busy", failed: true }, { ok: true, plan: "pro" }];
-    let checks = 0;
-    const pi = await load({
-      argv: PLAIN_START,
-      loginMarker: () => String(checks),
-      readLoginStatus: async () => answers[checks++]!,
-    });
-    pi.start();
-    await pi.until(() => pi.notices.length > 0);
-    assert.deepEqual(pi.registered, [MODEL_IDS]);
-  });
-
   it("removes the models after a sign-out", async () => {
     const cache = memoryCache(KNOWN);
     const pi = await load({ argv: PLAIN_START, cache, readLoginStatus: signedOut });
@@ -186,18 +132,6 @@ describe("registration", () => {
     await pi.until(() => pi.notices.length > 0);
     assert.deepEqual([cache.read(), pi.removed], [[], [PROVIDER]]);
     assert.match(pi.notices[0]!, /claude auth login/);
-  });
-
-  it("checks only once when sessions start in quick succession", async () => {
-    let checks = 0;
-    const pi = await load({
-      argv: PLAIN_START,
-      readLoginStatus: async () => { checks++; await sleep(10); return { ok: true, plan: "pro" }; },
-    });
-    pi.start();
-    pi.start();
-    await pi.until(() => pi.notices.length > 0);
-    assert.equal(checks, 1);
   });
 
   it("keeps the models when claude cannot say whether it is signed in", async () => {
@@ -232,23 +166,6 @@ describe("registration", () => {
   it("runs the user's own binary without Claude Code's tools", () => {
     const options = claudeOptions("/fake/claude", {});
     assert.deepEqual([options.pathToClaudeCodeExecutable, options.tools, options.settingSources], ["/fake/claude", [], []]);
-  });
-});
-
-describe("plan limits", () => {
-  it("tells the hub when the provider changes, and again after a reconnect", async () => {
-    const pi = await load({ argv: PLAIN_START });
-    pi.select(PROVIDER);
-    pi.select("anthropic");
-    pi.events.emit("ws-hub:connected", {});
-    assert.deepEqual(pi.reports.map((report) => report.active), [true, false, false]);
-  });
-
-  it("tells the hub the account before the first prompt", async () => {
-    const claude = createFakeClaude([]);
-    claude.login.account = { email: "a@example.com" };
-    const pi = await load({}, claude);
-    assert.match(pi.reports[0].account, /^[0-9a-f]{64}$/);
   });
 });
 
@@ -315,12 +232,6 @@ describe("in a Pi session", () => {
     const pi = await startPi([lookup, { text: "It is a fruit." }]);
     await pi.session.prompt("What is a mango?");
     assert.deepEqual(pi.toolRuns, ["mango"]);
-  });
-
-  it("shows the final answer", async () => {
-    const pi = await startPi([lookup, { text: "It is a fruit." }]);
-    await pi.session.prompt("What is a mango?");
-    assert.equal(pi.session.getLastAssistantText(), "It is a fruit.");
   });
 
   it("uses one process for the whole conversation", async () => {

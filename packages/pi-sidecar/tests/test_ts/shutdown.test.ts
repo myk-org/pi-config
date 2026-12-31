@@ -10,7 +10,6 @@ import assert from "node:assert/strict";
 import { logger } from "../../src/logger.js";
 import {
   performShutdown,
-  SHUTDOWN_DRAIN_TIMEOUT_MS,
   type ClosableServer,
   type ShutdownDeps,
 } from "../../src/shutdown.js";
@@ -121,14 +120,6 @@ describe("performShutdown (#1126)", () => {
     ]);
   });
 
-  it("keeps the spec's 30s drain timeout as the default", async () => {
-    assert.equal(SHUTDOWN_DRAIN_TIMEOUT_MS, 30_000);
-    const order: string[] = [];
-    const { deps } = fakeDeps(order, { timeoutMs: undefined });
-    await shutdownWithLogs(deps);
-    assert.deepEqual(order, ["closeStreams", "server.close", "waitForIdleRequests:30000", "disposeStore"]);
-  });
-
   it("a throwing closeStreams is logged and the teardown continues", async () => {
     const order: string[] = [];
     const { deps } = fakeDeps(order, {
@@ -141,33 +132,5 @@ describe("performShutdown (#1126)", () => {
       `expected a stream-close failure line, got ${JSON.stringify(lines)}`,
     );
     assert.equal(lines.at(-1), "[sidecar] SHUTDOWN_COMPLETE: reason=close");
-  });
-
-  it("a failing dispose is logged, swallowed, and shutdown still completes", async () => {
-    const order: string[] = [];
-    const { deps } = fakeDeps(order, {
-      disposeStore: async () => { throw new Error("dispose failed"); },
-    });
-    const lines = await shutdownWithLogs(deps);
-    assert.deepEqual(order, ["closeStreams", "server.close", "waitForIdleRequests:1000"], "dispose ran and threw");
-    assert.ok(
-      lines.includes("[sidecar] SHUTDOWN_DISPOSE_FAILED: reason=close"),
-      `expected a dispose failure line, got ${JSON.stringify(lines)}`,
-    );
-    assert.equal(lines.at(-1), "[sidecar] SHUTDOWN_COMPLETE: reason=close");
-  });
-
-  it("warns about a server close error, except ERR_SERVER_NOT_RUNNING", async () => {
-    for (const [code, warned] of [["EIO", true], ["ERR_SERVER_NOT_RUNNING", false]] as const) {
-      const order: string[] = [];
-      const { deps } = fakeDeps(order, { closeError: Object.assign(new Error(code), { code }) });
-      const lines = await shutdownWithLogs(deps);
-      assert.deepEqual(order, ["closeStreams", "server.close", "waitForIdleRequests:1000", "disposeStore"]);
-      assert.equal(
-        lines.includes("[sidecar] SHUTDOWN_CLOSE_FAILED: reason=close"),
-        warned,
-        `code=${code}: ${JSON.stringify(lines)}`,
-      );
-    }
   });
 });

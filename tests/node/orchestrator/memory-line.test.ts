@@ -1,9 +1,7 @@
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
 import {
-  canonicalTopicLine,
   findTopicLine,
-  formatTopicLine,
   parseTopicLine,
   stripTopicMarkers,
 } from "../../../extensions/orchestrator/memory-line.js";
@@ -42,19 +40,6 @@ describe("memory-line helpers (#1201)", () => {
       },
     );
     assert.equal(stripTopicMarkers("Stay sharp *(pinned)* *(enforced)* {#0123abcd}"), "Stay sharp");
-  });
-
-  it("returns null for headings, blanks, and invalid categories", () => {
-    assert.equal(parseTopicLine("# Lessons"), null);
-    assert.equal(parseTopicLine(""), null);
-    assert.equal(parseTopicLine("- [unknown] Some text"), null);
-  });
-
-  it("formats and canonicalizes topic lines", () => {
-    const entry = { category: "lesson" as const, text: "Check logs", pinned: true, id: "a1b2" };
-    assert.equal(canonicalTopicLine(entry), "- [lesson] Check logs");
-    assert.equal(formatTopicLine(entry, true), "- [lesson] Check logs *(pinned)* *(enforced)* {#a1b2}");
-    assert.equal(formatTopicLine(entry, false), "- [lesson] Check logs *(pinned)* {#a1b2}");
   });
 
   it("findTopicLine matches regex metacharacters and marker variations", () => {

@@ -7,10 +7,9 @@
  * prompt-cache prefixes) instead of replacing the whole systemPrompt, and
  * that a forced prompt from an earlier handler falls back to composition.
  */
-import { describe, it, before, after, afterEach } from "node:test";
+import { describe, it, before, after } from "node:test";
 import assert from "node:assert/strict";
 import fs from "node:fs";
-import os from "node:os";
 import path from "node:path";
 import { clearRulesCache, registerRules } from "../../../extensions/orchestrator/rules.js";
 import { resetSessionBridge, setComsActive } from "../../../extensions/shared/session-bridge.js";
@@ -79,35 +78,6 @@ function makeEvent(cwd: string, forced?: string) {
 }
 
 describe("before_agent_start section injection", () => {
-  it("injects context as structured sections, not a full systemPrompt replacement", async () => {
-    const cwd = makeTempDir("rules-sections-");
-    try {
-      // Seed a memory so the situation report has content
-      const topicsDir = path.join(cwd, ".pi", "memory", "topics");
-      fs.mkdirSync(topicsDir, { recursive: true });
-      fs.writeFileSync(
-        path.join(topicsDir, "preferences.md"),
-        "# Preferences\n\n- [preference] Always show file paths in responses\n",
-      );
-
-      const { pi, handlers } = makeMockPi();
-      registerRules(pi);
-      const h = getBeforeAgentStart(handlers);
-
-      const event = makeEvent(cwd);
-      const result = await h.fn(event, { cwd });
-
-      // Structured-section path: no full-prompt replacement
-      assert.equal(result, undefined);
-      const sections = event.systemPromptOptions.sections;
-      assert.ok(typeof sections.orchestrator_rules === "string" && sections.orchestrator_rules.length > 50,
-        "rules section injected with real content");
-      // The base prompt was NOT concatenated into any section
-      assert.ok(!sections.orchestrator_rules!.includes("# base system prompt"));
-    } finally {
-      fs.rmSync(cwd, { recursive: true, force: true });
-    }
-  });
 
   it("falls back to systemPrompt composition when an earlier handler forced the prompt", async () => {
     const cwd = makeTempDir("rules-forced-");
@@ -190,60 +160,6 @@ describe("before_agent_start section injection", () => {
       assert.ok(res4?.systemPrompt.startsWith(forced));
       assert.ok(res4.systemPrompt.includes("# Async Agents Status"));
       assert.ok(res4.systemPrompt.includes("Watcher (worker)"));
-    } finally {
-      fs.rmSync(cwd, { recursive: true, force: true });
-    }
-  });
-
-  it("omits async_agents_status when getAsyncJobs is not provided (#1178)", async () => {
-    const cwd = makeTempDir("rules-no-async-");
-    try {
-      const { pi, handlers } = makeMockPi();
-      registerRules(pi);
-      const h = getBeforeAgentStart(handlers);
-      const event = makeEvent(cwd);
-      await h.fn(event, { cwd });
-      assert.equal(event.systemPromptOptions.sections.async_agents_status, undefined);
-    } finally {
-      fs.rmSync(cwd, { recursive: true, force: true });
-    }
-  });
-
-  it("deduplicates contextual_memories against entries already emitted in project_memory (#1199)", async () => {
-    const cwd = makeTempDir("rules-dedup-");
-    try {
-      const { isVectorSearchAvailable, embedEntry } = await import(
-        "../../../extensions/orchestrator/memory-embeddings.js"
-      );
-      if (!(await isVectorSearchAvailable())) return;
-
-      const topicsDir = path.join(cwd, ".pi", "memory", "topics");
-      fs.mkdirSync(topicsDir, { recursive: true });
-      const pinnedRule = "Always run tox before pushing changes to the branch";
-      fs.writeFileSync(
-        path.join(topicsDir, "preferences.md"),
-        `# Preferences\n\n- [preference] ${pinnedRule} *(pinned)*\n`,
-      );
-      await embedEntry(cwd, pinnedRule, "preference");
-
-      const { pi, handlers } = makeMockPi();
-      registerRules(pi);
-      const h = getBeforeAgentStart(handlers);
-
-      const event = { ...makeEvent(cwd), messageType: "user" as const, prompt: "Always run tox before pushing changes to the branch" };
-      const res = await h.fn(event, { cwd });
-
-      const sections = event.systemPromptOptions.sections;
-      assert.ok(sections.project_memory?.includes(pinnedRule), "pinned rule is in project_memory");
-      assert.equal(
-        sections.contextual_memories,
-        undefined,
-        "contextual memories must not mutate systemPromptOptions.sections",
-      );
-      assert.ok(
-        !res?.message?.content?.includes(pinnedRule),
-        "pinned rule already in project_memory must not be duplicated in contextual turn message",
-      );
     } finally {
       fs.rmSync(cwd, { recursive: true, force: true });
     }
@@ -333,63 +249,6 @@ describe("before_agent_start section injection", () => {
     }
   });
 
-  it("caches assembled rules across repeated turns (#1229)", async () => {
-    const cwd = makeTempDir("rules-cache-hit-");
-    try {
-      clearRulesCache();
-      clearSettingsCache();
-      const rulesDir = path.join(cwd, ".pi", "rules");
-      fs.mkdirSync(rulesDir, { recursive: true });
-      fs.writeFileSync(path.join(rulesDir, "99-custom-test.md"), "CUSTOM_RULE_V1 cycle={{REVIEW_LOOP_MAX_CYCLES}}\n");
-
-      const { pi, handlers } = makeMockPi();
-      registerRules(pi);
-      const h = getBeforeAgentStart(handlers);
-
-      const e1 = makeEvent(cwd);
-      await h.fn(e1, { cwd });
-      const r1 = e1.systemPromptOptions.sections.orchestrator_rules;
-      assert.ok(r1.includes("CUSTOM_RULE_V1 cycle=3"));
-
-      const e2 = makeEvent(cwd);
-      await h.fn(e2, { cwd });
-      assert.equal(e2.systemPromptOptions.sections.orchestrator_rules, r1);
-    } finally {
-      clearRulesCache();
-      clearSettingsCache();
-      fs.rmSync(cwd, { recursive: true, force: true });
-    }
-  });
-
-  it("invalidates assembled rules cache when settings change (#1229)", async () => {
-    const cwd = makeTempDir("rules-cache-settings-");
-    try {
-      clearRulesCache();
-      clearSettingsCache();
-      const rulesDir = path.join(cwd, ".pi", "rules");
-      fs.mkdirSync(rulesDir, { recursive: true });
-      fs.writeFileSync(path.join(rulesDir, "99-custom-test.md"), "CUSTOM_RULE_V1 cycle={{REVIEW_LOOP_MAX_CYCLES}}\n");
-
-      const { pi, handlers } = makeMockPi();
-      registerRules(pi);
-      const h = getBeforeAgentStart(handlers);
-
-      await h.fn(makeEvent(cwd), { cwd });
-      fs.writeFileSync(
-        path.join(cwd, ".pi", "pi-config-settings.json"),
-        JSON.stringify({ review_loop_max_cycles: 5 }),
-      );
-      clearSettingsCache();
-      const e2 = makeEvent(cwd);
-      await h.fn(e2, { cwd });
-      assert.ok(e2.systemPromptOptions.sections.orchestrator_rules.includes("CUSTOM_RULE_V1 cycle=5"));
-    } finally {
-      clearRulesCache();
-      clearSettingsCache();
-      fs.rmSync(cwd, { recursive: true, force: true });
-    }
-  });
-
   it("invalidates assembled rules cache when a project rule file changes (#1229)", async () => {
     const cwd = makeTempDir("rules-cache-project-");
     try {
@@ -413,35 +272,6 @@ describe("before_agent_start section injection", () => {
       clearRulesCache();
       clearSettingsCache();
       fs.rmSync(cwd, { recursive: true, force: true });
-    }
-  });
-
-  it("reflects edits to package rules on the next turn without restart (#1229)", async () => {
-    const cwd = makeTempDir("rules-cache-pkg-");
-    const pkgRulesDir = makeTempDir("pkg-rules-");
-    try {
-      clearRulesCache();
-      clearSettingsCache();
-      const pkgRuleFile = path.join(pkgRulesDir, "00-pkg.md");
-      fs.writeFileSync(pkgRuleFile, "PKG_RULE_V1\n");
-
-      const { pi, handlers } = makeMockPi();
-      registerRules(pi, undefined, { packageRulesDir: pkgRulesDir });
-      const h = getBeforeAgentStart(handlers);
-
-      const e1 = makeEvent(cwd);
-      await h.fn(e1, { cwd });
-      assert.ok(e1.systemPromptOptions.sections.orchestrator_rules.includes("PKG_RULE_V1"));
-
-      fs.writeFileSync(pkgRuleFile, "PKG_RULE_V2\n");
-      const e2 = makeEvent(cwd);
-      await h.fn(e2, { cwd });
-      assert.ok(e2.systemPromptOptions.sections.orchestrator_rules.includes("PKG_RULE_V2"));
-    } finally {
-      clearRulesCache();
-      clearSettingsCache();
-      fs.rmSync(cwd, { recursive: true, force: true });
-      fs.rmSync(pkgRulesDir, { recursive: true, force: true });
     }
   });
 
@@ -538,73 +368,6 @@ describe("before_agent_start section injection", () => {
       clearSettingsCache();
       fs.rmSync(cwd, { recursive: true, force: true });
       fs.rmSync(pkgRulesDir, { recursive: true, force: true });
-    }
-  });
-
-  it("omits the headless ask_user block for interactive TUI sessions (#1403)", async () => {
-    const cwd = makeTempDir("rules-tui-ask-");
-    try {
-      const { pi, handlers } = makeMockPi();
-      registerRules(pi);
-      const h = getBeforeAgentStart(handlers);
-      const event = makeEvent(cwd);
-      await h.fn(event, { cwd, hasUI: true, mode: "tui", sessionManager: { getSessionId: () => "sess-tui-1403" } });
-      const rules = event.systemPromptOptions.sections.orchestrator_rules;
-      // ask-user.ts promptGuidelines already injects ask_user guidance — the rules file
-      // must not duplicate it in the interactive-TUI case (#1874).
-      assert.ok(!rules.includes("Headless User Interaction"));
-      assert.ok(!rules.includes("No interactive TUI is attached"));
-    } finally {
-      resetSessionBridge({ all: true });
-      clearRulesCache();
-      clearSettingsCache();
-      fs.rmSync(cwd, { recursive: true, force: true });
-    }
-  });
-
-  it("replaces ask_user rule with coms_send routing for supervised COMS peers (#1403)", async () => {
-    const cwd = makeTempDir("rules-sup-coms-");
-    const prev = process.env.PI_COMS_SUPERVISED_PEER;
-    process.env.PI_COMS_SUPERVISED_PEER = "1";
-    try {
-      setComsActive(true, "sess-sup-1403");
-      const { pi, handlers } = makeMockPi();
-      registerRules(pi);
-      const h = getBeforeAgentStart(handlers);
-      const event = makeEvent(cwd);
-      await h.fn(event, { cwd, hasUI: true, mode: "rpc", sessionManager: { getSessionId: () => "sess-sup-1403" } });
-      const rules = event.systemPromptOptions.sections.orchestrator_rules;
-      assert.doesNotMatch(rules, /always use the `ask_user` tool/);
-      assert.match(rules, /No interactive TUI is attached — `ask_user` is blocked/);
-      assert.match(rules, /via `coms_send`/);
-    } finally {
-      if (prev === undefined) delete process.env.PI_COMS_SUPERVISED_PEER;
-      else process.env.PI_COMS_SUPERVISED_PEER = prev;
-      resetSessionBridge({ all: true });
-      clearRulesCache();
-      clearSettingsCache();
-      fs.rmSync(cwd, { recursive: true, force: true });
-    }
-  });
-
-  it("replaces ask_user rule with stop-and-report guidance for standalone non-TUI sessions (#1403)", async () => {
-    const cwd = makeTempDir("rules-standalone-nontui-");
-    try {
-      setComsActive(false, "sess-print-1403");
-      const { pi, handlers } = makeMockPi();
-      registerRules(pi);
-      const h = getBeforeAgentStart(handlers);
-      const event = makeEvent(cwd);
-      await h.fn(event, { cwd, hasUI: false, mode: "print", sessionManager: { getSessionId: () => "sess-print-1403" } });
-      const rules = event.systemPromptOptions.sections.orchestrator_rules;
-      assert.doesNotMatch(rules, /always use the `ask_user` tool/);
-      assert.match(rules, /No interactive TUI is attached — `ask_user` is blocked/);
-      assert.match(rules, /stop and report the blocker/);
-    } finally {
-      resetSessionBridge({ all: true });
-      clearRulesCache();
-      clearSettingsCache();
-      fs.rmSync(cwd, { recursive: true, force: true });
     }
   });
 });

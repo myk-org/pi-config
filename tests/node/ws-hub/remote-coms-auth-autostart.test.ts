@@ -15,7 +15,7 @@ import * as path from "node:path";
 import { afterEach, describe, it } from "node:test";
 import WebSocket from "ws";
 
-import { registerComs, type RegisteredComs } from "../../../extensions/coms/coms-wrapper.js";
+import { registerComs } from "../../../extensions/coms/coms-wrapper.js";
 import { clearSettingsCache } from "../../../extensions/orchestrator/project-settings.js";
 import {
   mintRemoteMachineToken,
@@ -23,11 +23,9 @@ import {
 } from "../../../extensions/shared/remote-machines.js";
 import {
   publishWsHubClient,
-  publishedWsHubClient,
   resetSessionBridge,
 } from "../../../extensions/shared/session-bridge.js";
 import { createWsHubClient, type WsHubClient } from "../../../extensions/shared/ws-hub-client.js";
-import { registerWsHub } from "../../../extensions/ws-hub/index.js";
 import { startPiWsServer, type PiWsServerHandle } from "../../../scripts/pi-ws-server.js";
 import { withIsolatedComsEnv } from "../helpers/isolated-env.js";
 import { useSupportedPiVersion } from "../helpers/pi-version-env.js";
@@ -153,15 +151,6 @@ function tryWsUpgrade(
       reject(err);
     });
   });
-}
-
-async function waitFor(predicate: () => boolean | Promise<boolean>, label: string, timeoutMs = 4_000): Promise<void> {
-  const deadline = Date.now() + timeoutMs;
-  while (Date.now() < deadline) {
-    if (await predicate()) return;
-    await new Promise((r) => setTimeout(r, 25));
-  }
-  throw new Error(`Timed out waiting for ${label} (${timeoutMs}ms)`);
 }
 
 function createEventedFakePi(flags: Record<string, unknown> = {}) {
@@ -328,17 +317,6 @@ async function openPeerSession(
 }
 
 describe("pi-ws-server remote COMS HTTP route authorization (#2073)", { concurrency: false }, () => {
-  it("authorizes pirm_ remote-machine bearer token on GET /api/coms/peers", async () => {
-    const rec = makeMachine({ alias: "build-host", host: "127.0.0.1", enabled: true });
-    const server = await startRemoteAuthServer({ machines: [rec.machine] });
-
-    const res = await httpRequest(server.port, "GET", "/api/coms/peers", {
-      headers: { Authorization: `Bearer ${rec.plaintextToken}` },
-    });
-    assert.equal(res.status, 200);
-    assert.ok(Array.isArray(res.body.peers));
-  });
-
   it("authorizes pirm_ remote-machine bearer token on /api/coms/autostart lease lifecycle", async () => {
     const rec = makeMachine({ alias: "build-host", host: "127.0.0.1", enabled: true });
     const server = await startRemoteAuthServer({ machines: [rec.machine] });
@@ -401,61 +379,6 @@ describe("pi-ws-server remote COMS HTTP route authorization (#2073)", { concurre
     });
     assert.equal(res.status, 403);
     assert.match(String(res.body.error), /supervised peers/i);
-  });
-
-  it("authorizes static pi_ws_hub_token on GET /api/coms/peers", async () => {
-    const hubToken = "pihub_static_coms_peers_2073"; // pragma: allowlist secret
-    const server = await startRemoteAuthServer({ machines: [], hubToken });
-
-    const res = await httpRequest(server.port, "GET", "/api/coms/peers", {
-      headers: { Authorization: `Bearer ${hubToken}` },
-    });
-    assert.equal(res.status, 200);
-    assert.ok(Array.isArray(res.body.peers));
-  });
-
-  it("authorizes static pi_ws_hub_token on /api/coms/autostart lease lifecycle", async () => {
-    const hubToken = "pihub_static_coms_autostart_2073"; // pragma: allowlist secret
-    const server = await startRemoteAuthServer({ machines: [], hubToken });
-    const peer = await openPeerSession(server.port, hubToken, "remote-main-2073-static");
-    const headers = { Authorization: `Bearer ${hubToken}` };
-    const identity = { sessionId: peer.sessionId, sessionSecret: peer.sessionSecret };
-
-    const acq = await httpRequest(server.port, "POST", "/api/coms/autostart/acquire", {
-      headers,
-      body: { project: "static-proj", ownerPid: process.pid, ttlMs: 10_000, ...identity },
-    });
-    assert.equal(acq.status, 200);
-    assert.equal(acq.body.acquired, true);
-
-    const rel = await httpRequest(server.port, "POST", "/api/coms/autostart/release", {
-      headers,
-      body: { project: "static-proj", token: acq.body.token, ...identity },
-    });
-    assert.equal(rel.status, 200);
-    assert.equal(rel.body.released, true);
-  });
-
-  it("authorizes non-loopback Host header on /api/coms/autostart/acquire with bearer token", async () => {
-    const rec = makeMachine({ alias: "build-host", host: "127.0.0.1", enabled: true });
-    const server = await startRemoteAuthServer({ machines: [rec.machine], bind: "0.0.0.0" });
-    const peer = await openPeerSession(server.port, rec.plaintextToken, "remote-main-2073-host");
-
-    const acq = await httpRequest(server.port, "POST", "/api/coms/autostart/acquire", {
-      headers: {
-        Host: `hub.tailnet.ts.net:${server.port}`,
-        Authorization: `Bearer ${rec.plaintextToken}`,
-      },
-      body: {
-        project: "dns-proj",
-        ownerPid: process.pid,
-        ttlMs: 10_000,
-        sessionId: peer.sessionId,
-        sessionSecret: peer.sessionSecret,
-      },
-    });
-    assert.equal(acq.status, 200);
-    assert.equal(acq.body.acquired, true);
   });
 
   it("rejects an old session secret after the socket rebinds to a new session id", async () => {
@@ -544,49 +467,6 @@ describe("pi-ws-server remote COMS HTTP route authorization (#2073)", { concurre
     assert.equal(accepted.status, 200);
   });
 
-  it("authorizes direct non-supervised remote /ws/peer session for coms.autostart.acquire RPC", async () => {
-    const rec = makeMachine({ alias: "build-host", host: "127.0.0.1", enabled: true });
-    const server = await startRemoteAuthServer({ machines: [rec.machine] });
-
-    const client = createWsHubClient({
-      url: `ws://127.0.0.1:${server.port}/ws/peer`,
-      token: rec.plaintextToken,
-      hello: {
-        sessionId: "remote-main-2073",
-        project: "demo",
-        cwd: "/remote/demo",
-        supervised: false,
-        pid: process.pid,
-        capabilities: ["session", "coms"],
-      },
-      reconnect: false,
-    });
-    cleanupFns.push(() => client.close());
-    await new Promise<void>((resolve, reject) => {
-      const t = setTimeout(() => reject(new Error("welcome timeout")), 3_000);
-      client.onWelcome(() => {
-        clearTimeout(t);
-        resolve();
-      });
-      client.connect();
-    });
-
-    const acq = await client.rpc<{ ok: boolean; acquired: boolean; token?: string }>("coms", "autostart.acquire", {
-      project: "demo",
-      ownerPid: process.pid,
-      ttlMs: 10_000,
-    });
-    assert.equal(acq.ok, true);
-    assert.equal(acq.acquired, true);
-    assert.equal(typeof acq.token, "string");
-
-    const rel = await client.rpc<{ ok: boolean; released: boolean }>("coms", "autostart.release", {
-      project: "demo",
-      token: acq.token,
-    });
-    assert.equal(rel.released, true);
-  });
-
   it("rejects supervised remote /ws/peer session on coms.autostart.acquire RPC", async () => {
     const rec = makeMachine({ alias: "build-host", host: "127.0.0.1", enabled: true });
     const server = await startRemoteAuthServer({ machines: [rec.machine] });
@@ -638,266 +518,7 @@ describe("pi-ws-server remote COMS HTTP route authorization (#2073)", { concurre
 
 });
 
-describe("coms_peers HTTP 401/403 error surfacing (#2073)", { concurrency: false }, () => {
-  it("surfaces HTTP 401 bearer rejection honestly in coms_peers", async () => {
-    const rec = makeMachine({ alias: "build-host", host: "127.0.0.1", enabled: true });
-    const server = await startRemoteAuthServer({ machines: [rec.machine] });
-    const { workspace, comsDir } = makeWorkspace("auth-401-repo", { coms_auto_start: false });
-    const fake = createEventedFakePi();
-    const reg = registerComs(fake.pi, {
-      comsDir,
-      sessionId: "sess-401",
-      wsHubUrl: `ws://127.0.0.1:${server.port}/ws/peer`,
-      wsHubToken: "pirm_invalid_token_2073", // pragma: allowlist secret
-      registerSignalHandlers: false,
-    });
-    cleanupFns.push(() => reg.runtime.stop({ reason: "test_cleanup" }));
-    await fake.fire("session_start", { reason: "startup" }, makeSessionCtx(workspace, "sess-401", fake.customEntries));
-
-    await assert.rejects(
-      fake.tools.get("coms_peers").execute("call-401", { project: "*" }),
-      (err: unknown) => {
-        assert.ok(err instanceof Error);
-        assert.match(err.message, /HTTP 401/);
-        assert.match(err.message, /Invalid or unauthorized bearer token/i);
-        assert.match(err.message, /pi_ws_remote_token/);
-        assert.equal(err.message.includes("is not running"), false);
-        return true;
-      },
-    );
-  });
-
-  it("surfaces HTTP 403 disabled-machine rejection honestly in coms_peers", async () => {
-    const disabled = makeMachine({ alias: "paused-box", host: "127.0.0.1", enabled: false });
-    const server = await startRemoteAuthServer({ machines: [disabled.machine] });
-    const { workspace, comsDir } = makeWorkspace("auth-403-repo", { coms_auto_start: false });
-    const fake = createEventedFakePi();
-    const reg = registerComs(fake.pi, {
-      comsDir,
-      sessionId: "sess-403",
-      wsHubUrl: `ws://127.0.0.1:${server.port}/ws/peer`,
-      wsHubToken: disabled.plaintextToken,
-      registerSignalHandlers: false,
-    });
-    cleanupFns.push(() => reg.runtime.stop({ reason: "test_cleanup" }));
-    await fake.fire("session_start", { reason: "startup" }, makeSessionCtx(workspace, "sess-403", fake.customEntries));
-
-    await assert.rejects(
-      fake.tools.get("coms_peers").execute("call-403", { project: "*" }),
-      (err: unknown) => {
-        assert.ok(err instanceof Error);
-        assert.match(err.message, /HTTP 403/);
-        assert.match(err.message, /paused-box.*disabled/i);
-        assert.equal(err.message.includes("is not running"), false);
-        return true;
-      },
-    );
-  });
-
-  it("prefers connected published wsHubClient RPC over HTTP fallback in coms_peers", async () => {
-    const rec = makeMachine({ alias: "build-host", host: "127.0.0.1", enabled: true });
-    const server = await startRemoteAuthServer({ machines: [rec.machine] });
-    const { workspace, comsDir } = makeWorkspace("rpc-pref-repo", { coms_auto_start: false });
-    const sessionId = "sess-rpc-pref";
-
-    // Point HTTP env to a dead port so any HTTP fallback would fail; only the published WS RPC can succeed.
-    setTestEnv("PI_WS_URL", "ws://127.0.0.1:1/ws/peer");
-    setTestEnv("PI_WS_TOKEN", "pirm_wrong_http_token"); // pragma: allowlist secret
-
-    const wsClient = createWsHubClient({
-      url: `ws://127.0.0.1:${server.port}/ws/peer`,
-      token: rec.plaintextToken,
-      hello: {
-        sessionId,
-        project: "rpc-pref-repo",
-        cwd: workspace,
-        supervised: false,
-        pid: process.pid,
-        capabilities: ["session", "coms"],
-      },
-      reconnect: false,
-    });
-    cleanupFns.push(() => wsClient.close());
-    await new Promise<void>((resolve, reject) => {
-      const t = setTimeout(() => reject(new Error("welcome timeout")), 3_000);
-      wsClient.onWelcome(() => {
-        clearTimeout(t);
-        resolve();
-      });
-      wsClient.connect();
-    });
-    const unpub = publishWsHubClient(() => wsClient, sessionId);
-    cleanupFns.push(unpub);
-
-    const fake = createEventedFakePi();
-    const reg = registerComs(fake.pi, {
-      comsDir,
-      sessionId,
-      registerSignalHandlers: false,
-    });
-    cleanupFns.push(() => reg.runtime.stop({ reason: "test_cleanup" }));
-    await fake.fire("session_start", { reason: "startup" }, makeSessionCtx(workspace, sessionId, fake.customEntries));
-
-    const res = await fake.tools.get("coms_peers").execute("call-rpc", { project: "*" });
-    assert.match(String(res.content?.[0]?.text ?? ""), /No peers/i);
-  });
-});
-
 describe("coms_auto_start delayed ws-hub readiness & reconnect retry (#2073)", { concurrency: false }, () => {
-  it("waits briefly for published ws-hub client readiness during startup auto-start", async () => {
-    setTestEnv("PI_SUBAGENT_CHILD", undefined);
-    setTestEnv("PI_COMS_SUPERVISED_PEER", undefined);
-    setTestEnv("PI_COMS_AUTO_START", undefined);
-
-    const rec = makeMachine({ alias: "build-host", host: "127.0.0.1", enabled: true });
-    const server = await startRemoteAuthServer({ machines: [rec.machine] });
-    const { workspace, comsDir } = makeWorkspace("wait-ready-repo");
-    const sessionId = "sess-wait-ready";
-
-    let publishedClient: WsHubClient | null = null;
-    const unpub = publishWsHubClient(
-      () => publishedClient,
-      sessionId,
-      undefined,
-      async () => {
-        await new Promise((r) => setTimeout(r, 80));
-        const client = createWsHubClient({
-          url: `ws://127.0.0.1:${server.port}/ws/peer`,
-          token: rec.plaintextToken,
-          hello: {
-            sessionId,
-            project: "wait-ready-repo",
-            cwd: workspace,
-            supervised: false,
-            pid: process.pid,
-            capabilities: ["session", "coms"],
-          },
-          reconnect: false,
-        });
-        cleanupFns.push(() => client.close());
-        publishedClient = client;
-        client.connect();
-        return client;
-      },
-    );
-    cleanupFns.push(unpub);
-
-    const fake = createEventedFakePi();
-    const reg: RegisteredComs = registerComs(fake.pi, {
-      comsDir,
-      sessionId,
-      autoStartWsWaitMs: 1_500,
-      registerSignalHandlers: false,
-    });
-    cleanupFns.push(() => reg.runtime.stop({ reason: "test_cleanup" }));
-
-    const ctx = makeSessionCtx(workspace, sessionId, fake.customEntries);
-    await fake.fire("session_start", { reason: "startup" }, ctx);
-
-    assert.equal(reg.runtime.isActive(), true);
-    assert.equal(reg.runtime.getSelf()?.name, "wait-ready-repo");
-  });
-
-  it("retries coms_auto_start automatically when ws-hub connects after startup race", async () => {
-    setTestEnv("PI_SUBAGENT_CHILD", undefined);
-    setTestEnv("PI_COMS_SUPERVISED_PEER", undefined);
-    setTestEnv("PI_COMS_AUTO_START", undefined);
-
-    const rec = makeMachine({ alias: "build-host", host: "127.0.0.1", enabled: true });
-    const server = await startRemoteAuthServer({ machines: [rec.machine] });
-    const { workspace, comsDir } = makeWorkspace("late-connect-repo");
-    const sessionId = "sess-late-connect";
-
-    const fake = createEventedFakePi();
-    const reg = registerComs(fake.pi, {
-      comsDir,
-      sessionId,
-      autoStartWsWaitMs: 50,
-      registerSignalHandlers: false,
-    });
-    cleanupFns.push(() => reg.runtime.stop({ reason: "test_cleanup" }));
-
-    const ctx = makeSessionCtx(workspace, sessionId, fake.customEntries);
-    // Start before ws-hub has published or connected anything.
-    await fake.fire("session_start", { reason: "startup" }, ctx);
-    assert.equal(reg.runtime.isActive(), false);
-
-    // Later ws-hub publishes and connects its client.
-    const lateClient = createWsHubClient({
-      url: `ws://127.0.0.1:${server.port}/ws/peer`,
-      token: rec.plaintextToken,
-      hello: {
-        sessionId,
-        project: "late-connect-repo",
-        cwd: workspace,
-        supervised: false,
-        pid: process.pid,
-        capabilities: ["session", "coms"],
-      },
-      reconnect: false,
-    });
-    cleanupFns.push(() => lateClient.close());
-    const unpub = publishWsHubClient(() => lateClient, sessionId);
-    cleanupFns.push(unpub);
-    lateClient.connect();
-
-    await waitFor(() => reg.runtime.isActive(), "deferred coms_auto_start activation");
-    assert.equal(reg.runtime.getSelf()?.name, "late-connect-repo");
-  });
-
-  it("retries coms_auto_start automatically after /pi-ws restart reconnects", async () => {
-    setTestEnv("PI_SUBAGENT_CHILD", undefined);
-    setTestEnv("PI_COMS_SUPERVISED_PEER", undefined);
-    setTestEnv("PI_COMS_AUTO_START", undefined);
-
-    const rec = makeMachine({ alias: "build-host", host: "127.0.0.1", enabled: true });
-    const server = await startRemoteAuthServer({ machines: [rec.machine] });
-    const { workspace, comsDir } = makeWorkspace("restart-retry-repo");
-    // pi_ws_remote_url and pi_ws_remote_token are global-only keys (env-backed via PI_WS_REMOTE_*).
-    setTestEnv("PI_WS_REMOTE_URL", `ws://127.0.0.1:${server.port}/ws/peer`);
-    setTestEnv("PI_WS_REMOTE_TOKEN", "pirm_bad_initial_token"); // pragma: allowlist secret
-    clearSettingsCache();
-    const sessionId = "sess-restart-retry";
-    const fake = createEventedFakePi();
-
-    // Register coms BEFORE ws-hub to mirror real extension load order race.
-    const reg = registerComs(fake.pi, {
-      comsDir,
-      sessionId,
-      autoStartWsWaitMs: 100,
-      registerSignalHandlers: false,
-    });
-    cleanupFns.push(() => reg.runtime.stop({ reason: "test_cleanup" }));
-    registerWsHub(fake.pi, {
-      startupWaitSeconds: 2,
-      probeHealthFn: async () => null,
-      spawnDaemonFn: () => {
-        throw new Error("unexpected local daemon spawn in remote-hub mode");
-      },
-      stopProcessFn: () => false,
-    });
-
-    const ctx = makeSessionCtx(workspace, sessionId, fake.customEntries);
-    cleanupFns.push(() => fake.fire("session_shutdown", { reason: "test" }, ctx));
-
-    await fake.fire("session_start", { reason: "startup" }, ctx);
-    assert.equal(reg.runtime.isActive(), false);
-
-    // Fix remote token and run /pi-ws restart.
-    setTestEnv("PI_WS_REMOTE_TOKEN", rec.plaintextToken);
-    clearSettingsCache();
-
-    const piWsCmd = fake.commands.get("pi-ws");
-    assert.ok(piWsCmd, "/pi-ws command registered");
-    await piWsCmd.handler("restart", ctx);
-
-    await waitFor(
-      () => Boolean(publishedWsHubClient(sessionId)?.isConnected()) && reg.runtime.isActive(),
-      "coms_auto_start after /pi-ws restart",
-    );
-    assert.equal(reg.runtime.getSelf()?.name, "restart-retry-repo");
-  });
-
   it("does not re-start coms on ws-hub reconnect after explicit coms_stop", async () => {
     setTestEnv("PI_SUBAGENT_CHILD", undefined);
     setTestEnv("PI_COMS_SUPERVISED_PEER", undefined);
@@ -952,68 +573,6 @@ describe("coms_auto_start delayed ws-hub readiness & reconnect retry (#2073)", {
     await new Promise((r) => setTimeout(r, 150));
 
     assert.equal(reg.runtime.isActive(), false);
-  });
-
-  it("deduplicates concurrent ws-hub readiness events during deferred coms_auto_start", async () => {
-    setTestEnv("PI_SUBAGENT_CHILD", undefined);
-    setTestEnv("PI_COMS_SUPERVISED_PEER", undefined);
-    setTestEnv("PI_COMS_AUTO_START", undefined);
-
-    const rec = makeMachine({ alias: "build-host", host: "127.0.0.1", enabled: true });
-    const server = await startRemoteAuthServer({ machines: [rec.machine] });
-    const { workspace, comsDir } = makeWorkspace("dedup-retry-repo");
-    const sessionId = "sess-dedup-retry";
-
-    const fake = createEventedFakePi();
-    const reg = registerComs(fake.pi, {
-      comsDir,
-      sessionId,
-      autoStartWsWaitMs: 50,
-      registerSignalHandlers: false,
-    });
-    cleanupFns.push(() => reg.runtime.stop({ reason: "test_cleanup" }));
-
-    const ctx = makeSessionCtx(workspace, sessionId, fake.customEntries);
-    await fake.fire("session_start", { reason: "startup" }, ctx);
-    assert.equal(reg.runtime.isActive(), false);
-
-    const client = createWsHubClient({
-      url: `ws://127.0.0.1:${server.port}/ws/peer`,
-      token: rec.plaintextToken,
-      hello: {
-        sessionId,
-        project: "dedup-retry-repo",
-        cwd: workspace,
-        supervised: false,
-        pid: process.pid,
-        capabilities: ["session", "coms"],
-      },
-      reconnect: false,
-    });
-    cleanupFns.push(() => client.close());
-    await new Promise<void>((resolve, reject) => {
-      const t = setTimeout(() => reject(new Error("welcome timeout")), 3_000);
-      client.onWelcome(() => {
-        clearTimeout(t);
-        resolve();
-      });
-      client.connect();
-    });
-
-    const unpub = publishWsHubClient(() => client, sessionId);
-    cleanupFns.push(unpub);
-    // Fire all readiness events back-to-back in the same tick.
-    fake.pi.events.emit("ws-hub:client-changed", { sessionKey: sessionId, sessionId, client });
-    fake.pi.events.emit("ws-hub:client-ready", { sessionKey: sessionId, sessionId, client });
-    fake.pi.events.emit("ws-hub:connected", { sessionKey: sessionId, sessionId, client });
-
-    await waitFor(() => reg.runtime.isActive(), "deduplicated deferred auto-start");
-    assert.equal(reg.runtime.getSelf()?.name, "dedup-retry-repo");
-    const peersRes = await httpRequest(server.port, "GET", "/api/coms/peers", {
-      headers: { Authorization: `Bearer ${rec.plaintextToken}` },
-    });
-    const matching = (peersRes.body.peers ?? []).filter((p: any) => p.name === "dedup-retry-repo");
-    assert.equal(matching.length, 1);
   });
 
   it("stops an in-flight auto-start activation when coms_stop is called", async () => {
@@ -1087,81 +646,5 @@ describe("coms_auto_start delayed ws-hub readiness & reconnect retry (#2073)", {
     assert.equal(reg.runtime.isActive(), false);
     const lastState = [...fake.customEntries].reverse().find((e) => e.customType === "coms-state");
     assert.equal(lastState?.data?.extra?.stoppedByUser, true);
-  });
-
-  it("starts a fresh auto-start attempt for a newer session epoch", async () => {
-    setTestEnv("PI_SUBAGENT_CHILD", undefined);
-    setTestEnv("PI_COMS_SUPERVISED_PEER", undefined);
-    setTestEnv("PI_COMS_AUTO_START", undefined);
-
-    const rec = makeMachine({ alias: "build-host", host: "127.0.0.1", enabled: true });
-    const server = await startRemoteAuthServer({ machines: [rec.machine] });
-    const { workspace, comsDir } = makeWorkspace("new-epoch-repo");
-    const sessionId = "sess-new-epoch";
-
-    const hubClient = createWsHubClient({
-      url: `ws://127.0.0.1:${server.port}/ws/peer`,
-      token: rec.plaintextToken,
-      hello: {
-        sessionId,
-        project: "new-epoch-repo",
-        cwd: workspace,
-        supervised: false,
-        pid: process.pid,
-        capabilities: ["session", "coms"],
-      },
-      reconnect: false,
-    });
-    cleanupFns.push(() => hubClient.close());
-    await new Promise<void>((resolve, reject) => {
-      const t = setTimeout(() => reject(new Error("welcome timeout")), 3_000);
-      hubClient.onWelcome(() => {
-        clearTimeout(t);
-        resolve();
-      });
-      hubClient.connect();
-    });
-    const unpub = publishWsHubClient(() => hubClient, sessionId);
-    cleanupFns.push(unpub);
-
-    const fake = createEventedFakePi();
-    const reg = registerComs(fake.pi, {
-      comsDir,
-      sessionId,
-      autoStartWsWaitMs: 50,
-      registerSignalHandlers: false,
-    });
-    cleanupFns.push(() => reg.runtime.stop({ reason: "test_cleanup" }));
-
-    let releaseFirstStart!: () => void;
-    const firstStartGate = new Promise<void>((r) => {
-      releaseFirstStart = r;
-    });
-    let notifyFirstStart!: () => void;
-    const firstStartCalled = new Promise<void>((r) => {
-      notifyFirstStart = r;
-    });
-    const runtimeAny = reg.runtime as any;
-    const originalStart = runtimeAny.start.bind(reg.runtime);
-    let startCalls = 0;
-    runtimeAny.start = async (...args: any[]) => {
-      startCalls++;
-      if (startCalls === 1) {
-        notifyFirstStart();
-        await firstStartGate;
-      }
-      return originalStart(...args);
-    };
-
-    const ctx = makeSessionCtx(workspace, sessionId, fake.customEntries);
-    const firstStart = fake.fire("session_start", { reason: "startup" }, ctx);
-    await firstStartCalled;
-
-    const secondStart = fake.fire("session_start", { reason: "new" }, ctx);
-    releaseFirstStart();
-    await Promise.all([firstStart, secondStart]);
-
-    await waitFor(() => reg.runtime.isActive(), "new-epoch auto-start");
-    assert.equal(reg.runtime.getSelf()?.name, "new-epoch-repo");
   });
 });

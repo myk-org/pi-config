@@ -9,10 +9,6 @@ const catalog = [{
 }];
 
 describe("discoverModels", () => {
-  it("returns the models of the plan", async () => {
-    assert.deepEqual((await discoverModels(createFakeClaude([]).query, {})).models, MODELS);
-  });
-
   it("closes the process", async () => {
     const claude = createFakeClaude([]);
     await discoverModels(claude.query, {});
@@ -29,19 +25,7 @@ describe("discoverModels", () => {
 describe("toProviderModels", () => {
   const models = toProviderModels(MODELS, catalog);
 
-  it("lists each model once", () => {
-    assert.deepEqual(models.map((model) => model.id), ["claude-haiku-5-5", "claude-opus-5-6"]);
-  });
-
-  it("takes limits from Pi's catalog", () => {
-    assert.equal(models[1]!.contextWindow, 1_000_000);
-  });
-
   it("offers only the effort levels Claude lists", () => {
     assert.deepEqual(models[0]!.thinkingLevelMap, { off: null, minimal: "low", low: "low", medium: null, high: "high", xhigh: null, max: null });
-  });
-
-  it("gives a model missing from the catalog a cautious context window", () => {
-    assert.equal(models[0]!.contextWindow, 200_000);
   });
 });

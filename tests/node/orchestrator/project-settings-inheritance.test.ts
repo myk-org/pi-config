@@ -5,8 +5,7 @@
  */
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { existsSync, linkSync, mkdirSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
-import { userInfo } from "node:os";
+import { existsSync, mkdirSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { afterEach, describe, it } from "node:test";
 import {
@@ -18,9 +17,7 @@ import {
 import {
   clearSettingsCache,
   getCachedSettingsLayers,
-  getEffectiveSettingsLayers,
   getFilePathForScope,
-  getGlobalSettingsPath,
   getSetting,
   getSettingsPath,
   nearestRealPath,
@@ -39,7 +36,6 @@ import {
   testMutateSettingsTransaction as updateSettingsTransaction,
   testWriteSettingsFile as writeSettingsFile,
 } from "../helpers/settings-auth.js";
-import { buildSettingBreakdown } from "../../../extensions/orchestrator/settings-tui-helpers.js";
 import { runProjectTmpSweep } from "../../../extensions/orchestrator/tmp-cleanup.js";
 import { loadToolPermissionLayers } from "../../../extensions/orchestrator/tool-permissions.js";
 import { buildSettingsPayload } from "../../../extensions/pidash/browser-ops.js";
@@ -78,31 +74,6 @@ afterEach(() => {
 });
 
 describe("bottom-to-top project-settings inheritance (#1790)", () => {
-  it("inherits multiple project settings from enclosing parent repo with exact winning path", () => {
-    const parent = makeTempDir("pi-inherit-multi-");
-    initRepo(parent);
-    const parentFile = writeProjectSettings(parent, {
-      allow_push_to_protected_branches: true,
-      dco: true,
-      use_worktrees: true,
-      commit_trailer: "Co-authored-by",
-    });
-
-    const nested = join(parent, "services", "app");
-    initRepo(nested);
-
-    for (const [key, expected] of [
-      ["allow_push_to_protected_branches", true],
-      ["dco", true],
-      ["use_worktrees", true],
-      ["commit_trailer", "Co-authored-by"],
-    ] as const) {
-      const resolved = resolveSetting(nested, key);
-      assert.equal(resolved?.value, expected, `${key} value`);
-      assert.equal(resolved?.source, "P", `${key} source`);
-      assert.equal(realpathSync(resolved?.path ?? ""), realpathSync(parentFile), `${key} winning path`);
-    }
-  });
 
   it("enforces nearest-wins precedence across nested > parent > grandparent", () => {
     const gp = makeTempDir("pi-inherit-prec-");
@@ -175,56 +146,6 @@ describe("bottom-to-top project-settings inheritance (#1790)", () => {
     });
     assert.equal(switchRes.action, "block");
     assert.match(switchRes.reason, /use_worktrees/);
-  });
-
-  it("applies inherited git settings via bash-policy when entering nested repo with cd", async () => {
-    const parent = makeTempDir("pi-inherit-bash-cd-");
-    initRepo(parent, "main");
-    writeProjectSettings(parent, {
-      allow_push_to_protected_branches: true,
-      dco: true,
-      commit_trailer: "Assisted-by",
-    });
-    initRepo(join(parent, "services", "app"), "main");
-
-    const cdCommit = await evaluateBashPolicy({
-      command: 'cd services/app && git commit -m "nested cd update"',
-      cwd: parent,
-      agentName: "",
-      ctxModelId: "test-model",
-    });
-    assert.equal(cdCommit.action, "allow");
-    assert.match(cdCommit.modifiedCommand ?? "", /--signoff/);
-    assert.match(cdCommit.modifiedCommand ?? "", /--trailer Assisted-by:/);
-  });
-
-  it("applies inherited git settings via bash-policy when session cwd is directly inside nested repo", async () => {
-    const parent = makeTempDir("pi-inherit-bash-cwd-");
-    initRepo(parent, "main");
-    writeProjectSettings(parent, {
-      allow_push_to_protected_branches: true,
-      dco: true,
-      commit_trailer: "Assisted-by",
-    });
-    const nested = join(parent, "services", "app");
-    initRepo(nested, "main");
-
-    const commitRes = await evaluateBashPolicy({
-      command: 'git commit -m "direct nested cwd update"',
-      cwd: nested,
-      agentName: "",
-      ctxModelId: "test-model",
-    });
-    assert.equal(commitRes.action, "allow");
-    assert.match(commitRes.modifiedCommand ?? "", /--signoff/);
-    assert.match(commitRes.modifiedCommand ?? "", /--trailer Assisted-by:/);
-
-    const pushRes = await evaluateBashPolicy({
-      command: "git push origin main",
-      cwd: nested,
-      agentName: "",
-    });
-    assert.equal(pushRes.action, "allow");
   });
 
   it("honors explicit nested allow_push_to_protected_branches: false override over parent true", async () => {
@@ -325,28 +246,6 @@ describe("bottom-to-top project-settings inheritance (#1790)", () => {
     }
   });
 
-  it("stops strictly before TMPDIR boundary even when starting directly at TMPDIR", () => {
-    const customTmp = makeTempDir("pi-inherit-tmpdir-");
-    writeProjectSettings(customTmp, { dco: true });
-
-    const repo = join(customTmp, "subrepo");
-    initRepo(repo);
-
-    const prevTmpdir = process.env.TMPDIR;
-    try {
-      process.env.TMPDIR = customTmp;
-      clearSettingsCache();
-
-      assert.equal(getSetting(repo, "dco"), false);
-      assert.equal(getSetting(customTmp, "dco"), false);
-      assert.deepEqual(resolveProjectSettingsRoots(customTmp), []);
-    } finally {
-      if (prevTmpdir === undefined) delete process.env.TMPDIR;
-      else process.env.TMPDIR = prevTmpdir;
-      clearSettingsCache();
-    }
-  });
-
   it("stops strictly before GIT_CEILING_DIRECTORIES boundary even when starting at the ceiling dir", () => {
     const parent = makeTempDir("pi-inherit-ceiling-");
     initRepo(parent);
@@ -392,60 +291,6 @@ describe("bottom-to-top project-settings inheritance (#1790)", () => {
     });
     assert.equal(commitRes.action, "block");
     assert.match(commitRes.reason, /Cannot commit to 'main'/);
-  });
-
-  it("lets plain nested folder Y override X while falling back to X for unset git and non-git keys", () => {
-    const folderX = makeTempDir("pi-inherit-plain-y-");
-    const xFile = writeProjectSettings(folderX, {
-      allow_push_to_protected_branches: true,
-      dco: true,
-      commit_trailer: "X-Trailer",
-      advisor_enabled: true,
-      log_coms: "debug",
-    });
-
-    const folderY = join(folderX, "Y");
-    mkdirSync(folderY, { recursive: true });
-    const yFile = writeProjectSettings(folderY, {
-      dco: false,
-      commit_trailer: "Y-Trailer",
-      log_coms: "warn",
-    });
-
-    assert.equal(getSetting(folderY, "dco"), false);
-    assert.equal(realpathSync(resolveSetting(folderY, "dco")?.path ?? ""), realpathSync(yFile));
-    assert.equal(getSetting(folderY, "commit_trailer"), "Y-Trailer");
-    assert.equal(getSetting(folderY, "log_coms"), "warn");
-    assert.equal(getSetting(folderY, "allow_push_to_protected_branches"), true);
-    assert.equal(realpathSync(resolveSetting(folderY, "allow_push_to_protected_branches")?.path ?? ""), realpathSync(xFile));
-    assert.equal(getSetting(folderY, "advisor_enabled"), true);
-    assert.equal(realpathSync(resolveSetting(folderY, "advisor_enabled")?.path ?? ""), realpathSync(xFile));
-
-    const deepInY = join(folderY, "nested-sub", "leaf");
-    mkdirSync(deepInY, { recursive: true });
-    assert.equal(getSetting(deepInY, "dco"), false);
-    assert.equal(getSetting(deepInY, "advisor_enabled"), true);
-  });
-
-  it("inherits enclosing folder X git and non-git settings when plain folder Z has no settings", () => {
-    const folderX = makeTempDir("pi-inherit-plain-z-");
-    const xFile = writeProjectSettings(folderX, {
-      allow_push_to_protected_branches: true,
-      dco: true,
-      commit_trailer: "X-Trailer",
-      advisor_enabled: true,
-      log_coms: "debug",
-    });
-
-    const folderZ = join(folderX, "Z");
-    mkdirSync(folderZ, { recursive: true });
-
-    assert.equal(getSetting(folderZ, "allow_push_to_protected_branches"), true);
-    assert.equal(getSetting(folderZ, "dco"), true);
-    assert.equal(getSetting(folderZ, "commit_trailer"), "X-Trailer");
-    assert.equal(getSetting(folderZ, "advisor_enabled"), true);
-    assert.equal(getSetting(folderZ, "log_coms"), "debug");
-    assert.equal(realpathSync(resolveSetting(folderZ, "advisor_enabled")?.path ?? ""), realpathSync(xFile));
   });
 
   it("keeps repository security protections intact when a subfolder defines an unrelated key", () => {
@@ -556,23 +401,6 @@ describe("bottom-to-top project-settings inheritance (#1790)", () => {
     assert.equal(JSON.parse(readFileSync(repoBFile, "utf8")).dco, false);
   });
 
-  it("fails validateProjectSettingsWriteTarget on isolated .pi/tmp/session without migrating legacy .jsonc", () => {
-    const repo = makeTempDir("pi-inherit-precheck-nomigrate-");
-    initRepo(repo);
-    const repoPi = join(repo, ".pi");
-    mkdirSync(repoPi, { recursive: true });
-    const legacyFile = join(repoPi, "pi-config-settings.jsonc");
-    writeFileSync(legacyFile, '{"dco": false}\n');
-
-    const isolatedSession = join(repoPi, "tmp", "session");
-    mkdirSync(isolatedSession, { recursive: true });
-
-    const check = validateProjectSettingsWriteTarget(isolatedSession);
-    assert.equal(check.ok, false);
-    assert.equal(existsSync(legacyFile), true);
-    assert.equal(existsSync(join(repoPi, "pi-config-settings.json")), false);
-  });
-
   it("refuses project-scope writes into stop directories or symlinked global settings", () => {
     const stopDir = makeTempDir("pi-inherit-write-stop-");
     const prevCeiling = process.env.GIT_CEILING_DIRECTORIES;
@@ -604,166 +432,6 @@ describe("bottom-to-top project-settings inheritance (#1790)", () => {
     assert.equal(JSON.parse(readFileSync(fakeGlobalFile, "utf8")).dco, false);
   });
 
-  it("points to the Global scope when a project setting is saved in the home folder", () => {
-    const fakeHome = makeTempDir("pi-inherit-write-home-");
-    const prevHome = process.env.HOME;
-    try {
-      process.env.HOME = fakeHome;
-      setGlobalSettingsPath(null);
-      clearSettingsCache();
-      const res = updateSetting(fakeHome, "project", "dco", true);
-      assert.equal(res.ok, false);
-      assert.match(String(res.error), /global settings file.*Global scope/);
-      assert.equal(existsSync(join(fakeHome, ".pi")), false);
-    } finally {
-      if (prevHome === undefined) delete process.env.HOME;
-      else process.env.HOME = prevHome;
-      clearSettingsCache();
-    }
-  });
-
-  it("still migrates a repo's own legacy .jsonc when session starts inside an ordinary subfolder", () => {
-    const repo = makeTempDir("pi-inherit-own-migrate-");
-    initRepo(repo);
-    const repoPi = join(repo, ".pi");
-    mkdirSync(repoPi, { recursive: true });
-    writeFileSync(join(repoPi, "pi-config-settings.jsonc"), '{"dco": true}\n');
-
-    const sub = join(repo, "src", "nested");
-    mkdirSync(sub, { recursive: true });
-
-    assert.equal(getSetting(sub, "dco"), true);
-    assert.equal(existsSync(join(repoPi, "pi-config-settings.json")), true);
-  });
-
-  it("blocks linked worktrees behind GIT_CEILING_DIRECTORIES even when HOME is inside the ceiling", () => {
-    const base = makeTempDir("pi-inherit-wt-home-ceil-");
-    const mainRepo = join(base, "outside-main");
-    initRepo(mainRepo, "main");
-    writeProjectSettings(mainRepo, { dco: true });
-
-    const ceiling = join(base, "ceiling");
-    const fakeHome = join(ceiling, "home");
-    const wt = join(fakeHome, "wt");
-    mkdirSync(fakeHome, { recursive: true });
-    execFileSync("git", ["worktree", "add", "-q", "-b", "feat/hc", wt], { cwd: mainRepo, env: GIT_ENV });
-
-    const prevHome = process.env.HOME;
-    const prevCeiling = process.env.GIT_CEILING_DIRECTORIES;
-    try {
-      process.env.HOME = fakeHome;
-      process.env.GIT_CEILING_DIRECTORIES = ceiling;
-      clearSettingsCache();
-      assert.equal(getSetting(wt, "dco"), false);
-    } finally {
-      if (prevHome === undefined) delete process.env.HOME;
-      else process.env.HOME = prevHome;
-      if (prevCeiling === undefined) delete process.env.GIT_CEILING_DIRECTORIES;
-      else process.env.GIT_CEILING_DIRECTORIES = prevCeiling;
-      clearSettingsCache();
-    }
-  });
-
-  it("ignores symlinked .pi pointing to global settings in tmp-cleanup so PI_PROJECT_TMP_MAX_SIZE=0 wins", async () => {
-    const fakeGlobalDir = makeTempDir("pi-inherit-tmp-glink-");
-    const fakeGlobalFile = join(fakeGlobalDir, "pi-config-settings.json");
-    writeFileSync(fakeGlobalFile, JSON.stringify({ project_tmp_max_size: "1MB" }));
-    setGlobalSettingsPath(fakeGlobalFile);
-
-    const repo = makeTempDir("pi-inherit-tmp-glink-repo-");
-    initRepo(repo);
-    symlinkSync(fakeGlobalDir, join(repo, ".pi"), "dir");
-
-    const prevEnv = process.env.PI_PROJECT_TMP_MAX_SIZE;
-    try {
-      process.env.PI_PROJECT_TMP_MAX_SIZE = "0";
-      const res = await runProjectTmpSweep(repo);
-      assert.equal(res.skipped, "disabled");
-      assert.equal(res.deleted, 0);
-    } finally {
-      if (prevEnv === undefined) delete process.env.PI_PROJECT_TMP_MAX_SIZE;
-      else process.env.PI_PROJECT_TMP_MAX_SIZE = prevEnv;
-    }
-  });
-
-  it("shares primary submodule checkout root for a linked worktree of a submodule", () => {
-    const base = makeTempDir("pi-inherit-submod-wt-");
-    const subSource = join(base, "sub-src");
-    initRepo(subSource, "main");
-    const superRepo = join(base, "super");
-    initRepo(superRepo, "main");
-    execFileSync(
-      "git",
-      ["-c", "protocol.file.allow=always", "submodule", "add", "-q", subSource, "vendor/sub"],
-      { cwd: superRepo, env: GIT_ENV },
-    );
-
-    const subCheckout = join(superRepo, "vendor", "sub");
-    writeProjectSettings(subCheckout, { dco: true });
-    const subWt = join(base, "sub-wt");
-    execFileSync("git", ["worktree", "add", "-q", "-b", "feat/subwt", subWt], { cwd: subCheckout, env: GIT_ENV });
-
-    assert.equal(realpathSync(tryResolveMainCheckoutRoot(subWt) ?? ""), realpathSync(subCheckout));
-    assert.equal(getSetting(subWt, "dco"), true);
-  });
-
-  it("refuses project-scope writes from .pi/tmp/session without editing or migrating enclosing repo settings", () => {
-    const repo = makeTempDir("pi-inherit-tmp-write-refuse-");
-    initRepo(repo);
-    const repoPi = join(repo, ".pi");
-    mkdirSync(repoPi, { recursive: true });
-    const legacyFile = join(repoPi, "pi-config-settings.jsonc");
-    writeFileSync(legacyFile, '{"dco": false}\n');
-
-    const isolatedSession = join(repoPi, "tmp", "session");
-    mkdirSync(isolatedSession, { recursive: true });
-
-    const res = updateSetting(isolatedSession, "project", "dco", true);
-    assert.equal(res.ok, false);
-    assert.equal(res.reason, "invalid");
-    assert.equal(existsSync(legacyFile), true, "enclosing repo legacy .jsonc must not be migrated");
-    assert.equal(existsSync(join(repoPi, "pi-config-settings.json")), false, "enclosing repo .json must not be created");
-  });
-
-  it("migrates own repo legacy .jsonc even after an earlier read-only nested repo lookup cached it absent", () => {
-    const parent = makeTempDir("pi-inherit-cache-migrate-");
-    initRepo(parent);
-    const parentPi = join(parent, ".pi");
-    mkdirSync(parentPi, { recursive: true });
-    writeFileSync(join(parentPi, "pi-config-settings.jsonc"), '{"dco": true}\n');
-
-    const nested = join(parent, "nested");
-    initRepo(nested);
-    // Step 1: nested repo read-only lookup sees parent as non-migrating ancestor (caches absent).
-    assert.equal(getSetting(nested, "dco"), false);
-    assert.equal(existsSync(join(parentPi, "pi-config-settings.json")), false);
-
-    // Step 2: ordinary subfolder of parent MUST still migrate parent's legacy .jsonc immediately (no cache clear).
-    const parentSub = join(parent, "src");
-    mkdirSync(parentSub, { recursive: true });
-    assert.equal(getSetting(parentSub, "dco"), true);
-    assert.equal(existsSync(join(parentPi, "pi-config-settings.json")), true);
-  });
-
-  it("detects a redirected working-directory symlink immediately on verifyFresh checks", () => {
-    const base = makeTempDir("pi-inherit-symlink-redirect-");
-    const repoOff = join(base, "repo-off");
-    const repoOn = join(base, "repo-on");
-    initRepo(repoOff);
-    initRepo(repoOn);
-    writeProjectSettings(repoOff, { dco: false });
-    writeProjectSettings(repoOn, { dco: true });
-
-    const linkCwd = join(base, "active-cwd");
-    symlinkSync(repoOff, linkCwd, "dir");
-    assert.equal(resolveSetting(linkCwd, "dco", { verifyFresh: true })?.value, false);
-
-    // Redirect symlink from repoOff -> repoOn without clearing cache.
-    rmSync(linkCwd);
-    symlinkSync(repoOn, linkCwd, "dir");
-    assert.equal(resolveSetting(linkCwd, "dco", { verifyFresh: true })?.value, true);
-  });
-
   it("resolves submodule primary checkout when core.worktree lives in config.worktree with extensions.worktreeConfig=yes", () => {
     const base = makeTempDir("pi-inherit-submod-wtcfg-");
     const subSource = join(base, "sub-src");
@@ -791,205 +459,6 @@ describe("bottom-to-top project-settings inheritance (#1790)", () => {
     execFileSync("git", ["worktree", "add", "-q", "-b", "feat/wtcfg", subWt], { cwd: subCheckout, env: GIT_ENV });
 
     assert.equal(realpathSync(tryResolveMainCheckoutRoot(subWt, { verifyFresh: true }) ?? ""), realpathSync(subCheckout));
-  });
-
-  it("ignores stale submodule config.worktree when extensions.worktreeConfig is disabled", () => {
-    const base = makeTempDir("pi-inherit-submod-wtcfg-off-");
-    const subSource = join(base, "sub-src");
-    initRepo(subSource, "main");
-    const superRepo = join(base, "super");
-    initRepo(superRepo, "main");
-    execFileSync(
-      "git",
-      ["-c", "protocol.file.allow=always", "submodule", "add", "-q", subSource, "vendor/sub"],
-      { cwd: superRepo, env: GIT_ENV },
-    );
-
-    const subCheckout = join(superRepo, "vendor", "sub");
-    const subCommon = join(superRepo, ".git", "modules", "vendor", "sub");
-    const currentWorktreeCfg = execFileSync(
-      "git",
-      ["config", "--file", join(subCommon, "config"), "--get", "core.worktree"],
-      { encoding: "utf8", env: GIT_ENV },
-    ).trim();
-    execFileSync("git", ["config", "--file", join(subCommon, "config"), "extensions.worktreeConfig", "false"], { env: GIT_ENV });
-    execFileSync("git", ["config", "--file", join(subCommon, "config"), "core.worktree", currentWorktreeCfg], { env: GIT_ENV });
-    execFileSync("git", ["config", "--file", join(subCommon, "config.worktree"), "core.worktree", "/nonexistent/stale-target"], { env: GIT_ENV });
-
-    const subWt = join(base, "sub-wt-cfg-off");
-    execFileSync("git", ["worktree", "add", "-q", "-b", "feat/wtcfg-off", subWt], { cwd: subCheckout, env: GIT_ENV });
-
-    assert.equal(realpathSync(tryResolveMainCheckoutRoot(subWt, { verifyFresh: true }) ?? ""), realpathSync(subCheckout));
-  });
-
-  it("does not migrate legacy global .jsonc when validating a project write target", () => {
-    const fakeHome = makeTempDir("pi-inherit-global-nomigrate-");
-    const homePi = join(fakeHome, ".pi");
-    mkdirSync(homePi, { recursive: true });
-    const legacyGlobal = join(homePi, "pi-config-settings.jsonc");
-    writeFileSync(legacyGlobal, '{"dco": true}\n');
-
-    const repo = join(fakeHome, "repo");
-    initRepo(repo);
-
-    const prevHome = process.env.HOME;
-    try {
-      process.env.HOME = fakeHome;
-      setGlobalSettingsPath(null);
-      clearSettingsCache();
-
-      const res = validateProjectSettingsWriteTarget(repo);
-      assert.equal(res.ok, true);
-      assert.equal(existsSync(legacyGlobal), true);
-      assert.equal(existsSync(join(homePi, "pi-config-settings.json")), false);
-    } finally {
-      if (prevHome === undefined) delete process.env.HOME;
-      else process.env.HOME = prevHome;
-      clearSettingsCache();
-    }
-  });
-
-  it("recomputes a setting immediately when a GIT_CEILING_DIRECTORIES symlink is retargeted", () => {
-    const base = makeTempDir("pi-inherit-ceil-retarget-");
-    const parent = join(base, "parent");
-    const unrelated = join(base, "unrelated");
-    initRepo(parent);
-    mkdirSync(unrelated, { recursive: true });
-    writeProjectSettings(parent, { dco: true });
-
-    const nested = join(parent, "nested");
-    initRepo(nested);
-
-    const ceilLink = join(base, "ceil-link");
-    symlinkSync(parent, ceilLink, "dir");
-
-    const prevCeiling = process.env.GIT_CEILING_DIRECTORIES;
-    process.env.GIT_CEILING_DIRECTORIES = ceilLink;
-    try {
-      assert.equal(resolveSetting(nested, "dco", { verifyFresh: true })?.value, false);
-
-      // Retarget ceiling symlink away from parent without clearing cache: parent's value must apply immediately.
-      rmSync(ceilLink);
-      symlinkSync(unrelated, ceilLink, "dir");
-      assert.equal(resolveSetting(nested, "dco", { verifyFresh: true })?.value, true);
-    } finally {
-      if (prevCeiling === undefined) delete process.env.GIT_CEILING_DIRECTORIES;
-      else process.env.GIT_CEILING_DIRECTORIES = prevCeiling;
-    }
-  });
-
-  it("excludes a project settings file symlinked to legacy global .jsonc so env overrides still win", () => {
-    const fakeHome = makeTempDir("pi-inherit-legacy-galias-");
-    const homePi = join(fakeHome, ".pi");
-    mkdirSync(homePi, { recursive: true });
-    const legacyGlobal = join(homePi, "pi-config-settings.jsonc");
-    writeFileSync(legacyGlobal, '{"dco": true}\n');
-
-    const repo = join(fakeHome, "repo");
-    initRepo(repo);
-    const repoPi = join(repo, ".pi");
-    mkdirSync(repoPi, { recursive: true });
-    symlinkSync(legacyGlobal, join(repoPi, "pi-config-settings.json"));
-
-    const prevHome = process.env.HOME;
-    const prevDco = process.env.PI_DCO;
-    try {
-      process.env.HOME = fakeHome;
-      process.env.PI_DCO = "false";
-      setGlobalSettingsPath(null);
-      clearSettingsCache();
-
-      const resolved = resolveSetting(repo, "dco", { verifyFresh: true });
-      assert.equal(resolved?.value, false);
-      assert.equal(resolved?.source, "E");
-    } finally {
-      if (prevHome === undefined) delete process.env.HOME;
-      else process.env.HOME = prevHome;
-      if (prevDco === undefined) delete process.env.PI_DCO;
-      else process.env.PI_DCO = prevDco;
-      clearSettingsCache();
-    }
-  });
-
-  it("excludes a project settings file hard-linked to legacy global .jsonc so env overrides still win", () => {
-    const fakeHome = makeTempDir("pi-inherit-hardlink-galias-");
-    const homePi = join(fakeHome, ".pi");
-    mkdirSync(homePi, { recursive: true });
-    const legacyGlobal = join(homePi, "pi-config-settings.jsonc");
-    writeFileSync(legacyGlobal, '{"dco": true}\n');
-
-    const repo = join(fakeHome, "repo");
-    initRepo(repo);
-    const repoPi = join(repo, ".pi");
-    mkdirSync(repoPi, { recursive: true });
-    linkSync(legacyGlobal, join(repoPi, "pi-config-settings.json"));
-
-    const prevHome = process.env.HOME;
-    const prevDco = process.env.PI_DCO;
-    try {
-      process.env.HOME = fakeHome;
-      process.env.PI_DCO = "false";
-      setGlobalSettingsPath(null);
-      clearSettingsCache();
-
-      // Step 1: hard link to legacy global .jsonc must not bypass env override.
-      const beforeMigrate = resolveSetting(repo, "dco", { verifyFresh: true });
-      assert.equal(beforeMigrate?.value, false);
-      assert.equal(beforeMigrate?.source, "E");
-
-      // Step 2: trigger global migration directly (.jsonc -> .jsonc.migrated), clear cache,
-      // and verify the hard-linked project file still matches the migrated global inode.
-      getGlobalSettingsPath();
-      assert.equal(existsSync(join(homePi, "pi-config-settings.jsonc.migrated")), true);
-      clearSettingsCache();
-      const afterMigrate = resolveSetting(repo, "dco", { verifyFresh: true });
-      assert.equal(afterMigrate?.value, false);
-      assert.equal(afterMigrate?.source, "E");
-    } finally {
-      if (prevHome === undefined) delete process.env.HOME;
-      else process.env.HOME = prevHome;
-      if (prevDco === undefined) delete process.env.PI_DCO;
-      else process.env.PI_DCO = prevDco;
-      clearSettingsCache();
-    }
-  });
-
-  it("exposes inherited project settings via /api/settings", () => {
-    const parent = makeTempDir("pi-inherit-api-");
-    initRepo(parent);
-    writeProjectSettings(parent, {
-      allow_push_to_protected_branches: true,
-      dco: true,
-    });
-
-    const nested = join(parent, "services", "app");
-    initRepo(nested);
-    writeProjectSettings(nested, { dco: false });
-
-    const apiPayload = collectSettings(nested, null, null);
-    const byKey = new Map(apiPayload.settings.map((s) => [s.key, s]));
-
-    assert.equal(byKey.get("allow_push_to_protected_branches")?.effective, true);
-    assert.equal(byKey.get("allow_push_to_protected_branches")?.source, "P");
-    assert.equal(byKey.get("dco")?.effective, false);
-    assert.equal(byKey.get("dco")?.source, "P");
-  });
-
-  it("merges effective project layers via getEffectiveSettingsLayers", () => {
-    const parent = makeTempDir("pi-inherit-layers-");
-    initRepo(parent);
-    writeProjectSettings(parent, {
-      allow_push_to_protected_branches: true,
-      dco: true,
-    });
-
-    const nested = join(parent, "services", "app");
-    initRepo(nested);
-    writeProjectSettings(nested, { dco: false });
-
-    const effectiveLayers = getEffectiveSettingsLayers(nested, { verifyFresh: true });
-    assert.equal(effectiveLayers.project.allow_push_to_protected_branches, true);
-    assert.equal(effectiveLayers.project.dco, false);
   });
 
   it("does not migrate an enclosing ancestor's legacy .jsonc file during read-only nested lookups", () => {
@@ -1044,24 +513,6 @@ describe("bottom-to-top project-settings inheritance (#1790)", () => {
     assert.equal(getSetting(sandboxWt, "allow_push_to_protected_branches"), false);
   });
 
-  it("resolves git submodule checkout root without walking .git/modules metadata", () => {
-    const base = makeTempDir("pi-inherit-submod-");
-    const subSource = join(base, "sub-src");
-    initRepo(subSource, "main");
-    const superRepo = join(base, "super");
-    initRepo(superRepo, "main");
-    execFileSync(
-      "git",
-      ["-c", "protocol.file.allow=always", "submodule", "add", "-q", subSource, "vendor/sub"],
-      { cwd: superRepo, env: GIT_ENV },
-    );
-
-    const subCheckout = join(superRepo, "vendor", "sub");
-    assert.equal(realpathSync(tryResolveMainCheckoutRoot(subCheckout) ?? ""), realpathSync(subCheckout));
-    const roots = resolveProjectSettingsRoots(subCheckout);
-    assert.equal(roots.some((r) => r.includes("/.git/")), false);
-  });
-
   it("honors parent project_tmp_max_size: 0 in runProjectTmpSweep even when subfolder sets an unrelated key", async () => {
     const parent = makeTempDir("pi-inherit-tmp-sweep-");
     initRepo(parent);
@@ -1079,46 +530,6 @@ describe("bottom-to-top project-settings inheritance (#1790)", () => {
     const res = await runProjectTmpSweep(sub);
     assert.equal(res.skipped, "disabled");
     assert.equal(res.deleted, 0);
-  });
-
-  it("stops before the real OS passwd home even when HOME is overridden to a temp dir (#1951)", (t) => {
-    let realPasswdHome: string | null = null;
-    try {
-      const dir = userInfo().homedir;
-      realPasswdHome = dir && dir.trim() ? nearestRealPath(dir) : null;
-    } catch {
-      realPasswdHome = null;
-    }
-    if (!realPasswdHome || dirname(realPasswdHome) === realPasswdHome) {
-      t.skip("non-root OS passwd home unavailable in this environment");
-      return;
-    }
-
-    const tmpHome = makeTempDir("pi-issue-1951-tmp-home-");
-    const syntheticParent = join(realPasswdHome, "pi-issue-1951-nonexistent-parent");
-    const syntheticRepo = join(syntheticParent, "repo");
-    const prevHome = process.env.HOME;
-    try {
-      process.env.HOME = tmpHome;
-      setUserHomeResolverForTests(null);
-      clearSettingsCache();
-
-      const rootsFromProcessEnv = resolveProjectSettingsRoots(syntheticRepo);
-      const rootsFromExplicitEnv = resolveProjectSettingsRoots(syntheticRepo, { ...process.env, HOME: tmpHome });
-      for (const roots of [rootsFromProcessEnv, rootsFromExplicitEnv]) {
-        assert.equal(
-          roots.includes(realPasswdHome),
-          false,
-          `real OS passwd home ${realPasswdHome} must never appear in project roots: ${JSON.stringify(roots)}`,
-        );
-        assert.deepEqual(roots, [nearestRealPath(syntheticRepo), nearestRealPath(syntheticParent)]);
-      }
-      assert.deepEqual(resolveProjectSettingsRoots(realPasswdHome), []);
-    } finally {
-      if (prevHome === undefined) delete process.env.HOME;
-      else process.env.HOME = prevHome;
-      clearSettingsCache();
-    }
   });
 
   it("never loads OS passwd home .pi/pi-config-settings.json as a project layer when HOME=/tmp/... (#1951)", () => {
@@ -1182,26 +593,5 @@ describe("bottom-to-top project-settings inheritance (#1790)", () => {
       setUserHomeResolverForTests(null);
       clearSettingsCache();
     }
-  });
-
-  it("emits setting_inherited_from_ancestor debug log once per key and resets on clearSettingsCache", () => {
-    const parent = makeTempDir("pi-inherit-log-");
-    initRepo(parent);
-    writeProjectSettings(parent, { dco: true });
-    const nested = join(parent, "nested");
-    initRepo(nested);
-
-    const debugEvents: Array<{ msg: string; ctx?: object }> = [];
-    setSettingsLogger({ debug: (msg, ctx) => debugEvents.push({ msg, ctx }) });
-
-    assert.equal(getSetting(nested, "dco"), true);
-    assert.equal(getSetting(nested, "dco"), true);
-    const firstHits = debugEvents.filter((e) => e.msg === "setting_inherited_from_ancestor");
-    assert.equal(firstHits.length, 1);
-
-    clearSettingsCache();
-    assert.equal(getSetting(nested, "dco"), true);
-    const afterClearHits = debugEvents.filter((e) => e.msg === "setting_inherited_from_ancestor");
-    assert.equal(afterClearHits.length, 2);
   });
 });

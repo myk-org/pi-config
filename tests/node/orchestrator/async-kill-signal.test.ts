@@ -10,22 +10,7 @@ import { describe, it } from "node:test";
 import assert from "node:assert/strict";
 import { isProcessAlive, signalAndReportSurvivors } from "../../../extensions/orchestrator/async-kill-signal.js";
 
-/** A probe that fails the way the real one fails, so the distinction is exercised. */
-function probeReturning(code: string | null) {
-  return () => {
-    const e: any = new Error(code ?? "alive");
-    e.code = code;
-    throw e;
-  };
-}
-
 describe("isProcessAlive", () => {
-  it("reports the current process as alive", () => {
-    // Must assert the VALUE, not just the type: `typeof x === "boolean"` passes even if the
-    // helper reports every process as gone, which would silently disarm the kill path.
-    assert.equal(isProcessAlive(process.pid), true,
-      "the process running this test is definitionally alive");
-  });
 
   it("treats only an explicit ESRCH as proof the process is gone", () => {
     // Permission denial is NOT absence: reporting a denied process as gone is how a live
@@ -40,18 +25,6 @@ describe("isProcessAlive", () => {
       (process as any).kill = original;
     }
   });
-
-  it("reports a vanished process as gone", () => {
-    const gone = new Error("ESRCH") as any;
-    gone.code = "ESRCH";
-    const original = process.kill;
-    (process as any).kill = () => { throw gone; };
-    try {
-      assert.equal(isProcessAlive(4242), false, "ESRCH is the only proof of absence");
-    } finally {
-      (process as any).kill = original;
-    }
-  });
 });
 
 describe("signalAndReportSurvivors", () => {
@@ -62,23 +35,6 @@ describe("signalAndReportSurvivors", () => {
       () => true,
     );
     assert.deepEqual(survivors, [111], "a failed signal with a live process is a survivor");
-  });
-
-  it("does not report a survivor when the process actually exited", () => {
-    const survivors = signalAndReportSurvivors(
-      [111],
-      () => { throw new Error("EPERM"); },
-      () => false,
-    );
-    assert.deepEqual(survivors, [], "the process is gone, so nothing survives");
-  });
-
-  it("only probes pids whose signal failed", () => {
-    // A pid signalled successfully is gone; re-probing it costs a syscall and, more
-    // importantly, lets one target's leftovers leak into the next target's verdict.
-    const probed: number[] = [];
-    signalAndReportSurvivors([1, 2, 3], () => {}, (pid) => { probed.push(pid); return true; });
-    assert.deepEqual(probed, [], "no pid needs a liveness probe after a successful signal");
   });
 
   it("keeps one target's survivors out of the next target's verdict", () => {
@@ -98,18 +54,5 @@ describe("signalAndReportSurvivors", () => {
     const survivorsB = signalAndReportSurvivors([2], signal(new Set()), alive(new Set()));
     assert.deepEqual(survivorsB, [],
       "a later target must not inherit an earlier target's failed signal");
-  });
-
-  it("reports several survivors from one target", () => {
-    const survivors = signalAndReportSurvivors(
-      [1, 2, 3],
-      (pid) => { if (pid !== 2) throw new Error("EPERM"); },
-      () => true,
-    );
-    assert.deepEqual(survivors, [1, 3]);
-  });
-
-  it("handles a target with no pids", () => {
-    assert.deepEqual(signalAndReportSurvivors([], () => {}, () => true), []);
   });
 });

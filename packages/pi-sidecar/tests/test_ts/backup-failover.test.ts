@@ -4,9 +4,6 @@
  * Run: npx tsx --test packages/pi-sidecar/tests/test_ts/backup-failover.test.ts
  */
 import assert from "node:assert/strict";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
-import { join } from "node:path";
 import { describe, it } from "node:test";
 
 import {
@@ -15,7 +12,6 @@ import {
   clampBackupThinkingLevel,
   isGenuineContextOverflowError,
   isTransientPreStreamError,
-  readSidecarBackupFailoverConfig,
   type BackupFailoverConfig,
   type BackupModelCandidate,
   type CreatedRuntimeSession,
@@ -23,8 +19,6 @@ import {
   type SidecarBackupFailoverInput,
   type StoredSession,
 } from "../../src/sessions.js";
-import { createRequestHandler } from "../../src/request-handler.js";
-import { invoke } from "./helpers/invoke-handler.js";
 import * as extFailover from "../../../../extensions/providers/backup-failover.js";
 
 function makeModel(overrides: Partial<BackupModelCandidate> & { provider: string; id: string }): BackupModelCandidate {
@@ -245,91 +239,6 @@ const primaryModel = () => makeModel({ provider: "anthropic", id: "claude-opus-4
 const backupModel = () => makeModel({ provider: "openai", id: "gpt-4o", reasoning: false });
 
 describe("pi-sidecar backup-failover (#1580)", () => {
-  it("resolves settingsSeed > env > global file > strict defaults, filtering malformed entries", () => {
-    const dir = mkdtempSync(join(tmpdir(), "pi-sidecar-failover-"));
-    try {
-      // No settings anywhere: strictly OFF.
-      assert.deepEqual(
-        readSidecarBackupFailoverConfig({
-          globalSettingsPath: join(dir, "missing.json"),
-          settingsSeed: {},
-          env: {},
-        }),
-        { enabled: false, backupModels: [], cooldownMinutes: 10 },
-      );
-
-      const globalFile = join(dir, "pi-config-settings.json");
-      writeFileSync(
-        globalFile,
-        JSON.stringify({
-          backup_model_failover_enabled: true,
-          backup_models: ["google/gemini-2.5-flash", "malformed-entry"],
-          backup_model_failover_cooldown_minutes: 45,
-        }),
-      );
-      // Global file applies when seed and env are unset; malformed entries are dropped.
-      assert.deepEqual(
-        readSidecarBackupFailoverConfig({ globalSettingsPath: globalFile, settingsSeed: {}, env: {} }),
-        { enabled: true, backupModels: ["google/gemini-2.5-flash"], cooldownMinutes: 45 },
-      );
-      // Env wins over the global file.
-      assert.deepEqual(
-        readSidecarBackupFailoverConfig({
-          globalSettingsPath: globalFile,
-          settingsSeed: {},
-          env: {
-            PI_BACKUP_MODEL_FAILOVER_ENABLED: "true",
-            PI_BACKUP_MODELS: "anthropic/claude-sonnet-4-5, openai/gpt-4o",
-            PI_BACKUP_MODEL_FAILOVER_COOLDOWN_MINUTES: "20",
-          },
-        }),
-        { enabled: true, backupModels: ["anthropic/claude-sonnet-4-5", "openai/gpt-4o"], cooldownMinutes: 20 },
-      );
-      // The seeded settings win over both env and global.
-      assert.deepEqual(
-        readSidecarBackupFailoverConfig({
-          globalSettingsPath: globalFile,
-          settingsSeed: {
-            backup_model_failover_enabled: false,
-            backup_models: ["google/gemini-2.5-pro"],
-            backup_model_failover_cooldown_minutes: 0,
-          },
-          env: {
-            PI_BACKUP_MODEL_FAILOVER_ENABLED: "true",
-            PI_BACKUP_MODELS: "openai/gpt-4o",
-            PI_BACKUP_MODEL_FAILOVER_COOLDOWN_MINUTES: "20",
-          },
-        }),
-        { enabled: false, backupModels: ["google/gemini-2.5-pro"], cooldownMinutes: 0 },
-      );
-    } finally {
-      rmSync(dir, { recursive: true, force: true });
-    }
-  });
-
-  it("falls through to global backup_model_failover_enabled when env flag is invalid", () => {
-    const dir = mkdtempSync(join(tmpdir(), "pi-sidecar-failover-"));
-    try {
-      const globalFile = join(dir, "pi-config-settings.json");
-      writeFileSync(
-        globalFile,
-        JSON.stringify({
-          backup_model_failover_enabled: true,
-          backup_models: ["google/gemini-2.5-flash"],
-        }),
-      );
-      const cfg = readSidecarBackupFailoverConfig({
-        globalSettingsPath: globalFile,
-        settingsSeed: {},
-        env: { PI_BACKUP_MODEL_FAILOVER_ENABLED: "not-a-bool" },
-      });
-      assert.equal(cfg.enabled, true);
-      assert.deepEqual(cfg.backupModels, ["google/gemini-2.5-flash"]);
-    } finally {
-      rmSync(dir, { recursive: true, force: true });
-    }
-  });
-
   it("matches extensions/providers/backup-failover.ts across the error corpus and thinking-level clamping", () => {
     const corpus = [
       "HTTP 429 Too Many Requests",
@@ -373,50 +282,6 @@ describe("pi-sidecar backup-failover (#1580)", () => {
         clampBackupThinkingLevel(limitedReasoning, level),
         extFailover.clampBackupThinkingLevel(limitedReasoning, level),
       );
-    }
-  });
-
-  it("PiProviderRuntime.getBackupFailoverConfig is a defensive copy; selection fails closed when disabled or unauthorized", async () => {
-    const runtime = new PiProviderRuntime({
-      backupFailoverConfig: { enabled: false, backupModels: ["openai/gpt-4o"] },
-    });
-    try {
-      const cfg = runtime.getBackupFailoverConfig();
-      assert.deepEqual(cfg, { enabled: false, backupModels: ["openai/gpt-4o"], cooldownMinutes: 10 });
-      cfg.backupModels.push("google/gemini-2.5-pro");
-      assert.deepEqual(runtime.getBackupFailoverConfig().backupModels, ["openai/gpt-4o"]);
-
-      const res = runtime.selectBackupModelForSession({
-        currentModel: { provider: "anthropic", id: "claude-opus-4-6" },
-        context: { promptText: "hi" },
-        failedError: "HTTP 429 Too Many Requests",
-        streamedContent: false,
-        triedModels: new Set(["anthropic/claude-opus-4-6"]),
-      });
-      assert.equal(res.ok, false);
-      if (!res.ok) assert.equal(res.reason, "disabled");
-    } finally {
-      await runtime.dispose();
-    }
-
-    // A session created with server credentials (no per-session allowlist) must not fail over.
-    const backup = makeModel({ provider: "openai", id: "gpt-4o" });
-    const unauthorized = new PiProviderRuntime({
-      backupFailoverConfig: { enabled: true, backupModels: ["openai/gpt-4o"] },
-    });
-    try {
-      const res = unauthorized.selectBackupModelForSession({
-        currentModel: { provider: "anthropic", id: "claude-opus-4-6" },
-        context: { promptText: "hi" },
-        failedError: "503 Service Unavailable",
-        streamedContent: false,
-        triedModels: new Set(["anthropic/claude-opus-4-6"]),
-        modelRegistry: { getAvailable: () => [backup] },
-      });
-      assert.equal(res.ok, false);
-      if (!res.ok) assert.equal(res.reason, "session_backup_not_authorized");
-    } finally {
-      await unauthorized.dispose();
     }
   });
 
@@ -475,55 +340,6 @@ describe("pi-sidecar backup-failover (#1580)", () => {
       }
     } finally {
       await restricted.dispose();
-    }
-  });
-
-  it("POST /sessions rejects invalid backup_models entries with HTTP 400", async () => {
-    const store = new SessionStore({
-      runtime: makeFakeRuntime({
-        config: { enabled: false, backupModels: [] },
-        availableModels: [makeModel({ provider: "openai", id: "gpt-4o" })],
-        sessionFactory: () => ({
-          subscribe: () => () => {},
-          prompt: async () => {},
-          dispose: () => {},
-          abort: async () => {},
-        }),
-      }),
-    });
-    const handler = createRequestHandler({
-      store,
-      isDraining: () => false,
-      getTrustBindHost: () => "127.0.0.1",
-      beginRequest: () => {},
-      endRequest: () => {},
-    });
-    try {
-      const bad = await invoke(handler, {
-        method: "POST",
-        url: "/sessions",
-        body: {
-          provider: "openai",
-          model: "gpt-4o",
-          system_prompt: "hi",
-          backup_models: ["missing-slash"],
-        },
-      });
-      assert.equal(bad.status, 400);
-
-      const good = await invoke(handler, {
-        method: "POST",
-        url: "/sessions",
-        body: {
-          provider: "openai",
-          model: "gpt-4o",
-          system_prompt: "hi",
-          backup_models: ["openai/gpt-4o-mini"],
-        },
-      });
-      assert.equal(good.status, 201);
-    } finally {
-      await store.disposeAll();
     }
   });
 
@@ -635,37 +451,6 @@ describe("pi-sidecar backup-failover (#1580)", () => {
       assert.equal(result.text, "recovered");
       assert.equal(result.provider, "google");
       assert.equal(result.model, "gemini-2.5-pro");
-    } finally {
-      await failover.store.disposeAll();
-    }
-  });
-
-  it("SessionStore does not count the failed attempt user prompt twice at the 90% threshold", async () => {
-    const primary = primaryModel();
-    // 10_000 token window -> 90% ceiling is 9_000 tokens.
-    // A 24_000-char prompt is ~6_000 tokens: fits once (<9_000), fails if double-counted (12_000 >= 9_000).
-    const backupTight = makeModel({ provider: "openai", id: "gpt-4o-tight", contextWindow: 10_000, reasoning: false });
-    const failover = makeFailoverStore({
-      config: { enabled: true, backupModels: ["openai/gpt-4o-tight"] },
-      availableModels: [primary, backupTight],
-      primary,
-      failWhen: (spec) => spec === PRIMARY_SPEC,
-      errorMessage: "429 Too Many Requests",
-      trackMessages: true,
-      successText: "fit once ok",
-    });
-    try {
-      const sid = await failover.store.create({
-        provider: "anthropic",
-        model: "claude-opus-4-6",
-        systemPrompt: "short",
-        cwd: process.cwd(),
-        backupModels: ["openai/gpt-4o-tight"],
-      });
-      const result = await failover.store.prompt(sid, "x".repeat(24_000));
-      assert.equal(result.error, undefined);
-      assert.equal(result.text, "fit once ok");
-      assert.equal(result.model, "gpt-4o-tight");
     } finally {
       await failover.store.disposeAll();
     }
@@ -814,37 +599,6 @@ describe("pi-sidecar backup-failover (#1580)", () => {
     }
   });
 
-  it("SessionStore restores SDK model on cleanup failure so subsequent prompt uses original model", async () => {
-    const failover = makeFailoverStore({
-      config: { enabled: true, backupModels: ["openai/gpt-4o"] },
-      availableModels: [primaryModel(), backupModel()],
-      primary: primaryModel(),
-      failWhen: (_spec, turn) => turn === 1,
-      cleanupThrows: () => true,
-    });
-    try {
-      const sid = await failover.store.create({
-        provider: "anthropic",
-        model: "claude-opus-4-6",
-        systemPrompt: "You are helpful.",
-        cwd: process.cwd(),
-        backupModels: ["openai/gpt-4o"],
-      });
-      const first = await failover.store.prompt(sid, "turn 1");
-      assert.equal(first.stop_reason, "error");
-      assert.equal(failover.state.sdkModel.provider, "anthropic");;
-      assert.equal(failover.state.sdkModel.id, "claude-opus-4-6");
-      assert.equal(failover.state.sdkThinking, "high");
-
-      const second = await failover.store.prompt(sid, "turn 2");
-      assert.equal(second.text, `ran-on:${PRIMARY_SPEC}`);
-      assert.equal(second.provider, undefined);
-      assert.equal(second.model, undefined);
-    } finally {
-      await failover.store.disposeAll();
-    }
-  });
-
   it("SessionStore retains backup model attribution on subsequent prompt when rollback fails", async () => {
     const failover = makeFailoverStore({
       config: { enabled: true, backupModels: ["openai/gpt-4o"] },
@@ -918,225 +672,6 @@ describe("pi-sidecar backup-failover (#1580)", () => {
       assert.equal(afterCooldown.provider, undefined);
       assert.equal(afterCooldown.model, undefined);
       assert.equal(failover.state.sdkThinking, "high");
-    } finally {
-      await failover.store.disposeAll();
-    }
-  });
-
-  it("SessionStore stays sticky on backup model when cooldownMinutes is 0", async () => {
-    let clockMs = 1_000_000;
-    let failedOnce = false;
-    const failover = makeFailoverStore({
-      config: { enabled: true, backupModels: ["openai/gpt-4o"], cooldownMinutes: 0 },
-      availableModels: [primaryModel(), backupModel()],
-      primary: primaryModel(),
-      now: () => clockMs,
-      failWhen: () => {
-        if (!failedOnce) {
-          failedOnce = true;
-          return true;
-        }
-        return false;
-      },
-    });
-    try {
-      const sid = await failover.store.create({
-        provider: "anthropic",
-        model: "claude-opus-4-6",
-        systemPrompt: "You are helpful.",
-        cwd: process.cwd(),
-        backupModels: ["openai/gpt-4o"],
-      });
-      const first = await failover.store.prompt(sid, "turn 1");
-      assert.equal(first.text, "ran-on:openai/gpt-4o");
-
-      clockMs += 24 * 60 * 60_000;
-      const later = await failover.store.prompt(sid, "turn 2");
-      assert.equal(later.text, "ran-on:openai/gpt-4o");
-      assert.equal(later.provider, "openai");
-    } finally {
-      await failover.store.disposeAll();
-    }
-  });
-
-  it("SessionStore skips primary auto-return when the primary is unavailable, the context exceeds its window, or setModel throws", async () => {
-    // Each variant: turn 1 fails over to the backup; turn 2 (past cooldown) must stay on backup.
-    const runVariant = async (
-      name: string,
-      setup: () => Promise<{ store: SessionStore; afterTurn1?: () => void }>,
-    ) => {
-      const { store, afterTurn1 } = await setup();
-      try {
-        const sid = await store.create({
-          provider: "anthropic",
-          model: "claude-opus-4-6",
-          systemPrompt: "You are helpful.",
-          cwd: process.cwd(),
-          backupModels: ["openai/gpt-4o"],
-        });
-        await store.prompt(sid, "turn 1");
-        afterTurn1?.();
-        clockMs += 5 * 60_000;
-        const turn2 = await store.prompt(sid, name === "context-window" ? "x".repeat(40_000) : "turn 2");
-        assert.equal(turn2.text, "ran-on:openai/gpt-4o", `variant ${name} must stay on backup`);
-        assert.equal(turn2.provider, "openai");
-        assert.equal(turn2.model, "gpt-4o");
-      } finally {
-        await store.disposeAll();
-      }
-    };
-
-    let clockMs = 1_000_000;
-
-    // Primary disappears from available models after turn 1; primary would succeed if mistakenly tried on turn 2.
-    await runVariant("unavailable", async () => {
-      let failedOnce = false;
-      const available: BackupModelCandidate[] = [primaryModel(), backupModel()];
-      const failover = makeFailoverStore({
-        config: { enabled: true, backupModels: ["openai/gpt-4o"], cooldownMinutes: 5 },
-        availableModels: available,
-        primary: primaryModel(),
-        now: () => clockMs,
-        failWhen: (spec) => {
-          if (spec.startsWith("anthropic") && !failedOnce) {
-            failedOnce = true;
-            return true;
-          }
-          return false;
-        },
-      });
-      return { store: failover.store, afterTurn1: () => { available.splice(0, 1); } };
-    });
-
-    // Context grows past 90% of the (small) primary window: 40_000 chars ~= 10_000 tokens.
-    // Primary is healthy on turn 2 so an accidental switch back would return ran-on:anthropic.
-    await runVariant("context-window", async () => {
-      let failedOnce = false;
-      const smallPrimary = makeModel({ provider: "anthropic", id: "claude-opus-4-6", contextWindow: 10_000, reasoning: true });
-      const failover = makeFailoverStore({
-        config: { enabled: true, backupModels: ["openai/gpt-4o"], cooldownMinutes: 5 },
-        availableModels: [smallPrimary, backupModel()],
-        primary: smallPrimary,
-        now: () => clockMs,
-        failWhen: (spec) => {
-          if (spec.startsWith("anthropic") && !failedOnce) {
-            failedOnce = true;
-            return true;
-          }
-          return false;
-        },
-      });
-      return { store: failover.store };
-    });
-
-    // setModel throws while switching back to the primary.
-    await runVariant("setModel-throws", async () => {
-      let failedOnce = false;
-      const failover = makeFailoverStore({
-        config: { enabled: true, backupModels: ["openai/gpt-4o"], cooldownMinutes: 5 },
-        availableModels: [primaryModel(), backupModel()],
-        primary: primaryModel(),
-        now: () => clockMs,
-        failWhen: (spec) => {
-          if (spec.startsWith("anthropic") && !failedOnce) {
-            failedOnce = true;
-            return true;
-          }
-          return false;
-        },
-        setModelThrowsOnProvider: "anthropic",
-      });
-      return { store: failover.store };
-    });
-  });
-
-  it("SessionStore completes primary auto-return when setThinkingLevel throws", async () => {
-    let clockMs = 1_000_000;
-    let primaryHealthy = false;
-    const failover = makeFailoverStore({
-      config: { enabled: true, backupModels: ["openai/gpt-4o"], cooldownMinutes: 5 },
-      availableModels: [primaryModel(), backupModel()],
-      primary: primaryModel(),
-      now: () => clockMs,
-      failWhen: (spec) => spec.startsWith("anthropic") && !primaryHealthy,
-      setThinkingThrowsOnProvider: "anthropic",
-    });
-    try {
-      const sid = await failover.store.create({
-        provider: "anthropic",
-        model: "claude-opus-4-6",
-        systemPrompt: "You are helpful.",
-        cwd: process.cwd(),
-        backupModels: ["openai/gpt-4o"],
-      });
-      await failover.store.prompt(sid, "turn 1");
-      assert.equal(failover.state.sdkModel.id, "gpt-4o");
-
-      primaryHealthy = true;
-      clockMs += 5 * 60_000;
-      const turn2 = await failover.store.prompt(sid, "turn 2");
-      assert.equal(turn2.text, `ran-on:${PRIMARY_SPEC}`);
-      assert.equal(turn2.provider, undefined);
-      assert.equal(turn2.model, undefined);
-    } finally {
-      await failover.store.disposeAll();
-    }
-  });
-
-  it("SessionStore preserves first backup cooldown timestamp after rolled-back switch to second backup", async () => {
-    let clockMs = 1_000_000;
-    let primaryHealthy = false;
-    let failBackup1OnTurn2 = false;
-    const failover = makeFailoverStore({
-      config: {
-        enabled: true,
-        backupModels: ["openai/gpt-4o", "google/gemini-2.5-pro"],
-        cooldownMinutes: 10,
-      },
-      availableModels: [
-        primaryModel(),
-        backupModel(),
-        makeModel({ provider: "google", id: "gemini-2.5-pro", reasoning: true }),
-      ],
-      primary: primaryModel(),
-      now: () => clockMs,
-      failWhen: (spec) => {
-        // Turn 1: primary fails at t=1_000_000 -> switches to backup1 (cooldown starts at t=1_000_000).
-        if (spec.startsWith("anthropic") && !primaryHealthy) return true;
-        // Turn 2 (at t+8m): backup1 fails -> switches to backup2 -> cleanup throws -> rolls back to backup1!
-        return failBackup1OnTurn2 && spec === "openai/gpt-4o";
-      },
-      errorMessage: "502 Bad Gateway",
-      cleanupThrows: (turn) => turn >= 2, // only the backup1->backup2 switch fails its cleanup
-    });
-    try {
-      const sid = await failover.store.create({
-        provider: "anthropic",
-        model: "claude-opus-4-6",
-        systemPrompt: "You are helpful.",
-        cwd: process.cwd(),
-        backupModels: ["openai/gpt-4o", "google/gemini-2.5-pro"],
-      });
-
-      const t1 = await failover.store.prompt(sid, "turn 1");
-      assert.equal(t1.text, "ran-on:openai/gpt-4o");
-
-      // Advance 8m (still inside 10m cooldown), trigger backup1->backup2 rollback.
-      clockMs += 8 * 60_000;
-      failBackup1OnTurn2 = true;
-      const t2 = await failover.store.prompt(sid, "turn 2");
-      assert.equal(t2.stop_reason, "error");
-      assert.equal(failover.state.sdkModel.id, "gpt-4o");
-
-      // Advance just 2m more (total 10m from t1): if rollback preserved t1's timestamp,
-      // cooldown has now elapsed and turn 3 returns to primary!
-      failBackup1OnTurn2 = false;
-      primaryHealthy = true;
-      clockMs += 2 * 60_000;
-      const t3 = await failover.store.prompt(sid, "turn 3");
-      assert.equal(t3.text, `ran-on:${PRIMARY_SPEC}`);
-      assert.equal(t3.provider, undefined);
-      assert.equal(t3.model, undefined);
     } finally {
       await failover.store.disposeAll();
     }

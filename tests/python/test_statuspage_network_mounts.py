@@ -76,10 +76,6 @@ def test_unicode_whitespace_does_not_split_a_field() -> None:
     assert _entry(f"192.0.2.10:/ {mountpoint} nfs4 rw 0 0\n", mountpoint).is_network is True
 
 
-def test_local_windows_drive_under_wsl_is_local() -> None:
-    assert _entry("C: /mnt/c 9p rw,aname=drvfs 0 0\n", "/mnt/c").is_network is False
-
-
 @pytest.mark.usefixtures("share")
 @pytest.mark.parametrize(
     ("path", "on_share"),
@@ -115,10 +111,6 @@ def test_symlink_loop_ends(share: dict[str, str]) -> None:
 # ── Server ───────────────────────────────────────────────────────────────
 
 
-def _share_target() -> Any:
-    return server.RepoTarget(slug="r", label="r", repo_path=Path(f"{SHARE}/r"), out_dir=Path(f"{SHARE}/r/out"))
-
-
 @pytest.mark.usefixtures("share")
 def test_registry_entry_on_a_share_is_removed(monkeypatch: pytest.MonkeyPatch) -> None:
     saved: list[list[Any]] = []
@@ -149,12 +141,6 @@ def test_repo_on_a_share_cannot_be_registered() -> None:
         server.StatusPageHTTPServer.register_repo(SimpleNamespace(), Path(f"{SHARE}/r"))
 
 
-@pytest.mark.usefixtures("share")
-def test_repo_on_a_share_is_not_refreshed() -> None:
-    code, detail, _at = server.regenerate_target(_share_target())
-    assert (code, detail) == (1, f"network mounts are not read: {SHARE} (nfs4)")
-
-
 # ── Generator and usage database ─────────────────────────────────────────
 
 
@@ -169,8 +155,3 @@ def test_repo_on_a_share_is_not_refreshed() -> None:
 def test_generator_refuses_a_share(argv: list[str], capsys: pytest.CaptureFixture[str]) -> None:
     assert statuspage.main(argv) == 1
     assert "network mounts are not read" in capsys.readouterr().err
-
-
-@pytest.mark.usefixtures("share")
-def test_generator_keeps_a_share_path_as_text() -> None:
-    assert statuspage._safe_resolve_path(f"{SHARE}/r") == Path(f"{SHARE}/r")

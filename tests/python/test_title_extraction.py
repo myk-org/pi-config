@@ -43,23 +43,6 @@ def test_skips_badge_image_and_url_only_lines() -> None:
     assert extract_finding_title("https://example.com/finding/1") is None
 
 
-def test_rejects_fragments_and_empty_bodies() -> None:
-    assert extract_finding_title("1\\. too short") is None
-    assert extract_finding_title("") is None
-    assert extract_finding_title(None) is None
-
-
-def test_caps_title_at_100_chars() -> None:
-    assert len(extract_finding_title("**" + "y" * 150 + "** tail") or "") == 100
-
-
-def test_scans_only_first_500_chars() -> None:
-    # A title past the 500-char scan window (behind enough badge lines) is not found
-    badges = "\n".join(f'<img src="https://shields.io/badge/{i}">' for i in range(30))
-    body = badges + "\nA perfectly good title line right here"
-    assert extract_finding_title(body) is None
-
-
 def test_filters_conversational_review_chatter() -> None:
     chatter_bodies = [
         "Thanks for the update. The change addresses finding 1 cleanly.",

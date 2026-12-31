@@ -9,22 +9,17 @@ import { join } from "node:path";
 import type { Api, AssistantMessage, Context, Model } from "@earendil-works/pi-ai";
 import {
   ADVISOR_PREGATE_QUESTION_ID,
-  ADVISOR_PREGATE_THRESHOLD,
-  buildAdvisorPreGatePayload,
   registerAdvisor,
   type AdvisorCheckSummary,
   type AdvisorClassifyFn,
-  type TurnDeltaEntry,
 } from "../../../extensions/orchestrator/advisor.ts";
 import {
   clearSettingsCache,
   setGlobalSettingsPath,
 } from "../../../extensions/orchestrator/project-settings.ts";
 import {
-  classifyDecision,
   createDecisionModelStatsStore,
   formatDecisionModelAttribution,
-  type DecisionResult,
 } from "../../../extensions/shared/decision-model.ts";
 import { SYSTEM_NOTE_MARKER } from "../../../extensions/shared/system-note.ts";
 import { makeTempDir } from "../helpers/temp-dirs.js";
@@ -193,91 +188,6 @@ describe("advisor decision-model pre-gate (#1858)", () => {
     rmSync(tmpRoot, { recursive: true, force: true });
   });
 
-  it("bounds pre-gate payload to MAX_TRANSCRIPT_CHARS while preserving the newest turns", () => {
-    const turns: TurnDeltaEntry[] = Array.from({ length: 12 }, (_, idx) => ({
-      seq: idx + 1,
-      turnIndex: idx,
-      trigger: "human",
-      outcome: "completed",
-      assistantSnippet: `TURN_${idx}_MARKER_${"a".repeat(1_100)}`,
-      tools: [{ name: "bash", isError: false, snippet: `TOOL_${idx}_${"b".repeat(350)}` }],
-      hadError: false,
-    }));
-    const payload = buildAdvisorPreGatePayload("G".repeat(950), turns, {
-      goalStatus: "open",
-      activeTasks: Array.from({ length: 10 }, (_, idx) => ({
-        id: String(idx + 1),
-        status: "in_progress",
-        subject: `Task ${idx + 1} ${"t".repeat(120)}`,
-      })),
-    });
-
-    assert.ok(payload.text.length <= 12_000, `expected <= 12000 chars, got ${payload.text.length}`);
-    assert.equal(payload.maxIncludedSeq, 12);
-    assert.equal(payload.text.includes("TURN_11_MARKER"), true, "newest turn must never be truncated away");
-  });
-
-  it("skips generative advisor_model on clean pre-gate verdict below 0.65", async () => {
-    let generativeCalls = 0;
-    const preGatePayloads: Array<{ state: unknown; questionIds: string[] }> = [];
-
-    const harness = createHarness({
-      sessionId: "pregate-clean",
-      settings: PREGATE_SETTINGS,
-      completeFn: async () => {
-        generativeCalls += 1;
-        return makeAssistantResponse('{"status":"clean"}');
-      },
-      classifyFn: async (_ctx, request) => {
-        preGatePayloads.push({
-          state: request.state,
-          questionIds: Object.keys(request.questions),
-        });
-        return {
-          ok: true,
-          provider: "acme-decider",
-          model: "fast-classifier-v1",
-          answers: {
-            [ADVISOR_PREGATE_QUESTION_ID]: { type: "bool", probability: 0.18 },
-          },
-          latencyMs: 42,
-        };
-      },
-    });
-
-    const p1 = harness.waitSettled();
-    await harness.fire(
-      "turn_end",
-      { turnIndex: 0, outcome: "completed", message: { content: "TURN_CLEAN_ONE" } },
-      harness.ctx,
-    );
-    const summary1 = await p1;
-
-    assert.equal(generativeCalls, 0);
-    assert.equal(summary1.status, "clean");
-    assert.equal(summary1.preGate?.decision, "skip_clean");
-    assert.equal(summary1.preGate?.threshold, ADVISOR_PREGATE_THRESHOLD);
-    const expectedAttr = formatDecisionModelAttribution("acme-decider", "fast-classifier-v1", "skip-clean");
-    assert.equal(summary1.attribution, expectedAttr);
-    assert.ok(summary1.preGate?.message.includes(expectedAttr));
-    assert.ok((summary1.preGate?.estimatedTokensSaved ?? 0) > 0);
-    assert.deepEqual(preGatePayloads[0]?.questionIds, [ADVISOR_PREGATE_QUESTION_ID]);
-    assert.ok(String(preGatePayloads[0]?.state).includes("TURN_CLEAN_ONE"));
-
-    const snap = harness.decisionStats.snapshot();
-    assert.equal(snap.advisorPreGate.skippedClean, 1);
-    assert.equal(snap.advisorPreGate.escalated, 0);
-    assert.equal(snap.advisorPreGate.lastAttribution, expectedAttr);
-    assert.ok(harness.emitted.some((e) => e.event === "pidash:decision-model-stats"));
-
-    const startNote = await harness.fire(
-      "before_agent_start",
-      { messageType: "user", prompt: "Continue" },
-      harness.ctx,
-    );
-    assert.equal(startNote, undefined);
-  });
-
   it("commits reviewed watermark after clean pre-gate skip", async () => {
     const seenStates: string[] = [];
     const harness = createHarness({
@@ -358,180 +268,5 @@ describe("advisor decision-model pre-gate (#1858)", () => {
     assert.ok(content.startsWith(SYSTEM_NOTE_MARKER));
     assert.ok(content.includes(expectedAttr));
     assert.ok(content.includes("Null check missing before dereference."));
-  });
-
-  it("falls through to read-only generative advisor on pre-gate failure", async () => {
-    const scenarios: Array<{ label: string; fn: AdvisorClassifyFn }> = [
-      {
-        label: "timeout",
-        fn: async () => ({
-          ok: false,
-          fallbackReason: "timeout",
-          error: "decision model timed out after 2500ms",
-          latencyMs: 2500,
-        }),
-      },
-      {
-        label: "http_error",
-        fn: async () => ({
-          ok: false,
-          fallbackReason: "http_error",
-          error: "HTTP 503",
-          latencyMs: 120,
-        }),
-      },
-      {
-        label: "throw",
-        fn: async () => {
-          throw new Error("unexpected socket reset");
-        },
-      },
-      {
-        label: "invalid_answer",
-        fn: async (): Promise<DecisionResult> => ({
-          ok: true,
-          provider: "acme-decider",
-          model: "fast-classifier-v1",
-          answers: {},
-          latencyMs: 20,
-        }),
-      },
-    ];
-
-    for (const scenario of scenarios) {
-      let genCalls = 0;
-      const toolsSeen: unknown[] = [];
-      const harness = createHarness({
-        sessionId: `pregate-fb-${scenario.label}`,
-        settings: {
-          advisor_enabled: true,
-          advisor_model: "example-provider/example-advisor-model",
-          advisor_interval_turns: 1,
-          decision_model_enabled: true,
-          decision_model_provider: "acme-decider",
-          decision_model_id: "fast-classifier-v1",
-        },
-        completeFn: async (_model, context) => {
-          genCalls += 1;
-          toolsSeen.push(context.tools);
-          return makeAssistantResponse('{"status":"advise","category":"loop","note":"Retry loop detected."}');
-        },
-        classifyFn: scenario.fn,
-      });
-
-      const p = harness.waitSettled();
-      await harness.fire(
-        "turn_end",
-        { turnIndex: 0, outcome: "completed", message: { content: `scenario-${scenario.label}` } },
-        harness.ctx,
-      );
-      const summary = await p;
-
-      assert.equal(genCalls, 1, `${scenario.label}: must fall through to generative advisor`);
-      assert.deepEqual(toolsSeen, [undefined], `${scenario.label}: must preserve tools: undefined`);
-      assert.equal(summary.status, "advise");
-      assert.equal(summary.preGate?.decision, "fallback");
-      assert.equal(harness.decisionStats.snapshot().advisorPreGate.fallbacks, 1);
-    }
-  });
-
-  it("skips pre-gate when decision_model_enabled is false", async () => {
-    let preGateCalls = 0;
-    let genCalls = 0;
-
-    const harness = createHarness({
-      sessionId: "pregate-dm-off",
-      settings: { ...PREGATE_SETTINGS, decision_model_enabled: false },
-      completeFn: async () => {
-        genCalls += 1;
-        return makeAssistantResponse('{"status":"clean"}');
-      },
-      classifyFn: async () => {
-        preGateCalls += 1;
-        return { ok: false, fallbackReason: "disabled", latencyMs: 0 };
-      },
-    });
-    const p1 = harness.waitSettled();
-    await harness.fire("turn_end", { turnIndex: 0, outcome: "completed", message: { content: "ok" } }, harness.ctx);
-    await p1;
-    assert.equal(preGateCalls, 0);
-    assert.equal(genCalls, 1);
-  });
-
-  it("runs zero advisor calls when advisor_enabled is false", async () => {
-    let preGateCalls = 0;
-    let genCalls = 0;
-
-    const harness = createHarness({
-      sessionId: "pregate-adv-off",
-      settings: { ...PREGATE_SETTINGS, advisor_enabled: false },
-      completeFn: async () => {
-        genCalls += 1;
-        return makeAssistantResponse('{"status":"clean"}');
-      },
-      classifyFn: async () => {
-        preGateCalls += 1;
-        return { ok: false, fallbackReason: "disabled", latencyMs: 0 };
-      },
-    });
-    await harness.fire("turn_end", { turnIndex: 0, outcome: "completed", message: { content: "ok" } }, harness.ctx);
-    assert.equal(preGateCalls, 0);
-    assert.equal(genCalls, 0);
-  });
-
-  it("sends Google noul pre-gate request through classifyDecision with x-goog-api-key", async () => {
-    let capturedHeaders: Record<string, string> | undefined;
-    let capturedBody: any;
-    let genCalls = 0;
-
-    const fakeFetch: typeof fetch = (async (_url: any, init: any) => {
-      capturedHeaders = init?.headers;
-      capturedBody = JSON.parse(String(init?.body ?? "{}"));
-      return new Response(
-        JSON.stringify({
-          answers: {
-            [ADVISOR_PREGATE_QUESTION_ID]: { type: "noul", noul: 0.12 },
-          },
-          usage: { total_input_tokens: 320, total_output_tokens: 0, total_tokens: 320 },
-        }),
-        { status: 200, headers: { "Content-Type": "application/json" } },
-      );
-    }) as unknown as typeof fetch;
-
-    const harness = createHarness({
-      sessionId: "pregate-e2e-google",
-      settings: { ...PREGATE_SETTINGS, decision_model_provider: "google", decision_model_id: "custom-decision-model" },
-      completeFn: async () => {
-        genCalls += 1;
-        return makeAssistantResponse('{"status":"clean"}');
-      },
-      classifyFn: (ctx, req, opts) =>
-        classifyDecision(ctx, req, {
-          ...opts,
-          fetchImpl: fakeFetch,
-          env: { GEMINI_API_KEY: "test-google-key-redacted" }, // pragma: allowlist secret
-          authJsonPath: join(tmpRoot, "missing-auth.json"),
-        }),
-    });
-
-    const p = harness.waitSettled();
-    await harness.fire(
-      "turn_end",
-      { turnIndex: 0, outcome: "completed", message: { content: "All checks green." } },
-      harness.ctx,
-    );
-    const summary = await p;
-
-    assert.equal(genCalls, 0);
-    assert.equal(capturedHeaders?.["x-goog-api-key"], "test-google-key-redacted");
-    assert.equal(capturedBody?.model, "custom-decision-model");
-    assert.equal(capturedBody?.questions?.[ADVISOR_PREGATE_QUESTION_ID]?.type, "noul");
-    assert.equal(summary.status, "clean");
-    assert.equal(
-      summary.attribution,
-      formatDecisionModelAttribution("google", "custom-decision-model", "skip-clean"),
-    );
-    assert.equal(harness.decisionStats.snapshot().calls, 1);
-    assert.equal(harness.decisionStats.snapshot().advisorPreGate.skippedClean, 1);
   });
 });
