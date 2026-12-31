@@ -65,6 +65,7 @@ export interface UsageSessionRow {
   last_ts: string;
   is_peer?: boolean;
   parent_session_id?: string;
+  parent_project?: string;
   machine?: string | null;
   remote?: boolean;
   turns: number;
@@ -360,7 +361,7 @@ function sessionAttribution(s: UsageSessionRow): string {
 
 /** The same badge as in the sidebar, for a project that ran on another machine. */
 function ProjectPlace({ project }: { project: UsageProjectRow }) {
-  const { place } = usageProjectLabel(project, []);
+  const { place } = usageProjectLabel(project);
   if (!place) return null;
   return (
     <Badge
@@ -430,11 +431,11 @@ function formatSessionsCopy(sessions: UsageSessionRow[]): string {
     .join("\n");
 }
 
-function formatProjectsCopy(projects: UsageProjectRow[], all: UsageProjectRow[]): string {
+function formatProjectsCopy(projects: UsageProjectRow[]): string {
   if (!projects.length) return "No project usage recorded.";
   return projects
     .map((p) => {
-      const { name, place } = usageProjectLabel(p, all);
+      const { name, place } = usageProjectLabel(p);
       const lines = [
         `${name}${place ? ` [${place}]` : ""} (${p.project_key}): ${fmtUsd(p.cost_usd)} | ${p.total_tokens.toLocaleString()} tok | cache ${p.cache_hit_pct.toFixed(1)}% | ${p.turns} turns | ${p.sessions_count} sessions`,
       ];
@@ -785,10 +786,10 @@ export function UsagePanel({ session, notify }: Props) {
   };
 
   const projectDisplayName = useMemo(() => {
-    if (activeProject) return usageProjectLabel(activeProject, data?.projects ?? []).name;
+    if (activeProject) return usageProjectLabel(activeProject).name;
     if (!selectedProjectKey) return "";
     return selectedProjectKey.split(/[\\/]/).filter(Boolean).pop() ?? selectedProjectKey;
-  }, [activeProject, data, selectedProjectKey]);
+  }, [activeProject, selectedProjectKey]);
 
   const sessionDisplayName = useMemo(() => {
     if (activeSession) return sessionLabel(activeSession);
@@ -978,7 +979,7 @@ export function UsagePanel({ session, notify }: Props) {
     const q = treeFilter.trim().toLowerCase();
     if (!q) return all;
     return all.filter((p) => {
-      const { name, place } = usageProjectLabel(p, all);
+      const { name, place } = usageProjectLabel(p);
       return `${name} ${place} ${p.project_key}`.toLowerCase().includes(q);
     });
   }, [data, treeFilter]);
@@ -1000,12 +1001,12 @@ export function UsagePanel({ session, notify }: Props) {
     if (selectedProjectKey) {
       return formatSessionsCopy((activeProject?.sessions ?? []).slice(0, 5));
     }
-    return formatProjectsCopy(data.projects.slice(0, 5), data.projects);
+    return formatProjectsCopy(data.projects.slice(0, 5));
   }, [data, selectedProjectKey, selectedSessionId, activeProject, activeSession, sessionDisplayName]);
 
   const treeCopyText = useMemo(() => {
     if (!data) return "";
-    return formatProjectsCopy(data.projects, data.projects);
+    return formatProjectsCopy(data.projects);
   }, [data]);
 
   const fullCopyText = useMemo(() => {
@@ -1559,7 +1560,7 @@ export function UsagePanel({ session, notify }: Props) {
                     >
                       <div className="flex items-center justify-between gap-2">
                         <span className="font-medium text-foreground break-all">
-                          {usageProjectLabel(p, data.projects).name} <ProjectPlace project={p} />
+                          {usageProjectLabel(p).name} <ProjectPlace project={p} />
                         </span>
                         <span className="font-mono text-[11px] text-green-500 shrink-0">{fmtUsd(p.cost_usd)}</span>
                       </div>
@@ -1719,7 +1720,7 @@ export function UsagePanel({ session, notify }: Props) {
                             <button
                               type="button"
                               aria-expanded={isExpanded}
-                              aria-label={`Toggle sessions for ${usageProjectLabel(p, data.projects).name}`}
+                              aria-label={`Toggle sessions for ${usageProjectLabel(p).name}`}
                               onClick={() => toggleProjectExpand(p.project_key)}
                               className="p-0.5 rounded text-muted-foreground hover:text-foreground hover:bg-accent/30 shrink-0"
                             >
@@ -1736,7 +1737,7 @@ export function UsagePanel({ session, notify }: Props) {
                               )}
                             >
                               <span className="break-all">
-                                {usageProjectLabel(p, data.projects).name} <ProjectPlace project={p} />
+                                {usageProjectLabel(p).name} <ProjectPlace project={p} />
                               </span>
                               <span className="text-green-500 shrink-0">{fmtUsd(p.cost_usd)}</span>
                             </button>

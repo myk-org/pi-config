@@ -2827,11 +2827,11 @@ function sessionAttributionLabel(s) {
 }
 
 function usageProjectName(p) {
-  return usageProjectLabel(p, (usageData && usageData.projects) || []).name;
+  return usageProjectLabel(p).name;
 }
 
 function usageProjectPlaceHtml(p) {
-  const { place } = usageProjectLabel(p, []);
+  const { place } = usageProjectLabel(p);
   return place ? ` <span class="tab-remote" data-usage-project-place="${esc(place)}" title="${esc(place)}">⇄ ${esc(place.replace("remote · ", ""))}</span>` : "";
 }
 
@@ -3056,7 +3056,7 @@ function renderUsageSidebarTree(raw) {
 
   const fq = usageSidebarFilter.trim().toLowerCase();
   const visibleProjects = fq
-    ? allProjects.filter((p) => `${usageProjectName(p)} ${usageProjectLabel(p, []).place} ${p.project_key || ""}`.toLowerCase().includes(fq))
+    ? allProjects.filter((p) => `${usageProjectName(p)} ${usageProjectLabel(p).place} ${p.project_key || ""}`.toLowerCase().includes(fq))
     : allProjects;
 
   if (!visibleProjects.length) {

@@ -30,6 +30,6 @@ export function attachPlaceKeys(page: PlacePage): { find: () => void; help: () =
 export interface UsageProject {
   project_key: string;
   project_name: string;
-  sessions: { session_id: string; session_name: string; is_peer?: boolean; parent_session_id?: string; machine?: string | null; remote?: boolean }[];
+  sessions: { session_id: string; session_name: string; is_peer?: boolean; parent_session_id?: string; parent_project?: string; machine?: string | null; remote?: boolean }[];
 }
-export function usageProjectLabel(project: UsageProject, projects: UsageProject[]): { name: string; place: string };
+export function usageProjectLabel(project: UsageProject): { name: string; place: string };
