@@ -530,6 +530,67 @@ describe("evaluateBashPolicy quoting, dangerous commands & workflow guards", () 
     });
   });
 
+  describe("follows `>& file` and a target that a command prints (#2393)", () => {
+    const S = "pi-config-settings.json";
+    const isRefused = async (command: string) => {
+      const decision = await evaluateBashPolicy({ command, cwd: "/virtual/project", ui: null });
+      return decision.action === "block" && /pi-config-settings blocked/.test(decision.reason);
+    };
+
+    it("blocks a write that can reach the settings file", async (t) => {
+      stubFileSystem(t);
+      for (const command of [
+        `echo x >& .pi/${S}`,
+        `echo x 1>&.pi/${S}`,
+        `echo x >& ".pi/${S}"`,
+        `P=.pi; echo x >& "$P/${S}"`,
+        `P=.pi/${S}; echo x >& $P`,
+        "P=.pi; echo x >& .pi/$A",
+        `cd .pi && echo x >& ${S}`,
+        `bash -c 'echo x >& .pi/${S}'`,
+        "exec {fd}>a; fd=$(cat n); P=.pi; echo x >&$fd",
+        "echo x > `cat n`",
+        "echo x > `cat n | head -1`",
+        'echo x > "$(cat n)"',
+        "echo x >> $(cat n; true)",
+        "echo x &> $(cat n)",
+        "echo x >& $(cat n)",
+        "echo x | tee $(cat n)",
+        "echo x > ./$(cat n)",
+        "echo x > $(printf .pi/pi-config-)$(printf settings.json)",
+        'echo x > $(a)"$(b)"',
+        "x=$(echo x > $(cat n))",
+        "bash -c 'echo x > $(cat n)'",
+        "mktemp(){ cat n; }; echo x > `mktemp`",
+      ]) {
+        assert.equal(await isRefused(command), true, command);
+      }
+    });
+
+    it("allows descriptors, other files and names that can be worked out", async (t) => {
+      stubFileSystem(t);
+      for (const command of [
+        "P=.pi; make >&2",
+        "P=.pi; make >& 2",
+        "P=.pi; make 2>&1 | cat",
+        "P=.pi; make >&-",
+        "P=.pi; fd=3; echo x >&$fd",
+        "exec {fd}>.pi/tmp/lock; P=.pi; echo x >&$fd",
+        "make >& .pi/tmp/x.log",
+        "echo x > $(mktemp)",
+        "echo x > `mktemp`",
+        'echo x > "$(mktemp -d)/a.txt"',
+        "echo x > log-$(date +%F).txt",
+        'echo x > "$(git rev-parse --show-toplevel)/notes.md"',
+        "echo x > a$((1 + 2))",
+        "echo 'x > $(cat n)'",
+        "# starts with `> review[bot]` as text",
+      ]) {
+        assert.equal(await isRefused(command), false, command);
+      }
+    });
+  });
+
   it("still blocks a write to a hard link after such a variable (#2346)", async (t) => {
     stubFileSystem(t);
     let nlink = 1;

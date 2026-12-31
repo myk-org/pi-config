@@ -196,7 +196,8 @@ export function settingsTargetJudge(command: string, cwd: string, isNested: bool
       const isProgram = /^[\w./~@+-]+$/.test(words[0] ?? "") && (!SHELL_STATE_WORDS.has(words[0]!) || (words[0] === "printf" && !/^["']?-/.test(words[1] ?? "")));
       let own = seg.text;
       for (const part of inner) for (const open of ["$(", "<(", ">(", "`"]) own = own.replace(`${open}${part}${open === "`" ? "`" : ")"}`, () => "$x");
-      visible += `${isProgram && !showsQuoted ? maskQuotedRegions(own) : own}${text[end] ?? "\n"}`;
+      // The `&` of `>&$fd` starts no command.
+      visible += `${isProgram && !showsQuoted ? maskQuotedRegions(own) : own}`.replace(/([<>])&/g, "$1 ") + (text[end] ?? "\n");
       for (const part of inner) {
         visible += "\n";
         readCommands(part, true);
@@ -253,6 +254,8 @@ export function settingsTargetJudge(command: string, cwd: string, isNested: bool
       if (name === "HOME") values = [[homedir()]];
       else if (name === "PWD") values = [["."]];
       else if (NUMBER_VARS.has(name)) values = [[PART]];
+      // `exec {fd}>file` puts the number of the descriptor in `fd`.
+      else if (new RegExp(`\\{${name}\\}[<>]`).test(plain)) values = [["10"]];
     } else if (
       countAssignments(name) === (assignmentCount.get(name) ?? 0)
     ) {
@@ -321,8 +324,14 @@ export function settingsTargetJudge(command: string, cwd: string, isNested: bool
         const end = raw.indexOf("'", i + 1);
         append([[raw.slice(i + 1, end === -1 ? raw.length : end)]]);
         i = end === -1 ? raw.length : end;
-      } else if (ch === "`") return UNKNOWN;
-      else if (ch === "$") {
+      } else if (ch === "`") {
+        const end = raw.indexOf("`", i + 1);
+        const inner = raw.slice(i + 1, end);
+        if (end === -1 || inner.includes("\\")) return UNKNOWN;
+        const output = outputOf(inner);
+        append(isStart || output.every((value) => value[0] !== ".") ? output : UNKNOWN);
+        i = end;
+      } else if (ch === "$") {
         const next = raw[i + 1] ?? "";
         if (next === "(") {
           const end = findBalancedCommandSubstEnd(raw, i);
