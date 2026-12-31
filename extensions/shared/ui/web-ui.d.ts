@@ -27,3 +27,9 @@ export interface PlacePage {
   open: (id: string) => void;
 }
 export function attachPlaceKeys(page: PlacePage): { find: () => void; help: () => void; detach: () => void };
+export interface UsageProject {
+  project_key: string;
+  project_name: string;
+  sessions: { session_id: string; session_name: string; is_peer?: boolean; parent_session_id?: string; parent_project?: string; machine?: string | null; remote?: boolean }[];
+}
+export function usageProjectLabel(project: UsageProject): { name: string; place: string };

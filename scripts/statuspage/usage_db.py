@@ -388,7 +388,18 @@ def query_usage(
 
         file_cols = {r[1] for r in conn.execute("PRAGMA table_info(indexed_files)").fetchall()}
         is_peer_select = "f.is_peer" if "is_peer" in file_cols else "0"
-        parent_sid_select = "f.parent_session_id" if "parent_session_id" in file_cols else "''"
+        has_parent = "parent_session_id" in file_cols
+        parent_sid_select = "f.parent_session_id" if has_parent else "''"
+        # Looked up here: with a date filter the session that started the peer may be missing in the result.
+        parent_project_select = (
+            """COALESCE((
+                SELECT p.project_name FROM indexed_files p
+                WHERE f.parent_session_id <> '' AND p.session_id = f.parent_session_id
+                ORDER BY p.last_ts DESC LIMIT 1
+            ), '')"""
+            if has_parent
+            else "''"
+        )
         machine_select = "f.machine" if "machine" in file_cols else "''"
         remote_select = "f.remote" if "remote" in file_cols else "0"
 
@@ -418,6 +429,7 @@ def query_usage(
                 f.path, f.project_key, f.project_name,
                 f.session_id, f.session_cwd, f.session_name,
                 f.first_ts, f.last_ts, {is_peer_select}, {parent_sid_select},
+                {parent_project_select},
                 {machine_select}, {remote_select},
                 b.provider, b.model, {kind_select},
                 TOTAL(b.turns), TOTAL(b.input_tokens), TOTAL(b.output_tokens),
@@ -465,6 +477,7 @@ def query_usage(
             last_ts,
             is_peer_raw,
             parent_session_id,
+            parent_project,
             machine_raw,
             remote_raw,
             provider,
@@ -544,6 +557,7 @@ def query_usage(
                 "last_ts": last_ts,
                 "is_peer": bool(int(is_peer_raw or 0)),
                 "parent_session_id": str(parent_session_id or ""),
+                "parent_project": str(parent_project or ""),
                 "machine": str(machine_raw or ""),
                 "remote": bool(int(remote_raw or 0)),
                 "turns": 0,
@@ -592,6 +606,7 @@ def query_usage(
                 "last_ts": sess["last_ts"],
                 "is_peer": bool(sess["is_peer"]),
                 "parent_session_id": str(sess["parent_session_id"] or ""),
+                "parent_project": sess["parent_project"],
                 "machine": str(sess["machine"] or "") or None,
                 "remote": bool(sess["remote"]),
                 "turns": int(sess["turns"]),

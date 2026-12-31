@@ -2826,6 +2826,15 @@ function sessionAttributionLabel(s) {
   return machine ? `local · ${machine}` : "local";
 }
 
+function usageProjectName(p) {
+  return usageProjectLabel(p).name;
+}
+
+function usageProjectPlaceHtml(p) {
+  const { place } = usageProjectLabel(p);
+  return place ? ` <span class="tab-remote" data-usage-project-place="${esc(place)}" title="${esc(place)}">⇄ ${esc(place.replace("remote · ", ""))}</span>` : "";
+}
+
 function shortDate(iso) {
   if (!iso) return "";
   const d = new Date(iso);
@@ -3047,7 +3056,7 @@ function renderUsageSidebarTree(raw) {
 
   const fq = usageSidebarFilter.trim().toLowerCase();
   const visibleProjects = fq
-    ? allProjects.filter((p) => `${p.project_name || ""} ${p.project_key || ""}`.toLowerCase().includes(fq))
+    ? allProjects.filter((p) => `${usageProjectName(p)} ${usageProjectLabel(p).place} ${p.project_key || ""}`.toLowerCase().includes(fq))
     : allProjects;
 
   if (!visibleProjects.length) {
@@ -3057,7 +3066,7 @@ function renderUsageSidebarTree(raw) {
 
   listEl.innerHTML = visibleProjects.map((p) => {
     const pKey = String(p.project_key || "");
-    const pName = p.project_name || pKey;
+    const pName = usageProjectName(p);
     const isProjExpanded = expandedUsageProjects.has(pKey);
     const isProjActive = activeView === "usage" && usageSelectedProject === pKey && !usageSelectedSession;
     const sessions = p.sessions || [];
@@ -3136,6 +3145,7 @@ function renderUsageSidebarTree(raw) {
       + `<button type="button" class="sb-chevron" data-usage-proj-toggle="${esc(pKey)}" aria-expanded="${isProjExpanded ? "true" : "false"}" title="${isProjExpanded ? "Collapse sessions" : "Expand sessions"}">${SIDEBAR_CHEVRON_SVG}</button>`
       + `<button type="button" class="usage-tree-btn${isProjActive ? " active" : ""}" data-usage-proj="${esc(pKey)}" title="${esc(`${pName} (${pKey}) · ${fmtUsd(p.cost_usd)} · ${sessions.length} sessions`)}">`
       + `<span class="usage-tree-label">${esc(pName)}</span>`
+      + usageProjectPlaceHtml(p)
       + `<span class="usage-tree-cost">${esc(fmtUsd(p.cost_usd))}</span>`
       + `</button>`
       + `</div>`
@@ -3144,17 +3154,17 @@ function renderUsageSidebarTree(raw) {
   }).join("");
 }
 
-function buildUsageBreadcrumbHtml(projLabel, sessLabel) {
+function buildUsageBreadcrumbHtml(projLabel, sessLabel, placeHtml) {
   if (!projLabel) return "";
   const parts = [
     `<button type="button" class="usage-crumb-btn" data-usage-crumb="all">Usage</button>`,
     `<span class="usage-crumb-sep">›</span>`,
   ];
   if (!sessLabel) {
-    parts.push(`<span class="usage-crumb-current">${esc(projLabel)}</span>`);
+    parts.push(`<span class="usage-crumb-current">${esc(projLabel)}</span>${placeHtml}`);
     parts.push(`<button type="button" class="usage-reset-btn" data-usage-crumb="all">← All Usage</button>`);
   } else {
-    parts.push(`<button type="button" class="usage-crumb-btn" data-usage-crumb="project">${esc(projLabel)}</button>`);
+    parts.push(`<button type="button" class="usage-crumb-btn" data-usage-crumb="project">${esc(projLabel)}</button>${placeHtml}`);
     parts.push(`<span class="usage-crumb-sep">›</span>`);
     parts.push(`<span class="usage-crumb-current">${esc(sessLabel)}</span>`);
     parts.push(`<button type="button" class="usage-reset-btn" data-usage-crumb="project">← Back to ${esc(projLabel)}</button>`);
@@ -3255,7 +3265,7 @@ function renderTop5ProjectsTable(projects, totalCost, totalTok) {
     const share = Math.max(0, Math.min(100, calcSharePct(Number(p.cost_usd) || 0, totalCost, Number(p.total_tokens) || 0, totalTok)));
     return `<tr class="usage-click-row" data-select-project="${esc(pKey)}">
       <td>
-        <button type="button" class="usage-row-link" data-select-project="${esc(pKey)}">${esc(p.project_name || pKey)}</button>
+        <button type="button" class="usage-row-link" data-select-project="${esc(pKey)}">${esc(usageProjectName(p))}</button>${usageProjectPlaceHtml(p)}
         <span class="usage-row-sub">${esc(pKey)}</span>
       </td>
       <td class="num-col">${fmtInt(p.sessions_count || 0)}</td>
@@ -3375,7 +3385,7 @@ function renderUsageView(raw) {
 
   const zeroTotals = { cost_usd: 0, input_tokens: 0, output_tokens: 0, cache_read_tokens: 0, cache_write_tokens: 0, reasoning_tokens: 0, total_tokens: 0, cache_hit_pct: 0, turns: 0, sessions: 0, projects: 0, sessions_count: 0 };
   const projDisplayName = rawProj
-    ? (rawProj.project_name || rawProj.project_key)
+    ? usageProjectName(rawProj)
     : (usageSelectedProject ? (usageSelectedProject.split(/[\/]/).filter(Boolean).pop() || usageSelectedProject) : "");
   const sessDisplayName = rawSess ? sessionDisplayLabel(rawSess) : (usageSelectedSession ? usageSelectedSession.slice(0, 16) : "");
 
@@ -3393,7 +3403,7 @@ function renderUsageView(raw) {
   if (usageSelectedProject && usageSelectedSession) {
     // Page 3: Session Page
     scopeLabel = sessDisplayName;
-    breadcrumbHtml = buildUsageBreadcrumbHtml(projDisplayName, sessDisplayName);
+    breadcrumbHtml = buildUsageBreadcrumbHtml(projDisplayName, sessDisplayName, rawProj ? usageProjectPlaceHtml(rawProj) : "");
     t = scopedSess || zeroTotals;
     models = (scopedSess && scopedSess.models) || [];
     kinds = (rawSess && rawSess.kinds) || [];
@@ -3412,7 +3422,7 @@ function renderUsageView(raw) {
   } else if (usageSelectedProject) {
     // Page 2: Project Page
     scopeLabel = projDisplayName;
-    breadcrumbHtml = buildUsageBreadcrumbHtml(projDisplayName, "");
+    breadcrumbHtml = buildUsageBreadcrumbHtml(projDisplayName, "", rawProj ? usageProjectPlaceHtml(rawProj) : "");
     t = scopedProj || zeroTotals;
     models = (scopedProj && scopedProj.models) || [];
     kinds = (rawProj && rawProj.kinds) || [];

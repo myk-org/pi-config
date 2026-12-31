@@ -120,6 +120,7 @@ interface UsageEventRow {
   last_ts: string;
   is_peer: number;
   parent_session_id: string;
+  parent_project: string;
   machine: string;
   remote: number;
 }
@@ -136,6 +137,8 @@ export interface UsageRecordAttribution {
   cwd?: string;
   project?: string;
   sessionName?: string;
+  /** The coms name of a peer. It wins over the title of its session, which changes. */
+  peerName?: string;
   isPeer?: boolean;
   parentSessionId?: string;
   machine?: string | null;
@@ -236,7 +239,7 @@ function normalizeRecord(
   const kind = cleanString(obj.kind, 64) || (isPeer ? "peer" : "assistant");
   const cwd = cleanString(obj.cwd ?? attribution.cwd, 4096);
   const project = cleanString(obj.project ?? attribution.project, 1024);
-  const sessionName = cleanString(obj.sessionName ?? attribution.sessionName, 512);
+  const sessionName = cleanString(attribution.peerName || (obj.sessionName ?? attribution.sessionName), 512);
   const parentSessionId = cleanString(obj.parentSessionId ?? attribution.parentSessionId, 512);
   const inputTokens = finiteInt(obj.inputTokens ?? obj.input_tokens ?? obj.input);
   const outputTokens = finiteInt(obj.outputTokens ?? obj.output_tokens ?? obj.output);
@@ -673,6 +676,12 @@ function emptyUsagePayload(period: UsagePeriod | "custom", from: string | null, 
   };
 }
 
+const PARENT_PROJECT_SQL = `COALESCE((
+  SELECT p.project_name FROM indexed_files p
+  WHERE f.parent_session_id <> '' AND p.session_id = f.parent_session_id
+  ORDER BY p.last_ts DESC LIMIT 1
+), '')`;
+
 export function createUsageHandler(opts: UsageHandlerOptions = {}): UsageDomainHandler {
   const now = opts.now ?? Date.now;
   const dbPath = resolveDbPath(opts);
@@ -725,6 +734,8 @@ export function createUsageHandler(opts: UsageHandlerOptions = {}): UsageDomainH
     const hasRemote = fileCols.has("remote");
     const isPeerSelect = fileCols.has("is_peer") ? "f.is_peer" : "0";
     const parentSelect = fileCols.has("parent_session_id") ? "f.parent_session_id" : "''";
+    // Looked up here: with a date filter the session that started the peer may be missing in the result.
+    const parentProjectSelect = fileCols.has("parent_session_id") ? PARENT_PROJECT_SQL : "''";
     const machineSelect = hasMachine ? "f.machine" : "''";
     const remoteSelect = hasRemote ? "f.remote" : "0";
 
@@ -793,6 +804,7 @@ export function createUsageHandler(opts: UsageHandlerOptions = {}): UsageDomainH
           f.last_ts AS last_ts,
           ${isPeerSelect} AS is_peer,
           ${parentSelect} AS parent_session_id,
+          ${parentProjectSelect} AS parent_project,
           ${machineSelect} AS machine,
           ${remoteSelect} AS remote,
           b.provider AS provider,
@@ -1014,6 +1026,7 @@ export function createUsageHandler(opts: UsageHandlerOptions = {}): UsageDomainH
           last_ts: lastTs,
           is_peer: isPeer,
           parent_session_id: parentSessionId,
+          parent_project: String(row.parent_project ?? ""),
           machine,
           remote,
           turns: 0,
@@ -1084,6 +1097,7 @@ export function createUsageHandler(opts: UsageHandlerOptions = {}): UsageDomainH
           last_ts: sess.last_ts,
           is_peer: sess.is_peer,
           parent_session_id: sess.parent_session_id,
+          parent_project: sess.parent_project,
           machine: sess.machine || null,
           remote: sess.remote,
           turns: sess.turns,
@@ -1358,6 +1372,11 @@ export function createUsageHandler(opts: UsageHandlerOptions = {}): UsageDomainH
           rec.costUsd,
         );
       }
+      // Also when a reconnected session sends only turns that are known already.
+      if (machine) {
+        const updateMachine = database.prepare("UPDATE indexed_files SET machine = ?, remote = ? WHERE path = ?");
+        for (const { filePath } of stateCache.values()) updateMachine.run(machine, remote, filePath);
+      }
       database.exec("COMMIT");
       chmodDbFiles(dbPath);
     } catch (err) {
@@ -1384,15 +1403,18 @@ export function createUsageHandler(opts: UsageHandlerOptions = {}): UsageDomainH
   function attributionFromContext(ctx: WsHubEventContext, payload: unknown): UsageRecordAttribution | null {
     if (ctx.callerRole !== "peer" || !ctx.callerSessionId) return null;
     const obj = safeJsonParse(payload);
+    // A container only knows its own name as the machine. The hub wrote into its token which machine started it.
+    const origin = ctx.remote === true ? undefined : ctx.token?.originMachine;
     return {
       sessionId: ctx.callerSessionId,
       cwd: cleanString(obj?.cwd ?? ctx.cwd, 4096),
       project: cleanString(obj?.project ?? ctx.project, 1024),
       sessionName: cleanString(obj?.sessionName ?? ctx.sessionName, 512),
+      peerName: ctx.isPeer === true ? ctx.sessionName : undefined,
       isPeer: obj?.isPeer === true || ctx.isPeer === true,
       parentSessionId: cleanString(obj?.parentSessionId ?? ctx.parentSessionId, 512),
-      machine: typeof ctx.machine === "string" ? ctx.machine : null,
-      remote: ctx.remote === true,
+      machine: origin ?? (typeof ctx.machine === "string" ? ctx.machine : null),
+      remote: ctx.remote === true || Boolean(origin),
     };
   }
 

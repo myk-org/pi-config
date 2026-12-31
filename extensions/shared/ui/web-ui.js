@@ -289,3 +289,24 @@ export function attachPlaceKeys(page) {
   document.addEventListener("keydown", onKey);
   return { find, help, detach: () => document.removeEventListener("keydown", onKey) };
 }
+
+/**
+ * The name of a project on a usage page, and the other machines it ran on. A sandboxed peer works in a folder named
+ * "workspace", so it goes by its own name and the project of the session that started it.
+ */
+export function usageProjectLabel(project) {
+  const sessions = project.sessions ?? [];
+  const list = (values) => [...new Set(values.filter(Boolean))].join(", ");
+  const remote = sessions.filter((session) => session.remote);
+  const machines = list(remote.map((session) => session.machine));
+  const place = remote.length ? (machines ? `remote · ${machines}` : "remote") : "";
+  const name = project.project_name || project.project_key;
+  if (name !== "workspace" || !sessions.length || !sessions.every((session) => session.is_peer)) return { name, place };
+  const peers = sessions.map((session) => {
+    // A peer names its parent by session id, or as "<process id>:<folder>".
+    const folder = /^\d+:(.+)$/.exec(session.parent_session_id ?? "")?.[1];
+    const from = folder ? folder.split(/[\\/]/).filter(Boolean).pop() : session.parent_project;
+    return [session.session_name || name, from].filter(Boolean).join(" · ");
+  });
+  return { name: `peer: ${list(peers)}`, place };
+}
