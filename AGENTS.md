@@ -39,14 +39,15 @@ A test outside this list must not be added. **Each of these is a rule violation,
 - checks wording: messages, titles, labels, help, docs, prompts, rules;
 - checks looks: styling, colors, layout, class names, icons, rendered HTML that carries no data;
 - checks that a source, HTML, CSS, Markdown or JSON file contains some text;
-- checks a settings list, a default value, a count, or that something is registered, exported or "renders";
+- checks a settings list, a default value, an incidental count, or that something is registered, exported or "renders"
+  (a real limit, such as a quota, and a default that keeps a guard on are reasons 1 and 3: keep those);
 - checks logging, a simple wrapper, a getter, or what the type checker already proves;
 - only checks that a mock was called, repeats the code under test, or cannot fail;
 - covers behavior that another test already covers.
 
-**How many:** one test per behavior, not per function, branch or review finding. Similar inputs go into one table in the module's
+**How many:** one test per behavior, not per function, branch or review finding. Put similar inputs into one table in the module's
 existing test file. A review finding gets a test only when it is on the list above.
-**A change that breaks a useless test deletes it** instead of repairing it. Never ask for more tests, coverage or split tests outside the list.
+**When a change breaks a test:** if the test is on the list above, repair the code or the test; if not, delete it. Never ask for more tests, coverage or split tests outside the list.
 
 ## Definition of Done
 

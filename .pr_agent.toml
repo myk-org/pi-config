@@ -11,7 +11,7 @@ push_commands = ["/agentic_review"]
 comments_location_policy = "both"
 inline_comments_severity_threshold = 1
 issues_user_guidelines = """
-The section "Tests: No Useless Tests" in `AGENTS.md` is a mandatory rule. Check every test that the pull request adds or extends against it. Report each useless test as a rule violation, name the line of that section it breaks, and give "delete this test" as the fix. Also report several tests of one behavior that belong in one table.
+The section "Tests: No Useless Tests" in `AGENTS.md` is a mandatory rule. Check every test that the pull request adds or extends against it. Report each useless test as a rule violation, name the line of that section it breaks, and give "delete this test" as the fix.
 
 Report a missing test only when the change fixes a bug, changes a contract that other code depends on, or adds security or guard logic, a parser, or a state change that can lose data, and no test covers it. Name the concrete bug the test would catch.
 
