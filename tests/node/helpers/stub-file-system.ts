@@ -18,7 +18,11 @@ export function stubFileSystem(t: any, links: Record<string, string> = {}, files
     String(target) in files ? file(target) : options?.throwIfNoEntry === false ? undefined : missing(target),
   );
   t.mock.method(fs, "readFileSync", (target: unknown) => files[String(target)] ?? missing(target));
-  for (const name of ["readdirSync", "opendirSync", "openSync"] as const) {
+  t.mock.method(fs, "openSync", (target: unknown) => String(target) in files ? target : missing(target));
+  t.mock.method(fs, "readSync", (target: unknown, to: Buffer, at: number, length: number, from: number) =>
+    Buffer.from(files[String(target)]!).copy(to, at, from, from + length));
+  t.mock.method(fs, "closeSync", () => undefined);
+  for (const name of ["readdirSync", "opendirSync"] as const) {
     t.mock.method(fs, name, missing);
   }
   for (const name of ["execFileSync", "spawnSync"] as const) t.mock.method(childProcess, name, missing);

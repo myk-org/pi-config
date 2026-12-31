@@ -1091,11 +1091,6 @@ function buildPodmanRunArgs(opts) {
     // The mounted settings name the hub with the token of the host: the peer has to use its own one.
     if (opts.wsHubRemote) envFlags.push("-e", `PI_WS_REMOTE_URL=${wsHubUrl}`, "-e", "PI_WS_REMOTE_TOKEN");
   }
-  const inheritedBoundaryMode = String(opts.env?.PI_CWD_BOUNDARY_MODE ?? process.env.PI_CWD_BOUNDARY_MODE ?? "").trim().toLowerCase();
-  if (inheritedBoundaryMode === "ask" || inheritedBoundaryMode === "deny") {
-    envFlags.push("-e", `PI_CWD_BOUNDARY_MODE=${inheritedBoundaryMode}`);
-    envFlags.push("-e", `PI_CWD_BOUNDARY_ROOT=${containerWorkspace}`);
-  }
   if (effectivePidashPort) {
     envFlags.push("-e", `PI_PIDASH_PORT=${effectivePidashPort}`);
   }

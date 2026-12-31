@@ -32,11 +32,9 @@ import { getAfkState, type SessionAfkState } from "./afk-state.js";
 import {
   getSetting,
   getSettingDynamic,
-  resolveEffectiveOutsideCwdAccess,
   SETTINGS_KEYS,
   tryResolveMainCheckoutRoot,
 } from "./project-settings.js";
-import { isPathInsideFolder, resolveCanonicalPath } from "./restricted-folders.js";
 import type { ModelOverride } from "./model-tiers.js";
 import { resolveAgentModelProvider } from "./resolve-agent-model.js";
 import { resolveAgentSystemPrompt } from "./rule-placeholders.js";
@@ -481,13 +479,6 @@ export function buildSubagentChildSpec(opts: SubagentChildSpecOptions): Subagent
     baseEnv.PI_COMS_SUPERVISED_PEER === "1" || baseEnv.PI_PIDASH_LOCALHOST_ONLY === "1";
   const { projectRoot: resolvedProjectRoot, projectSlug: resolvedProjectSlug } =
     resolveSubagentProjectIdentity(baseEnv, cwd, resolvedParentPidashSessionId, effectiveArgv);
-  const parentBoundaryCwd = (baseEnv.PI_CWD_BOUNDARY_ROOT || "").trim() || process.cwd();
-  const parentBoundaryMode = resolveEffectiveOutsideCwdAccess(parentBoundaryCwd, baseEnv);
-  const parentBoundaryRoot = resolveCanonicalPath(parentBoundaryCwd, parentBoundaryCwd);
-  const childCanonCwd = resolveCanonicalPath(cwd, cwd);
-  const propagatedBoundaryRoot = isPathInsideFolder(childCanonCwd, parentBoundaryRoot)
-    ? parentBoundaryRoot
-    : childCanonCwd;
   const env: Record<string, string | undefined> = {
     ...baseEnv,
     PI_MODEL: effectiveModel || undefined,
@@ -495,12 +486,6 @@ export function buildSubagentChildSpec(opts: SubagentChildSpecOptions): Subagent
     [JOB_MODEL_FALLBACK_ENV]: fallbackModels.length > 0 ? "1" : undefined,
     PI_AGENT_NAME: agentName,
     PI_SUBAGENT_NAME: normalizedDisplayName,
-    ...(parentBoundaryMode !== "allow"
-      ? {
-          PI_CWD_BOUNDARY_MODE: parentBoundaryMode,
-          PI_CWD_BOUNDARY_ROOT: propagatedBoundaryRoot,
-        }
-      : {}),
     PI_PIDASH_PARENT_SESSION_ID: resolvedParentPidashSessionId || undefined,
     PI_PIDASH_PROJECT_ROOT: resolvedProjectRoot,
     PI_PIDASH_PROJECT: resolvedProjectSlug,

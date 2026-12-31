@@ -156,8 +156,8 @@ Creates a GitHub release from commit history and optionally updates version file
 
 `/release` detects two optional repo-local hooks, `.pi/prompts/pre-release.md` and
 `.pi/prompts/post-release.md`. `uvx myk-pi-tools@latest release info` detects them deterministically
-as canonical regular files inside the repository root — this works under
-`outside_cwd_access="deny"` for both tracked and gitignored files, and rejects escaping,
+as canonical regular files inside the repository root — this works
+for both tracked and gitignored files, and rejects escaping,
 dangling, or looping symlinks and non-regular files.
 
 - `release info` reports each hook's `resolved_path`, `size_bytes`, and `sha256` (enforcing

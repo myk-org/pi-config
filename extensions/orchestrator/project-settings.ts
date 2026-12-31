@@ -109,7 +109,6 @@ export type AgentOverrideEntry = {
 };
 export type AgentOverrides = Record<string, AgentOverrideEntry>;
 export type ToolPermissionAction = "allow" | "ask" | "deny";
-export type OutsideCwdAccessMode = "allow" | "ask" | "deny";
 export type ToolPermissionRuleValue = ToolPermissionAction | Record<string, ToolPermissionAction>;
 export type ToolPermissions = Record<string, ToolPermissionRuleValue>;
 
@@ -118,9 +117,6 @@ type SpecialSettingValueMap = {
   dangerous_command_allowlist: string[];
   protected_branches_exclude: string[];
   restricted_folders: string[];
-  outside_cwd_access: OutsideCwdAccessMode;
-  outside_cwd_allowlist: string[];
-  outside_symlinks_cwd_allowlist: string[];
   statuspage_required_checks: string[];
   high_tier_models: string[];
   low_tier_models: string[];
@@ -691,7 +687,7 @@ export function setGlobalSettingsPath(path: string | null): void {
 /**
  * Repo-root project settings path (`resolveRepoRoot(cwd)/.pi/pi-config-settings.json`).
  * Both project-scope writes and repository-anchored enforcement readers (`loadProjectSettings`,
- * `restricted-folders`, `bash-policy`, `cwd-boundary`, `tool-permissions`) target this path so
+ * `restricted-folders`, `bash-policy`, `tool-permissions`) target this path so
  * saved security rules always apply and a subfolder cannot silently drop repo protections.
  */
 export function getSettingsPath(cwd: string, options?: { migrate?: boolean }): string {
@@ -1986,13 +1982,8 @@ function shouldAllowAncestorMigration(
   return nearestRealPath(root) === ownRepoRootRealRef.value;
 }
 
-function readCachedProjectLayerChain(
-  cwd: string,
-  verifyFresh = false,
-  env: NodeJS.ProcessEnv = process.env,
-): { immediateRoot: string; layers: CachedLayer[] } {
-  const roots = getCachedProjectSettingsRoots(cwd, verifyFresh, env);
-  const immediateRoot = roots[0] ?? resolve(cwd);
+function readCachedProjectLayerChain(cwd: string, verifyFresh = false): CachedLayer[] {
+  const roots = getCachedProjectSettingsRoots(cwd, verifyFresh);
   const ownRepoRootRealRef: { value: string | undefined } = { value: undefined };
   const layers: CachedLayer[] = [];
 
@@ -2003,26 +1994,7 @@ function readCachedProjectLayerChain(
     if (layer !== null) layers.push(layer);
   }
 
-  return { immediateRoot, layers };
-}
-
-function resolveProjectOutsideCwdAccess(
-  layers: CachedLayer[],
-): { mode: OutsideCwdAccessMode | null; file: string | null; inherited: boolean } {
-  let strongest: OutsideCwdAccessMode | null = null;
-  let winningFile: string | null = null;
-  let winningIndex = -1;
-  for (let i = 0; i < layers.length; i++) {
-    const layer = layers[i]!;
-    const mode = parseOutsideCwdMode((layer.parsed as Record<string, unknown>).outside_cwd_access);
-    if (mode === null) continue;
-    if (strongest === null || OUTSIDE_CWD_RANK[mode] > OUTSIDE_CWD_RANK[strongest]) {
-      strongest = mode;
-      winningFile = layer.file;
-      winningIndex = i;
-    }
-  }
-  return { mode: strongest, file: winningFile, inherited: winningIndex > 0 };
+  return layers;
 }
 
 /**
@@ -2055,15 +2027,12 @@ export function getCachedSettingsLayers(
 const REPO_ANCHORED_UNION_LIST_KEYS: ReadonlySet<string> = new Set([
   "dangerous_command_allowlist",
   "restricted_folders",
-  "outside_cwd_allowlist",
-  "outside_symlinks_cwd_allowlist",
 ]);
 
 /**
  * Return parsed global settings and effective project settings merged across the bounded
- * canonical ancestor chain (`nested > parent > grandparent`, `global_only` excluded,
- * repo-anchored unioned security lists read strictly from the immediate repo root, and
- * most-restrictive-wins for `outside_cwd_access`).
+ * canonical ancestor chain (`nested > parent > grandparent`, `global_only` excluded, and
+ * repo-anchored unioned security lists read strictly from the immediate repo root).
  */
 export function getEffectiveSettingsLayers(
   cwd: string,
@@ -2071,13 +2040,13 @@ export function getEffectiveSettingsLayers(
 ): { global: ProjectSettings; project: ProjectSettings } {
   const verifyFresh = options?.verifyFresh === true;
   const global = readCachedLayer("global", cwd, verifyFresh).parsed;
-  const { layers } = readCachedProjectLayerChain(cwd, verifyFresh);
+  const layers = readCachedProjectLayerChain(cwd, verifyFresh);
 
   const merged: Record<string, unknown> = {};
   for (const layer of layers) {
     for (const [key, val] of Object.entries(layer.parsed as Record<string, unknown>)) {
       if (val === undefined) continue;
-      if (key === "outside_cwd_access" || REPO_ANCHORED_UNION_LIST_KEYS.has(key)) continue;
+      if (REPO_ANCHORED_UNION_LIST_KEYS.has(key)) continue;
       const def = SETTINGS_KEYS[key];
       if (!def || def.global_only) continue;
       if (!(key in merged)) {
@@ -2091,11 +2060,6 @@ export function getEffectiveSettingsLayers(
     if (immediateProject[key] !== undefined) {
       merged[key] = immediateProject[key];
     }
-  }
-
-  const outsideCwd = resolveProjectOutsideCwdAccess(layers);
-  if (outsideCwd.mode !== null) {
-    merged.outside_cwd_access = outsideCwd.mode;
   }
 
   return { global, project: merged as ProjectSettings };
@@ -2225,49 +2189,6 @@ export function resolveSetting(
   const audit = options?.audit === true;
   const verifyFresh = options?.verifyFresh === true;
 
-  if (key === "outside_cwd_access") {
-    const envVal = parseOutsideCwdMode(process.env.PI_OUTSIDE_CWD_ACCESS);
-    const isInheritedChild =
-      process.env.PI_SUBAGENT_CHILD === "1" || process.env.PI_COMS_SUPERVISED_PEER === "1";
-    const inherited = isInheritedChild ? parseOutsideCwdMode(process.env.PI_CWD_BOUNDARY_MODE) : null;
-    let value: OutsideCwdAccessMode;
-    let source: SettingSource;
-    let filePath: string | undefined;
-    if (envVal) {
-      value = envVal;
-      source = "E";
-    } else {
-      const { immediateRoot, layers: projectLayers } = readCachedProjectLayerChain(cwd, verifyFresh);
-      const projectResolved = resolveProjectOutsideCwdAccess(projectLayers);
-      const globalLayer = readCachedLayer("global", cwd, verifyFresh);
-      const globalMode = parseOutsideCwdMode((globalLayer.parsed as Record<string, unknown>)[key]);
-      const pEff: OutsideCwdAccessMode = projectResolved.mode ?? "allow";
-      const gEff: OutsideCwdAccessMode = globalMode ?? "allow";
-      if (OUTSIDE_CWD_RANK[gEff] >= OUTSIDE_CWD_RANK[pEff] && globalMode && globalMode !== "allow") {
-        value = gEff;
-        source = "G";
-        filePath = globalLayer.file ?? undefined;
-      } else if (projectResolved.mode !== null) {
-        value = pEff;
-        source = "P";
-        filePath = projectResolved.file ?? undefined;
-        if (projectResolved.inherited) {
-          logAncestorInheritanceOnce(immediateRoot, key, projectResolved.file);
-        }
-      } else {
-        value = "allow";
-        source = "D";
-      }
-    }
-    if (inherited && OUTSIDE_CWD_RANK[inherited] > OUTSIDE_CWD_RANK[value]) {
-      value = inherited;
-      source = "E";
-      filePath = undefined;
-    }
-    if (audit) logResolvedSettingIfChanged({ key, source, value }, value);
-    return filePath ? { value, source, path: filePath } : { value, source };
-  }
-
   if (!def.global_only) {
     const roots = getCachedProjectSettingsRoots(cwd, verifyFresh);
     const immediateRoot = roots[0] ?? resolve(cwd);
@@ -2348,45 +2269,6 @@ export function resolveSettingForScope(
     return { value: cloneDefaultValue(def), source: "D" };
   }
 
-  if (key === "outside_cwd_access") {
-    const envVal = parseOutsideCwdMode(process.env.PI_OUTSIDE_CWD_ACCESS);
-    const isInheritedChild =
-      process.env.PI_SUBAGENT_CHILD === "1" || process.env.PI_COMS_SUPERVISED_PEER === "1";
-    const inherited = isInheritedChild ? parseOutsideCwdMode(process.env.PI_CWD_BOUNDARY_MODE) : null;
-    let value: OutsideCwdAccessMode;
-    let source: SettingSource;
-    let filePath: string | undefined;
-    if (envVal) {
-      value = envVal;
-      source = "E";
-    } else {
-      const projectParsed = snapshot ? snapshot.project : getEffectiveSettingsLayers(cwd).project;
-      const globalParsed = snapshot ? snapshot.global : readCachedLayer("global", cwd).parsed;
-      const projectMode = projectParsed ? parseOutsideCwdMode((projectParsed as Record<string, unknown>)[key]) : null;
-      const globalMode = globalParsed ? parseOutsideCwdMode((globalParsed as Record<string, unknown>)[key]) : null;
-      const pEff: OutsideCwdAccessMode = projectMode ?? "allow";
-      const gEff: OutsideCwdAccessMode = globalMode ?? "allow";
-      if (OUTSIDE_CWD_RANK[gEff] >= OUTSIDE_CWD_RANK[pEff] && globalMode && globalMode !== "allow") {
-        value = gEff;
-        source = "G";
-        filePath = getGlobalSettingsPath();
-      } else if (projectMode !== null) {
-        value = pEff;
-        source = "P";
-        filePath = resolveSetting(cwd, key)?.path ?? getSettingsPath(cwd);
-      } else {
-        value = "allow";
-        source = "D";
-      }
-    }
-    if (inherited && OUTSIDE_CWD_RANK[inherited] > OUTSIDE_CWD_RANK[value]) {
-      value = inherited;
-      source = "E";
-      filePath = undefined;
-    }
-    return filePath ? { value, source, path: filePath } : { value, source };
-  }
-
   if (!def.global_only) {
     const projectParsed = snapshot ? snapshot.project : getEffectiveSettingsLayers(cwd).project;
     const projectVal = projectParsed ? (projectParsed as Record<string, unknown>)[key] : undefined;
@@ -2408,53 +2290,6 @@ export function resolveSettingForScope(
   }
 
   return { value: cloneDefaultValue(def), source: "D" };
-}
-
-const OUTSIDE_CWD_RANK: Record<OutsideCwdAccessMode, number> = {
-  allow: 0,
-  ask: 1,
-  deny: 2,
-};
-
-function parseOutsideCwdMode(raw: unknown): OutsideCwdAccessMode | null {
-  if (typeof raw !== "string") return null;
-  const norm = raw.trim().toLowerCase();
-  return norm === "allow" || norm === "ask" || norm === "deny" ? norm : null;
-}
-
-function stricterOutsideCwdMode(a: OutsideCwdAccessMode, b: OutsideCwdAccessMode): OutsideCwdAccessMode {
-  return OUTSIDE_CWD_RANK[a] >= OUTSIDE_CWD_RANK[b] ? a : b;
-}
-
-/**
- * Resolve effective `outside_cwd_access` mode with security-first precedence:
- * - Global and project layers use **most-restrictive-wins** (`deny > ask > allow`)
- *   so a cloned repo's `.pi/pi-config-settings.json` can never weaken a stricter global setting.
- * - Explicit `PI_OUTSIDE_CWD_ACCESS` env var overrides the file layers (operator override).
- * - Inherited `PI_CWD_BOUNDARY_MODE` (propagated to subagent children) can only tighten,
- *   never loosen, the active mode.
- */
-export function resolveEffectiveOutsideCwdAccess(
-  cwd: string,
-  env: NodeJS.ProcessEnv = process.env,
-): OutsideCwdAccessMode {
-  const envOverride = parseOutsideCwdMode(env.PI_OUTSIDE_CWD_ACCESS);
-  let effective: OutsideCwdAccessMode;
-  if (envOverride) {
-    effective = envOverride;
-  } else {
-    const globalLayer = readCachedLayer("global", cwd, true);
-    const { layers: projectLayers } = readCachedProjectLayerChain(cwd, true, env);
-    const globalMode = parseOutsideCwdMode((globalLayer.parsed as Record<string, unknown>).outside_cwd_access) ?? "allow";
-    const projectMode = resolveProjectOutsideCwdAccess(projectLayers).mode ?? "allow";
-    effective = stricterOutsideCwdMode(globalMode, projectMode);
-  }
-  const isInheritedChild = env.PI_SUBAGENT_CHILD === "1" || env.PI_COMS_SUPERVISED_PEER === "1";
-  const inherited = isInheritedChild ? parseOutsideCwdMode(env.PI_CWD_BOUNDARY_MODE) : null;
-  if (inherited) {
-    effective = stricterOutsideCwdMode(effective, inherited);
-  }
-  return effective;
 }
 
 /**
