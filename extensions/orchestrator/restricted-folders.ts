@@ -1181,8 +1181,8 @@ export function matchRestrictedFolder(
 }
 
 /**
- * Does one of `targets` reach a restricted folder through a link outside of it? The text of the command does not show
- * that, so a decision model cannot know it.
+ * Does one of `targets` reach a restricted folder under another name than the configured one, because of a link? A
+ * decision model gets only the command and the configured names, so it cannot know that.
  */
 export function reachesRestrictedFolderThroughLink(
   targets: readonly ExtractedTarget[],
@@ -1194,7 +1194,7 @@ export function reachesRestrictedFolderThroughLink(
     const match = matchRestrictedFolder(target.path, cwd, folders, target.isDirectoryHint, homeDir);
     if (!match) return false;
     const named = resolve(cwd, expandHomePath(target.path, homeDir));
-    return ![match.restrictedRoot, resolve(cwd, expandHomePath(match.configuredFolder, homeDir))].some((folder) => isPathInsideFolder(named, folder));
+    return !isPathInsideFolder(named, resolve(cwd, expandHomePath(match.configuredFolder, homeDir)));
   });
 }
 

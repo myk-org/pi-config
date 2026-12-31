@@ -465,12 +465,12 @@ describe("Stage B bundled 4-question bash decision path (#1856, #1927)", () => {
 // ── 4. Indirect Prompt-Injection Scanner (untrusted-content.ts) ─────────────
 
 describe("a link into a restricted folder", () => {
-  const run = (command: string, asked: string[], answer?: string) =>
+  const run = (command: string, asked: string[], answer?: string, restricted = "/home/dev/secrets") =>
     evaluateBashTwoStage({
       command,
       cwd: "/home/dev/project",
       homeDir: "/home/dev",
-      restrictedFolders: ["/home/dev/secrets"],
+      restrictedFolders: [restricted],
       ...(answer ? { ui: { select: async (title: string) => { asked.push(title); return answer; }, notify: () => {} } } : {}),
       decisionOptions: { config: DECISION_CONFIG_ENABLED },
       classifyFn: bashClassifyFn({}),
@@ -486,6 +486,12 @@ describe("a link into a restricted folder", () => {
     assert.equal(asked.length, 2);
     assert.equal((await run("cat readme.md", asked, CHOICE_DENY)).action, "allow");
     assert.equal(asked.length, 2);
+  });
+
+  it("needs approval for the real folder when the configured one is a link to it", async (t) => {
+    stubFileSystem(t, { "/home/dev/private": "/data/secrets" }, { "/data/secrets/key": "k" });
+    assert.equal((await run("cat /data/secrets/key", [], undefined, "/home/dev/private")).action, "block");
+    assert.equal((await run("cat /data/other/key", [], undefined, "/home/dev/private")).action, "allow");
   });
 });
 
