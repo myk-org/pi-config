@@ -67,9 +67,7 @@ Create `.pi/pi-config-settings.json` in your repository root — it is the only 
 {
   "commit_trailer": "Assisted-by",
   "dco": true,
-  "dream_interval_hours": 3,
-  "pidash_enable": true,
-  "pidiff_enable": true
+  "dream_interval_hours": 3
 }
 ```
 
@@ -156,7 +154,7 @@ export PI_SELF_UPDATE_COMMAND="mise use -g npm:{packageName}@{version}"
 
 - **"Cannot continue without pi":** Run `curl -fsSL https://pi.dev/install.sh | sh`, confirm `pi` is on your `PATH`, then re-run the installer.
 - **"pi-config requires Pi >= 1.11.0, but Pi X is installed":** Run `pi update` (or `curl -fsSL https://pi.dev/install.sh | sh`), then restart Pi.
-- **Daemon fails to start:** Confirm `pidash_enable` / `pidiff_enable` are not set to `false`. Run `/pidash status` or `/pidiff status`. For pidash failures, check `~/.pi/pidash-server.log`.
+- **Daemon fails to start:** The hub starts PiDash, pidiff and the Status Page, so run `/pi-ws status` first, then `/pidash status` or `/pidiff status`. The logs are `~/.pi/logs/pi-ws-server/daemon.log`, `~/.pi/pidash-server.log`, `~/.pi/pidiff-server.log` and `~/.pi/statuspage-server.log`.
 - **pidash says TUI-only:** Start daemons from an interactive `pi` session, not a headless/CLI-only mode.
 - **Pre-commit / formatting failures:** Run `prek run --all-files` to apply fixes, then retry the commit.
 

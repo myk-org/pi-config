@@ -45,6 +45,8 @@ def _no_store(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(rb, "new_file_text", lambda _root, path: f"text of {path}")
     monkeypatch.setattr(rb, "get_pr_info", lambda: ("example-org", "example-repo", "7"))
     monkeypatch.setenv("PI_REVIEW_BASE_BRANCH", "main")
+    # Pi sets it for its agents, and one of them can run these tests.
+    monkeypatch.delenv("PI_HAS_PR", raising=False)
 
 
 def test_diff_starts_where_the_branch_left_and_names_untracked_files(monkeypatch: pytest.MonkeyPatch) -> None:

@@ -87,7 +87,6 @@ def test_autouse_fixture_clears_ambient_host_env() -> None:
         "PI_STATUSPAGE_AI_REVIEWER",
         "PI_STATUSPAGE_E2E_GATE",
         "PI_STATUSPAGE_STAGE_BRANCH",
-        "PI_STATUSPAGE_BIND",
     ):
         assert cleared not in os.environ, f"{cleared} must be cleared by conftest.py"
 
@@ -129,7 +128,6 @@ def test_conftest_overrides_poisoned_ambient_env_in_child_pytest() -> None:
         "PI_STATUSPAGE_AI_REVIEWER": "qodo",
         "PI_STATUSPAGE_E2E_GATE": "on",
         "PI_STATUSPAGE_STAGE_BRANCH": "stage",
-        "PI_STATUSPAGE_BIND": "0.0.0.0",
         "PI_STATUSPAGE_PORT": "9996",
         "PI_WS_PORT": "9999",
         "PI_WS_LOCKFILE": "/nonexistent-poison-ws.lock",

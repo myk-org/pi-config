@@ -89,17 +89,17 @@ describe("Supervised COMS peer (PI_COMS_SUPERVISED_PEER=1) background/control gu
     await withSupervisedPeerEnv("1", async () => {
       // Statuspage: read-only status allowed, start blocked, no hooks
       const sp = makeFakePi();
-      let spawned = false;
+      let asked = false;
       registerDaemonManageTool(sp.pi);
       registerStatuspage(sp.pi, {
         lockfilePath: path.join(makeTempDir("pi-sp-"), "statuspage.json"),
         probeHealthFn: async () => ({ status: "ok", ok: true, pid: 999, hub: true, repos: 2, port: 19290 }),
-        spawnServerFn: () => { spawned = true; return 12345; },
+        controlFn: async () => { asked = true; return null; },
       });
       assert.equal(sp.events.length, 0);
       assert.equal((await sp.tools.get("daemon_manage").execute("c1", { name: "statuspage", action: "status" }, undefined, undefined, {})).details.ok, true);
       assert.equal((await sp.tools.get("daemon_manage").execute("c2", { name: "statuspage", action: "start" }, undefined, undefined, {})).isError, true);
-      assert.equal(spawned, false);
+      assert.equal(asked, false);
 
       // Dreaming, Cron skipped
       const dr = makeFakePi(); registerDreaming(dr.pi, () => ({ id: "noop" }));
@@ -137,7 +137,7 @@ describe("Supervised COMS peer (PI_COMS_SUPERVISED_PEER=1) background/control gu
     const calledActions: string[] = [];
     withSupervisedPeerEnv(undefined, () => {
       registerComs(f.pi, { comsDir });
-      registerDaemonCommand(f.pi, "pidash", true, "pidash_enable", undefined, async (action) => { calledActions.push(action); return { ok: true, text: action }; });
+      registerDaemonCommand(f.pi, "pidash", () => {}, async (action) => { calledActions.push(action); return { ok: true, text: action }; });
     });
     withSupervisedPeerEnv("1", () => registerDaemonManageTool(f.pi));
 

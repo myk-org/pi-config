@@ -826,29 +826,19 @@ def test_collect_running_agents_never_falls_back_to_pidash_when_pi_ws_stopped(
 
 def test_statuspage_server_bind_default_precedence(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("HOME", str(tmp_path))
-    monkeypatch.delenv("PI_STATUSPAGE_BIND", raising=False)
     monkeypatch.delenv("PI_WS_BIND", raising=False)
     assert sp_srv.build_parser().parse_args([]).bind == "127.0.0.1"
 
     global_dir = tmp_path / ".pi"
     global_dir.mkdir()
     settings_path = global_dir / "pi-config-settings.json"
-    settings_path.write_text(json.dumps({"pi_ws_bind": "not-an-ip", "statuspage_bind": "100.64.1.9"}), encoding="utf-8")
+    settings_path.write_text(json.dumps({"pi_ws_bind": "not-an-ip"}), encoding="utf-8")
     assert sp_srv.build_parser().parse_args([]).bind == "127.0.0.1"
 
-    settings_path.write_text(json.dumps({"statuspage_bind": "100.64.1.9"}), encoding="utf-8")
-    assert sp_srv.build_parser().parse_args([]).bind == "100.64.1.9"
-
-    monkeypatch.setenv("PI_STATUSPAGE_BIND", "100.64.1.10")
-    assert sp_srv.build_parser().parse_args([]).bind == "100.64.1.10"
-
-    # Global pi_ws_bind strictly overrides PI_STATUSPAGE_BIND and retired statuspage_bind.
-    settings_path.write_text(
-        json.dumps({"pi_ws_bind": "100.64.1.2", "statuspage_bind": "100.64.1.9"}), encoding="utf-8"
-    )
+    settings_path.write_text(json.dumps({"pi_ws_bind": "100.64.1.2"}), encoding="utf-8")
     assert sp_srv.build_parser().parse_args([]).bind == "100.64.1.2"
 
-    # PI_WS_BIND strictly overrides global pi_ws_bind and PI_STATUSPAGE_BIND.
+    # PI_WS_BIND strictly overrides global pi_ws_bind.
     monkeypatch.setenv("PI_WS_BIND", "0.0.0.0")
     assert sp_srv.build_parser().parse_args([]).bind == "0.0.0.0"
     assert sp_srv.build_parser().parse_args(["--bind", "::1"]).bind == "::1"

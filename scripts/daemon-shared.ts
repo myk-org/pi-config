@@ -536,6 +536,8 @@ export function createDaemonServer(opts: DaemonServerOptions) {
     server.on("error", (err: any) => {
       if (err.code === "EADDRINUSE") {
         log(`port ${port} already in use — daemon likely already running`);
+        // The hub writes this to the log file that the start error names.
+        process.stderr.write(`Port ${port} is already in use by another program.\n`);
         // `return` matters: relying on exit() to stop execution made a second daemon log a
         // misleading "server error" and report failure when exit was intercepted (tests) or thrown.
         process.exit(0);

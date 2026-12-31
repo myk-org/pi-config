@@ -446,7 +446,7 @@ describe("InfoBar pidiff deep-link URL (#1501)", () => {
     assert.ok(!elements(view.container, "a").some((item) => item.textContent.trim().startsWith("diff")));
   });
 
-  it("uses lanHost for pidiff link when pidiff_bind is 0.0.0.0 on local localhost browser", () => {
+  it("uses lanHost for pidiff link when pi_ws_bind is 0.0.0.0 on local localhost browser", () => {
     assert.equal(
       buildPidiffUrl(
         { sessionId: "42:/repo", cwd: "/repo", branch: "", repo },
@@ -459,7 +459,7 @@ describe("InfoBar pidiff deep-link URL (#1501)", () => {
     );
   });
 
-  it("preserves remote browserHostname for pidiff link when pidiff_bind is 0.0.0.0", () => {
+  it("preserves remote browserHostname for pidiff link when pi_ws_bind is 0.0.0.0", () => {
     assert.equal(
       buildPidiffUrl(
         { sessionId: "42:/repo", cwd: "/repo", branch: "", repo },
@@ -472,7 +472,7 @@ describe("InfoBar pidiff deep-link URL (#1501)", () => {
     );
   });
 
-  it("falls back to localhost for pidiff link when pidiff_bind is 0.0.0.0 without lanHost", () => {
+  it("falls back to localhost for pidiff link when pi_ws_bind is 0.0.0.0 without lanHost", () => {
     assert.equal(
       buildPidiffUrl(
         { sessionId: "42:/repo", cwd: "/repo", branch: "", repo },

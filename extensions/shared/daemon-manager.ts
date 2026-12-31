@@ -27,7 +27,8 @@ import { findJitiPath } from "./find-jiti.js";
 import { resolvePackageRoot } from "./package-root.js";
 import { DEFAULT_BIND_ADDRESS, formatHostForUrl, resolveReachableUrl } from "./lan-host.js";
 import { hasInteractiveTui, isHeadlessChildSession, isLiveExtensionCtx } from "./live-ctx.js";
-import { startThroughService, stopThroughService, type ServiceName } from "./user-service.js";
+import { hasOldServices, installService, removeOldServices, startThroughService } from "./user-service.js";
+import { JITI_ENV, type WebServerAction } from "./web-servers.js";
 
 const log = createLogger("daemon-manager");
 
@@ -35,7 +36,6 @@ const DEFAULT_HEARTBEAT_INTERVAL_MS = 30_000;
 const DEFAULT_RECONNECT_DELAY_MS = 5_000;
 const DEFAULT_HEARTBEAT_DEAD_RECONNECT_DELAY_MS = 1_000;
 const DEFAULT_RECONNECT_POLL_INTERVAL_MS = 15_000;
-const DEFAULT_RESTART_WAIT_MS = 1_000;
 const OUTDATED_CHECK_DELAY_MS = 5_000;
 
 let cachedWsCtor: any = null;
@@ -100,8 +100,6 @@ export interface SpawnOptions {
   exec?: (cmd: string) => void;
 }
 
-const SERVICE_BY_SCRIPT: Record<string, ServiceName | undefined> = { "pi-ws-server.ts": "hub", "pidash-server.ts": "pidash", "pidiff-server.ts": "pidiff" };
-
 function isTestProcessEnv(env: NodeJS.ProcessEnv): boolean {
   return Boolean(env.NODE_TEST_CONTEXT) || env.PI_TEST_ISOLATED === "1";
 }
@@ -132,14 +130,9 @@ export function spawnDaemon(opts: SpawnOptions): void {
     return;
   }
 
-  const service = SERVICE_BY_SCRIPT[opts.serverScript];
-  if (service && !opts.exec) {
-    const prefix = service === "hub" ? "PI_WS" : `PI_${service.toUpperCase()}`;
-    const [port, bind] = [opts.env?.[`${prefix}_PORT`], opts.env?.[`${prefix}_BIND`]];
-    if (startThroughService(service, { port: Number(port), bind: bind ?? "" })) {
-      opts.log(`started through the user service: ${service}`);
-      return;
-    }
+  if (!opts.exec && startThroughService({ port: Number(opts.env?.PI_WS_PORT), bind: opts.env?.PI_WS_BIND ?? "" })) {
+    opts.log("started through the user service");
+    return;
   }
 
   const nodeCmd = process.execPath;
@@ -152,7 +145,7 @@ export function spawnDaemon(opts: SpawnOptions): void {
     if (opts.exec) opts.exec(cmd);
     else {
       // Detached: in a session of its own, so that it survives the terminal it was started from. Node undoes `nohup`.
-      const child = spawn("/bin/sh", ["-c", cmd], { detached: true, stdio: "ignore", env: { ...process.env, ...(opts.env || {}) } });
+      const child = spawn("/bin/sh", ["-c", cmd], { detached: true, stdio: "ignore", env: { ...process.env, ...(opts.env || {}), [JITI_ENV]: jitiPath } });
       child.on("error", (e) => {
         log.error("spawn error: %s", e.message);
         opts.log(`spawn error: ${e.message}`);
@@ -183,7 +176,6 @@ export function killDaemon(
     onLog(`kill_daemon_skipped_in_test_context: ${pattern}`);
     return;
   }
-  if (!opts?.exec && pattern === "pidash-server") stopThroughService("pidash");
   try {
     const run = opts?.exec ?? ((cmd: string) => execSync(cmd, { stdio: "ignore" }));
     run(`pkill -f "${pattern}"`);
@@ -432,22 +424,9 @@ export function subscribeDaemonSettingsChanged(
 export function registerDaemonCommand(
   pi: ExtensionAPI,
   name: string,
-  enabled: boolean | ((ctx?: any) => boolean),
-  settingKey: string,
-  handler?: (args: string, ctx: any) => Promise<void> | void,
-  actionExecutor?: DaemonActionExecutor,
+  handler: (args: string, ctx: any) => Promise<void> | void,
+  resolvedExecutor: DaemonActionExecutor,
 ): void {
-  const envKey = `PI_${settingKey.toUpperCase()}`;
-  const disabledMessage = `${name} is disabled (${settingKey}=false in pi-config-settings.json or ${envKey}=false).`;
-  const isEnabled = (ctx?: any): boolean => (typeof enabled === "function" ? enabled(ctx) : enabled);
-
-  const resolvedExecutor: DaemonActionExecutor = async (action, ctx, opts) => {
-    if (!actionExecutor || !isEnabled(ctx)) {
-      return { ok: false, disabled: true, text: disabledMessage };
-    }
-    return actionExecutor(action, ctx, opts);
-  };
-
   recordLocalDaemonHandler(pi, name, resolvedExecutor);
   const publishHandler = () => {
     try {
@@ -475,58 +454,73 @@ export function registerDaemonCommand(
       return items.filter((i) => i.value.startsWith(prefix.toLowerCase()));
     },
     handler: async (args, ctx) => {
-      if (!handler || !isEnabled(ctx)) {
-        if (ctx.hasUI) {
-          ctx.ui.notify(disabledMessage, "info");
-        }
-        return;
-      }
       await handler(args, ctx);
     },
   });
 }
 
-const MANAGED_DAEMONS = ["pi-ws", "pidash", "statuspage", "pidiff"] as const;
-
 /**
- * Restarts the servers of this machine that still run the code from before an update.
- * A server that is newer than this session is left alone, so two sessions never replace each other's servers.
+ * Restarts the hub of this machine, and its servers with it, when it still runs the code from before an update.
+ * A hub that is newer than this session is left alone, so two sessions never replace each other's hub.
+ * The four services of an older version become the one of the hub. They go last: when the hub does not start, their
+ * servers run on, and the next Pi tries again.
  */
-export async function restartOutdatedDaemons(
+export async function restartOutdatedHub(
   ctx: any,
-  executorOf: (name: string) => DaemonActionExecutor | undefined,
-  { own = RUNNING_VERSION, readVersion = readServerVersion, lock = lockOutdatedCheck } = {},
+  execute: DaemonActionExecutor | undefined,
+  { own = RUNNING_VERSION, readVersion = readServerVersion, lock = lockOutdatedCheck, hasOld = hasOldServices, install = installService, removeOld = removeOldServices } = {},
 ): Promise<void> {
-  // One session at a time, so that none restarts a server another session has just replaced.
+  // One session at a time, so that none restarts a hub another session has just replaced.
   const release = lock();
   if (!release) return;
-  const restarted: string[] = [];
-  const failed: string[] = [];
+  const say = (text: string, level: "info" | "error"): void => {
+    if (isLiveExtensionCtx(ctx) && ctx.hasUI) ctx.ui.notify(text, level);
+  };
+  let moved = false;
+  let result: DaemonActionResult;
   try {
-    for (const name of MANAGED_DAEMONS) {
-      const execute = executorOf(name);
-      if (!execute || !isLiveExtensionCtx(ctx)) continue;
-      const { running, port, disabled, remote } = await execute("status", ctx);
-      if (!running || !port || disabled || remote) continue;
-      const version = await readVersion(port);
-      // The session can end while the server answers.
-      if (version === undefined || !isOlderVersion(version, own) || !isLiveExtensionCtx(ctx)) continue;
-      const result = await execute("restart", ctx, { notifyProgress: false });
-      if (result.ok) log.info("outdated_daemon_restarted", { name, from: version, to: own });
-      else log.error("outdated_daemon_restart_failed", { name, from: version, to: own, text: result.text });
-      (result.ok ? restarted : failed).push(name);
+    if (!execute || !isLiveExtensionCtx(ctx)) return;
+    if (hasOld()) {
+      try {
+        install();
+        moved = true;
+      } catch (error) {
+        log.error("old_services_replace_failed", { error: String(error) });
+        say(`The services of the older pi-config could not be replaced by the new one: ${(error instanceof Error ? error.message : String(error)).replace(/\.?$/, ".")} Try /pi-service on.`, "error");
+      }
     }
+    const { running, port, remote } = await execute("status", ctx);
+    if (remote) {
+      if (moved) {
+        removeOld();
+        say(MOVED_TEXT, "info");
+      }
+      return;
+    }
+    const version = running && port ? await readVersion(port) : undefined;
+    const outdated = version !== undefined && isOlderVersion(version, own);
+    // The session can end while the hub answers. After the move the hub has to start the servers of the old services.
+    if ((!moved && !outdated) || !isLiveExtensionCtx(ctx)) return;
+    result = await execute("restart", ctx, { notifyProgress: false });
+    if (result.ok) {
+      log.info("outdated_hub_restarted", { from: version, to: own });
+      if (moved) removeOld();
+    } else log.error("outdated_hub_restart_failed", { from: version, to: own, text: result.text });
   } finally {
     release();
   }
-  if (!isLiveExtensionCtx(ctx) || !ctx.hasUI) return;
-  if (restarted.length > 0) {
-    ctx.ui.notify(`pi-config was updated to ${own}, so these servers were restarted: ${restarted.join(", ")}.`, "info");
-  }
-  if (failed.length > 0) {
-    ctx.ui.notify(`pi-config was updated to ${own}, but these servers did not restart: ${failed.join(", ")}. Try ${failed.map((name) => `/${name} restart`).join(", ")}.`, "error");
-  }
+  if (!result.ok) say(`pi-config was updated to ${own}, but the hub did not restart. Try /pi-ws restart.${moved ? " The services of the older version stay until it runs." : ""}`, "error");
+  else say(moved ? MOVED_TEXT : `pi-config was updated to ${own}, so the hub, PiDash, PiDiff and the Status Page were restarted.`, "info");
 }
+
+/** What `/pidash`, `/pidiff` and `/statuspage` say when the hub is on another machine. */
+export function remoteActionText(name: string, action: DaemonAction, problem: string | null): string {
+  if (problem) return `${name} ${action} on the machine of the hub failed: ${problem}`;
+  if (action === "status") return `${name} runs on the machine of the hub (pi_ws_remote_url).`;
+  return action === "stop" ? `${name} stopped on the machine of the hub. It stays off until /${name} start.` : `${name} ${action}ed on the machine of the hub.`;
+}
+
+const MOVED_TEXT = "The hub now runs PiDash, PiDiff and the Status Page, so the four pi-config services became one. /pi-service status shows it.";
 
 function lockOutdatedCheck(): (() => void) | null {
   const dir = path.join(os.homedir(), ".pi", "run");
@@ -561,7 +555,7 @@ export function registerDaemonManageTool(pi: ExtensionAPI): (name: string) => Da
       if (isHeadlessDaemonContext(ctx) || process.env.NODE_TEST_CONTEXT !== undefined) return;
       // The extensions connect to their servers first.
       updateTimer = setTimeout(() => {
-        restartOutdatedDaemons(ctx, executorOf).catch((e) => log.warn("outdated_daemon_check_failed", { error: String(e) }));
+        restartOutdatedHub(ctx, executorOf("pi-ws")).catch((e) => log.warn("outdated_daemon_check_failed", { error: String(e) }));
       }, OUTDATED_CHECK_DELAY_MS);
       updateTimer.unref();
     });
@@ -677,20 +671,9 @@ export function setupHeartbeat(opts: WsHeartbeatOptions): () => void {
 
 // ── Deep shared daemon client ───────────────────────────────────────
 
-export type SpawnLockResult =
-  | { acquired: true; release: () => void }
-  | { acquired: false; port?: number | null; retryAfterMs?: number };
-
-export interface SpawnContext {
-  mode: "connect" | "start" | "restart";
-  preferredPort?: number | null;
-}
-
 export interface DaemonClientAdapter<TConnectData = void> {
   /** Extension/daemon name (e.g. "pidash", "pidiff"). */
   name: string;
-  /** Setting key controlling whether the daemon is enabled (e.g. "pidash_enable"). */
-  settingKey: string;
   /** Status bar slot key cleared on `/<name> stop` (e.g. "9-pidash", "8-diff"). */
   statusKey: string;
   /** Structured logger (`createLogger(...)`). */
@@ -712,14 +695,11 @@ export interface DaemonClientAdapter<TConnectData = void> {
   getBind?: (ctx?: any) => string;
   /** Optional custom user-facing display URL resolver (defaults to `resolveReachableUrl({ bind, port }).url`). */
   getDisplayUrl?: (port: number, ctx?: any) => string;
-  /** Dynamic enable predicate (evaluated fresh on connect, commands, and live settings updates). */
-  isEnabled?: (ctx?: any) => boolean;
-  /** True when Pi is in remote-hub mode (`pi_ws_remote_url` set) and must never spawn local daemons. */
+  /** True when Pi is in remote-hub mode (`pi_ws_remote_url` set): the server is on the machine of that hub. */
   isRemoteHubMode?: (ctx?: any) => boolean;
   /**
    * When `true`, allow WebSocket `connect()` in remote-hub mode so hub-backed clients (e.g. `pidash`)
-   * can register over the shared `WsHubClient` (`pi-ws-server`), while local daemon spawning
-   * remains strictly disabled. Defaults to `false` (skip connecting local daemons like `pidiff`).
+   * can register over the shared `WsHubClient` (`pi-ws-server`). Defaults to `false` (skip connecting local daemons like `pidiff`).
    */
   allowRemoteHubConnect?: boolean;
   /** Unref pending and open HTTP/WebSocket sockets so optional attach-only clients never block process exit. */
@@ -732,25 +712,14 @@ export interface DaemonClientAdapter<TConnectData = void> {
    * Defaults to `ctx?.mode === "tui"`.
    */
   shouldConnectCtx?: (ctx: any) => boolean;
-  /**
-   * Predicate deciding whether `connect()` may auto-spawn the daemon when it is
-   * not already running. Defaults to `() => true`.
-   */
-  shouldAutoSpawn?: (ctx: any) => boolean;
   /** Probe for an already-running daemon port. Defaults to probing `adapter.port`. */
   findRunningPort?: (ctx: any) => Promise<number | null>;
   /** Port to probe and display for `/<name> status`. Defaults to `adapter.port ?? null`. */
   getStatusPort?: (ctx: any) => number | null;
-  /**
-   * Optional cross-process spawn lock acquired during auto-spawn in `connect()`.
-   * Return `{ acquired: true, release }` to proceed with spawning, or
-   * `{ acquired: false, port, retryAfterMs }` when another session holds the lock.
-   */
-  acquireSpawnLock?: (ctx: any) => Promise<SpawnLockResult>;
-  /** Spawn the daemon process and return the port to wait on. */
-  spawn: (ctx: any, opts: SpawnContext) => Promise<number> | number;
-  /** Optional hook invoked whenever a live daemon port is resolved (connect/start/restart). */
-  onPortResolved?: (port: number, ctx?: any) => void;
+  /** Asks the hub, which runs the server. Returns the reason when that did not work. */
+  control: (action: WebServerAction, ctx: any, opts: { remember: boolean }) => Promise<string | null>;
+  /** Optional hook invoked when a start or restart has brought the server up. */
+  onStarted?: (port: number, ctx: any) => void;
   /** Startup health-check wait budget in seconds. */
   getStartupTimeoutSeconds: (ctx: any) => number;
 
@@ -767,15 +736,6 @@ export interface DaemonClientAdapter<TConnectData = void> {
 
   /** Optional pre-command guard/hook for `/<name> ...`. Return `false` to abort execution. */
   beforeCommand?: (args: string, ctx: any) => boolean | void;
-  /** Optional hook before `stopDaemon` during `/<name> restart` to capture a preferred port. */
-  prepareRestart?: (ctx: any) => number | null;
-  /** Stop the daemon process (and clean lockfiles if applicable). */
-  stopDaemon: (ctx: any) => Promise<void> | void;
-  /**
-   * Remembers for all sessions that the server was stopped on purpose. While set, no session starts it by itself,
-   * but every session still connects once someone starts it. `start` and `restart` clear it.
-   */
-  stoppedMarker?: StoppedMarker;
   /** Optional hint appended to start/restart failure notifications. */
   startFailureHint?: string;
   /** If true, unknown `/<name> <arg>` shows usage instead of falling through to status. */
@@ -796,11 +756,9 @@ export interface DaemonClientAdapter<TConnectData = void> {
   heartbeatDeadReconnectDelayMs?: number;
   reconnectPollIntervalMs?: number;
   heartbeatIntervalMs?: number;
-  restartWaitMs?: number;
   createWebSocket?: (url: string, wsOpts?: Record<string, unknown>) => any;
   probeHealth?: (port: number) => Promise<boolean>;
   waitReady?: (port: number, maxWaitSeconds: number, onLog: (msg: string) => void) => Promise<boolean>;
-  sleep?: (ms: number) => Promise<void>;
 }
 
 export interface DaemonClient {
@@ -810,8 +768,6 @@ export interface DaemonClient {
   readonly connected: boolean;
   /** True while a connect attempt is in flight. */
   readonly connecting: boolean;
-  /** True while this client is spawning and waiting on the daemon. */
-  readonly spawning: boolean;
   /** True after `shutdown()` has run. */
   readonly shuttingDown: boolean;
   /** Most recent live ExtensionContext, or null. */
@@ -820,7 +776,7 @@ export interface DaemonClient {
   setLastCtx: (ctx: any) => void;
   /** Send a raw string or JSON-serializable payload if connected. Returns true if sent. */
   send: (payload: string | object) => boolean;
-  /** Ensure the daemon is running and open the `/ws/pi` WebSocket. */
+  /** Open the WebSocket when the daemon runs. */
   connect: (ctx: any) => Promise<void>;
   /** Drop any active/in-flight WebSocket and cancel pending reconnect timers (for rebinding). */
   disconnect: () => void;
@@ -830,30 +786,6 @@ export interface DaemonClient {
   executeAction: DaemonActionExecutor;
   /** Permanently tear down timers, heartbeat, reconnect poller, and WebSocket. */
   shutdown: (event?: any) => void;
-}
-
-export interface StoppedMarker {
-  isSet: () => boolean;
-  /** False when it could not be stored. */
-  set: (stopped: boolean) => boolean;
-}
-
-export function stoppedMarkerFile(file: string): StoppedMarker {
-  return {
-    isSet: () => fs.existsSync(file),
-    set(stopped) {
-      try {
-        if (stopped) {
-          fs.mkdirSync(path.dirname(file), { recursive: true });
-          fs.writeFileSync(file, "");
-        } else fs.rmSync(file, { force: true });
-        return true;
-      } catch (error) {
-        log.error("daemon_stopped_marker_failed", { file, stopped }, error);
-        return false;
-      }
-    },
-  };
 }
 
 /**
@@ -872,7 +804,6 @@ export function createDaemonClient<TConnectData = void>(
   const heartbeatDeadReconnectDelayMs =
     adapter.heartbeatDeadReconnectDelayMs ?? DEFAULT_HEARTBEAT_DEAD_RECONNECT_DELAY_MS;
   const reconnectPollIntervalMs = adapter.reconnectPollIntervalMs ?? DEFAULT_RECONNECT_POLL_INTERVAL_MS;
-  const restartWaitMs = adapter.restartWaitMs ?? DEFAULT_RESTART_WAIT_MS;
   const resolveHost = (ctx?: any): string => ((adapter.getHost?.(ctx) ?? adapter.host) || "").trim() || "127.0.0.1";
   const resolveDisplayUrl = (port: number, ctx?: any): string => {
     if (adapter.getDisplayUrl) return adapter.getDisplayUrl(port, ctx);
@@ -880,7 +811,6 @@ export function createDaemonClient<TConnectData = void>(
     return resolveReachableUrl({ bind, port }).url;
   };
   const resolvePort = (ctx?: any): number | undefined => adapter.getPort ? adapter.getPort(ctx) : adapter.port;
-  const resolveEnabled = (ctx?: any): boolean => (adapter.isEnabled ? adapter.isEnabled(ctx) : true);
   const resolveRemoteHubMode = (ctx?: any): boolean =>
     Boolean(adapter.isRemoteHubMode?.(ctx) || process.env.PI_WS_REMOTE_URL?.trim());
   const createWs = adapter.createWebSocket ?? defaultCreateWebSocket;
@@ -891,16 +821,12 @@ export function createDaemonClient<TConnectData = void>(
     adapter.waitReady
       ? adapter.waitReady(port, maxWaitSeconds, onLog)
       : waitForDaemon(port, maxWaitSeconds, onLog, (p) => probeHealth(p, ctx));
-  const sleep = adapter.sleep ?? ((ms: number) => new Promise<void>((r) => setTimeout(r, ms)));
   const shouldConnectCtx = adapter.shouldConnectCtx ?? ((ctx: any) => ctx?.mode === "tui");
-  const shouldAutoSpawn = adapter.shouldAutoSpawn ?? (() => true);
 
   let activeSocket: any = null;
   let ws: any = null;
   let connected = false;
   let connecting = false;
-  let spawning = false;
-  let inFlightSpawn: Promise<number | null> | null = null;
   let shuttingDown = false;
   let connectGen = 0;
   let lastCtx: any = null;
@@ -936,8 +862,6 @@ export function createDaemonClient<TConnectData = void>(
   function disconnect(): void {
     connectGen++;
     pendingConnectCtx = null;
-    inFlightSpawn = null;
-    spawning = false;
     clearReconnectTimer();
     clearHeartbeat();
     const prev = activeSocket;
@@ -963,90 +887,6 @@ export function createDaemonClient<TConnectData = void>(
   function getStatusPort(ctx: any): number | null {
     if (adapter.getStatusPort) return adapter.getStatusPort(ctx);
     return resolvePort(ctx) ?? null;
-  }
-
-  /**
-   * Ensure the daemon is running: probe health, deduplicate concurrent in-process spawns,
-   * acquire any cross-process spawn lock, spawn, and wait for `/api/health`.
-   */
-  async function ensureDaemonRunning(
-    ctx: any,
-    myGen: number,
-  ): Promise<{ port: number | null; retryAfterMs?: number }> {
-    const isSuperseded = () => shuttingDown || myGen !== connectGen;
-    if (adapter.canConnect && !adapter.canConnect(ctx)) {
-      adapter.log.debug("connect skipped — adapter precondition not ready");
-      return { port: null };
-    }
-
-    const livePort = await findRunningPort(ctx);
-    if (isSuperseded()) return { port: null };
-    adapter.log.debug(`daemon health probe: ${livePort !== null ? `running on ${livePort}` : "not running"}`);
-    if (livePort !== null) {
-      adapter.onPortResolved?.(livePort, ctx);
-      return { port: livePort };
-    }
-
-    if (adapter.stoppedMarker?.isSet()) {
-      adapter.log.debug("auto-spawn skipped — stopped by the user");
-      return { port: null };
-    }
-
-    if (resolveRemoteHubMode(ctx) || !shouldAutoSpawn(ctx)) {
-      adapter.log.debug("auto-spawn skipped — adapter declined spawn for ctx", { mode: ctx?.mode });
-      return { port: null };
-    }
-
-    if (inFlightSpawn) {
-      adapter.log.debug("daemon already spawning, awaiting in-flight startup...");
-      const port = await inFlightSpawn;
-      if (isSuperseded()) return { port: null };
-      return { port };
-    }
-
-    let lock: SpawnLockResult = { acquired: true, release: () => {} };
-    if (adapter.acquireSpawnLock) {
-      lock = await adapter.acquireSpawnLock(ctx);
-      if (isSuperseded()) {
-        if (lock.acquired) lock.release();
-        return { port: null };
-      }
-      if (!lock.acquired) {
-        if (lock.port) adapter.onPortResolved?.(lock.port, ctx);
-        return { port: lock.port ?? null, retryAfterMs: lock.retryAfterMs };
-      }
-    }
-
-    // Another session can stop the server while this one waits for the lock.
-    if (adapter.stoppedMarker?.isSet()) {
-      lock.release();
-      return { port: null };
-    }
-
-    let spawnPromise: Promise<number | null> | null = null;
-    spawnPromise = (async (): Promise<number | null> => {
-      spawning = true;
-      try {
-        adapter.log.debug("spawning daemon...");
-        const port = await adapter.spawn(ctx, { mode: "connect" });
-        if (!port || isSuperseded()) return null;
-        const ready = await waitReady(port, adapter.getStartupTimeoutSeconds(ctx), debugLog, ctx);
-        if (!ready || isSuperseded()) return null;
-        adapter.onPortResolved?.(port, ctx);
-        return port;
-      } finally {
-        if (inFlightSpawn === spawnPromise) {
-          spawning = false;
-          inFlightSpawn = null;
-        }
-        lock.release();
-      }
-    })();
-
-    inFlightSpawn = spawnPromise;
-    const port = await spawnPromise;
-    if (isSuperseded()) return { port: null };
-    return { port };
   }
 
   function finishAbortedConnect(abortedCtx: any, myGen: number): boolean {
@@ -1078,12 +918,12 @@ export function createDaemonClient<TConnectData = void>(
     }
   }
 
-  async function connect(ctx: any, knownReadyPort?: number): Promise<void> {
+  async function connect(ctx: any): Promise<void> {
     if (resolveRemoteHubMode(ctx) && adapter.allowRemoteHubConnect !== true) {
       adapter.log.info("daemon_connect_skipped_remote_hub_mode", { daemon: adapter.name });
       return;
     }
-    if (connected || shuttingDown || !resolveEnabled(ctx)) return;
+    if (connected || shuttingDown) return;
     if (!isLiveExtensionCtx(ctx)) {
       adapter.log.debug("connect() skipped — stale ctx");
       return;
@@ -1105,22 +945,15 @@ export function createDaemonClient<TConnectData = void>(
     const myGen = ++connectGen;
 
     try {
-      const ensured = knownReadyPort !== undefined
-        ? { port: knownReadyPort }
-        : await ensureDaemonRunning(ctx, myGen);
+      const port = adapter.canConnect && !adapter.canConnect(ctx) ? null : await findRunningPort(ctx);
       if (shuttingDown || myGen !== connectGen || !isLiveExtensionCtx(ctx)) {
         finishAbortedConnect(ctx, myGen);
         return;
       }
-      if (ensured.port === null) {
-        const retried = finishAbortedConnect(ctx, myGen);
-        if (!retried && ensured.retryAfterMs !== undefined && !shuttingDown) {
-          if (!isLiveExtensionCtx(lastCtx) && isLiveExtensionCtx(ctx)) lastCtx = ctx;
-          scheduleReconnect(ensured.retryAfterMs);
-        }
+      if (port === null) {
+        finishAbortedConnect(ctx, myGen);
         return;
       }
-      const port = ensured.port;
 
       let connectData: TConnectData | undefined;
       if (adapter.beforeOpen) {
@@ -1261,126 +1094,27 @@ export function createDaemonClient<TConnectData = void>(
     }
 
     if (resolveRemoteHubMode(ctx)) {
-      // Both stop a leftover local daemon. The session stays connected: the hub still needs its data.
+      const problem = action === "status" ? null : await adapter.control(action, ctx, { remember: !opts?.fromSettings });
+      return { ok: !problem, running: false, connected, disabled: true, remote: true, text: remoteActionText(adapter.name, action, problem) };
+    }
+
+    if (action !== "status") {
+      const remember = !opts?.fromSettings;
+      if (opts?.notifyProgress === true && action !== "stop" && ctx?.hasUI) {
+        ctx.ui.notify(`${action === "start" ? "Starting" : "Restarting"} ${adapter.name} server...`, "info");
+      }
+      const problem = await adapter.control(action, ctx, { remember });
+      if (problem) return { ok: false, running: false, connected, text: `${adapter.name} ${action} failed: ${problem}` };
       if (action === "stop") {
-        await adapter.stopDaemon(ctx);
-        return {
-          ok: true,
-          running: false,
-          connected: false,
-          disabled: true,
-          text: `${adapter.name} server stopped (remote_hub_mode)`,
-        };
+        if (ctx?.hasUI) ctx.ui.setStatus(adapter.statusKey, undefined);
+        return { ok: true, running: false, connected, text: `${adapter.name} server stopped. It stays off until /${adapter.name} start` };
       }
-      if (action === "restart") {
-        await adapter.stopDaemon(ctx);
-        adapter.log.info("daemon_action_skipped_remote_hub_mode", { daemon: adapter.name, action });
-        return {
-          ok: false,
-          running: false,
-          connected: false,
-          disabled: true,
-          text: `${adapter.name}: stopped any lingering local daemon; "restart" is disabled in remote_hub_mode (connected to remote pi-ws-server hub).`,
-        };
-      }
-      adapter.log.info("daemon_action_skipped_remote_hub_mode", { daemon: adapter.name, action });
-      if (action === "status") {
-        return {
-          ok: true,
-          running: false,
-          connected: false,
-          disabled: true,
-          text: `${adapter.name}: disabled (remote_hub_mode — connected to remote pi-ws-server hub; local daemons are not spawned).`,
-        };
-      }
-      return {
-        ok: false,
-        running: false,
-        connected: false,
-        disabled: true,
-        text: `${adapter.name}: "${action}" skipped in remote_hub_mode (connected to remote pi-ws-server hub; local daemons are disabled).`,
-      };
-    }
-
-    const hint = adapter.startFailureHint ?? "";
-    const notifyProgress = opts?.notifyProgress === true;
-
-    if (opts?.fromSettings && action === "restart" && adapter.stoppedMarker?.isSet()) {
-      return { ok: true, running: false, connected: false, text: `${adapter.name} stays stopped. /${adapter.name} start uses the new settings` };
-    }
-    let staysOff = false;
-    if (action === "stop") staysOff = !opts?.fromSettings && adapter.stoppedMarker?.set(true) === true;
-    else if (action !== "status") adapter.stoppedMarker?.set(false);
-
-    if (action === "stop") {
-      disconnect();
-      await adapter.stopDaemon(ctx);
-      if (ctx?.hasUI) {
-        ctx.ui.setStatus(adapter.statusKey, undefined);
-      }
-      return { ok: true, running: false, connected: false, text: `${adapter.name} server stopped${staysOff ? `. It stays off until /${adapter.name} start` : ""}` };
-    }
-
-    if (action === "start") {
-      const livePort = await findRunningPort(ctx);
-      if (livePort !== null) {
-        adapter.onPortResolved?.(livePort, ctx);
-        if (!connected) void connect(ctx, livePort);
-        return {
-          ok: true,
-          port: livePort,
-          running: true,
-          connected,
-          text: `${adapter.name} already running at ${resolveDisplayUrl(livePort, ctx)}`,
-        };
-      }
-      const port = await adapter.spawn(ctx, { mode: "start", preferredPort: null });
-      if (notifyProgress && ctx?.hasUI) ctx.ui.notify(`Starting ${adapter.name} server...`, "info");
-      if (port && await waitReady(port, adapter.getStartupTimeoutSeconds(ctx), debugLog, ctx)) {
-        adapter.onPortResolved?.(port, ctx);
-        void connect(ctx, port);
-        return {
-          ok: true,
-          port,
-          running: true,
-          connected,
-          text: `${adapter.name} started at ${resolveDisplayUrl(port, ctx)}`,
-        };
-      }
-      return {
-        ok: false,
-        port,
-        running: false,
-        connected,
-        text: `${adapter.name} failed to start${hint}`,
-      };
-    }
-
-    if (action === "restart") {
-      disconnect();
-      const preferredPort = adapter.prepareRestart?.(ctx) ?? null;
-      await adapter.stopDaemon(ctx);
-      await sleep(restartWaitMs);
-      const port = await adapter.spawn(ctx, { mode: "restart", preferredPort });
-      if (notifyProgress && ctx?.hasUI) ctx.ui.notify(`Restarting ${adapter.name} server...`, "info");
-      if (port && await waitReady(port, adapter.getStartupTimeoutSeconds(ctx), debugLog, ctx)) {
-        adapter.onPortResolved?.(port, ctx);
-        void connect(ctx, port);
-        return {
-          ok: true,
-          port,
-          running: true,
-          connected,
-          text: `${adapter.name} restarted at ${resolveDisplayUrl(port, ctx)}`,
-        };
-      }
-      return {
-        ok: false,
-        port,
-        running: false,
-        connected,
-        text: `${adapter.name} failed to restart${hint}`,
-      };
+      const port = getStatusPort(ctx);
+      const ready = port !== null && (await waitReady(port, adapter.getStartupTimeoutSeconds(ctx), debugLog, ctx));
+      if (!ready) return { ok: false, port, running: false, connected, text: `${adapter.name} failed to ${action}${adapter.startFailureHint ?? ""}` };
+      adapter.onStarted?.(port, ctx);
+      void connect(ctx);
+      return { ok: true, port, running: true, connected, text: `${adapter.name} ${action === "start" ? "is running" : "restarted"} at ${resolveDisplayUrl(port, ctx)}` };
     }
 
     const statusPort = getStatusPort(ctx);
@@ -1417,8 +1151,6 @@ export function createDaemonClient<TConnectData = void>(
   registerDaemonCommand(
     pi,
     adapter.name,
-    (ctx) => resolveEnabled(ctx),
-    adapter.settingKey,
     handleCommand,
     executeAction,
   );
@@ -1462,7 +1194,6 @@ export function createDaemonClient<TConnectData = void>(
     get ws() { return ws; },
     get connected() { return connected; },
     get connecting() { return connecting; },
-    get spawning() { return spawning; },
     get shuttingDown() { return shuttingDown; },
     get lastCtx() { return lastCtx; },
     setLastCtx(ctx: any) { lastCtx = ctx; },

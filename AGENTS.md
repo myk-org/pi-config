@@ -37,7 +37,7 @@
    expanded, with a visible Copy button on every section.
 4. **PiDash `/api/*` Exposure (MANDATORY):** whenever a PR adds or changes observable `pi-config` runtime state or features
    (peers, worktrees, tasks, agents, crons, settings, memory, review, trail, skills, daemons, security, sandboxes, etc.), it MUST
-   also expose or update that state on PiDash's read-only `/api/*` JSON surface (`scripts/pidash-api.ts`, honoring `pidash_bind` and
+   also expose or update that state on PiDash's read-only `/api/*` JSON surface (`scripts/pidash-api.ts`, honoring `pi_ws_bind` and
    remote-caller redaction) in the same PR so external scripts and dashboards share one authoritative source of truth (never importing
    `@earendil-works/*` or `typebox` at runtime, never leaking secrets or private tool outputs).
 5. **`pi-ws-server` Control-Plane Parity & Sole Source of Truth (MANDATORY):** `pi-ws-server` (`scripts/ws-hub/` pluggable

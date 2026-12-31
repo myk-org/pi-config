@@ -148,7 +148,7 @@ async function withPidashControlHarness(
   });
 
   try {
-    useMemorySettings({ pidash_enable: true });
+    useMemorySettings({});
     delete process.env.PI_SUBAGENT_CHILD;
     delete process.env.PI_COMS_SUPERVISED_PEER;
     delete process.env.PI_PIDASH_HOST;

@@ -401,9 +401,9 @@ describe("transformSettingsDisplay", () => {
   });
 
   it("transforms default-sourced setting", () => {
-    const input = "pidash_enable = true (source: default)";
+    const input = "advisor_enabled = true (source: default)";
     const result = transformSettingsDisplay(input);
-    assert.equal(result, "`pidash_enable` = **true** ⚙️ _default_");
+    assert.equal(result, "`advisor_enabled` = **true** ⚙️ _default_");
   });
 
   it("transforms multiple settings lines", () => {

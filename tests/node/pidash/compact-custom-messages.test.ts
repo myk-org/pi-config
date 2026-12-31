@@ -771,7 +771,7 @@ describe("compact custom message reducer (#1546)", () => {
       const addr = server.address();
       assert.ok(addr && typeof addr !== "string");
       const settingsPath = join(dir, "settings.json");
-      writeFileSync(settingsPath, JSON.stringify({ pidash_enable: true, pidash_port: addr.port }));
+      writeFileSync(settingsPath, JSON.stringify({ pidash_port: addr.port }));
       setGlobalSettingsPath(settingsPath);
       delete process.env.PI_SUBAGENT_CHILD;
       delete process.env.PI_PIDASH_HOST;

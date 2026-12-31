@@ -168,7 +168,7 @@ describe("pidash loopback /api/* surface", () => {
     assert.deepEqual((await invokeRouter(router, { urlPath: "/api/podman-build-status" })).response.json(), status);
   });
 
-  it("supports non-loopback pidash_bind with strict Host/Origin matching and 405 on OPTIONS/POST", async () => {
+  it("supports non-loopback pi_ws_bind with strict Host/Origin matching and 405 on OPTIONS/POST", async () => {
     const router = createPidashApiRouter(makeBaseDeps(tmpRoot, { getBind: () => "0.0.0.0" }));
     const ok = await invokeRouter(router, {
       urlPath: "/api/version",
@@ -1037,19 +1037,16 @@ describe("pidash loopback /api/* surface", () => {
     assert.equal(stoppedDaemons.statuspage.autoRefresh, null);
   });
 
-  it("lists the Status Page on the bind address of the hub, which wins over its own", async () => {
-    const previous = { ws: process.env.PI_WS_BIND, page: process.env.PI_STATUSPAGE_BIND };
+  it("lists the Status Page on the address of the hub", async () => {
+    const previous = process.env.PI_WS_BIND;
     process.env.PI_WS_BIND = "192.0.2.10";
-    process.env.PI_STATUSPAGE_BIND = "127.0.0.1";
     try {
       const router = createPidashApiRouter(makeBaseDeps(tmpRoot, { homeDir: tmpRoot, statuspagePort: 47145, probeLocalHttp: async () => null }));
       const { statuspage } = (await invokeRouter(router, { urlPath: `/api/daemons?cwd=${encodeURIComponent(tmpRoot)}` })).response.json();
       assert.equal(statuspage.bind, "192.0.2.10");
     } finally {
-      if (previous.ws === undefined) delete process.env.PI_WS_BIND;
-      else process.env.PI_WS_BIND = previous.ws;
-      if (previous.page === undefined) delete process.env.PI_STATUSPAGE_BIND;
-      else process.env.PI_STATUSPAGE_BIND = previous.page;
+      if (previous === undefined) delete process.env.PI_WS_BIND;
+      else process.env.PI_WS_BIND = previous;
     }
   });
 

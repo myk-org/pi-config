@@ -82,7 +82,7 @@ it("forwards validated trail savings to the session projection and drops invalid
     process.env.PI_LOG_PIDASH = "debug";
     clearLogLevelCache();
     setGlobalSessionId(`pidash-trail-savings-${process.pid}`);
-    writeFileSync(join(dir, "settings.json"), JSON.stringify({ pidash_enable: true, pidash_port: address.port }));
+    writeFileSync(join(dir, "settings.json"), JSON.stringify({ pidash_port: address.port }));
     setGlobalSettingsPath(join(dir, "settings.json"));
     delete process.env.PI_SUBAGENT_CHILD;
     registerPidash(pi);

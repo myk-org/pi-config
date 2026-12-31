@@ -143,7 +143,7 @@ describe("isPidashConnectableCtx & registration identity (#1470)", () => {
 
     try {
       const port = await listenHttp(server);
-      writeFileSync(join(dir, "settings.json"), JSON.stringify({ pidash_enable: true, pidash_port: port }));
+      writeFileSync(join(dir, "settings.json"), JSON.stringify({ pidash_port: port }));
       setGlobalSettingsPath(join(dir, "settings.json"));
       delete process.env.PI_SUBAGENT_CHILD;
 
@@ -227,7 +227,7 @@ describe("isPidashConnectableCtx & registration identity (#1470)", () => {
 
     try {
       const port = await listenHttp(server);
-      writeFileSync(join(dir, "settings.json"), JSON.stringify({ pidash_enable: true, pidash_port: port }));
+      writeFileSync(join(dir, "settings.json"), JSON.stringify({ pidash_port: port }));
       setGlobalSettingsPath(join(dir, "settings.json"));
       delete process.env.PI_SUBAGENT_CHILD;
       process.env.PI_COMS_SUPERVISED_PEER = "1";
@@ -271,7 +271,7 @@ describe("pidash supervised rpc reconnect paths (#1470)", () => {
     const ctx = makeCtx("rpc");
 
     try {
-      writeFileSync(join(dir, "settings.json"), JSON.stringify({ pidash_enable: true, pidash_port: port }));
+      writeFileSync(join(dir, "settings.json"), JSON.stringify({ pidash_port: port }));
       setGlobalSettingsPath(join(dir, "settings.json"));
       delete process.env.PI_SUBAGENT_CHILD;
       process.env.PI_COMS_SUPERVISED_PEER = "1";
@@ -312,7 +312,7 @@ describe("pidash supervised rpc reconnect paths (#1470)", () => {
     try {
       execFileSync("git", ["init", "-b", "main"], { cwd: dir, stdio: "ignore", env: isolatedGitEnv() });
       const port = await listenHttp(server);
-      writeFileSync(join(dir, "settings.json"), JSON.stringify({ pidash_enable: true, pidash_port: port }));
+      writeFileSync(join(dir, "settings.json"), JSON.stringify({ pidash_port: port }));
       setGlobalSettingsPath(join(dir, "settings.json"));
 
       const cases: Array<{ mode: string; child?: string; sup?: string }> = [
@@ -462,7 +462,7 @@ describe("supervised peer periodic status scaling (#1470)", () => {
 
     try {
       const port = await listenHttp(server);
-      writeFileSync(join(dir, "settings.json"), JSON.stringify({ pidash_enable: true, pidash_port: port }));
+      writeFileSync(join(dir, "settings.json"), JSON.stringify({ pidash_port: port }));
       setGlobalSettingsPath(join(dir, "settings.json"));
       delete process.env.PI_SUBAGENT_CHILD;
       process.env.PI_COMS_SUPERVISED_PEER = "1";
@@ -509,7 +509,7 @@ describe("supervised peer periodic status scaling (#1470)", () => {
 
     try {
       const port = await listenHttp(server);
-      writeFileSync(join(dir, "settings.json"), JSON.stringify({ pidash_enable: true, pidash_port: port }));
+      writeFileSync(join(dir, "settings.json"), JSON.stringify({ pidash_port: port }));
       setGlobalSettingsPath(join(dir, "settings.json"));
       delete process.env.PI_SUBAGENT_CHILD;
       process.env.PI_COMS_SUPERVISED_PEER = "1";

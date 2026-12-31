@@ -49,6 +49,7 @@ import type { RegistryRow, SpawnSlotReservation, SpawnSlotWaiter, SupervisionRec
 import { loadMergedDiscordEnv } from "../extensions/pidash/discord-config.ts";
 import { resolveVoiceSttConfig } from "../extensions/pidash/discord-voice.ts";
 import { createVoiceSessionTokenStore, createVoiceTranscribeRouter } from "../extensions/pidash/voice-route.ts";
+import { ensureUiBuilt } from "../extensions/shared/daemon-health.ts";
 import { createDaemonServer, parseBindArgFromArgv, resolveUiDir } from "./daemon-shared.ts";
 import { collectUsage, createPidashApiRouter, type LiveTaskRecord } from "./pidash-api.ts";
 import { setupDiscordBot, type DiscordBotHandle } from "./pidash-discord.ts";
@@ -121,7 +122,7 @@ export function authorizeBrowserMachinesAction(opts: {
   | { ok: true; isRemoteBrowser: boolean; relayProof?: ReturnType<typeof authorizePidashServerBrowserRelay> }
   | { ok: false; error: string } {
   if (!isClientAuthorizedForListenAddress(opts.remoteAddress, opts.listenAddress)) {
-    return { ok: false, error: "Remote machine actions are restricted to authorized clients for this pidash_bind." };
+    return { ok: false, error: "Remote machine actions are restricted to authorized clients for this pi_ws_bind." };
   }
   const isRemoteBrowser = !isLoopbackAddress(opts.remoteAddress);
   if (isRemoteBrowser && opts.rpcMethod === "attach" && opts.params.execute === true) {
@@ -348,7 +349,7 @@ export async function startPidashServer(opts: StartPidashServerOptions = {}): Pr
   const listenAddress =
     opts.bind !== undefined
       ? (parseBindAddress(opts.bind) ?? DEFAULT_BIND_ADDRESS)
-      : parseBindArgFromArgv(process.argv, process.env.PI_PIDASH_BIND || process.env.PI_WS_BIND, DEFAULT_BIND_ADDRESS);
+      : parseBindArgFromArgv(process.argv, process.env.PI_WS_BIND, DEFAULT_BIND_ADDRESS);
   const piWsUrl = resolvePiWsClientUrl({
     piWsUrl: opts.piWsUrl,
     piWsLockfilePath: opts.piWsLockfilePath,
@@ -2367,6 +2368,7 @@ function isDirectExecution(): boolean {
 }
 
 if (isDirectExecution()) {
+  ensureUiBuilt(import.meta.url, "../extensions/pidash/pidash-ui", (message) => serverLog.info(message));
   void startPidashServer().catch((err: any) => {
     serverLog.error("pidash_server_fatal", { error: err?.message ?? String(err) });
     process.exit(1);

@@ -1011,7 +1011,7 @@ export function validateSetting(
         }
         return { ok: true, value: parsed };
       }
-      if (key === "pidash_bind" || key === "pidiff_bind" || key === "statuspage_bind" || key === "pi_ws_bind") {
+      if (key === "pi_ws_bind") {
         const parsed = parseBindAddress(trimmed);
         if (!parsed) {
           return {
@@ -2507,28 +2507,8 @@ export function getPiWsHubToken(cwd: string = process.cwd()): string {
   return String(getSetting(cwd, "pi_ws_hub_token") || "").trim();
 }
 
-/**
- * Bind address of a server next to the hub: `PI_WS_BIND`, global `pi_ws_bind`, then the server's own variable and
- * global key. `statuspage_server.py` uses the same order.
- *
- * `resolveSetting` reports an explicitly stored default as source "D", and the server treats the presence of a key as
- * a decision, so this looks into the global file itself.
- */
-function resolveBindNextToHub(cwd: string, ownKey: "pidiff_bind" | "statuspage_bind"): string {
-  const globalSettings = readSettingsFile(getGlobalSettingsPath());
-  for (const key of ["pi_ws_bind", ownKey] as const) {
-    const env = resolveSetting(cwd, key);
-    if (env?.source === "E") return parseBindAddress(env.value) ?? DEFAULT_BIND_ADDRESS;
-    if (globalSettings && Object.prototype.hasOwnProperty.call(globalSettings, key)) {
-      return parseBindAddress(globalSettings[key]) ?? DEFAULT_BIND_ADDRESS;
-    }
-  }
-  return DEFAULT_BIND_ADDRESS;
-}
-
-export const resolveStatuspageBind = (cwd: string): string => resolveBindNextToHub(cwd, "statuspage_bind");
-
-export const resolvePidiffBind = (cwd: string): string => resolveBindNextToHub(cwd, "pidiff_bind");
+/** The address of the hub, on which PiDash, PiDiff and the Status Page listen too. */
+export const resolveHubBind = (cwd: string): string => parseBindAddress(getSetting(cwd, "pi_ws_bind")) ?? DEFAULT_BIND_ADDRESS;
 
 let inMemoryFallbackHubToken: string | null = null;
 

@@ -56,9 +56,9 @@ describe("settings_get tool (#1473)", () => {
 
   beforeEach(() => {
     prevDcoEnv = process.env.PI_DCO;
-    prevBindEnv = process.env.PI_PIDASH_BIND;
+    prevBindEnv = process.env.PI_WS_BIND;
     delete process.env.PI_DCO;
-    delete process.env.PI_PIDASH_BIND;
+    delete process.env.PI_WS_BIND;
     projectDir = makeTempDir("settings-tools-get-proj-");
     mkdirSync(join(projectDir, ".git"), { recursive: true });
     mkdirSync(join(projectDir, ".pi"), { recursive: true });
@@ -70,8 +70,8 @@ describe("settings_get tool (#1473)", () => {
   afterEach(() => {
     if (prevDcoEnv === undefined) delete process.env.PI_DCO;
     else process.env.PI_DCO = prevDcoEnv;
-    if (prevBindEnv === undefined) delete process.env.PI_PIDASH_BIND;
-    else process.env.PI_PIDASH_BIND = prevBindEnv;
+    if (prevBindEnv === undefined) delete process.env.PI_WS_BIND;
+    else process.env.PI_WS_BIND = prevBindEnv;
     setGlobalSettingsPath(null);
     clearSettingsCache();
     rmSync(projectDir, { recursive: true, force: true });
@@ -105,11 +105,11 @@ describe("settings_get tool (#1473)", () => {
 
     // Env beats global; project beats env for regular keys; global_only ignores project
     process.env.PI_DCO = "true";
-    process.env.PI_PIDASH_BIND = "127.0.0.2";
-    writeFileSync(join(projectDir, ".pi", "pi-config-settings.json"), JSON.stringify({ pidash_bind: "0.0.0.0" }), "utf8");
+    process.env.PI_WS_BIND = "127.0.0.2";
+    writeFileSync(join(projectDir, ".pi", "pi-config-settings.json"), JSON.stringify({ pi_ws_bind: "0.0.0.0" }), "utf8");
     clearSettingsCache();
     assert.equal(JSON.parse((await tool.execute("c4", { key: "dco" }, undefined, undefined, { cwd: projectDir })).content[0].text).setting.source, "E");
-    const bindRes = JSON.parse((await tool.execute("c5", { key: "pidash_bind" }, undefined, undefined, { cwd: projectDir })).content[0].text);
+    const bindRes = JSON.parse((await tool.execute("c5", { key: "pi_ws_bind" }, undefined, undefined, { cwd: projectDir })).content[0].text);
     assert.equal(bindRes.setting.effective, "127.0.0.2");
     assert.equal(bindRes.setting.scopes.project, null);
 

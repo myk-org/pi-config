@@ -1,6 +1,6 @@
 /**
  * Runs on the machine of the hub; deploy-remote.sh sends it over SSH.
- *   status                    the hash of the test build that the services use, or nothing
+ *   status                    the hash of the test build that the servers use, or nothing
  *   install <hash> <package>  install the package in its own folder, start the servers from it and check them
  *   rollback                  start the servers from the installed release again and remove the test build
  *
@@ -34,7 +34,7 @@ const systemctl = (...args) => execFileSync("systemctl", ["--user", ...args], { 
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
 /**
- * What the services run instead of their own command. It reads the unit on every start, because an update of Pi or
+ * What the service runs instead of its own command. It reads the unit on every start, because an update of Pi or
  * Node writes new paths there, and it goes back to the release once another version is installed.
  */
 export function startScript() {
@@ -80,10 +80,12 @@ const commandLine = (pid) => {
 const mainPid = (name) => Number(systemctl("show", "--property=MainPID", "--value", unitName(name)));
 const portPid = (port) => listenerPid(execFileSync("ss", ["-H", "-ltnp", `sport = :${port}`], { encoding: "utf8" }));
 
-/** Port, address and on/off of every server, from the code and the settings of this machine. */
+/** Up to 8.23 every server has its own service. In a test build the ones of the web servers end at once. */
+const units = () => NAMES.filter((name) => fs.existsSync(unitFile(name)));
+
+/** Port and address of every server that should run, from the code and the settings of this machine. */
 async function readTargets() {
-  const missing = NAMES.filter((name) => !fs.existsSync(unitFile(name)));
-  if (process.platform !== "linux" || missing.length > 0) {
+  if (process.platform !== "linux" || !units().includes("hub")) {
     throw new Error("The servers of this machine do not run as a service. Run /pi-service on in Pi there (Linux with systemd), then deploy again.");
   }
   const [node, jitiCli, script] = commandOf(fs.readFileSync(unitFile("hub"), "utf8"));
@@ -93,8 +95,20 @@ async function readTargets() {
   const release = path.dirname(path.dirname(script));
   const { createJiti } = await import(path.join(path.dirname(jitiCli), "jiti.mjs"));
   const targetsOf = async (root) => {
-    const { serviceTarget } = await createJiti(script).import(path.join(root, "extensions", "shared", "user-service.ts"));
-    return NAMES.map((name) => ({ name, ...serviceTarget(name) })).filter(({ enabled }) => enabled);
+    const load = (...file) => createJiti(script).import(path.join(root, "extensions", ...file));
+    const { serviceTarget } = await load("shared", "user-service.ts");
+    // shortcut: a release up to 8.23 has four services, drop this once no machine runs one.
+    if (!fs.existsSync(path.join(root, "extensions", "shared", "web-servers.ts"))) {
+      return NAMES.map((name) => ({ name, service: true, ...serviceTarget(name) })).filter(({ enabled }) => enabled);
+    }
+    const hub = serviceTarget();
+    if (!hub.enabled) return [];
+    const { loadGlobalSettings, SETTINGS_KEYS } = await load("orchestrator", "project-settings.ts");
+    const web = NAMES.filter((name) => name !== "hub" && !fs.existsSync(path.join(home, ".pi", "run", `${name}.stopped`)));
+    return [
+      { name: "hub", service: true, ...hub },
+      ...web.map((name) => ({ name, service: false, bind: hub.bind, port: Number(loadGlobalSettings()[`${name}_port`] ?? SETTINGS_KEYS[`${name}_port`].default) })),
+    ];
   };
   const targets = await targetsOf(release);
   if (targets[0]?.name !== "hub") throw new Error("This machine uses the hub of another machine itself (pi_ws_remote_url), so no server runs here.");
@@ -103,9 +117,9 @@ async function readTargets() {
 
 /** A server that a Pi session started outside of its service. Another program on the port stops the deploy. */
 function findStrays(targets) {
-  return targets.flatMap(({ name, port }) => {
+  return targets.flatMap(({ name, port, service }) => {
     const pid = portPid(port);
-    if (!pid || pid === mainPid(name)) return [];
+    if (!pid || (service && pid === mainPid(name))) return [];
     if (!commandLine(pid).some((part) => part.endsWith(SERVER_SCRIPTS[name]))) throw new Error(`Port ${port} of ${name} belongs to another program (${pid > 0 ? `pid ${pid}` : "of another user"}).`);
     return [{ name, pid }];
   });
@@ -122,9 +136,9 @@ async function stop(pid) {
 }
 
 async function problemOf(target, root) {
-  const { name, port } = target;
-  const pid = mainPid(name);
-  if (!pid) return "its service does not run";
+  const { name, port, service } = target;
+  const pid = service ? mainPid(name) : portPid(port);
+  if (!pid) return service ? "its service does not run" : `nothing listens on port ${port}`;
   const running = commandLine(pid).find((part) => part.endsWith(SERVER_SCRIPTS[name]));
   if (!running) return "it is still starting";
   if (!fs.realpathSync(running).startsWith(`${fs.realpathSync(root)}${path.sep}`)) return `it runs ${running}`;
@@ -142,13 +156,17 @@ async function problemOf(target, root) {
 /** Restarts all servers and waits until each one runs from `root` and answers. Returns what is wrong. */
 async function restart(targets, root) {
   systemctl("daemon-reload");
+  const names = units().map(unitName);
+  // First all of them: a hub that still runs starts its web servers again.
+  systemctl("stop", ...names);
   for (const { pid } of findStrays(targets)) await stop(pid);
   try {
-    systemctl("reset-failed", ...targets.map(({ name }) => unitName(name)));
+    systemctl("reset-failed", ...names);
   } catch {
     // A stopped service that systemd has not loaded has nothing to reset.
   }
-  systemctl("restart", ...targets.map(({ name }) => unitName(name)));
+  // An old service whose server belongs to the hub now would start a second one.
+  systemctl("start", ...targets.filter(({ service }) => service).map(({ name }) => unitName(name)));
   let problems = [];
   for (const end = Date.now() + START_LIMIT_MS; Date.now() < end; await sleep(1000)) {
     problems = [];
@@ -214,7 +232,7 @@ async function install(hash, archive) {
     fs.writeFileSync(startFile, startScript());
     fs.writeFileSync(path.join(folder, "release"), version);
     fs.writeFileSync(path.join(folder, "current"), build);
-    for (const { name } of staged) {
+    for (const name of units()) {
       fs.mkdirSync(path.dirname(dropIn(name)), { recursive: true });
       fs.writeFileSync(dropIn(name), dropInText(name, startFile));
     }

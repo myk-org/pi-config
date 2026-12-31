@@ -92,11 +92,11 @@ describe("browser-ops settings", () => {
     const dir = tempProject();
     try {
       const file = join(dir, ".pi", "pi-config-settings.json");
-      writeFileSync(file, JSON.stringify({ pidash_enable: true }), "utf-8");
+      writeFileSync(file, JSON.stringify({ dco: true }), "utf-8");
       const r = applySetting(dir, "project", "dco", true);
       assert.ok(r.ok, r.error);
       const onDisk = JSON.parse(readFileSync(file, "utf-8"));
-      assert.equal(onDisk.pidash_enable, true, "pre-existing key preserved");
+      assert.equal(onDisk.dco, true, "pre-existing key preserved");
       assert.equal(onDisk.dco, true);
     } finally {
       rmSync(dir, { recursive: true, force: true });

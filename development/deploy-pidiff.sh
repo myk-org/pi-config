@@ -69,4 +69,4 @@ while IFS= read -r pid; do
   [ -n "$pid" ] && [ "$pid" != "$$" ] && kill "$pid" 2>/dev/null || true
 done < <(ps -eo pid=,args= | awk -v target="$SERVER_SCRIPT" '$2 ~ /(^|\/)node$/ && index($0, target) > 0 { print $1 }')
 sleep 1
-echo "✅ Pidiff deployed. An open Pi starts the server within a minute, or use /pidiff start"
+echo "✅ Pidiff deployed. The hub starts the server again"

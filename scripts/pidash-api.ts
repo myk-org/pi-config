@@ -25,7 +25,7 @@
  *   +   GET /api/podman-build-status
  *
  * Security & runtime invariants:
- * - Honors `pidash_bind` (`deps.getBind?.()`, default `127.0.0.1`): strictly loopback-only
+ * - Honors `pi_ws_bind` (`deps.getBind?.()`, default `127.0.0.1`): strictly loopback-only
  *   when bound loopback (`isLoopbackAddress`, loopback `Host`, loopback `Origin`); when
  *   bound non-loopback (`0.0.0.0`, `::`, or concrete LAN/Tailscale IP), allows clients on
  *   that bind while enforcing anti-DNS-rebinding IP/localhost `Host` and same-origin `Origin`.
@@ -59,7 +59,7 @@ import {
   resolveReachableUrl,
 } from "../extensions/shared/lan-host.ts";
 import { readPidiffLock } from "../extensions/pidiff/lockfile.ts";
-import { serviceStates } from "../extensions/shared/user-service.ts";
+import { serviceState } from "../extensions/shared/user-service.ts";
 import { readGlobalAfkPresence, resolveGlobalAfkFilePath } from "../extensions/shared/afk-presence.ts";
 import { readLogLimits } from "../extensions/shared/file-logger.ts";
 import type { LogLimits } from "../extensions/shared/log-limits.ts";
@@ -123,8 +123,7 @@ import {
   resolveEffectiveOutsideCwdAccess,
   resolveProjectSettingsRoots,
   resolveSetting,
-  resolvePidiffBind,
-  resolveStatuspageBind,
+  resolveHubBind,
   tryResolveMainCheckoutRoot,
   validateSetting,
 } from "../extensions/orchestrator/project-settings.ts";
@@ -2737,18 +2736,10 @@ export async function collectDaemons(deps: PidashApiDeps, cwd: string, opts: { r
   const probe = deps.probeLocalHttp ?? defaultProbeLocalHttp;
   const env = deps.env ?? process.env;
   const pidashPort = deps.getPort();
-  const piWsBindSetting = resolveSetting(cwd, "pi_ws_bind");
-  const pidashBindSetting = resolveSetting(cwd, "pidash_bind");
-  const configuredPiWsBind = String(piWsBindSetting?.value || "127.0.0.1");
-  const resolvedConfiguredPidashBind =
-    piWsBindSetting && piWsBindSetting.source !== "D"
-      ? String(piWsBindSetting.value || "127.0.0.1")
-      : pidashBindSetting && pidashBindSetting.source !== "D"
-        ? String(pidashBindSetting.value || "127.0.0.1")
-        : configuredPiWsBind;
-  const pidashBind = deps.getBind?.() || resolvedConfiguredPidashBind;
-  const configuredPidiffBind = resolvePidiffBind(cwd);
-  const configuredStatuspageBind = resolveStatuspageBind(cwd);
+  const configuredPiWsBind = resolveHubBind(cwd);
+  const pidashBind = deps.getBind?.() || configuredPiWsBind;
+  const configuredPidiffBind = configuredPiWsBind;
+  const configuredStatuspageBind = configuredPiWsBind;
   const startupError = deps.getStartupError?.() ?? null;
   const piClients = deps.getPiClients();
 
@@ -3010,8 +3001,8 @@ export async function collectDaemons(deps: PidashApiDeps, cwd: string, opts: { r
       status: sidecarRunning ? (sidecarBody.status as string) : "stopped",
       port: sidecarRunning ? sidecarPort : null,
     },
-    /** `/pi-service`: what the user service runs, or null when it is off. */
-    service: await serviceStates(deps.homeDir),
+    /** `/pi-service`: whether the user service runs the hub, or null when it is off. */
+    service: await serviceState(deps.homeDir),
     logs: await collectLogs(),
   };
 }

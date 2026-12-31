@@ -143,7 +143,7 @@ A rule file can start with a YAML frontmatter block between `---` fences to gate
 ```markdown
 ---
 enabled: true
-requires_setting: pidash_enable
+requires_setting: advisor_enabled
 requires: coms_active
 alwaysApply: false
 globs:

@@ -69,7 +69,6 @@ describe("NODE_TEST_CONTEXT PiDash auto-connect guard (#1653)", () => {
     const { pi, emit } = createHarness();
     let probeCalls = 0;
     let wsCalls = 0;
-    let spawnCalls = 0;
     const ctx = {
       mode: "rpc",
       hasUI: false,
@@ -86,7 +85,6 @@ describe("NODE_TEST_CONTEXT PiDash auto-connect guard (#1653)", () => {
         reconnectPollIntervalMs: 25,
         probeHealthFn: async () => { probeCalls++; return true; },
         createWebSocketFn: () => { wsCalls++; throw new Error("unexpected websocket dial"); },
-        spawnDaemonFn: () => { spawnCalls++; },
       });
 
       emit("session_start", { reason: "startup" }, ctx);
@@ -95,7 +93,6 @@ describe("NODE_TEST_CONTEXT PiDash auto-connect guard (#1653)", () => {
 
       assert.equal(probeCalls, 0);
       assert.equal(wsCalls, 0);
-      assert.equal(spawnCalls, 0);
     } finally {
       emit("session_shutdown", {}, ctx);
       setGlobalSettingsPath(null);
@@ -119,7 +116,6 @@ describe("NODE_TEST_CONTEXT PiDash auto-connect guard (#1653)", () => {
     });
     const { pi, emit } = createHarness();
     let probeCalls = 0;
-    let spawnCalls = 0;
     const ctx = {
       mode: "tui",
       hasUI: true,
@@ -135,13 +131,11 @@ describe("NODE_TEST_CONTEXT PiDash auto-connect guard (#1653)", () => {
       registerPidash(pi, {
         reconnectPollIntervalMs: 25,
         probeHealthFn: async () => { probeCalls++; return true; },
-        spawnDaemonFn: () => { spawnCalls++; },
       });
 
       emit("session_start", { reason: "startup" }, ctx);
       await new Promise((r) => setTimeout(r, 60));
       assert.equal(probeCalls, 0);
-      assert.equal(spawnCalls, 0);
     } finally {
       emit("session_shutdown", {}, ctx);
       setGlobalSettingsPath(null);
@@ -247,7 +241,7 @@ describe("NODE_TEST_CONTEXT PiDash auto-connect guard (#1653)", () => {
       assert.ok(addr && typeof addr !== "string");
 
       const settingsPath = join(dir, "settings.json");
-      writeFileSync(settingsPath, JSON.stringify({ pidash_enable: true, pidash_port: addr.port }));
+      writeFileSync(settingsPath, JSON.stringify({ pidash_port: addr.port }));
       setGlobalSettingsPath(settingsPath);
       clearSettingsCache();
 
@@ -400,7 +394,7 @@ describe("NODE_TEST_CONTEXT PiDash auto-connect guard (#1653)", () => {
 
     try {
       const settingsPath = join(dir, "settings.json");
-      writeFileSync(settingsPath, JSON.stringify({ pidash_enable: true, pidash_port: 42222 }));
+      writeFileSync(settingsPath, JSON.stringify({ pidash_port: 42222 }));
       setGlobalSettingsPath(settingsPath);
       clearSettingsCache();
 

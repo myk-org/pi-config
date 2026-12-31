@@ -68,6 +68,7 @@ import {
   getRemoteHubConfig,
   getSetting,
   isRemoteHubMode,
+  loadGlobalSettings,
   isRemoteMachinesEnabled,
 } from "../orchestrator/project-settings.js";
 import {
@@ -169,6 +170,7 @@ export interface WsHubExtensionOptions {
   startupWaitSeconds?: number;
   /** Optional override for spawning the daemon (used by tests). */
   spawnDaemonFn?: typeof spawnDaemon;
+  hasGlobalRemoteHub?: () => boolean;
   /** Optional override for probing daemon health (used by tests). */
   probeHealthFn?: (port: number, host?: string) => Promise<PiWsHealthInfo | null>;
   /** Optional override for stopping a local daemon process (used by tests). */
@@ -429,6 +431,8 @@ function resolveConfiguredRemoteHubTarget(cwd: string): WsHubConnectionTarget | 
   return resolveWsHubConnection({ wsHubUrl: validatedUrl, wsHubToken: token });
 }
 
+const hasGlobalRemoteHub = (): boolean => Boolean(String(loadGlobalSettings().pi_ws_remote_url ?? "").trim());
+
 function resolveExplicitEnvTarget(): WsHubConnectionTarget | null {
   if (!process.env.PI_WS_URL?.trim() && !process.env.PI_WS_HOST?.trim()) return null;
   const conn = resolveWsHubConnection();
@@ -493,7 +497,7 @@ export function stopPiWsProcess(
   if (lock?.pid && Number.isInteger(lock.pid) && lock.pid > 0 && !candidates.includes(lock.pid)) {
     candidates.push(lock.pid);
   }
-  if (!deps) for (const pid of candidates) stopThroughService("hub", pid);
+  if (!deps) for (const pid of candidates) stopThroughService(pid);
   if (candidates.length > 0) {
     for (const targetPid of candidates) {
       if (!verifyPid(targetPid)) {
@@ -1536,6 +1540,20 @@ export function registerWsHub(pi: ExtensionAPI, opts: WsHubExtensionOptions = {}
             },
           }
         : {}),
+      ...(isRemoteHubMode(cwd) && !isSupervisedPeer
+        ? {
+            onAuthRevoked: ({ statusCode }) => {
+              log.error("pi_ws_remote_hub_refused", { url, statusCode: statusCode ?? null, hasToken: Boolean(resolvedToken) });
+              if (!isLiveExtensionCtx(ctx) || !ctx.hasUI) return;
+              ctx.ui.notify(
+                resolvedToken
+                  ? `The hub at ${url} refuses pi_ws_remote_token. Copy the token from /coms-machines on the machine of the hub.`
+                  : `The hub at ${url} needs a token. Set pi_ws_remote_token; /coms-machines on the machine of the hub shows it.`,
+                "error",
+              );
+            },
+          }
+        : {}),
       hello: {
         sessionId,
         project,
@@ -1650,11 +1668,21 @@ export function registerWsHub(pi: ExtensionAPI, opts: WsHubExtensionOptions = {}
     return run;
   }
 
+  /** With a remote hub in the global settings nothing runs here. An address from a shell counts for that shell only. */
+  function stopHubOfThisMachine(): void {
+    if (isHeadlessChildSession() || !hasInteractiveTui(lastCtx) || !(opts.hasGlobalRemoteHub ?? hasGlobalRemoteHub)()) return;
+    const pid = readLockfile(lockfilePath)?.pid;
+    if (!pid) return;
+    log.info("pi_ws_local_hub_stopped_for_remote_hub", { pid });
+    doStopProcess(lockfilePath, pid);
+  }
+
   async function ensureRunningAndConnect(ctx: any, allowSpawn: boolean): Promise<PiWsHealthInfo | null> {
     const disableEnv = (process.env.PI_WS_DISABLE || "").trim().toLowerCase();
     if (disableEnv === "1" || disableEnv === "true" || disableEnv === "yes") return null;
     const cwd = currentCwd(ctx);
     if (isRemoteHubMode(cwd)) {
+      stopHubOfThisMachine();
       const remoteHub = resolveConfiguredRemoteHubTarget(cwd);
       if (!remoteHub) {
         log.warn("pi_ws_remote_hub_target_unavailable", { cwd });
@@ -1720,6 +1748,7 @@ export function registerWsHub(pi: ExtensionAPI, opts: WsHubExtensionOptions = {}
     };
 
     if (isRemoteHubMode(cwd)) {
+      if (action !== "status") stopHubOfThisMachine();
       const remoteHub = resolveConfiguredRemoteHubTarget(cwd);
       if (!remoteHub) {
         log.warn("pi_ws_action_remote_hub_target_unavailable", { action, cwd });
@@ -1850,8 +1879,6 @@ export function registerWsHub(pi: ExtensionAPI, opts: WsHubExtensionOptions = {}
   registerDaemonCommand(
     pi,
     "pi-ws",
-    true,
-    "pi_ws_enable",
     async (args, ctx) => {
       const raw = (args || "").trim().toLowerCase();
       const action: DaemonAction =

@@ -313,35 +313,29 @@ describe("lan-host — bind address validation & reachable URL resolution", () =
   });
 });
 
-describe("per-service *_bind settings, PiDash API, and daemon origin/loopback guards", () => {
-  it("declares pidash_bind, pidiff_bind, and statuspage_bind as global_only with default 127.0.0.1", () => {
-    for (const [key, env, group] of [
-      ["pidash_bind", "PI_PIDASH_BIND", "PiDash & PiDiff"],
-      ["pidiff_bind", "PI_PIDIFF_BIND", "PiDash & PiDiff"],
-      ["statuspage_bind", "PI_STATUSPAGE_BIND", "Status Page"],
-    ] as const) {
-      const def = SETTINGS_KEYS[key];
-      assert.ok(def, `missing ${key} in settings-keys.json`);
-      assert.equal(def.default, DEFAULT_BIND_ADDRESS);
-      assert.equal(def.env, env);
-      assert.equal(def.global_only, true);
-      assert.equal(def.group, group);
-
-      assert.deepEqual(validateSetting(key, "0.0.0.0"), { ok: true, value: "0.0.0.0" });
-      assert.deepEqual(parseSettingInput(key, " [::1] "), { ok: true, value: "::1" });
-      assert.equal(validateSetting(key, "bad host").ok, false);
-      assert.equal(validateSetting(key, "").ok, false);
+describe("the address setting, PiDash API, and daemon origin/loopback guards", () => {
+  it("has one address setting, the hub's, and no switch per server", () => {
+    for (const name of ["pidash", "pidiff", "statuspage"]) {
+      assert.equal(SETTINGS_KEYS[`${name}_bind`], undefined);
+      assert.equal(SETTINGS_KEYS[`${name}_enable`], undefined);
+      assert.equal(SETTINGS_KEYS[`${name}_port`]!.global_only, true);
     }
+    const def = SETTINGS_KEYS.pi_ws_bind!;
+    assert.equal(def.default, DEFAULT_BIND_ADDRESS);
+    assert.equal(def.env, "PI_WS_BIND");
+    assert.equal(def.global_only, true);
+    assert.deepEqual(validateSetting("pi_ws_bind", "0.0.0.0"), { ok: true, value: "0.0.0.0" });
+    assert.deepEqual(parseSettingInput("pi_ws_bind", " [::1] "), { ok: true, value: "::1" });
+    assert.equal(validateSetting("pi_ws_bind", "bad host").ok, false);
+    assert.equal(validateSetting("pi_ws_bind", "").ok, false);
   });
 
-  it("exposes bind on /api/daemons and *_bind keys on /api/settings", async () => {
+  it("exposes bind on /api/daemons and pi_ws_bind on /api/settings", async () => {
     const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "pi-bind-api-"));
     try {
       const settings = collectSettings(tmp, null, null);
       const keys = new Set(settings.settings.map((s) => s.key));
-      assert.ok(keys.has("pidash_bind"));
-      assert.ok(keys.has("pidiff_bind"));
-      assert.ok(keys.has("statuspage_bind"));
+      assert.ok(keys.has("pi_ws_bind"));
 
       const daemons = await collectDaemons(
         {
@@ -701,7 +695,7 @@ describe("footer QR code tooltips on pidash, pidiff, and status slots", () => {
       assert.ok(diffText.includes("pi-diff QR"));
       assert.ok(diffText.includes(expectedDiffQr[0]));
       assert.ok(!diffText.includes("http://127.0.0.1:19290"));
-      assert.ok(!diffText.includes("pidiff_bind"));
+      assert.ok(!diffText.includes("pi_ws_bind"));
 
       // Hover 9-pidash (0.0.0.0 -> resolves LAN IP 10.20.30.20 and renders compact QR-only)
       const expectedDashQr = renderQrUnicodeLines("http://10.20.30.20:19190", { quietZone: 1, ansi: true })!;
@@ -710,7 +704,7 @@ describe("footer QR code tooltips on pidash, pidiff, and status slots", () => {
       assert.ok(dashText.includes("pi-dash QR"));
       assert.ok(dashText.includes(expectedDashQr[0]));
       assert.ok(!dashText.includes("http://10.20.30.20:19190"));
-      assert.ok(!dashText.includes("pidash_bind"));
+      assert.ok(!dashText.includes("pi_ws_bind"));
 
       // Hover 9b-statuspage (concrete bind IP + repo query path -> compact QR-only)
       const expectedStatusQr = renderQrUnicodeLines("http://100.64.2.3:47145/?repo=pi-config", { quietZone: 1, ansi: true })!;
@@ -918,15 +912,9 @@ describe("footer QR code tooltips on pidash, pidiff, and status slots", () => {
 
 describe("live auto-apply on settings-changed across pidash and statuspage", () => {
   const savedEnv = {
-    PI_PIDASH_BIND: process.env.PI_PIDASH_BIND,
-    PI_PIDASH_PORT: process.env.PI_PIDASH_PORT,
-    PI_PIDASH_ENABLE: process.env.PI_PIDASH_ENABLE,
     PI_WS_BIND: process.env.PI_WS_BIND,
-    PI_PIDIFF_BIND: process.env.PI_PIDIFF_BIND,
-    PI_PIDIFF_ENABLE: process.env.PI_PIDIFF_ENABLE,
-    PI_STATUSPAGE_BIND: process.env.PI_STATUSPAGE_BIND,
+    PI_PIDASH_PORT: process.env.PI_PIDASH_PORT,
     PI_STATUSPAGE_PORT: process.env.PI_STATUSPAGE_PORT,
-    PI_STATUSPAGE_ENABLE: process.env.PI_STATUSPAGE_ENABLE,
     PI_COMS_SUPERVISED_PEER: process.env.PI_COMS_SUPERVISED_PEER,
     PI_SUBAGENT_CHILD: process.env.PI_SUBAGENT_CHILD,
   };
@@ -1029,137 +1017,59 @@ describe("live auto-apply on settings-changed across pidash and statuspage", () 
     return ws;
   }
 
-  it("restarts pidash live on pi-config:settings-changed (pidash_bind) and stops/starts on pidash_enable", async () => {
-    delete process.env.PI_COMS_SUPERVISED_PEER;
-    delete process.env.PI_SUBAGENT_CHILD;
-    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "pi-live-pidash-"));
-    try {
+  for (const name of ["pidash", "statuspage"] as const) {
+    it(`moves ${name} live to its changed port, and leaves a changed address to the hub`, async () => {
+      delete process.env.PI_COMS_SUPERVISED_PEER;
+      delete process.env.PI_SUBAGENT_CHILD;
       const { pi, emitLifecycle } = makeEventPi();
-      const { ctx, notifications } = makeTuiCtx(tmp);
-      const spawns: Array<{ port: number; bind: string }> = [];
-      let stops = 0;
-
-      process.env.PI_PIDASH_BIND = "127.0.0.1";
-      process.env.PI_PIDASH_PORT = "19490";
+      const { ctx, notifications } = makeTuiCtx("/nonexistent/repo");
+      const asked: string[] = [];
+      const portKey = `PI_${name.toUpperCase()}_PORT`;
+      process.env.PI_WS_BIND = "0.0.0.0";
+      process.env[portKey] = "19490";
       clearSettingsCache();
-
-      registerPidash(pi, {
-        spawnDaemonFn: (port, bind) => spawns.push({ port, bind }),
-        stopDaemonFn: () => { stops++; },
-        probeHealthFn: async () => true,
-        waitReadyFn: async () => true,
-        createWebSocketFn: () => {
-          const ws = makeFakeWs();
-          queueMicrotask(() => ws.triggerOpen());
-          return ws;
-        },
-        settingsDebounceMs: 0,
-        restartWaitMs: 0,
-        reconnectPollIntervalMs: 60_000,
-      });
-
+      const ask = async (action: string, { remember }: { remember: boolean }) => { asked.push(`${action} ${remember}`); return null; };
+      if (name === "pidash") {
+        registerPidash(pi, {
+          controlFn: (action, _ctx, opts) => ask(action, opts),
+          probeHealthFn: async () => true,
+          waitReadyFn: async () => true,
+          createWebSocketFn: () => makeFakeWs(),
+          settingsDebounceMs: 0,
+          reconnectPollIntervalMs: 60_000,
+        });
+      } else {
+        registerStatuspage(pi, {
+          lockfilePath: "/nonexistent/statuspage-server.lock",
+          controlFn: ask,
+          probeHealthFn: async (port) => ({ ok: true, status: "ok", port, bind: "0.0.0.0", pid: 4321, hub: true, repos: 1 }),
+          registerRepoFn: async () => ({ ok: true, slug: "demo" }),
+          waitReadyFn: async () => true,
+          resolveRepoRootFn: () => "/nonexistent/repo",
+          livenessPollMs: 0,
+          settingsDebounceMs: 0,
+        });
+      }
       await emitLifecycle("session_start", { reason: "startup" }, ctx);
-
-      // Update pidash_bind dynamically and emit pi-config:settings-changed
-      process.env.PI_PIDASH_BIND = "0.0.0.0";
+      pi.events.emit("pi-config:settings-changed", { key: "pi_ws_bind", cwd: ctx.cwd });
+      process.env[portKey] = "19491";
       clearSettingsCache();
-      pi.events.emit("pi-config:settings-changed", { key: "pidash_bind", cwd: tmp });
-      await waitFor(() => notifications.some((n) => n.msg.includes("pidash rebound to")));
-
-      assert.equal(stops, 1);
-      assert.equal(spawns.length, 1);
-      assert.deepEqual(spawns[0], { port: 19490, bind: "0.0.0.0" });
-      assert.ok(notifications.some((n) => n.msg.includes("pidash rebound to 0.0.0.0:19490")));
-
-      const expectedUrl = resolveReachableUrl({ bind: "0.0.0.0", port: 19490 }).url;
-      assert.ok(
-        ctx.ui && notifications.some((n) => n.msg.includes(expectedUrl)),
-        "pidash rebound notification includes reachable LAN URL matching QR code",
-      );
-
-      // Disable live via orchestrator:settings-changed
-      process.env.PI_PIDASH_ENABLE = "false";
-      clearSettingsCache();
-      pi.events.emit("orchestrator:settings-changed", { key: "pidash_enable", cwd: tmp });
-      await waitFor(() => stops === 2);
-      assert.equal(stops, 2);
-
+      pi.events.emit("pi-config:settings-changed", { key: `${name}_port`, cwd: ctx.cwd });
+      const url = resolveReachableUrl({ bind: "0.0.0.0", port: 19491 }).url;
+      await waitFor(() => notifications.some((n) => n.msg.includes(url)));
+      assert.deepEqual(asked, ["restart false"]);
       await emitLifecycle("session_shutdown", {});
-    } finally {
-      fs.rmSync(tmp, { recursive: true, force: true });
-    }
-  });
+    });
+  }
 
-  it("restarts statuspage live on pi-config:settings-changed (statuspage_bind & statuspage_port)", async () => {
-    delete process.env.PI_COMS_SUPERVISED_PEER;
-    delete process.env.PI_SUBAGENT_CHILD;
-    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "pi-live-sp-"));
-    try {
-      const lockfilePath = path.join(tmp, "statuspage-server.lock");
-      const { pi, emitLifecycle } = makeEventPi();
-      const { ctx, notifications } = makeTuiCtx(tmp);
-      const spawns: Array<{ port: number; bind?: string }> = [];
-      let running = true;
-      let stoppedPids: number[] = [];
-
-      process.env.PI_STATUSPAGE_BIND = "127.0.0.1";
-      process.env.PI_STATUSPAGE_PORT = "47222";
-      clearSettingsCache();
-
-      registerStatuspage(pi, {
-        lockfilePath,
-        probeHealthFn: async (port) =>
-          running ? { ok: true, status: "ok", port, bind: process.env.PI_STATUSPAGE_BIND, pid: 4321, hub: true, repos: 1 } : null,
-        spawnServerFn: (port, _root, _lock, bind) => {
-          spawns.push({ port, bind });
-          running = true;
-        },
-        stopPidFn: (pid) => {
-          stoppedPids.push(pid);
-          running = false;
-          return true;
-        },
-        registerRepoFn: async () => ({ ok: true, slug: "demo" }),
-        waitReadyFn: async () => true,
-        resolveRepoRootFn: () => tmp,
-        sleepFn: async () => {},
-        settingsDebounceMs: 0,
-      });
-
-      await emitLifecycle("session_start", { reason: "startup" }, ctx);
-      await new Promise((r) => setTimeout(r, 20));
-
-      process.env.PI_STATUSPAGE_BIND = "0.0.0.0";
-      process.env.PI_STATUSPAGE_PORT = "47333";
-      clearSettingsCache();
-      pi.events.emit("pi-config:settings-changed", { key: "statuspage_bind", cwd: tmp });
-      await waitFor(() => notifications.some((n) => n.msg.includes("statuspage rebound to")));
-
-      assert.deepEqual(stoppedPids, [4321]);
-      assert.equal(spawns.length, 1);
-      assert.deepEqual(spawns[0], { port: 47333, bind: "0.0.0.0" });
-      assert.ok(notifications.some((n) => n.msg.includes("statuspage rebound to 0.0.0.0:47333")));
-
-      const expectedUrl = resolveReachableUrl({ bind: "0.0.0.0", port: 47333 }).url;
-      assert.ok(
-        notifications.some((n) => n.msg.includes(expectedUrl)),
-        "statuspage rebound notification includes reachable LAN URL matching QR code",
-      );
-
-      await emitLifecycle("session_shutdown", {});
-    } finally {
-      fs.rmSync(tmp, { recursive: true, force: true });
-    }
-  });
-
-  it("renders pidash OSC-8 status-bar hyperlink matching QR code URL when pidash_bind is 0.0.0.0", async () => {
+  it("renders pidash OSC-8 status-bar hyperlink matching QR code URL when pi_ws_bind is 0.0.0.0", async () => {
     delete process.env.PI_COMS_SUPERVISED_PEER;
     delete process.env.PI_SUBAGENT_CHILD;
     const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "pi-osc8-pidash-"));
     try {
       const { pi, emitLifecycle } = makeEventPi();
       const { ctx, statuses } = makeTuiCtx(tmp);
-      process.env.PI_PIDASH_BIND = "0.0.0.0";
+      process.env.PI_WS_BIND = "0.0.0.0";
       process.env.PI_PIDASH_PORT = "19491";
       clearSettingsCache();
 
@@ -1189,7 +1099,7 @@ describe("live auto-apply on settings-changed across pidash and statuspage", () 
     }
   });
 
-  it("renders statuspage OSC-8 status-bar hyperlink matching QR code URL when statuspage_bind is 0.0.0.0", async () => {
+  it("renders statuspage OSC-8 status-bar hyperlink matching QR code URL when pi_ws_bind is 0.0.0.0", async () => {
     delete process.env.PI_COMS_SUPERVISED_PEER;
     delete process.env.PI_SUBAGENT_CHILD;
     const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "pi-osc8-sp-"));
@@ -1197,7 +1107,7 @@ describe("live auto-apply on settings-changed across pidash and statuspage", () 
       const lockfilePath = path.join(tmp, "statuspage-server.lock");
       const { pi, emitLifecycle } = makeEventPi();
       const { ctx, statuses } = makeTuiCtx(tmp);
-      process.env.PI_STATUSPAGE_BIND = "0.0.0.0";
+      process.env.PI_WS_BIND = "0.0.0.0";
       process.env.PI_STATUSPAGE_PORT = "47334";
       clearSettingsCache();
 
@@ -1248,7 +1158,7 @@ describe("live auto-apply on settings-changed across pidash and statuspage", () 
 
     const unsubEnv = subscribeDaemonSettingsChanged(
       pi,
-      new Set(["pidash_bind"]),
+      new Set(["pidash_port"]),
       () => { applied++; },
       {
         debounceMs: 0,
@@ -1258,7 +1168,7 @@ describe("live auto-apply on settings-changed across pidash and statuspage", () 
     );
     const unsubRpcCtx = subscribeDaemonSettingsChanged(
       pi,
-      new Set(["pidash_bind"]),
+      new Set(["pidash_port"]),
       () => { applied++; },
       {
         debounceMs: 0,
@@ -1267,20 +1177,20 @@ describe("live auto-apply on settings-changed across pidash and statuspage", () 
       },
     );
 
-    pi.events.emit("pi-config:settings-changed", { key: "pidash_bind", cwd: "/tmp" });
-    pi.events.emit("orchestrator:settings-changed", { key: "pidash_bind", cwd: "/tmp" });
+    pi.events.emit("pi-config:settings-changed", { key: "pidash_port", cwd: "/tmp" });
+    pi.events.emit("orchestrator:settings-changed", { key: "pidash_port", cwd: "/tmp" });
     await new Promise((r) => setTimeout(r, 20));
     assert.equal(applied, 0);
     unsubEnv();
     unsubRpcCtx();
   });
 
-  it("coalesces rapid multi-key settings edits into one batch so bind/port/enable changes are never dropped", async () => {
+  it("coalesces rapid multi-key settings edits into one batch so no change is never dropped", async () => {
     const { pi } = makeEventPi();
     const batches: Array<string[]> = [];
     const unsub = subscribeDaemonSettingsChanged(
       pi,
-      new Set(["pidash_bind", "pidash_port", "pidash_enable"]),
+      new Set(["pi_ws_bind", "pi_ws_port", "pidash_port"]),
       ({ keys }) => {
         batches.push([...keys].sort());
       },
@@ -1291,13 +1201,13 @@ describe("live auto-apply on settings-changed across pidash and statuspage", () 
       },
     );
 
-    pi.events.emit("orchestrator:settings-changed", { key: "pidash_bind", cwd: "/tmp" });
+    pi.events.emit("orchestrator:settings-changed", { key: "pi_ws_bind", cwd: "/tmp" });
     pi.events.emit("orchestrator:settings-changed", { key: "pidash_port", cwd: "/tmp" });
-    pi.events.emit("orchestrator:settings-changed", { key: "pidash_enable", cwd: "/tmp" });
+    pi.events.emit("orchestrator:settings-changed", { key: "pi_ws_port", cwd: "/tmp" });
     await waitFor(() => batches.length > 0);
 
     assert.equal(batches.length, 1);
-    assert.deepEqual(batches[0], ["pidash_bind", "pidash_enable", "pidash_port"]);
+    assert.deepEqual(batches[0], ["pi_ws_bind", "pi_ws_port", "pidash_port"]);
     unsub();
   });
 });
@@ -1395,30 +1305,30 @@ describe("cross-extension Symbol.for singleton sharing (isolated module graphs)"
   it("shares settings layerCache across isolated project-settings module instances and clears it in subscribeDaemonSettingsChanged", async () => {
     const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "pi-cross-mod-settings-"));
     const globalFile = path.join(tmp, "global-settings.json");
-    const savedBindEnv = process.env.PI_STATUSPAGE_BIND;
-    delete process.env.PI_STATUSPAGE_BIND;
+    const savedBindEnv = process.env.PI_WS_BIND;
+    delete process.env.PI_WS_BIND;
     const settingsUrl = pathToFileURL(path.resolve("extensions/orchestrator/project-settings.ts")).href;
     const modOrchestrator = await import(`${settingsUrl}?jiti=orch-settings`);
     const modStatuspage = await import(`${settingsUrl}?jiti=sp-settings`);
 
     try {
       assert.equal(modOrchestrator.SETTINGS_LAYER_CACHE_SYMBOL, Symbol.for("pi-config:settings-layer-cache"));
-      fs.writeFileSync(globalFile, JSON.stringify({ statuspage_bind: "127.0.0.1" }), "utf8");
+      fs.writeFileSync(globalFile, JSON.stringify({ pi_ws_bind: "127.0.0.1" }), "utf8");
       modOrchestrator.setGlobalSettingsPath(globalFile);
       modStatuspage.setGlobalSettingsPath(globalFile);
 
       // Populate cache in statuspage's isolated module instance
-      assert.equal(modStatuspage.getSetting(tmp, "statuspage_bind"), "127.0.0.1");
+      assert.equal(modStatuspage.getSetting(tmp, "pi_ws_bind"), "127.0.0.1");
 
       // Overwrite file on disk and clear cache ONLY via orchestrator's isolated module instance
-      fs.writeFileSync(globalFile, JSON.stringify({ statuspage_bind: "127.0.0.2" }), "utf8");
+      fs.writeFileSync(globalFile, JSON.stringify({ pi_ws_bind: "127.0.0.2" }), "utf8");
       modOrchestrator.clearSettingsCache();
 
       // statuspage's isolated module instance must immediately see 127.0.0.2 (no 30s stale cache!)
-      assert.equal(modStatuspage.getSetting(tmp, "statuspage_bind"), "127.0.0.2");
+      assert.equal(modStatuspage.getSetting(tmp, "pi_ws_bind"), "127.0.0.2");
 
       // Now populate cache again, mutate disk WITHOUT calling clearSettingsCache, and verify subscribeDaemonSettingsChanged clears it
-      fs.writeFileSync(globalFile, JSON.stringify({ statuspage_bind: "0.0.0.0" }), "utf8");
+      fs.writeFileSync(globalFile, JSON.stringify({ pi_ws_bind: "0.0.0.0" }), "utf8");
       const listeners = new Map<string, Array<(data: unknown) => void>>();
       const fakePi = {
         events: {
@@ -1437,9 +1347,9 @@ describe("cross-extension Symbol.for singleton sharing (isolated module graphs)"
       let observedBind = "";
       const unsub = subscribeDaemonSettingsChanged(
         fakePi,
-        new Set(["statuspage_bind"]),
+        new Set(["pi_ws_bind"]),
         () => {
-          observedBind = String(modStatuspage.getSetting(tmp, "statuspage_bind"));
+          observedBind = String(modStatuspage.getSetting(tmp, "pi_ws_bind"));
         },
         {
           debounceMs: 0,
@@ -1447,15 +1357,15 @@ describe("cross-extension Symbol.for singleton sharing (isolated module graphs)"
           env: {},
         },
       );
-      fakePi.events.emit("orchestrator:settings-changed", { key: "statuspage_bind", cwd: tmp });
+      fakePi.events.emit("orchestrator:settings-changed", { key: "pi_ws_bind", cwd: tmp });
       await waitFor(() => observedBind === "0.0.0.0");
       assert.equal(observedBind, "0.0.0.0");
       unsub();
     } finally {
       modOrchestrator.setGlobalSettingsPath(null);
       modStatuspage.setGlobalSettingsPath(null);
-      if (savedBindEnv === undefined) delete process.env.PI_STATUSPAGE_BIND;
-      else process.env.PI_STATUSPAGE_BIND = savedBindEnv;
+      if (savedBindEnv === undefined) delete process.env.PI_WS_BIND;
+      else process.env.PI_WS_BIND = savedBindEnv;
       fs.rmSync(tmp, { recursive: true, force: true });
     }
   });

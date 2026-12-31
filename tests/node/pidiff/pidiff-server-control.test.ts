@@ -1,4 +1,4 @@
-/** One pidiff server per machine with a hub: who starts it, who only links to it. Nothing here is real: no process, port or repo. */
+/** The hub runs the pidiff server: sessions ask it and link to the server. Nothing here is real: no process, port or repo. */
 import assert from "node:assert/strict";
 import { EventEmitter } from "node:events";
 import { afterEach, beforeEach, describe, it } from "node:test";
@@ -7,7 +7,7 @@ import { clearSettingsCache, setGlobalSettingsPath } from "../../../extensions/o
 import { clearAllSlotTooltips } from "../../../extensions/orchestrator/status-bar.ts";
 import { registerPidiff } from "../../../extensions/pidiff/pidiff.ts";
 
-const ENV_KEYS = ["PI_WS_REMOTE_URL", "PI_WS_REMOTE_TOKEN", "PI_WS_BIND", "PI_PIDIFF_BIND", "PI_PIDIFF_PORT", "PI_PIDIFF_ENABLE", "PI_SUBAGENT_CHILD", "PI_COMS_SUPERVISED_PEER"];
+const ENV_KEYS = ["PI_WS_REMOTE_URL", "PI_WS_REMOTE_TOKEN", "PI_WS_BIND", "PI_PIDIFF_PORT", "PI_SUBAGENT_CHILD", "PI_COMS_SUPERVISED_PEER"];
 const saved = new Map(ENV_KEYS.map((key) => [key, process.env[key]]));
 const cleanups: Array<() => unknown> = [];
 const settle = (ms = 20) => new Promise((resolve) => setTimeout(resolve, ms));
@@ -33,8 +33,10 @@ interface World {
   /** `host:port` of the servers that answer. */
   up: Set<string>;
   lock: { pid: number; port: number; bind: string } | null;
-  stopped: boolean;
+  /** What the sessions asked of the hub. */
   calls: string[];
+  /** Why the hub refuses. */
+  problem: string | null;
 }
 
 function session(world: World, { mode = "tui", git = true, hubPort = null as number | null } = {}) {
@@ -56,14 +58,18 @@ function session(world: World, { mode = "tui", git = true, hubPort = null as num
     sendUserMessage() {},
   } as unknown as ExtensionAPI;
   registerPidiff(pi, {
-    spawnServerFn: (port, bind) => { world.calls.push(`start ${bind}:${port}`); world.up.add(`127.0.0.1:${port}`); world.lock = { pid: 1, port, bind }; },
-    stopServerFn: () => { world.calls.push("stop"); world.up.clear(); world.lock = null; },
+    controlFn: async (action, { remember }) => {
+      world.calls.push(remember ? action : `${action} for a setting`);
+      if (world.problem) return world.problem;
+      if (action === "stop") down(world);
+      else run(world);
+      return null;
+    },
     readLockFn: () => world.lock,
     stopOldServerFn: () => {},
     probeHealthFn: async (port, host) => world.up.has(`${host}:${port}`),
     waitReadyFn: async (port) => world.up.has(`127.0.0.1:${port}`),
     fetchHubPortFn: async () => hubPort,
-    stoppedMarker: { isSet: () => world.stopped, set: (value) => { world.stopped = value; return true; } },
     isGitRepoFn: () => git,
     settingsDebounceMs: 0,
     searchIntervalMs: 5,
@@ -85,64 +91,62 @@ function session(world: World, { mode = "tui", git = true, hubPort = null as num
   };
 }
 
-const world = (...up: string[]): World => ({ up: new Set(up), lock: null, stopped: false, calls: [] });
+const world = (...up: string[]): World => ({ up: new Set(up), lock: null, calls: [], problem: null });
+function down(world: World): void {
+  world.up.clear();
+  world.lock = null;
+}
+/** What the hub does: the server listens on the hub's address and on its own port. */
+function run(world: World): void {
+  down(world);
+  const port = Number(process.env.PI_PIDIFF_PORT ?? 19290);
+  world.up.add(`127.0.0.1:${port}`);
+  world.lock = { pid: 1, port, bind: process.env.PI_WS_BIND ?? "127.0.0.1" };
+}
 
 describe("the pidiff server of this machine", () => {
-  it("is started once for all sessions, and each one links to itself", async () => {
+  it("is linked by every session, and no session starts it", async () => {
     const shared = world();
     const first = session(shared);
     await first.emit("session_start");
+    assert.equal(first.link(), undefined);
+    run(shared);
+    await settle(40);
+    assert.ok(first.link()?.includes("http://127.0.0.1:19290/?session=s1&worktree=%2Fnonexistent%2Frepo"), first.link());
     const second = session(shared, { git: false });
     await second.emit("session_start");
-    assert.deepEqual(shared.calls, ["start 127.0.0.1:19290"]);
-    assert.ok(first.link()?.includes("http://127.0.0.1:19290/?session=s1&worktree=%2Fnonexistent%2Frepo"), first.link());
     assert.equal(second.link(), undefined, "nothing to show without a Git repo");
+    assert.deepEqual(shared.calls, []);
   });
 
-  it("stays off for every session after a stop, until a start", async () => {
+  it("is started, stopped and restarted by the hub", async () => {
     const shared = world();
     const one = session(shared);
     await one.emit("session_start");
+    assert.equal((await one.run("start")).port, 19290);
+    assert.ok(one.link()?.includes(":19290/"));
+    assert.match((await one.run("restart")).text, /restarted at/);
     assert.match((await one.run("stop")).text, /all sessions/);
     assert.equal(one.link(), undefined);
-    const other = session(shared);
-    await other.emit("session_start");
-    await other.change("pidiff_port", "19291");
-    assert.deepEqual(shared.calls, ["start 127.0.0.1:19290", "stop"]);
-    assert.equal((await other.run("start")).port, 19291);
-    assert.ok(other.link()?.includes(":19291/"));
+    assert.deepEqual(shared.calls, ["start", "restart", "stop"]);
   });
 
-  it("comes back after a crash", async () => {
-    const shared = world();
-    const one = session(shared);
-    shared.stopped = true;
-    await one.emit("session_start");
-    assert.deepEqual(shared.calls, []);
-    shared.stopped = false;
-    await settle(40);
-    assert.deepEqual(shared.calls, ["start 127.0.0.1:19290"]);
+  it("says why the hub did not do it", async () => {
+    const one = session({ ...world(), problem: "the hub does not run" });
+    const result = await one.run("start");
+    assert.deepEqual([result.ok, result.text], [false, "pidiff start failed: the hub does not run"]);
   });
 
-  it("moves to a changed address", async () => {
+  it("moves with a changed port; a changed address is the hub's own restart", async () => {
     const shared = world();
+    run(shared);
     const one = session(shared);
     await one.emit("session_start");
+    await one.change("pidiff_port", "19291");
+    assert.deepEqual(shared.calls, ["restart for a setting"]);
+    assert.ok(one.link()?.includes(":19291/"), one.link());
     await one.change("pi_ws_bind", "0.0.0.0");
-    assert.deepEqual(shared.calls, ["start 127.0.0.1:19290", "stop", "start 0.0.0.0:19290"]);
-  });
-
-  it("moves with a port that was changed without a session, and the other sessions follow", async () => {
-    const shared = world();
-    const old = session(shared);
-    await old.emit("session_start");
-    process.env.PI_PIDIFF_PORT = "19291";
-    clearSettingsCache();
-    await session(shared).emit("session_start");
-    assert.deepEqual(shared.calls, ["start 127.0.0.1:19290", "stop", "start 127.0.0.1:19291"]);
-    assert.equal((await old.run("start")).port, 19291);
-    assert.ok(old.link()?.includes(":19291/"));
-    assert.equal(shared.calls.length, 3, "no second server");
+    assert.equal(shared.calls.length, 1);
   });
 
   it("belongs to the user, not to peers", async () => {
@@ -165,15 +169,15 @@ describe("with the hub on another machine", () => {
     process.env.PI_WS_REMOTE_TOKEN = "sample";
   });
 
-  it("links to pidiff there and controls nothing", async () => {
+  it("links to pidiff there and controls it through that hub", async () => {
     const shared = world("192.0.2.10:19300");
     const one = session(shared, { hubPort: 19300 });
     await one.emit("session_start");
     assert.ok(one.link()?.includes("http://192.0.2.10:19300/?session=s1"), one.link());
     const status = await one.run("status");
     assert.deepEqual([status.running, status.remote, status.port], [true, true, 19300]);
-    for (const action of ["start", "stop", "restart"]) assert.match((await one.run(action)).text, /only on that machine/);
-    assert.deepEqual(shared.calls, []);
+    assert.match((await one.run("restart")).text, /restarted on the machine of the hub/);
+    assert.deepEqual(shared.calls, ["restart"]);
   });
 
   it("says what is wrong when it cannot be reached", async () => {

@@ -613,8 +613,7 @@ describe("Rex builders, platform-safe config bundle, remote-hub daemon guard, an
     assert.equal(jitiCalled, false);
     assert.ok(logs.some((l) => l.includes("remote_hub_mode")));
 
-    let spawnCalled = false;
-    let stopCalled = 0;
+    const asked: string[] = [];
     const fakePi = {
       on() {},
       registerCommand() {},
@@ -622,18 +621,14 @@ describe("Rex builders, platform-safe config bundle, remote-hub daemon guard, an
     } as any;
     const client = createDaemonClient(fakePi, {
       name: "pidash",
-      settingKey: "pidash_enable",
       statusKey: "9-pidash",
       port: 19190,
       isRemoteHubMode: () => isRemoteHubMode(tmp),
-      spawn: () => {
-        spawnCalled = true;
-        return 19190;
+      control: async (action) => {
+        asked.push(action);
+        return null;
       },
       getStartupTimeoutSeconds: () => 5,
-      stopDaemon: async () => {
-        stopCalled++;
-      },
       onOpen: () => {},
       onMessage: () => {},
       log: createLogger("test-daemon"),
@@ -643,14 +638,13 @@ describe("Rex builders, platform-safe config bundle, remote-hub daemon guard, an
     const statusRes = await client.executeAction("status", { cwd: tmp });
     const stopRes = await client.executeAction("stop", { cwd: tmp });
     const restartRes = await client.executeAction("restart", { cwd: tmp });
-    assert.equal(spawnCalled, false);
-    assert.equal(startRes.ok, false);
+    assert.deepEqual(asked, ["start", "stop", "restart"], "the hub of the other machine gets the request, connecting asks nothing");
+    assert.equal(startRes.ok, true);
     assert.equal(startRes.disabled, true);
     assert.equal(statusRes.ok, true);
     assert.equal(statusRes.disabled, true);
     assert.equal(stopRes.ok, true);
-    assert.equal(restartRes.ok, false);
-    assert.equal(stopCalled, 2);
+    assert.equal(restartRes.ok, true);
   });
 
   it("resolveHubProbeUrlForRemote rejects loopback pi_ws_bind and accepts non-loopback bind", () => {
@@ -2522,41 +2516,40 @@ describe("remote_machines_enabled master toggle", () => {
     clearSettingsCache();
 
     let pidiffOpened = false;
-    let pidiffSpawned = false;
+    const asked: string[] = [];
+    const control = async (action: string) => {
+      asked.push(action);
+      return null;
+    };
     const fakePi = { on() {}, registerCommand() {}, events: { on() {}, emit() {} } } as any;
     const pidiffClient = createDaemonClient(fakePi, {
       name: "pidiff",
-      settingKey: "pidiff_enable",
       statusKey: "8-diff",
       port: 19191,
       isRemoteHubMode: () => isRemoteHubMode(tmp),
       findRunningPort: async () => 19191,
-      spawn: () => { pidiffSpawned = true; return 19191; },
+      control,
       createWebSocket: () => {
         pidiffOpened = true;
         return { readyState: 1, on() {}, send() {}, close() {} };
       },
       getStartupTimeoutSeconds: () => 5,
-      stopDaemon: async () => {},
       onOpen: () => {},
       onMessage: () => {},
       log: createLogger("test-pidiff-remote"),
     });
     await pidiffClient.connect({ cwd: tmp, mode: "tui" });
     assert.equal(pidiffOpened, false, "non-hub daemon (pidiff) must skip connect in remote-hub mode");
-    assert.equal(pidiffSpawned, false);
 
     let pidashOpened = false;
-    let pidashSpawned = false;
     const pidashClient = createDaemonClient(fakePi, {
       name: "pidash",
-      settingKey: "pidash_enable",
       statusKey: "9-pidash",
       port: 19192,
       isRemoteHubMode: () => isRemoteHubMode(tmp),
       allowRemoteHubConnect: true,
       findRunningPort: async () => 19192,
-      spawn: () => { pidashSpawned = true; return 19190; },
+      control,
       createWebSocket: () => {
         const listeners = new Map<string, Array<(...a: any[]) => void>>();
         const ws = {
@@ -2573,7 +2566,6 @@ describe("remote_machines_enabled master toggle", () => {
         return ws;
       },
       getStartupTimeoutSeconds: () => 5,
-      stopDaemon: async () => {},
       onOpen: () => { pidashOpened = true; },
       onMessage: () => {},
       log: createLogger("test-pidash-remote"),
@@ -2581,27 +2573,22 @@ describe("remote_machines_enabled master toggle", () => {
     await pidashClient.connect({ cwd: tmp, mode: "rpc" });
     await new Promise((r) => setTimeout(r, 20));
     assert.equal(pidashOpened, true, "allowRemoteHubConnect client must connect in remote-hub mode");
-    assert.equal(pidashSpawned, false, "remote-hub mode must never auto-spawn local daemon");
 
-    // Even when findRunningPort returns null, ensureDaemonRunning must still never spawn in remote-hub mode.
-    let spawnWhenUnreachable = false;
     const unreachableClient = createDaemonClient(fakePi, {
       name: "pidash",
-      settingKey: "pidash_enable",
       statusKey: "9-pidash",
       port: 19192,
       isRemoteHubMode: () => isRemoteHubMode(tmp),
       allowRemoteHubConnect: true,
       findRunningPort: async () => null,
-      spawn: () => { spawnWhenUnreachable = true; return 19190; },
+      control,
       getStartupTimeoutSeconds: () => 5,
-      stopDaemon: async () => {},
       onOpen: () => {},
       onMessage: () => {},
       log: createLogger("test-pidash-unreachable"),
     });
     await unreachableClient.connect({ cwd: tmp, mode: "tui" });
-    assert.equal(spawnWhenUnreachable, false);
+    assert.deepEqual(asked, [], "connecting starts no server");
   });
 
   it("registerPidash registers remote peer session over shared WsHubClient with hub-stamped remote machine metadata", async () => {
