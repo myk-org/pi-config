@@ -1,18 +1,21 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import * as fs from "node:fs";
+import defaultFs from "node:fs";
 import * as http from "node:http";
+import { syncBuiltinESMExports } from "node:module";
 import type { IncomingMessage, ServerResponse } from "node:http";
 import * as os from "node:os";
 import * as path from "node:path";
 import { afterEach, beforeEach, describe, it } from "node:test";
 
-import { createPidashApiRouter, type PidashApiDeps } from "../../../scripts/pidash-api.ts";
+import { collectSkills, createPidashApiRouter, type PidashApiDeps } from "../../../scripts/pidash-api.ts";
 import { redactUsageProjectKeyForRemote } from "../../../scripts/ws-hub/usage-redaction.ts";
 import { createDaemonServer } from "../../../scripts/daemon-shared.ts";
 import { createAsyncAgentRegistry, registerPidashSession, type PiClient } from "../../../scripts/pidash-session-state.ts";
 import { clearSettingsCache, setGlobalSettingsPath } from "../../../extensions/orchestrator/project-settings.ts";
 import { isolatedGitEnv } from "../helpers/isolated-env.js";
+import { stubFileSystem } from "../helpers/stub-file-system.js";
 
 interface MockResponse {
   statusCode: number;
@@ -807,5 +810,36 @@ describe("pidash loopback /api/* surface", () => {
     assert.equal(body.projects[0].sessions[0].machine, "build-host");
     assert.equal(body.projects[0].sessions[0].remote, true);
     assert.equal(remote.response.bodyText.includes("/home/secret"), false);
+  });
+});
+
+describe("outdated skills on /api/skills (#2386)", () => {
+  it("lists adopted skills without the current skill-builder version, also from .agents/skills", (t) => {
+    const adopted = (version: number) => `---\nname: demo\nskill-maintenance: auto\nskill-builder: ${version}\n---\n`;
+    const files: Record<string, string> = {
+      "/pkg/skills/skill-builder/SKILL.md": "---\nname: skill-builder\nbuilder-version: 2\n---\n",
+      "/virtual/repo/.pi/skills/old/SKILL.md": adopted(1),
+      "/virtual/repo/.pi/skills/new/SKILL.md": adopted(2),
+      "/virtual/repo/.pi/skills/plain/SKILL.md": "---\nname: plain\n---\n",
+      "/virtual/repo/.agents/skills/shared/SKILL.md": adopted(1),
+    };
+    stubFileSystem(t, {}, files);
+    const open = Object.keys(files);
+    t.mock.method(defaultFs, "readdirSync", (dir: unknown) => {
+      const names = new Set(open.filter((file) => file.startsWith(`${dir}/`)).map((file) => file.slice(String(dir).length + 1).split("/")[0]!));
+      return [...names].map((name) => ({ name, isDirectory: () => true, isSymbolicLink: () => false, isFile: () => false }));
+    });
+    t.mock.method(defaultFs, "openSync", (file: unknown) => {
+      if (!(String(file) in files)) throw Object.assign(new Error("ENOENT"), { code: "ENOENT" });
+      return open.indexOf(String(file));
+    });
+    t.mock.method(defaultFs, "readSync", (fd: number, buffer: Buffer, offset: number, length: number, position: number) =>
+      Buffer.from(files[open[fd]!]!).copy(buffer, offset, position, position + length));
+    t.mock.method(defaultFs, "closeSync", () => {});
+    syncBuiltinESMExports();
+    const result = collectSkills({ homeDir: "/virtual/home", packageRoot: "/pkg" } as any, "/virtual/repo");
+    assert.equal(result.builderVersion, 2);
+    assert.deepEqual(result.outdated, ["old", "shared"]);
+    assert.equal(result.outdatedCount, 2);
   });
 });

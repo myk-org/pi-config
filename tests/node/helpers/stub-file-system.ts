@@ -26,7 +26,7 @@ export function stubFileSystem(t: any, links: Record<string, string> = {}, files
     t.mock.method(fs, name, missing);
   }
   for (const name of ["execFileSync", "spawnSync"] as const) t.mock.method(childProcess, name, missing);
-  for (const name of ["mkdirSync", "writeFileSync", "appendFileSync"] as const) t.mock.method(fs, name, () => undefined);
+  for (const name of ["mkdirSync", "writeFileSync", "appendFileSync", "unlinkSync", "renameSync", "rmSync"] as const) t.mock.method(fs, name, () => undefined);
   t.mock.method(fs, "existsSync", (target: unknown) => String(target) in files);
   t.mock.method(fs, "realpathSync", (target: unknown) => links[String(target)] ?? String(target));
   syncBuiltinESMExports();

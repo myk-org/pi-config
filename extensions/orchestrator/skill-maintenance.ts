@@ -7,10 +7,12 @@
  * - `/adopt-skill` opens a zero-arg TUI overlay to stamp `skill-maintenance: auto` on one or more
  *   non-package skills (brand-new `<project>/.pi/skills/<name>/SKILL.md` writes auto-adopt);
  * - failed adopted skills steer mid-turn; edits log to `.pi/data/skill-review.jsonl`
- *   with a one-line turn summary.
+ *   with a one-line turn summary;
+ * - `skill-builder-gate.ts` lets an outdated adopted skill be changed only after it was improved (#2386).
  */
 
 import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
 import type { ExtensionAPI, ExtensionCommandContext, Theme } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
@@ -33,6 +35,7 @@ import {
   openListDetailOverlay,
   type OverlayNotice,
 } from "./overlay-dashboard.js";
+import { type ChangeableSkill, registerSkillBuilderGate, type SkillBuilderGateDeps } from "./skill-builder-gate.js";
 import { truncateJsonlFile, withFileLock } from "./state-jsonl.js";
 import { getProjectDataDir, realpathNearestExisting, resolveMainCheckoutRoot } from "./utils.js";
 
@@ -1043,6 +1046,47 @@ export async function scanSkillTextForPromptInjection(
   };
 }
 
+// ── skills for the skill-builder check ──────────────────────────────────────
+
+function toChangeableSkill(name: string, baseDir: string, realBase = realpathNearestExisting(baseDir) ?? baseDir): ChangeableSkill {
+  return { name, baseDir, realBase, adopted: isSkillFileMarked(path.join(baseDir, "SKILL.md")) === true };
+}
+
+/** What the check needs to know about skills. A skill that is a single file is left out: the builder checks folders. */
+function changeableSkills(getSkills: () => RegisteredSkillInfo[] | undefined): Omit<SkillBuilderGateDeps, "canImprove"> {
+  const globalSkills = path.join(os.homedir(), ".agents", "skills");
+  return {
+    isBuilderLoaded: (builderFile) => {
+      const real = realpathNearestExisting(builderFile);
+      return getSkillTable(getSkills() ?? []).entries.some((entry) => entry.realFile === real);
+    },
+    listSkills: (cwd) =>
+      [...resolvedAdoptableMap(cwd, getSkills()).values()]
+        .filter((entry) => entry.isSkillMd)
+        .map((entry) => toChangeableSkill(entry.skill.name, entry.skill.baseDir, entry.realBase)),
+    findSkill: (cwd, name) => {
+      if (!SKILL_NAME_RE.test(name)) return null;
+      const skills = getSkills();
+      // A skill that was just created is not loaded before the next /reload.
+      const created = path.join(globalSkills, name);
+      const skill =
+        skills?.find((s) => s.name === name) ??
+        fallbackProjectSkill(cwd, name, skills) ??
+        (fs.existsSync(path.join(created, "SKILL.md"))
+          ? { name, filePath: path.join(created, "SKILL.md"), baseDir: created, scope: "user" as const, origin: "top-level" as const }
+          : null);
+      if (!skill || path.basename(skill.filePath) !== "SKILL.md" || !isAdoptableSkill(skill, skills)) return null;
+      return toChangeableSkill(name, skill.baseDir);
+    },
+    newSkill: (cwd, abs) => {
+      const isGlobal = path.basename(abs) === "SKILL.md" && path.dirname(path.dirname(abs)) === globalSkills;
+      const name = isGlobal ? path.basename(path.dirname(abs)) : brandNewProjectSkillName(cwd, abs);
+      if (!name || !isBrandNewSkillFile(abs) || isPackageSkillPath(abs) || isRegisteredPackageTarget(abs, getSkills())) return null;
+      return toChangeableSkill(name, path.dirname(abs));
+    },
+  };
+}
+
 // ── registration ────────────────────────────────────────────────────────────
 
 function pathFromInput(input: unknown): string | null {
@@ -1055,10 +1099,19 @@ function pathFromInput(input: unknown): string | null {
 
 export function registerSkillMaintenance(
   pi: ExtensionAPI,
-  opts?: { decisionOpts?: DecisionCallOptions },
+  opts?: { decisionOpts?: DecisionCallOptions; gate?: Partial<SkillBuilderGateDeps> },
 ): void {
   if (process.env.PI_SUBAGENT_CHILD === "1") {
     log.debug("skill_maintenance_skipped_subagent_child");
+    const getSkills = (): RegisteredSkillInfo[] | undefined => {
+      try {
+        return skillsFromCommands(pi.getCommands());
+      } catch (err) {
+        log.warn("skills_from_pi_commands_failed", { reason: errMsg(err) });
+        return undefined;
+      }
+    };
+    registerSkillBuilderGate(pi, { ...changeableSkills(getSkills), ...opts?.gate, canImprove: false });
     return;
   }
 
@@ -1108,6 +1161,8 @@ export function registerSkillMaintenance(
       return undefined;
     }
   };
+
+  const gate = registerSkillBuilderGate(pi, { ...changeableSkills(getLiveSkills), ...opts?.gate, canImprove: true });
 
   function reconcile(ctx: any, reason: "turn_end" | "turn_start"): void {
     const root = projectSkillsRoots(ctx.cwd)[0];
@@ -1350,12 +1405,12 @@ export function registerSkillMaintenance(
     namespace: TOOL_NAMESPACES.runtime,
     annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false },
     description:
-      "List adoptable skills not yet marked with skill-maintenance: auto, or adopt a named skill so agents keep it accurate (programmatic counterpart to /adopt-skill).",
+      "List adoptable skills not yet marked with skill-maintenance: auto, or adopt a named skill so agents keep it accurate (programmatic counterpart to /adopt-skill). 'improved' checks a skill that was created or improved with skill-builder and marks it as up to date.",
     parameters: Type.Object({
-      action: Type.Union([Type.Literal("list"), Type.Literal("adopt")], {
-        description: "'list' to list unmarked adoptable skills; 'adopt' to mark a named skill as maintained.",
+      action: Type.Union([Type.Literal("list"), Type.Literal("adopt"), Type.Literal("improved")], {
+        description: "'list' to list unmarked adoptable skills; 'adopt' to mark a named skill as maintained; 'improved' to check a finished skill and record the skill-builder version.",
       }),
-      name: Type.Optional(Type.String({ description: "Skill name to adopt (required when action='adopt')." })),
+      name: Type.Optional(Type.String({ description: "Skill name (required for 'adopt' and 'improved')." })),
     }),
     async execute(_callId, params, _signal, _onUpdate, ctx) {
       const cwd = ctx?.cwd || currentCwd || process.cwd();
@@ -1372,6 +1427,12 @@ export function registerSkillMaintenance(
           content: [{ type: "text" as const, text }],
           details: { action: "list", unmarked: available },
         };
+      }
+      if (params.action === "improved") {
+        const name = (params.name ?? "").trim();
+        const result = await gate.markImproved(cwd, name);
+        if (result.ok) invalidateSkillMaintenanceCache(cwd);
+        return { content: [{ type: "text" as const, text: result.message }], details: { action: "improved", name, ...result } };
       }
       if (params.action === "adopt") {
         const name = (params.name ?? "").trim();
@@ -1392,7 +1453,7 @@ export function registerSkillMaintenance(
         };
       }
       return {
-        content: [{ type: "text" as const, text: `Unknown action "${String(params.action)}". Use "list" or "adopt".` }],
+        content: [{ type: "text" as const, text: `Unknown action "${String(params.action)}". Use "list", "adopt" or "improved".` }],
         details: { ok: false },
       };
     },

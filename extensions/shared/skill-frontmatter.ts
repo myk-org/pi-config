@@ -9,6 +9,10 @@
 import fs from "node:fs";
 
 export const REQUIRE_BEFORE_WORK_KEY = "require-before-work";
+/** In the `skill-builder` skill: the version of its rules for skills. */
+export const BUILDER_VERSION_KEY = "builder-version";
+/** In any other skill: the version of the builder that it was last checked against. */
+export const SKILL_BUILDER_TAG = "skill-builder";
 export const FRONTMATTER_CHUNK_BYTES = 8_192;
 export const FRONTMATTER_MAX_BYTES = 262_144;
 
@@ -114,6 +118,27 @@ export function parseRequireBeforeWorkMode(content: string): RequireBeforeWorkMo
     mode = parseRequireBeforeWorkModeValue(kv[1]!);
   }
   return mode;
+}
+
+/** The line of `key`: YAML allows quotes around it and blanks before the colon. */
+const keyLine = (key: string): RegExp => new RegExp(`^(["']?)${key}\\1[ \\t]*:(.*)$`);
+
+/** The whole number of `key` in the frontmatter, or null. */
+export function readFrontmatterNumber(content: string, key: string): number | null {
+  const text = FRONTMATTER_RE.exec(content)?.[1]?.split(/\r?\n/).flatMap((entry) => keyLine(key).exec(entry)?.[2] ?? []).at(-1);
+  const value = /^[ \t]*(\d{1,9})[ \t]*(?:#.*)?$/.exec(text ?? "");
+  return value ? Number(value[1]) : null;
+}
+
+/** `content` with `key` set to `value` in its frontmatter, or without `key` for null. Unchanged without frontmatter. */
+export function withFrontmatterNumber(content: string, key: string, value: number | null): string {
+  const match = FRONTMATTER_RE.exec(content);
+  if (!match?.[1]) return content;
+  const eol = match[0].includes("\r\n") ? "\r\n" : "\n";
+  const lines = match[1].split(/\r?\n/).filter((entry) => !keyLine(key).test(entry));
+  if (value !== null) lines.push(`${key}: ${value}`);
+  const start = match[0].indexOf(match[1]);
+  return content.slice(0, start) + lines.join(eol) + content.slice(start + match[1].length);
 }
 
 /**
