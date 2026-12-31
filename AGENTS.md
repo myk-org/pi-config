@@ -47,7 +47,8 @@ A test outside this list must not be added. **Each of these is a rule violation,
 
 **How many:** one test per behavior, not per function, branch or review finding. Put similar inputs into one table in the module's
 existing test file. A review finding gets a test only for reasons 1-5.
-**When a change breaks a test:** if it protects one of reasons 1-5, repair the code or the test. If not, delete the test.
+**When a change breaks a test:** if it protects one of reasons 1-5, repair the code. Change the test only when the behavior was changed on purpose,
+and never weaken it. If it protects none of them, delete the test.
 **In a review:** never ask for more tests, coverage or split tests beyond reasons 1-5.
 
 ## Definition of Done
