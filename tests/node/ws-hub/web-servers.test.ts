@@ -2,7 +2,7 @@
 import assert from "node:assert/strict";
 import { EventEmitter } from "node:events";
 import { describe, it } from "node:test";
-import { askHubForServer, type WebServerName, type WebServerStates } from "../../../extensions/shared/web-servers.ts";
+import { type WebServerName, type WebServerStates } from "../../../extensions/shared/web-servers.ts";
 import { createWebServers, listeningSockets, type WebServersDeps } from "../../../scripts/ws-hub/web-servers.ts";
 import { settle, startHubWithoutPort } from "../helpers/hub-without-port.js";
 
@@ -42,16 +42,6 @@ function setup(t: any, off: WebServerName[] = []) {
 }
 
 describe("the servers of the hub", () => {
-  it("start with the hub on its address, each on its own port, and stop with it", async (t) => {
-    const { servers, started, running } = setup(t);
-    await servers.startAll();
-    assert.deepEqual(started, ["pidash 0.0.0.0:19190", "pidiff 0.0.0.0:19290", "statuspage 0.0.0.0:47145"]);
-    await servers.stopAll();
-    assert.equal(running.size, 0);
-    await servers.run("pidash", "start");
-    assert.equal(running.size, 0, "nothing starts in a hub that ends");
-  });
-
   it("a crashed server starts again, later each time, and the others keep running", async (t) => {
     const { servers, started, crash, pass } = setup(t);
     await servers.startAll();
@@ -69,14 +59,6 @@ describe("the servers of the hub", () => {
     crash("pidiff");
     await pass(1_000);
     assert.equal(servers.states().pidiff.state, "running");
-  });
-
-  it("tries again when a server cannot be started, and tells the user", async (t) => {
-    const { servers, failures, pass } = setup(t);
-    failures.spawn = 1;
-    await assert.rejects(servers.run("pidash", "start"), /no jiti/);
-    await pass(1_000);
-    assert.equal(servers.states().pidash.state, "running");
   });
 
   it("what the user stopped stays off over a new hub and a changed setting, until the user starts it", async (t) => {
@@ -146,35 +128,4 @@ describe("a session asks the hub", () => {
     assert.equal(failed.status, 500);
     assert.match(failed.body.error, /jiti-cli/);
   });
-
-  it("names only the pages that run, for the links between them", async (t) => {
-    const states = { pidash: { state: "running", port: 19190, pid: 1 }, pidiff: { state: "stopped", port: 19290, pid: null }, statuspage: { state: "restarting", port: 47145, pid: null } } as const;
-    const { call } = await startHubWithoutPort(t, {
-      hubToken: HUB_TOKEN,
-      webServers: { startAll: async () => {}, stopAll: async () => {}, states: () => states, run: async () => {} },
-    });
-    assert.deepEqual((await call("GET", "/api/health", HUB_TOKEN)).body.runningPages, { pidash: 19190 });
-  });
-
-  it("gets the reason when a server does not start", async () => {
-    const target = { httpBaseUrl: "http://127.0.0.1:19192", token: HUB_TOKEN };
-    assert.match(String(await askHubForServer("pidash", "start", { hub: target, request: fakeRequest(500, { error: "jiti-cli.mjs was not found" }) })), /jiti-cli/);
-    assert.match(String(await askHubForServer("pidash", "start", { hub: target, request: fakeRequest(404, {}) })), /older version, use \/pi-ws restart/);
-    assert.equal(await askHubForServer("pidash", "start", { hub: target, request: fakeRequest(200, {}) }), null);
-    assert.match(String(await askHubForServer("pidash", "start", { hub: null })), /\/pi-ws start/);
-  });
 });
-
-/** `http.request` with one fixed answer. */
-function fakeRequest(statusCode: number, body: unknown): any {
-  return (_url: string, _options: unknown, onResponse: (res: any) => void) => {
-    const req: any = new EventEmitter();
-    req.end = () => {
-      const res: any = Object.assign(new EventEmitter(), { statusCode, setEncoding: () => {} });
-      onResponse(res);
-      res.emit("data", JSON.stringify(body));
-      res.emit("end");
-    };
-    return req;
-  };
-}

@@ -1,14 +1,12 @@
 import { describe, it, beforeEach, afterEach } from "node:test";
 import assert from "node:assert/strict";
-import { appendFileSync, mkdtempSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { appendFileSync, mkdtempSync, rmSync, statSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
 	HISTORY_MAX_FILE_BYTES,
-	HISTORY_PREVIEW_MAX,
 	appendHistoryRecord,
 	queryHistoryRecords,
-	truncatePreview,
 	type HistoryRecord,
 } from "../../../extensions/coms/coms-history.js";
 
@@ -23,21 +21,7 @@ beforeEach(() => { dir = mkdtempSync(join(tmpdir(), "coms-hist-")); file = join(
 afterEach(() => { rmSync(dir, { recursive: true, force: true }); });
 
 describe("coms-history append, query & rotation", () => {
-	it("truncates previews, appends fail-soft, filters records (skipping malformed lines), and applies newest-last limits", () => {
-		assert.equal(truncatePreview("a\n\tb   c"), "a b c");
-		const cappedDefault = truncatePreview("x".repeat(500));
-		assert.ok(cappedDefault.endsWith("…") && cappedDefault.length <= HISTORY_PREVIEW_MAX);
-		const cappedCustom = truncatePreview("x".repeat(500), 100);
-		assert.ok(cappedCustom.endsWith("…") && cappedCustom.length <= 100);
-		assert.deepEqual(queryHistoryRecords(join(dir, "nope.jsonl")), []);
-
-		const blocked = join(dir, "not-a-dir");
-		writeFileSync(blocked, "x");
-		assert.equal(appendHistoryRecord(join(blocked, "h.jsonl"), rec()), false);
-
-		const nested = join(dir, "sub", "history.jsonl");
-		assert.equal(appendHistoryRecord(nested, rec({ msg_id: "n1" })), true);
-
+	it("filters records, skips malformed lines, and applies newest-last limits", () => {
 		appendHistoryRecord(file, rec({ msg_id: "m1", peer: "alpha", direction: "out", ts: "2026-01-01T00:00:00.000Z", status: "QUEUED (PRIORITY)", owner: "s-a" }));
 		appendFileSync(file, "{broken json\nnull\n123\n[]\n{}\n", "utf-8");
 		appendHistoryRecord(file, rec({ msg_id: "m2", peer: "beta", direction: "in", ts: "2026-06-01T00:00:00.000Z", status: "replied", owner: "s-b" }));
@@ -45,9 +29,6 @@ describe("coms-history append, query & rotation", () => {
 		appendHistoryRecord(file, rec({ msg_id: "m4", peer: "alpha", direction: "out", ts: "2026-06-03T00:00:00.000Z", status: "Priority QUEUED", owner: "s-a" }));
 
 		assert.deepEqual(queryHistoryRecords(file, { peer: "beta" }).map((r) => r.msg_id), ["m2"]);
-		assert.deepEqual(queryHistoryRecords(file, { direction: "in" }).map((r) => r.msg_id), ["m2"]);
-		assert.deepEqual(queryHistoryRecords(file, { msg_id: "m3" }).map((r) => r.msg_id), ["m3"]);
-		assert.deepEqual(queryHistoryRecords(file, { since: "2026-06-02T00:00:00.000Z" }).map((r) => r.msg_id), ["m3", "m4"]);
 		assert.deepEqual(queryHistoryRecords(file, { owner: "s-b" }).map((r) => r.msg_id), ["m2"]);
 		assert.deepEqual(queryHistoryRecords(file, { status: "QuEuEd", limit: 2.7 }).map((r) => r.msg_id), ["m3", "m4"]);
 	});

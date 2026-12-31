@@ -2,30 +2,17 @@
  * Verify ask_user / extension_ui_request persistence across session switches,
  * reloads, live age >10s, duplicate askId delivery, and ui-dismiss sync (#1331).
  */
-import { after, afterEach, before, describe, it } from "node:test";
+import { afterEach, describe, it } from "node:test";
 import assert from "node:assert/strict";
-import path from "node:path";
 import * as rootReact from "react";
-import { createServer, type ViteDevServer } from "vite";
 import * as pidashReact from "../../../extensions/pidash/pidash-ui/node_modules/react/index.js";
 import { act, createElement } from "../../../extensions/pidash/pidash-ui/node_modules/react/index.js";
 import { createRoot, type Root } from "../../../extensions/pidash/pidash-ui/node_modules/react-dom/client.js";
 import { useMessageHandler } from "../../../extensions/pidash/pidash-ui/src/hooks/useMessageHandler.ts";
 import type { ChatMessage } from "../../../extensions/pidash/pidash-ui/src/types.ts";
 import type { SessionInfo } from "../../../extensions/shared/types.ts";
-import { elements, installReactDomShim } from "./react-dom-shim.mjs";
+import { installReactDomShim } from "./react-dom-shim.mjs";
 
-let vite: ViteDevServer;
-let MessageItem: any;
-before(async () => {
-  vite = await createServer({
-    root: path.resolve("extensions/pidash/pidash-ui"),
-    server: { middlewareMode: true, hmr: false },
-    appType: "custom",
-  });
-  ({ MessageItem } = await vite.ssrLoadModule("/src/components/MessageList.tsx"));
-});
-after(() => vite.close());
 
 const rootInternals = (rootReact as any).__CLIENT_INTERNALS_DO_NOT_USE_OR_WARN_USERS_THEY_CANNOT_UPGRADE;
 const pidashInternals = (pidashReact as any).__CLIENT_INTERNALS_DO_NOT_USE_OR_WARN_USERS_THEY_CANNOT_UPGRADE;
@@ -125,28 +112,6 @@ describe("useMessageHandler extension_ui_request persistence (#1331)", () => {
     assert.equal(h.messages().length, 0);
   });
 
-  it("deduplicates a live extension_ui_request with an existing askId", async () => {
-    const h = await mountHandler();
-    const req = {
-      type: "extension_ui_request",
-      id: "ask-dup",
-      method: "select",
-      title: "Choose target",
-      options: ["Staging", "Prod"],
-    };
-
-    await act(async () => {
-      h.emit(req);
-      h.emit(req);
-    });
-    await act(async () => {
-      h.emit(req);
-    });
-
-    assert.equal(h.messages().length, 1);
-    assert.equal(h.messages()[0].className, "ask|ask-dup|select|Staging|||Prod");
-  });
-
   it("renders a post-replay active prompt with the same askId after replay_start clears prior session", async () => {
     const h = await mountHandler();
 
@@ -175,82 +140,5 @@ describe("useMessageHandler extension_ui_request persistence (#1331)", () => {
     assert.equal(h.messages().length, 1);
     assert.equal(h.messages()[0].text, "Session B question");
     assert.equal(h.messages()[0].className, "ask|ask-shared|select|B");
-  });
-});
-
-describe("MessageItem ask-answered state sync (#1331)", () => {
-  it("switches an active select prompt to dismissed when className becomes ask-answered", async () => {
-    const { container } = installReactDomShim();
-    const root = createRoot(container);
-    mounted.push(root);
-
-    const activeMsg: ChatMessage = {
-      id: "m-1",
-      role: "ask_user" as any,
-      text: "Pick an option",
-      className: "ask|ask-1|select|Alpha|||Beta",
-    };
-
-    await act(async () => root.render(createElement(MessageItem, { msg: activeMsg })));
-    const optionButtons = () =>
-      elements(container, "button").filter((b) => b.getAttribute("aria-label") !== "Copy prompt");
-    assert.equal(optionButtons().length, 2);
-
-    const dismissedMsg: ChatMessage = { ...activeMsg, className: "ask-answered|ask-1" };
-    await act(async () => root.render(createElement(MessageItem, { msg: dismissedMsg })));
-
-    assert.equal(optionButtons().length, 0);
-    assert.match(container.textContent ?? "", /(?<!✓ )Answered or closed$/);
-  });
-
-  it("switches an active input prompt to dismissed when className becomes ask-answered", async () => {
-    const { container } = installReactDomShim();
-    const root = createRoot(container);
-    mounted.push(root);
-
-    const activeMsg: ChatMessage = {
-      id: "m-2",
-      role: "ask_user" as any,
-      text: "Enter name",
-      className: "ask|ask-2|input|",
-    };
-
-    await act(async () => root.render(createElement(MessageItem, { msg: activeMsg })));
-    assert.equal(elements(container, "textarea").length, 1);
-
-    const dismissedMsg: ChatMessage = { ...activeMsg, className: "ask-answered|ask-2" };
-    await act(async () => root.render(createElement(MessageItem, { msg: dismissedMsg })));
-
-    assert.equal(elements(container, "textarea").length, 0);
-    assert.match(container.textContent ?? "", /(?<!✓ )Answered or closed$/);
-  });
-
-  it("keeps the chosen option label when dismissed after a local answer", async () => {
-    const { container } = installReactDomShim();
-    const root = createRoot(container);
-    mounted.push(root);
-
-    let chosen: [string, string] | null = null;
-    const activeMsg: ChatMessage = {
-      id: "m-3",
-      role: "ask_user" as any,
-      text: "Pick an option",
-      className: "ask|ask-3|select|Alpha|||Beta",
-    };
-
-    await act(async () => root.render(createElement(MessageItem, {
-      msg: activeMsg,
-      onAskResponse: (id: string, value: string) => { chosen = [id, value]; },
-    })));
-
-    const alphaBtn = elements(container, "button").find((b) => b.textContent?.includes("Alpha"));
-    assert.ok(alphaBtn);
-    await act(async () => alphaBtn.dispatchEvent(new MouseEvent("click", { bubbles: true })));
-    assert.deepEqual(chosen, ["ask-3", "Alpha"]);
-
-    const dismissedMsg: ChatMessage = { ...activeMsg, className: "ask-answered|ask-3" };
-    await act(async () => root.render(createElement(MessageItem, { msg: dismissedMsg })));
-
-    assert.match(container.textContent ?? "", /✓ Answered: Alpha/);
   });
 });

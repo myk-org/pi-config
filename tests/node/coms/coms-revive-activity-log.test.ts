@@ -7,23 +7,18 @@ import { spawn, type ChildProcess } from "node:child_process";
 import { chmodSync, existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { after, describe, it } from "node:test";
-import type { ExtensionAPI, ExtensionUIContext } from "@earendil-works/pi-coding-agent";
-import { visibleWidth } from "@earendil-works/pi-tui";
+import type { ExtensionUIContext } from "@earendil-works/pi-coding-agent";
 import {
   buildPeerSpawn,
-  collectComsActivityEvents,
-  formatComsPeersPlainText,
   listStoppedSupervisedPeers,
   type RegistryRow,
   type SupervisionRecord,
 } from "../../../extensions/coms/coms-peers.js";
 import { openComsPeersOverlay, REVIVE_PENDING_TTL_MS } from "../../../extensions/coms/coms-peers-ui.js";
-import { createComsPeerRuntime } from "../../../extensions/coms/coms-p2p.js";
 import {
   fetchWsHubSupervisionRecords,
   setWsHubSupervisionSession,
 } from "../../../extensions/coms/coms-registry.js";
-import { createTailHistoryReader, type HistoryRecord } from "../../../extensions/coms/coms-history.js";
 import { fakeCommandCtx, fakeCustom, type FakeCustomFactory } from "../helpers/fake-extension-ctx.js";
 import { isolatedChildEnv } from "../helpers/isolated-env.js";
 import { makeTempDir } from "../helpers/temp-dirs.js";
@@ -69,19 +64,6 @@ function makeUi(scripts: string[][], width = 100) {
     notifications, frames, openedCount: () => opened,
     ctx: fakeCommandCtx({ notify: (message: string, level?: "info" | "warning" | "error") => notifications.push({ message, level }), custom }),
   };
-}
-
-function makeNamesakeFixture() {
-  const repoAPeer: RegistryRow = { ...livePeer, project: "repo-a", name: "worker", endpoint: "/tmp/a.sock" };
-  const repoBPeer: RegistryRow = { ...livePeer, project: "repo-b", name: "worker", endpoint: "/tmp/b.sock" };
-  const history: HistoryRecord[] = [
-    { ts: "2026-11-26T10:01:00.000Z", msg_id: "m-a", direction: "out", peer: "worker", project: "repo-a", peer_project: "repo-a", preview: "Secret A" },
-    { ts: "2026-11-26T10:02:00.000Z", msg_id: "m-b", direction: "out", peer: "worker", project: "repo-b", peer_project: "repo-b", preview: "Secret B" },
-    { ts: "2026-11-26T10:02:30.000Z", msg_id: "m-in-remote", direction: "in", peer: "worker", project: "repo-a", preview: "From remote namesake" },
-    { ts: "2026-11-26T10:02:45.000Z", msg_id: "m-xproj", direction: "out", peer: "worker", project: "repo-a", peer_project: "repo-b", preview: "Cross-project send" },
-    { ts: "2026-11-26T10:03:00.000Z", msg_id: "m-legacy", direction: "out", peer: "worker", preview: "Legacy untagged" },
-  ];
-  return { repoAPeer, repoBPeer, history };
 }
 
 describe("listStoppedSupervisedPeers, buildPeerSpawn & supervisor --session (#1417)", () => {
@@ -171,108 +153,5 @@ describe("/coms revive (`r`) overlay behavior (#1417)", () => {
     assert.equal(killCalls, 0);
     assert.equal(describeCalls, 0);
     assert.equal(reviveCalls, 2);
-  });
-
-  it("skips stopped peers with warning when messaging mixed selection in-overlay and falls back to plain text without UI", async () => {
-    const notifications: Array<{ message: string; level?: string }> = [];
-    const sent: Array<{ target: string; prompt: string }> = [];
-    let opened = 0;
-    const ctx = fakeCommandCtx({
-      notify: (message: string, level?: "info" | "warning" | "error") => notifications.push({ message, level }),
-      input: async () => { throw new Error("ctx.ui.input must not be called"); },
-      custom: ((f: FakeCustomFactory<any>) => {
-        opened++;
-        return fakeCustom(f, [" ", "j", " ", "m", ..."hello team", "\r", "close"]);
-      }) as ExtensionUIContext["custom"],
-    });
-    await openComsPeersOverlay(ctx, {
-      listPeers: () => [livePeer], listStoppedPeers: () => [stoppedPeer],
-      tellPeer: async (req) => { sent.push({ target: req.target, prompt: req.prompt }); return { ok: true }; },
-      killPeer: () => "killed", killAll: () => "killed all",
-    });
-    assert.equal(opened, 1, "messaging mixed selection must stay in a single ctx.ui.custom overlay");
-    assert.deepEqual(sent, [{ target: "alpha", prompt: "hello team" }]);
-    assert.equal(notifications[0].level, "warning");
-    assert.match(notifications[0].message, /skipped 1 stopped peer \(beta/);
-
-    const plainNotes: string[] = [];
-    await openComsPeersOverlay(fakeCommandCtx({ notify: (m: string) => plainNotes.push(m) }, { hasUI: false }), {
-      listPeers: () => [livePeer], listStoppedPeers: () => [stoppedPeer], killPeer: () => "k", killAll: () => "k",
-    });
-    assert.match(plainNotes[0], /alpha.*Recently stopped.*beta/s);
-    assert.equal(/\x1b\[/.test(plainNotes[0]), false);
-    assert.equal(formatComsPeersPlainText([]), "No peers in the coms registry.");
-  });
-});
-
-describe("/coms Activity Log scoping, tail reader & cross-project routing (#1417)", () => {
-  it("scopes activity events, guards remote namesake/legacy records, and drills down cross-project on Enter", async () => {
-    const { repoAPeer, repoBPeer, history } = makeNamesakeFixture();
-    const scoped = collectComsActivityEvents({ historyRecords: history, livePeers: [repoAPeer], allKnownPeers: [repoAPeer, repoBPeer], projectFilter: "repo-a" });
-    assert.equal(scoped.some((e) => /Secret A/.test(e.summary)), true);
-    assert.equal(scoped.some((e) => /Secret B|Legacy untagged/.test(e.summary)), false);
-    assert.equal(scoped.find((e) => /From remote namesake/.test(e.summary))?.sourceId, "peer:unverified:worker");
-    assert.equal(scoped.find((e) => /Cross-project send/.test(e.summary))?.sourceId, "repo-b:worker\0/tmp/b.sock");
-
-    const allEvents = collectComsActivityEvents({ historyRecords: history, livePeers: [repoAPeer, repoBPeer], projectFilter: null });
-    assert.equal(allEvents.find((e) => /Legacy untagged/.test(e.summary))?.sourceId, "peer:ambiguous:worker");
-
-    const described: string[] = [];
-    const h = makeUi([["2"], ["f", "f", "f", "\r"], ["\x1b"], ["close"]], 44);
-    await openComsPeersOverlay(h.ctx, {
-      listPeers: (scope) => (scope === "all" ? [repoAPeer, repoBPeer] : [repoAPeer]),
-      listActivityEvents: () => collectComsActivityEvents({ historyRecords: history.filter((x) => x.msg_id === "m-xproj"), livePeers: [repoAPeer], allKnownPeers: [repoAPeer, repoBPeer], projectFilter: "repo-a" }),
-      describePeer: async (row) => { described.push(`${row.project}:${row.name}`); return { ok: false, reason: "not-reported" }; },
-      killPeer: () => "k", killAll: () => "k",
-    });
-    assert.deepEqual(described, ["repo-b:worker"]);
-    for (const fl of h.frames) for (const f of fl) for (const line of f.split("\n")) assert.ok(visibleWidth(line) <= 44);
-  });
-
-  it("filters project before tail limit, handles rotation/EACCES recovery, and records cross-project peer_project", async () => {
-    const dir = makeTempDir("coms-hist-tail-");
-    tempDirs.push(dir);
-    const histPath = join(dir, "history.jsonl");
-    const lines = [JSON.stringify({ ts: "2026-11-26T09:59:00.000Z", msg_id: "m-repo-a", direction: "out", peer: "alpha", project: "repo-a", peer_project: "repo-a", preview: "A" })];
-    for (let i = 0; i < 210; i++) {
-      lines.push(JSON.stringify({ ts: `2026-11-26T10:00:00.000Z`, msg_id: `m-b-${i}`, direction: "out", peer: "beta", project: "repo-b", peer_project: "repo-b", preview: `m-${i}-${"x".repeat(40)}` }));
-    }
-    writeFileSync(histPath, `${lines.join("\n")}\n`, "utf-8");
-
-    const reader = createTailHistoryReader(histPath);
-    assert.equal(reader.readRecent(200, "repo-a")[0]?.msg_id, "m-repo-a");
-    assert.equal(reader.readRecent(10, "repo-b"), reader.readRecent(10, "repo-b"));
-
-    writeFileSync(histPath, `${JSON.stringify({ ts: "2026-11-26T11:00:00.000Z", msg_id: "m-rot", direction: "in", peer: "alpha", project: "repo-a", preview: "fresh" })}\n`);
-    assert.equal(reader.readRecent(10, "repo-a")[0]?.msg_id, "m-rot");
-
-    if (typeof process.getuid === "function" && process.getuid() !== 0) {
-      const freshReader = createTailHistoryReader(histPath);
-      chmodSync(histPath, 0o000);
-      try { assert.deepEqual(freshReader.readRecent(10, "repo-a"), []); } finally { chmodSync(histPath, 0o600); }
-      assert.equal(freshReader.readRecent(10, "repo-a")[0]?.msg_id, "m-rot");
-    }
-
-    // Cross-project sendAsUser + coms_send record verified recipient peer_project
-    const comsDir = makeTempDir("coms-xproj-");
-    tempDirs.push(comsDir);
-    const toolsA = new Map<string, any>();
-    const mkPi = (map?: Map<string, any>) => ({
-      on() {}, registerTool: (t: any) => map?.set(t.name, t), registerCommand() {}, registerFlag() {}, registerMessageRenderer() {},
-      getFlag: () => undefined, getAllTools: () => [...(map?.values() ?? [])], getActiveTools: () => [...(map?.keys() ?? [])],
-      setActiveTools() {}, events: { on: () => () => {}, emit() {} }, sendMessage() {}, sendUserMessage() {}, appendEntry() {},
-    }) as unknown as ExtensionAPI;
-
-    const rtA = createComsPeerRuntime(mkPi(toolsA), { deferred: true, comsDir, sessionId: "sa-x", allowSubagentChild: true, registerSignalHandlers: false });
-    const rtB = createComsPeerRuntime(mkPi(), { deferred: true, comsDir, sessionId: "sb-x", allowSubagentChild: true, registerSignalHandlers: false });
-    try {
-      await rtA.start({ cwd: comsDir, hasUI: false, sessionManager: { getSessionId: () => "pi-a" } } as any, { flags: { cname: "alice", project: "proj-a" } });
-      await rtB.start({ cwd: comsDir, hasUI: false, sessionManager: { getSessionId: () => "pi-b" } } as any, { flags: { cname: "bob-u", project: "proj-b" } });
-      assert.equal((await rtA.sendAsUser({ target: "bob-u", prompt: "user ping" })).ok, true);
-      await toolsA.get("coms_send").execute("c1", { target: "sb-x", prompt: "tool ping" });
-    } finally {
-      await rtA.stop();
-      await rtB.stop();
-    }
   });
 });

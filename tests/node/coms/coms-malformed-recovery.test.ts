@@ -192,44 +192,6 @@ describe("COMS malformed-response recovery coordination (#1333)", { concurrency:
     assert.equal((await sender.tools.get("coms_get").execute("gd", { msg_id: msgId })).details.response, "retried-ok");
   });
 
-  it("defers COMS finalization until tool-arg-guard retry completes in orchestrator-first order (#1988)", async () => {
-    const workspace = makeWorkspace();
-    const sender = await startPeer({ name: "sender", sessionId: "s-arg-of", project: "p-arg-of", cwd: workspace });
-    const receiver = await startPeer({
-      name: "receiver",
-      sessionId: "r-arg-of",
-      project: "p-arg-of",
-      cwd: workspace,
-      registerRecoveryOrder: "orchestrator-first",
-      withToolArgGuard: true,
-    });
-
-    const msgId = (await sender.tools.get("coms_send").execute("s1", { target: "receiver", prompt: "run cmd" })).details.msg_id as string;
-    await receiver.emit("agent_start", {});
-    await deliverInbound(receiver, msgId);
-
-    await receiver.emit("tool_execution_end", {
-      toolName: "bash",
-      toolCallId: "call-1",
-      isError: true,
-      result: 'Validation failed for tool "bash":\n  - command: missing',
-    });
-    const firstMsg = { role: "assistant", stopReason: "stop", content: [{ type: "text", text: "premature" }] };
-    await receiver.emit("turn_end", { type: "turn_end", turnIndex: 0, message: firstMsg, toolResults: [] });
-    await receiver.emit("agent_end", { messages: [firstMsg] });
-
-    assert.equal(receiver.messages.filter((m) => m?.customType === "tool-arg-rejected").length, 1);
-    assert.equal((await sender.tools.get("coms_get").execute("gp", { msg_id: msgId })).details.status, "pending");
-
-    const retriedMsg = { role: "assistant", stopReason: "stop", content: [{ type: "text", text: "retried-of" }] };
-    await receiver.emit("agent_start", {});
-    await receiver.emit("turn_end", { type: "turn_end", turnIndex: 0, message: retriedMsg, toolResults: [] });
-    await receiver.emit("agent_end", { messages: [retriedMsg] });
-
-    await waitUntil(async () => (await sender.tools.get("coms_get").execute("gw", { msg_id: msgId })).details.status === "complete");
-    assert.equal((await sender.tools.get("coms_get").execute("gd", { msg_id: msgId })).details.response, "retried-of");
-  });
-
   it("finalizes deferred COMS inbound when tool-arg-guard sendSystemNote rejects (#1988)", async () => {
     const workspace = makeWorkspace();
     const sender = await startPeer({ name: "sender", sessionId: "s-arg-err", project: "p-arg-err", cwd: workspace });

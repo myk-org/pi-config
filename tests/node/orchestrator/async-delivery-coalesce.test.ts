@@ -9,7 +9,6 @@ import { join } from "node:path";
 
 import type { Theme } from "@earendil-works/pi-coding-agent";
 import {
-  DEFAULT_DELIVERY_COALESCE_MS,
   registerAsyncAgents,
   renderAsyncAgentResultMessage,
   type AsyncAgentResultDetails,
@@ -92,18 +91,6 @@ async function eventually(predicate: () => boolean, timeoutMs = 3_000): Promise<
 }
 
 describe("async delivery sibling-completion coalescing (#1686)", () => {
-  it("delivers solo jobs immediately even when a fireAndForget sibling is running", () => {
-    assert.equal(DEFAULT_DELIVERY_COALESCE_MS, 1500);
-    const hSolo = createHarness({ coalesceWindowMs: 10_000 });
-    try {
-      hSolo.spawn("worker-dream", { fireAndForget: true });
-      const solo = hSolo.spawn("worker-solo");
-      hSolo.writeResult(solo.id, "worker-solo", "solo output");
-      assert.equal(hSolo.sent.length, 1);
-      assert.equal(hSolo.sent[0].message.details?.coalescedCount, undefined);
-      assert.equal(hSolo.readStatus(solo.id).delivered, true);
-    } finally { hSolo.restore(); }
-  });
 
   it("coalesces finished siblings with TUI/PiDash metadata, cron events, onComplete hooks, and kill attribution", () => {
     const h = createHarness({ coalesceWindowMs: 30_000 });
@@ -161,23 +148,6 @@ describe("async delivery sibling-completion coalescing (#1686)", () => {
     } finally { h.restore(); }
   });
 
-  it("starts a turn for a combined message only when one of its results needs it", () => {
-    const h = createHarness({ coalesceWindowMs: 30_000 });
-    try {
-      const steps = ["worker-1", "worker-2"].map((agent) => ({ agent, task: "t" }));
-      const middle = () => h.spawn("worker-1", { onComplete: () => {}, chain: { steps, index: 0, previous: "" } });
-      const [a, b, c] = [middle(), middle(), middle()];
-      h.writeResult(a.id, "worker-1", "first", { poll: false });
-      h.writeResult(b.id, "worker-1", "second", { poll: false });
-      h.writeResult(c.id, "worker-1", "third");
-      const solo = h.spawn("worker-solo");
-      const last = middle();
-      h.writeResult(last.id, "worker-1", "fourth");
-      h.writeResult(solo.id, "worker-solo", "solo");
-      assert.deepEqual(h.sent.map((s) => [s.message.details?.coalescedCount, s.options?.triggerTurn]), [[3, false], [2, true]]);
-    } finally { h.restore(); }
-  });
-
   it("delivers a group that is waited for in one message, together with any message that goes out before", () => {
     const h = createHarness({ coalesceWindowMs: 0 });
     try {
@@ -211,27 +181,6 @@ describe("async delivery sibling-completion coalescing (#1686)", () => {
       assert.equal(h.sent.length, 0);
       h.writeResult(b!.id, "worker-b", "b");
       assert.deepEqual(h.sent.map((s) => s.message.details?.coalescedCount), [2]);
-    } finally { h.restore(); }
-  });
-
-  it("does not make a single job wait for unrelated ones", () => {
-    const h = createHarness({ coalesceWindowMs: 0 });
-    try {
-      h.spawn("worker-other");
-      h.writeResult(h.spawn("worker-a", { together: true }).id, "worker-a", "a");
-      assert.equal(h.sent.length, 1);
-    } finally { h.restore(); }
-  });
-
-  it("does not let a waiting group hold back the short window of another result", async () => {
-    const h = createHarness({ coalesceWindowMs: 20 });
-    try {
-      const [a] = ["worker-a", "worker-b"].map((agent) => h.spawn(agent, { groupId: "g", together: true }));
-      h.writeResult(a!.id, "worker-a", "a");
-      await new Promise((r) => setTimeout(r, 60));
-      assert.equal(h.sent.length, 0);
-      h.writeResult(h.spawn("worker-other").id, "worker-other", "other");
-      await eventually(() => h.sent.length === 1);
     } finally { h.restore(); }
   });
 

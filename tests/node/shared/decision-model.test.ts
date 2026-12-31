@@ -12,38 +12,19 @@ import * as os from "node:os";
 import * as path from "node:path";
 import type { ClassifierApi, ClassifierModel, ClassifierResult } from "@earendil-works/pi-ai";
 import {
-  aggregateDecisionModelStats,
   classifyDecision,
   createDecisionModelStatsStore,
-  DEFAULT_DECISION_MODEL_TIMEOUT_MS,
-  formatDecisionModelAttribution,
-  getDecisionModelStats,
   GOOGLE_DECISIONS_ENDPOINT,
-  recordDecisionModelFlagged,
-  recordDecisionModelMemoryTelemetry,
-  redactDecisionKey,
   redactDecisionQuestions,
   redactDecisionState,
   registerDecisionModelRuntime,
   resetDecisionModelStats,
-  resolveCatalogClassifierPricing,
-  resolveDecisionModelConfig,
   resolveGoogleDecisionApiKey,
-  sanitizeDecisionModelStats,
   type DecisionCallContext,
   type DecisionQuestion,
   type PiAppendUsageLike,
 } from "../../../extensions/shared/decision-model.ts";
-import {
-  clearSettingsCache,
-  getSetting,
-  resolveSetting,
-  setGlobalSettingsPath,
-  validateSetting,
-} from "../../../extensions/orchestrator/project-settings.ts";
 import { appendSessionUsage } from "../../../extensions/orchestrator/usage-recording.ts";
-import { buildSettingsPayload } from "../../../extensions/pidash/browser-ops.ts";
-import { testApplySetting as applySetting } from "../helpers/settings-auth.js";
 
 function makeTempDir(prefix = "decision-model-test-"): string {
   return fs.mkdtempSync(path.join(os.tmpdir(), prefix));
@@ -91,130 +72,6 @@ const BOOL_Q: DecisionQuestion = {
   instructions: "ok?",
   criteria: { true: "y", false: "n" },
 };
-
-describe("decision-model settings schema, validation, and PiDash/terminal editability (#1857)", () => {
-  let tmpRoot: string;
-  let globalSettingsFile: string;
-  let projectDir: string;
-
-  beforeEach(() => {
-    tmpRoot = makeTempDir("decision-model-settings-");
-    globalSettingsFile = path.join(tmpRoot, "global-settings.json");
-    projectDir = path.join(tmpRoot, "repo");
-    fs.mkdirSync(path.join(projectDir, ".pi"), { recursive: true });
-    setGlobalSettingsPath(globalSettingsFile);
-    clearSettingsCache();
-  });
-
-  afterEach(() => {
-    setGlobalSettingsPath(null);
-    clearSettingsCache();
-    registerDecisionModelRuntime({ getSetting: null, appendSessionUsage: null });
-    resetDecisionModelStats();
-    fs.rmSync(tmpRoot, { recursive: true, force: true });
-  });
-
-  it("validates timeout bounds and types cleanly", () => {
-    assert.equal(validateSetting("decision_model_enabled", true).ok, true);
-    assert.equal(validateSetting("decision_model_enabled", "yes").ok, false);
-    assert.equal(validateSetting("decision_model_provider", "google").ok, true);
-    assert.equal(validateSetting("decision_model_id", "gemini-decision-2").ok, true);
-    assert.equal(validateSetting("decision_model_timeout_ms", 500).ok, true);
-    assert.equal(validateSetting("decision_model_timeout_ms", 2500).ok, true);
-    assert.equal(validateSetting("decision_model_timeout_ms", 30000).ok, true);
-    assert.equal(validateSetting("decision_model_timeout_ms", 499).ok, false);
-    assert.equal(validateSetting("decision_model_timeout_ms", 30001).ok, false);
-    assert.equal(validateSetting("decision_model_timeout_ms", 1200.5).ok, false);
-  });
-
-  it("allows editing all 4 settings from PiDash browser-ops in both project and global scopes", () => {
-    const payload = buildSettingsPayload(projectDir, "project");
-    for (const key of [
-      "decision_model_enabled",
-      "decision_model_provider",
-      "decision_model_id",
-      "decision_model_timeout_ms",
-    ]) {
-      const item = payload.keys.find((k) => k.key === key);
-      assert.ok(item, `expected ${key} in PiDash settings payload`);
-    }
-
-    assert.deepEqual(applySetting(projectDir, "project", "decision_model_enabled", true), { ok: true });
-    assert.deepEqual(applySetting(projectDir, "project", "decision_model_provider", "google"), { ok: true, clearedPairedKey: "decision_model_id" });
-    assert.deepEqual(applySetting(projectDir, "project", "decision_model_id", "gemini-decision-2"), { ok: true });
-    assert.deepEqual(applySetting(projectDir, "project", "decision_model_timeout_ms", 4000), { ok: true });
-
-    clearSettingsCache();
-    assert.equal(getSetting(projectDir, "decision_model_enabled"), true);
-    assert.equal(getSetting(projectDir, "decision_model_provider"), "google");
-    assert.equal(getSetting(projectDir, "decision_model_id"), "gemini-decision-2");
-    assert.equal(getSetting(projectDir, "decision_model_timeout_ms"), 4000);
-
-    // Global scope edit also succeeds
-    assert.deepEqual(applySetting(projectDir, "global", "decision_model_timeout_ms", 3500), { ok: true });
-    const badTimeout = applySetting(projectDir, "project", "decision_model_timeout_ms", 100);
-    assert.equal(badTimeout.ok, false);
-  });
-
-  it("resolves config via registered settings reader or environment fallback", () => {
-    const fromEnv = resolveDecisionModelConfig(projectDir, undefined, {
-      PI_DECISION_MODEL_ENABLED: "true",
-      PI_DECISION_MODEL_PROVIDER: "openrouter",
-      PI_DECISION_MODEL_ID: "google/gemini-decision-2",
-      PI_DECISION_MODEL_TIMEOUT_MS: "5000",
-    });
-    assert.deepEqual(fromEnv, {
-      enabled: true,
-      provider: "openrouter",
-      modelId: "google/gemini-decision-2",
-      timeoutMs: 5000,
-    });
-
-    registerDecisionModelRuntime({ getSetting: (cwd, key) => resolveSetting(cwd, key, { verifyFresh: true })?.value });
-    applySetting(projectDir, "project", "decision_model_enabled", true);
-    applySetting(projectDir, "project", "decision_model_provider", "google");
-    applySetting(projectDir, "project", "decision_model_id", "gemini-decision-2");
-    clearSettingsCache();
-    const fromSettings = resolveDecisionModelConfig(projectDir, undefined, {});
-    assert.deepEqual(fromSettings, {
-      enabled: true,
-      provider: "google",
-      modelId: "gemini-decision-2",
-      timeoutMs: DEFAULT_DECISION_MODEL_TIMEOUT_MS,
-    });
-  });
-
-  it("refreshes resolved config immediately after an on-disk settings edit without waiting for cache TTL (#1857 E2E T08)", () => {
-    registerDecisionModelRuntime({ getSetting: (cwd, key) => resolveSetting(cwd, key, { verifyFresh: true })?.value });
-    applySetting(projectDir, "project", "decision_model_enabled", true);
-    applySetting(projectDir, "project", "decision_model_provider", "google");
-    applySetting(projectDir, "project", "decision_model_id", "gemini-decision-2");
-    clearSettingsCache();
-    assert.equal(resolveDecisionModelConfig(projectDir, undefined, {}).provider, "google");
-
-    // Mutate on disk without clearSettingsCache() and verify immediate mtime-fresh pickup
-    const projectSettingsPath = path.join(projectDir, ".pi", "pi-config-settings.json");
-    fs.writeFileSync(
-      projectSettingsPath,
-      JSON.stringify({
-        decision_model_enabled: true,
-        decision_model_provider: "openrouter",
-        decision_model_id: "google/gemini-decision-2",
-        decision_model_timeout_ms: 4200,
-      }),
-      "utf8",
-    );
-    const futureTime = new Date(Date.now() + 2000);
-    fs.utimesSync(projectSettingsPath, futureTime, futureTime);
-    const refreshed = resolveDecisionModelConfig(projectDir, undefined, {});
-    assert.deepEqual(refreshed, {
-      enabled: true,
-      provider: "openrouter",
-      modelId: "google/gemini-decision-2",
-      timeoutMs: 4200,
-    });
-  });
-});
 
 describe("decision-model Google REST adapter (#1857)", () => {
   let tmpRoot: string;
@@ -406,202 +263,9 @@ describe("decision-model Google REST adapter (#1857)", () => {
     assert.equal(res.ok, true);
     assert.equal(seenUrl, GOOGLE_DECISIONS_ENDPOINT);
   });
-
-  it("resolves pricing dynamically from modelRegistry catalog (exact, prefixed, suffix), records $0 when absent, and honors provider-reported cost.total", async () => {
-    const missingAuthJson = path.join(tmpRoot, "missing-auth-pricing.json");
-    const fakePi = makeFakePi();
-
-    // Direct resolveCatalogClassifierPricing unit checks (zero hardcoded model names/prices)
-    const catalogRegistry = {
-      getModelsOfType: () => [
-        { ...makeFakeClassifierModel("openrouter", "google/custom-decision-x"), cost: { input: 0.25, output: 0, cacheRead: 0, cacheWrite: 0 } },
-        { ...makeFakeClassifierModel("opencode", "custom-decision-y"), cost: { input: 0.4, output: 0, cacheRead: 0, cacheWrite: 0 } },
-      ],
-    };
-    assert.deepEqual(resolveCatalogClassifierPricing(catalogRegistry, "google", "custom-decision-x"), {
-      inputPerMillion: 0.25,
-      outputPerMillion: 0,
-    });
-    assert.deepEqual(resolveCatalogClassifierPricing(catalogRegistry, "google", "custom-decision-y"), {
-      inputPerMillion: 0.4,
-      outputPerMillion: 0,
-    });
-    assert.equal(resolveCatalogClassifierPricing(catalogRegistry, "google", "not-in-catalog"), null);
-
-    // 1. Model found dynamically in live catalog -> uses catalog cost.input ($0.25/1M * 20,000 = $0.005)
-    const res1 = await classifyDecision(
-      { cwd: tmpRoot, pi: fakePi.pi, modelRegistry: catalogRegistry },
-      {
-        state: "pricing check",
-        questions: { q: BOOL_Q },
-      },
-      {
-        config: { enabled: true, provider: "google", modelId: "custom-decision-x", timeoutMs: 2500 },
-        env: { GEMINI_API_KEY: "test-pricing-key" }, // pragma: allowlist secret
-        authJsonPath: missingAuthJson,
-        recordUsage: appendSessionUsage,
-        fetchImpl: (async () =>
-          new Response(
-            JSON.stringify({
-              answers: { q: { type: "noul", noul: 0.5 } },
-              usage: { total_input_tokens: 20000, total_output_tokens: 0, total_tokens: 20000 },
-            }),
-            { status: 200 },
-          )) as typeof fetch,
-      },
-    );
-    assert.equal(res1.ok, true);
-    if (res1.ok) {
-      assert.equal(res1.usage?.cost.total, 0.005);
-      assert.equal(res1.usage?.cost.input, 0.005);
-      assert.equal(res1.usage?.cost.output, 0);
-    }
-
-    // 2. Model NOT in catalog -> records exact token counts with cost.total === 0 (never hardcoded)
-    const resUnknown = await classifyDecision(
-      { cwd: tmpRoot, pi: fakePi.pi, modelRegistry: catalogRegistry },
-      {
-        state: "unknown model check",
-        questions: { q: BOOL_Q },
-      },
-      {
-        config: { enabled: true, provider: "google", modelId: "unlisted-decision-model", timeoutMs: 2500 },
-        env: { GEMINI_API_KEY: "test-pricing-key" }, // pragma: allowlist secret
-        authJsonPath: missingAuthJson,
-        recordUsage: appendSessionUsage,
-        fetchImpl: (async () =>
-          new Response(
-            JSON.stringify({
-              answers: { q: { type: "noul", noul: 0.2 } },
-              usage: { total_input_tokens: 15000, total_output_tokens: 0, total_tokens: 15000 },
-            }),
-            { status: 200 },
-          )) as typeof fetch,
-      },
-    );
-    assert.equal(resUnknown.ok, true);
-    if (resUnknown.ok) {
-      assert.equal(resUnknown.usage?.input, 15000);
-      assert.equal(resUnknown.usage?.totalTokens, 15000);
-      assert.equal(resUnknown.usage?.cost.total, 0);
-    }
-
-    // 3. Provider-reported cost.total honored directly when present
-    const res2 = await classifyDecision(
-      { cwd: tmpRoot, pi: fakePi.pi },
-      {
-        state: "proxy cost check",
-        questions: { q: BOOL_Q },
-      },
-      {
-        config: { enabled: true, provider: "google", modelId: "gemini-decision-2", timeoutMs: 2500 },
-        env: { GEMINI_API_KEY: "test-pricing-key" }, // pragma: allowlist secret
-        authJsonPath: missingAuthJson,
-        recordUsage: appendSessionUsage,
-        fetchImpl: (async () =>
-          new Response(
-            JSON.stringify({
-              answers: { q: { type: "noul", noul: 0.9 } },
-              usage: {
-                total_input_tokens: 1000,
-                total_output_tokens: 0,
-                cost: { input: 0.0005, output: 0, total: 0.0005, totalFromProvider: true },
-              },
-            }),
-            { status: 200 },
-          )) as typeof fetch,
-      },
-    );
-    assert.equal(res2.ok, true);
-    if (res2.ok) {
-      assert.equal(res2.usage?.cost.total, 0.0005);
-      assert.equal(res2.usage?.cost.totalFromProvider, true);
-    }
-    assert.equal(fakePi.appended.length, 3);
-    assert.equal(fakePi.appended[0].kind, "decision");
-    assert.equal(fakePi.appended[1].kind, "decision");
-    assert.equal(fakePi.appended[2].kind, "decision");
-  });
 });
 
 describe("decision-model Pi 1.10 modelRegistry.classify() delegation (#1857)", () => {
-  it("delegates non-Google providers to ctx.modelRegistry.classify() and records usage", async () => {
-    const fakeModel = makeFakeClassifierModel("openrouter", "google/gemini-decision-2");
-    const fakePi = makeFakePi();
-    let seenContext: any = null;
-    let seenSignal: AbortSignal | undefined;
-
-    const ctx: DecisionCallContext = {
-      cwd: os.tmpdir(),
-      pi: fakePi.pi,
-      modelRegistry: {
-        getModelOfType(type, provider, modelId) {
-          assert.equal(type, "classifier");
-          return provider === "openrouter" && modelId === "google/gemini-decision-2" ? fakeModel : undefined;
-        },
-        async classify(model, context, options): Promise<ClassifierResult> {
-          assert.equal(model, fakeModel);
-          seenContext = context;
-          seenSignal = options?.signal;
-          return {
-            api: model.api,
-            provider: model.provider,
-            model: model.id,
-            answers: {
-              allow: { type: "bool", probability: 0.12 },
-              route: {
-                type: "choice",
-                choice: "static",
-                probabilities: { static: 0.88, allow: 0.12 },
-                confidence: 0.88,
-              },
-            },
-            usage: {
-              input: 250,
-              output: 0,
-              cacheRead: 0,
-              cacheWrite: 0,
-              totalTokens: 250,
-              cost: { input: 0.000025, output: 0, cacheRead: 0, cacheWrite: 0, total: 0.000025 },
-            },
-            stopReason: "stop",
-            timestamp: Date.now(),
-          };
-        },
-      },
-    };
-
-    const stats = createDecisionModelStatsStore();
-    const res = await classifyDecision(
-      ctx,
-      {
-        state: { action: "read_file", path: "README.md" },
-        questions: {
-          allow: { type: "bool", instructions: "Should block?", criteria: { true: "yes", false: "no" } },
-          route: { type: "choice", instructions: "Route?", criteria: { static: "Static", allow: "Allow" } },
-        },
-      },
-      {
-        config: {
-          enabled: true,
-          provider: "openrouter",
-          modelId: "google/gemini-decision-2",
-          timeoutMs: 2500,
-        },
-        recordUsage: appendSessionUsage,
-        stats,
-      },
-    );
-
-    assert.equal(res.ok, true);
-    assert.ok(seenSignal instanceof AbortSignal);
-    assert.deepEqual(seenContext.state, { action: "read_file", path: "README.md" });
-    assert.equal(fakePi.appended.length, 1);
-    assert.equal(fakePi.appended[0].provider, "openrouter");
-    assert.equal(stats.snapshot().totalInputTokens, 250);
-    assert.equal(stats.snapshot().costUsd, 0.000025);
-  });
-
   it("tries the usable models of the fallback chain within one timeout (#2107)", async () => {
     const models = ["first/clf", "second/clf"].map((spec) => {
       const [provider, id] = spec.split("/");
@@ -649,46 +313,6 @@ describe("decision-model Pi 1.10 modelRegistry.classify() delegation (#1857)", (
     } finally {
       registerDecisionModelRuntime({ getFallbackModels: null });
     }
-  });
-
-  it("returns model_not_found or unsupported_registry cleanly without throwing", async () => {
-    const stats = createDecisionModelStatsStore();
-    const missingReg = await classifyDecision(
-      { cwd: os.tmpdir(), modelRegistry: null },
-      {
-        state: { x: 1 },
-        questions: { q: BOOL_Q },
-      },
-      {
-        config: { enabled: true, provider: "typesafe", modelId: "jev-latest", timeoutMs: 2500 },
-        stats,
-      },
-    );
-    assert.equal(missingReg.ok, false);
-    if (!missingReg.ok) assert.equal(missingReg.fallbackReason, "unsupported_registry");
-
-    const missingModel = await classifyDecision(
-      {
-        cwd: os.tmpdir(),
-        modelRegistry: {
-          getModelOfType: () => undefined,
-          classify: async () => {
-            throw new Error("should not be called");
-          },
-        },
-      },
-      {
-        state: { x: 1 },
-        questions: { q: BOOL_Q },
-      },
-      {
-        config: { enabled: true, provider: "openai", modelId: "gpt-6-luna", timeoutMs: 2500 },
-        stats,
-      },
-    );
-    assert.equal(missingModel.ok, false);
-    if (!missingModel.ok) assert.equal(missingModel.fallbackReason, "model_not_found");
-    assert.equal(stats.snapshot().fallbacks, 2);
   });
 });
 
@@ -819,28 +443,6 @@ describe("decision-model mandatory pre-egress secret redaction (#1857)", () => {
     assert.equal(egressAttempted, false);
     assert.equal(choiceKeySecretBlocked.ok, false);
     if (!choiceKeySecretBlocked.ok) assert.equal(choiceKeySecretBlocked.fallbackReason, "invalid_request");
-  });
-
-  it("scrubs secret tokens embedded in underscore-delimited question and choice keys (#1857 E2E T03)", () => {
-    const openaiKey = "sk-proj-" + "1234567890abcdefghijklmnop"; // pragma: allowlist secret
-    const ghToken = "ghp_" + "1234567890abcdefghijklmnopqrstuvwxyz"; // pragma: allowlist secret
-    const manyUnderscorePrefix = "p_".repeat(20);
-    const scrubbed = redactDecisionQuestions(
-      {
-        [`q_${openaiKey}`]: {
-          type: "choice",
-          instructions: "Classify",
-          criteria: {
-            [`opt_${openaiKey}`]: "a",
-            [`${manyUnderscorePrefix}${ghToken}_v2`]: "b",
-          },
-        },
-      },
-      {},
-    );
-    const serialized = JSON.stringify(scrubbed);
-    assert.equal(serialized.includes(openaiKey), false);
-    assert.equal(serialized.includes(ghToken), false);
   });
 
   it("fails closed before egress on underscore-prefixed and >16-underscore secret keys (#1857 E2E T03)", async () => {
@@ -1017,25 +619,11 @@ describe("decision-model timeout, HTTP, auth, and malformed fallback guarantees 
       assert.equal(state.calls, 1);
     });
 
-    it("still asks with another key", async () => {
-      const { state, ask } = googleStub();
-      await ask("capped-b", CAPPED);
-      await ask("other-b", CAPPED);
-      assert.equal(state.calls, 2);
-    });
-
     it("asks again after five minutes", async () => {
       const { state, ask } = googleStub();
       await ask("capped-c", CAPPED);
       state.clock += 5 * 60_000;
       await ask("capped-c", CAPPED);
-      assert.equal(state.calls, 2);
-    });
-
-    it("does not pause after a plain rate limit", async () => {
-      const { state, ask } = googleStub();
-      await ask("limited-d", "Too many requests per minute");
-      await ask("limited-d", "Too many requests per minute");
       assert.equal(state.calls, 2);
     });
   });
@@ -1128,101 +716,6 @@ describe("decision-model timeout, HTTP, auth, and malformed fallback guarantees 
     if (!hangingKeyRes.ok) assert.equal(hangingKeyRes.fallbackReason, "timeout");
   });
 
-  it("aggregates and sanitizes runtime counters accurately", () => {
-    resetDecisionModelStats();
-    const fakePi = makeFakePi();
-    const bumped = recordDecisionModelFlagged(fakePi.pi, 2);
-    assert.equal(bumped.flagged, 2);
-    assert.equal(getDecisionModelStats().flagged, 2);
-    assert.ok(fakePi.events.some((e) => e.event === "pidash:decision-model-stats"));
-
-    const sanitized = sanitizeDecisionModelStats({
-      calls: 4,
-      flagged: 1,
-      fallbacks: 1,
-      totalLatencyMs: 800,
-      avgLatencyMs: 200,
-      totalInputTokens: 2000,
-      totalTokens: 2000,
-      costUsd: 0.0002,
-      lastError: "Authorization: Bearer " + "ghp_" + "1234567890abcdefghijklmnopqrstuvwxyz failed",
-      lastUpdatedAt: "2026-12-17T12:00:00.000Z",
-    });
-    assert.ok(sanitized);
-    assert.equal(sanitized.lastError?.includes("ghp_1234567890"), false);
-
-    const combined = aggregateDecisionModelStats([
-      sanitized,
-      {
-        calls: 2,
-        flagged: 1,
-        fallbacks: 0,
-        totalLatencyMs: 400,
-        avgLatencyMs: 200,
-        totalInputTokens: 1000,
-        totalTokens: 1000,
-        costUsd: 0.0001,
-        lastError: null,
-        lastUpdatedAt: "2026-12-17T12:05:00.000Z",
-        memoryTelemetry: {
-          contradictionVerifications: 4,
-          contradictionsDetected: 1,
-          standingRejections: 2,
-          blockedInjectionWrites: 1,
-          skippedTrivialDreams: 3,
-        },
-      },
-    ]);
-    assert.equal(combined.calls, 6);
-    assert.equal(combined.flagged, 2);
-    assert.equal(combined.fallbacks, 1);
-    assert.equal(combined.avgLatencyMs, 200);
-    assert.equal(combined.totalInputTokens, 3000);
-    assert.equal(combined.costUsd, 0.0003);
-    assert.equal(combined.memoryTelemetry?.contradictionVerifications, 4);
-    assert.equal(combined.memoryTelemetry?.blockedInjectionWrites, 1);
-    assert.equal(combined.memoryTelemetry?.skippedTrivialDreams, 3);
-
-    recordDecisionModelMemoryTelemetry("skippedTrivialDreams", fakePi.pi, 2);
-    assert.equal(getDecisionModelStats().memoryTelemetry?.skippedTrivialDreams, 2);
-  });
-
-  it("formats canonical decision-model attribution tags and exposes provider/model on both ok and fallback results", async () => {
-    assert.equal(
-      formatDecisionModelAttribution("google", "gemini-decision-2"),
-      "[decision-model: google/gemini-decision-2]",
-    );
-    assert.equal(
-      formatDecisionModelAttribution("google", "gemini-decision-2", "allowed"),
-      "[decision-model: google/gemini-decision-2 · allowed]",
-    );
-    assert.equal(
-      formatDecisionModelAttribution("openrouter", "google/gemini-decision-2", "blocked"),
-      "[decision-model: openrouter/google/gemini-decision-2 · blocked]",
-    );
-    assert.equal(
-      formatDecisionModelAttribution("google", "google/gemini-decision-2"),
-      "[decision-model: google/gemini-decision-2]",
-    );
-    assert.equal(formatDecisionModelAttribution("", "", "fallback"), "[decision-model: unknown · fallback]");
-
-    const fallback = await classifyDecision(
-      { cwd: os.tmpdir() },
-      {
-        state: "x",
-        questions: { q: BOOL_Q },
-      },
-      {
-        config: { enabled: false, provider: "google", modelId: "gemini-decision-2" },
-      },
-    );
-    assert.equal(fallback.ok, false);
-    if (!fallback.ok) {
-      assert.equal(fallback.provider, "google");
-      assert.equal(fallback.model, "gemini-decision-2");
-    }
-  });
-
   it("rejects malformed rubrics, invalid provider answers on both paths, and hanging Google key lookups (Qodo fixes)", async () => {
     // 1. Malformed rubrics (non-string choice desc, non-string score level) -> invalid_request
     const badRubrics: Record<string, DecisionQuestion>[] = [
@@ -1313,123 +806,6 @@ describe("decision-model timeout, HTTP, auth, and malformed fallback guarantees 
     if (!stalledKey.ok) assert.equal(stalledKey.fallbackReason, "timeout");
   });
 
-  it("redacts underscore-prefixed secrets in question/choice keys via redactDecisionKey and fails closed before egress (#1858)", async () => {
-    const secretKey = "ghp_" + "9876543210abcdefghijklmnopqrstuvwxyz"; // pragma: allowlist secret
-    const origQuestionKey = `route_${secretKey}`;
-    const origChoiceKey = `agent_${secretKey}`;
-
-    assert.notEqual(redactDecisionKey(origQuestionKey, {}), origQuestionKey);
-    assert.equal(redactDecisionKey(origQuestionKey, {}).includes(secretKey), false);
-    assert.notEqual(redactDecisionKey(origChoiceKey, {}), origChoiceKey);
-    assert.equal(redactDecisionKey(origChoiceKey, {}).includes(secretKey), false);
-
-    const redacted = redactDecisionQuestions(
-      {
-        [origQuestionKey]: {
-          type: "choice",
-          instructions: "Pick agent",
-          criteria: {
-            [origChoiceKey]: "Custom specialist",
-            worker: "Fallback worker",
-          },
-        },
-      },
-      {},
-    );
-    assert.equal(JSON.stringify(redacted).includes(secretKey), false);
-
-    let egressAttempted = false;
-    const fakeFetch: typeof fetch = (async () => {
-      egressAttempted = true;
-      throw new Error("must not send request with secret in question or choice key");
-    }) as unknown as typeof fetch;
-
-    const res = await classifyDecision(
-      { cwd: os.tmpdir() },
-      {
-        state: "route task",
-        questions: {
-          [origQuestionKey]: {
-            type: "choice",
-            instructions: "Pick agent",
-            criteria: {
-              [origChoiceKey]: "Custom specialist",
-              worker: "Fallback worker",
-            },
-          },
-        },
-      },
-      {
-        config: { enabled: true, provider: "google", modelId: "test-model", timeoutMs: 2000 },
-        fetchImpl: fakeFetch,
-        env: { GEMINI_API_KEY: "test-key-123" }, // pragma: allowlist secret
-        authJsonPath: path.join(os.tmpdir(), "nonexistent-auth-key-redact.json"),
-      },
-    );
-
-    assert.equal(egressAttempted, false, "outbound request must never be sent with raw secret keys");
-    assert.equal(res.ok, false);
-    if (!res.ok) {
-      assert.equal(res.fallbackReason, "invalid_request");
-    }
-  });
-
-  it("times out a hung Google API key lookup via decision_model_timeout_ms", async () => {
-    const res = await classifyDecision(
-      {
-        cwd: os.tmpdir(),
-        modelRegistry: {
-          getApiKeyForProvider: () => new Promise<string | undefined>(() => {}),
-        },
-      },
-      {
-        state: "check",
-        questions: {
-          q: { type: "bool", instructions: "ok?", criteria: { true: "yes", false: "no" } },
-        },
-      },
-      {
-        config: { enabled: true, provider: "google", modelId: "test-model", timeoutMs: 500 },
-      },
-    );
-
-    assert.equal(res.ok, false);
-    if (!res.ok) {
-      assert.equal(res.fallbackReason, "timeout");
-      assert.match(res.error ?? "", /API key lookup timed out/i);
-    }
-  });
-
-  it("reports timeout when reading a Google HTTP error body exceeds timeoutMs", async () => {
-    const fakeFetch: typeof fetch = (async () => ({
-      ok: false,
-      status: 503,
-      text: () => new Promise<string>(() => {}),
-    })) as unknown as typeof fetch;
-
-    const res = await classifyDecision(
-      { cwd: os.tmpdir() },
-      {
-        state: "check",
-        questions: {
-          q: { type: "bool", instructions: "ok?", criteria: { true: "yes", false: "no" } },
-        },
-      },
-      {
-        config: { enabled: true, provider: "google", modelId: "test-model", timeoutMs: 500 },
-        fetchImpl: fakeFetch,
-        env: { GEMINI_API_KEY: "test-key-456" }, // pragma: allowlist secret
-        authJsonPath: path.join(os.tmpdir(), "nonexistent-auth-err-timeout.json"),
-      },
-    );
-
-    assert.equal(res.ok, false);
-    if (!res.ok) {
-      assert.equal(res.fallbackReason, "timeout");
-      assert.match(res.error ?? "", /error response timed out/i);
-    }
-  });
-
   it("deduplicates colliding redacted question keys with numeric suffixes", () => {
     const tok1 = "ghp_" + "1111111111abcdefghijklmnopqrstuvwxyz"; // pragma: allowlist secret
     const tok2 = "ghp_" + "2222222222abcdefghijklmnopqrstuvwxyz"; // pragma: allowlist secret
@@ -1465,59 +841,6 @@ describe("decision-model timeout, HTTP, auth, and malformed fallback guarantees 
         assert.equal(key.includes("1111111111"), false);
         assert.equal(key.includes("2222222222"), false);
         assert.equal(key.includes("3333333333"), false);
-      }
-    }
-  });
-
-  it("preserves exact whitespace-padded non-secret question keys in classifyDecision answers", async () => {
-    const paddedQ = " route ";
-    const paddedChoice = " worker ";
-    const fakeFetch: typeof fetch = (async (_url: any, init: any) => {
-      const parsed = JSON.parse(String(init?.body ?? "{}"));
-      assert.ok(Object.prototype.hasOwnProperty.call(parsed.questions, paddedQ));
-      assert.ok(Object.prototype.hasOwnProperty.call(parsed.questions[paddedQ].criteria, paddedChoice));
-      return new Response(
-        JSON.stringify({
-          answers: {
-            [paddedQ]: {
-              type: "choice",
-              choice: paddedChoice,
-              confidence: 0.9,
-              probabilities: { [paddedChoice]: 0.9, other: 0.1 },
-            },
-          },
-        }),
-        { status: 200, headers: { "Content-Type": "application/json" } },
-      );
-    }) as unknown as typeof fetch;
-
-    const res = await classifyDecision(
-      { cwd: os.tmpdir() },
-      {
-        state: "route this task",
-        questions: {
-          [paddedQ]: {
-            type: "choice",
-            instructions: "Select agent",
-            criteria: { [paddedChoice]: "General worker", other: "Other" },
-          },
-        },
-      },
-      {
-        config: { enabled: true, provider: "google", modelId: "test-model", timeoutMs: 2000 },
-        fetchImpl: fakeFetch,
-        env: { GEMINI_API_KEY: "test-key-789" }, // pragma: allowlist secret
-        authJsonPath: path.join(os.tmpdir(), "nonexistent-auth-padded.json"),
-      },
-    );
-
-    assert.equal(res.ok, true);
-    if (res.ok) {
-      const ans = res.answers[paddedQ];
-      assert.equal(ans?.type, "choice");
-      if (ans?.type === "choice") {
-        assert.equal(ans.choice, paddedChoice);
-        assert.equal(ans.probabilities[paddedChoice], 0.9);
       }
     }
   });

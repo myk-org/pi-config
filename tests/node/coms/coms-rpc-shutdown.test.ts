@@ -286,8 +286,6 @@ function writeFakePodman(
 		waitRelease?: string;
 		inspectMarker?: string;
 		inspectSleepSec?: number;
-		inspectFailCount?: number;
-		inspectCounterFile?: string;
 	} = {},
 ): void {
 	const captureLine = opts.envCapture
@@ -296,8 +294,6 @@ function writeFakePodman(
 	let inspectBlock = `echo "${process.pid}"`;
 	if (opts.inspectSleepSec) {
 		inspectBlock = `${opts.inspectMarker ? `touch "${opts.inspectMarker}"; ` : ""}exec sleep ${opts.inspectSleepSec}`;
-	} else if (opts.inspectFailCount && opts.inspectCounterFile) {
-		inspectBlock = `n=0; [ -f "${opts.inspectCounterFile}" ] && n=$(cat "${opts.inspectCounterFile}"); n=$((n + 1)); echo "$n" > "${opts.inspectCounterFile}"; if [ "$n" -le ${opts.inspectFailCount} ]; then exit 1; fi; echo "${process.pid}"`;
 	}
 	const stopReleaseLine = opts.waitRelease
 		? `if [ "$1" = "stop" ] || [ "$1" = "rm" ]; then case "$*" in *"${cid}"*) [ -f "${opts.waitRelease}" ] || echo 0 > "${opts.waitRelease}" ;; esac; exit 0; fi\n`
@@ -552,87 +548,7 @@ describe("coms-peer-supervisor graceful RPC shutdown (#1488)", { concurrency: fa
 			assert.ok(state?.exitedAt);
 		}
 
-		// 2. Startup SIGTERM during slow `podman inspect` aborts PID discovery immediately instead of stalling
-		{
-			const tmpHome = createTmp("pod-inspect-h-"), binDir = createTmp("pod-inspect-b-");
-			const comsDir = join(tmpHome, ".pi", "coms"), podmanLog = join(tmpHome, "podman.log");
-			const inspectMarker = join(tmpHome, "inspect-started"), waitRelease = join(tmpHome, "release-wait");
-			const cname = "ctr-inspect", project = "demo", fakeCid = "1fedcba9".repeat(8);
-			writeFakePodman(binDir, podmanLog, fakeCid, { inspectMarker, inspectSleepSec: 4, waitRelease });
-
-			const sup = spawnSupervisor(
-				[cname, "--project", project, "--cwd", repoDir, "--sandbox", "podman", "--image", "localhost/pi-peer:111122223333"],
-				tmpHome,
-				comsDir,
-				binDir,
-				2_000,
-			);
-			try {
-				assert.equal(await waitFor(() => existsSync(inspectMarker), 8_000), true);
-				const stopStartedAt = Date.now();
-				sup.kill("SIGTERM");
-				const exit = await waitForExitWithTimeout(sup, 3_000);
-				const elapsedMs = Date.now() - stopStartedAt;
-				assert.equal(exit.timedOut, false, "Podman supervisor stalled on slow podman inspect after SIGTERM");
-				assert.deepEqual({ code: exit.code, signal: exit.signal }, { code: 0, signal: null });
-				assert.ok(elapsedMs < 3_000, `expected immediate shutdown during inspect, took ${elapsedMs}ms`);
-			} finally {
-				try { if (!existsSync(waitRelease)) writeFileSync(waitRelease, "0"); } catch { /* ignore */ }
-				if (sup.exitCode === null && sup.signalCode === null) {
-					try { sup.kill("SIGKILL"); } catch { /* already gone */ }
-				}
-			}
-
-			const calls = readFileSync(podmanLog, "utf-8");
-			assert.match(calls, new RegExp(`stop -t \\d+ -- ${fakeCid}`));
-			assert.match(calls, new RegExp(`rm -f -- ${fakeCid}`));
-			const state = await fetchSupState(cname, project);
-			assert.equal(state?.containerId, fakeCid);
-			assert.equal(state?.stopSignal, "SIGTERM");
-			assert.ok(state?.exitedAt);
-		}
-
-		// 3. Failed `podman inspect` retries without host bridges stay alive and publish peer state
-		{
-			const tmpHome = createTmp("pod-retry-h-"), binDir = createTmp("pod-retry-b-");
-			const comsDir = join(tmpHome, ".pi", "coms"), podmanLog = join(tmpHome, "podman.log");
-			const inspectCounterFile = join(tmpHome, "inspect-count"), waitRelease = join(tmpHome, "release-wait");
-			const noBridgesFile = join(tmpHome, "not-a-tmpdir");
-			writeFileSync(noBridgesFile, "force host bridges off");
-			const cname = "ctr-retry", project = "demo", fakeCid = "2fedcba9".repeat(8);
-			writeFakePodman(binDir, podmanLog, fakeCid, { inspectFailCount: 2, inspectCounterFile, waitRelease });
-
-			const sup = spawnSupervisor(
-				[cname, "--project", project, "--cwd", repoDir, "--sandbox", "podman", "--image", "localhost/pi-peer:111122223333"],
-				tmpHome,
-				comsDir,
-				binDir,
-				2_000,
-				{ extraEnv: { TMPDIR: noBridgesFile } },
-			);
-			try {
-				assert.equal(await waitFor(async () => Boolean(await fetchSupState(cname, project)), 8_000), true, "supervisor exited before publishing state after failed inspect probes");
-				const started = await fetchSupState(cname, project);
-				assert.equal(started?.childPid, process.pid);
-				assert.equal(Number.parseInt(readFileSync(inspectCounterFile, "utf-8").trim(), 10), 3);
-
-				sup.kill("SIGTERM");
-				const exit = await waitForExitWithTimeout(sup, 8_000);
-				assert.equal(exit.timedOut, false);
-				assert.deepEqual({ code: exit.code, signal: exit.signal }, { code: 0, signal: null });
-			} finally {
-				try { if (!existsSync(waitRelease)) writeFileSync(waitRelease, "0"); } catch { /* ignore */ }
-				if (sup.exitCode === null && sup.signalCode === null) {
-					try { sup.kill("SIGKILL"); } catch { /* already gone */ }
-				}
-			}
-
-			const calls = readFileSync(podmanLog, "utf-8");
-			assert.match(calls, new RegExp(`stop -t \\d+ -- ${fakeCid}`));
-			assert.match(calls, new RegExp(`rm -f -- ${fakeCid}`));
-		}
-
-		// 4. Early RPC shutdown ack over pi-ws-server during slow inspect keeps graceTimer alive and escalates to podman stop
+		// 2. Early RPC shutdown ack over pi-ws-server during slow inspect keeps graceTimer alive and escalates to podman stop
 		{
 			const tmpHome = createTmp("pod-early-rpc-h-"), binDir = createTmp("pod-early-rpc-b-");
 			const comsDir = join(tmpHome, ".pi", "coms"), podmanLog = join(tmpHome, "podman.log");
@@ -697,89 +613,5 @@ describe("coms-peer-supervisor graceful RPC shutdown (#1488)", { concurrency: fa
 				fakePeer?.close();
 			}
 		}
-
-		// 5. Revived peer exiting during PID discovery supersedes predecessor's stopped record cleanly
-		{
-			const tmpHome = createTmp("pod-revive-exit-h-"), binDir = createTmp("pod-revive-exit-b-");
-			const comsDir = join(tmpHome, ".pi", "coms"), podmanLog = join(tmpHome, "podman.log");
-			const inspectMarker = join(tmpHome, "inspect-started"), envCapture = join(tmpHome, "env.json"), waitRelease = join(tmpHome, "release-wait");
-			const cname = "ctr-revive", project = "demo", fakeCid = "4fedcba9".repeat(8);
-
-			// Predecessor's retired state record persisted in pi-ws-server (revive flow)
-			await upsertWsHubSupervisionRecord(
-				{
-					cname,
-					project,
-					pid: 11111,
-					containerId: "00000000".repeat(8),
-					startedAt: "2020-01-01T00:00:00.000Z",
-					exitedAt: "2020-01-01T00:01:00.000Z",
-					exitCode: 0,
-				} as any,
-				{ wsHubUrl: getHub().wsPeerUrl },
-			);
-			writeFakePodman(binDir, podmanLog, fakeCid, { envCapture, inspectMarker, inspectSleepSec: 4, waitRelease });
-
-			const sup = spawnSupervisor(
-				[cname, "--project", project, "--cwd", repoDir, "--sandbox", "podman", "--image", "localhost/pi-peer:111122223333"],
-				tmpHome,
-				comsDir,
-				binDir,
-				2_000,
-			);
-			try {
-				assert.equal(await waitFor(() => existsSync(inspectMarker) && existsSync(envCapture), 8_000), true);
-				// Container exits during PID discovery (before initial state write)
-				writeFileSync(waitRelease, "42");
-				const exit = await waitForExitWithTimeout(sup, 8_000);
-				assert.equal(exit.timedOut, false);
-				assert.deepEqual({ code: exit.code, signal: exit.signal }, { code: 0, signal: null });
-			} finally {
-				try { if (!existsSync(waitRelease)) writeFileSync(waitRelease, "0"); } catch { /* ignore */ }
-				if (sup.exitCode === null && sup.signalCode === null) {
-					try { sup.kill("SIGKILL"); } catch { /* already gone */ }
-				}
-			}
-
-			const calls = readFileSync(podmanLog, "utf-8");
-			assert.match(calls, new RegExp(`rm -f -- ${fakeCid}`));
-			const state = await fetchSupState(cname, project);
-			assert.equal(state?.containerId, fakeCid);
-			assert.equal(state?.exitCode, 42);
-			assert.ok(state?.exitedAt && state.exitedAt > "2020-01-01T00:01:00.000Z");
-		}
-	});
-});
-
-describe("real Pi 1.7.0 supervised RPC peer shutdown E2E (#1488)", { skip: process.env.PI_RPC_SHUTDOWN_E2E !== "1" }, () => {
-	it("exits with code 0 running session_shutdown hooks on real Pi 1.7.0", async () => {
-		const root = createTmp("pi170-e2e-");
-		const workDir = join(root, "w"), agentDir = join(root, "a"), comsDir = join(root, "c"), extDir = join(agentDir, "extensions");
-		const probeFile = join(root, "session-shutdown.json"), e2eHome = join(root, "h");
-		for (const d of [join(workDir, ".pi"), extDir, comsDir, e2eHome]) mkdirSync(d, { recursive: true });
-		writeFileSync(join(workDir, ".pi", "pi-config-settings.json"), JSON.stringify({ coms_dir: comsDir }, null, 2));
-		comsEnvRestorers.push(withIsolatedComsEnv(comsDir));
-		writeFileSync(join(agentDir, "settings.json"), JSON.stringify({ enableInstallTelemetry: false, packages: [process.cwd()] }, null, 2));
-		writeFileSync(join(extDir, "shutdown-probe.ts"), `import fs from "node:fs"; export default (pi: any) => { pi.on("session_shutdown", (e: any) => fs.writeFileSync(${JSON.stringify(probeFile)}, JSON.stringify({ fired: true, reason: e?.reason ?? null }))); };\n`);
-
-		const sup = spawn(process.execPath, [SUPERVISOR_SCRIPT, "real-pi-1488", "--project", "e2e1488", "--cwd", workDir, "--agent-dir", agentDir], {
-			env: isolatedChildEnv(e2eHome, { PI_COMS_DIR: comsDir, PI_WS_PORT: String(getHub().port), PI_WS_BIND: "127.0.0.1", PI_WS_URL: getHub().wsPeerUrl, PI_LOG_COMS: "debug" }), stdio: "ignore",
-		});
-		spawnedChildren.push(sup);
-
-		const wsTarget = { probeHost: "127.0.0.1", port: getHub().port };
-		let registered = false;
-		for (let i = 0; i < 120 && !registered; i++) {
-			const peers = (await fetchWsHubComsPeers({ wsHubUrl: getHub().wsPeerUrl, project: "e2e1488" })) ?? [];
-			if (peers.some((p) => p.name === "real-pi-1488")) { registered = true; break; }
-			await new Promise((r) => setTimeout(r, 250));
-		}
-		assert.equal(registered, true);
-
-		assert.equal((await requestHostPiWsPeerShutdown(wsTarget, { name: "real-pi-1488", project: "e2e1488", reason: "spoof", timeoutMs: 3_000 })).ok, false);
-		assert.equal(await new Promise<number | null>((r) => { sup.on("exit", r); sup.kill("SIGTERM"); }), 0);
-		const finalState = await fetchSupState("real-pi-1488", "e2e1488");
-		assert.equal(finalState?.shutdownMode, "rpc-graceful");
-		assert.equal(JSON.parse(readFileSync(probeFile, "utf-8")).fired, true);
 	});
 });

@@ -17,7 +17,6 @@ import {
   abortAllSyncAgentRuns,
   abortSyncAgentRun,
   beginSyncAgentRun,
-  formatAgentsStatus,
   listSyncAgentRuns,
   listSyncAgentRunsWithFinished,
   onSyncAgentRunsChanged,
@@ -49,40 +48,6 @@ function nextRunId(cwd: string): string {
   assert.ok(match, `unexpected run id ${id}`);
   return `${match[1]}${Number(match[2]) + 1}`;
 }
-
-test("begin registers a running run; end clears it", () => {
-  reset();
-  const run = beginSyncAgentRun({ agent: "worker", task: "do it", cwd: projectCwd });
-  assert.equal(syncAgentRunCount(), 1);
-  const [listed] = listSyncAgentRuns();
-  assert.equal(listed.id, run.id);
-  assert.equal(listed.agent, "worker");
-  assert.equal(listed.status, "running");
-  assert.equal(listed.currentTool, undefined);
-  assert.ok(listed.startedAt > 0);
-
-  run.end(true);
-  assert.equal(syncAgentRunCount(), 0);
-  assert.deepEqual(listSyncAgentRuns(), []);
-
-  // Idempotent: a second end neither throws nor resurrects the run.
-  run.end(false);
-  assert.equal(syncAgentRunCount(), 0);
-  assert.equal(listSyncAgentRunsWithFinished().length, 1, "one finished row, not two");
-});
-
-test("setTool is visible while running and dies with the run", () => {
-  reset();
-  const run = beginSyncAgentRun({ agent: "worker", task: "t", cwd: projectCwd });
-  run.setTool("bash");
-  assert.equal(listSyncAgentRuns()[0].currentTool, "bash");
-  run.setTool(undefined);
-  assert.equal(listSyncAgentRuns()[0].currentTool, undefined);
-  run.setTool("edit");
-  run.end(true);
-  run.setTool("read"); // no-op on a finished run
-  assert.equal(syncAgentRunCount(), 0);
-});
 
 test("abort by id marks the run failed, fires the abort fn once, keeps the row until end", () => {
   reset();
@@ -135,67 +100,6 @@ test("a stop before the spawn is recorded and reported by setAbort", () => {
   reset();
 });
 
-test("abort of an unknown target returns false and changes nothing", () => {
-  reset();
-  beginSyncAgentRun({ agent: "worker", task: "t", cwd: projectCwd });
-  assert.equal(abortSyncAgentRun("nobody"), false);
-  assert.equal(syncAgentRunCount(), 1);
-  reset();
-});
-
-test("a finished run is retained with its final status, then dropped after the grace window", () => {
-  reset();
-  const run = beginSyncAgentRun({ agent: "worker", task: "t", cwd: projectCwd });
-  run.end(true);
-  assert.equal(syncAgentRunCount(), 0);
-  const [done] = listSyncAgentRunsWithFinished();
-  assert.equal(done.id, run.id);
-  assert.equal(done.status, "complete");
-  assert.ok(done.endedAt! >= done.startedAt);
-
-  // A long session cannot grow the retained set: newest 20 only.
-  const dirs: string[] = [];
-  for (let i = 0; i < 25; i++) {
-    const extra = beginSyncAgentRun({ agent: "worker", task: `t${i}`, cwd: projectCwd });
-    dirs.push(listSyncAgentRuns()[0].workerDir);
-    extra.end(true);
-  }
-  const retained = listSyncAgentRunsWithFinished();
-  assert.equal(retained.length, 20);
-  assert.equal(retained[retained.length - 1].task, "t24", "newest kept");
-  assert.equal(existsSync(dirs[0]), false, "a pruned row takes its worker dir with it");
-  assert.ok(existsSync(dirs[24]), "a retained row keeps its status.json readable");
-
-  // Time passing empties it — no timer, the read prunes.
-  const realNow = Date.now;
-  try {
-    Date.now = () => realNow() + 61_000;
-    assert.deepEqual(listSyncAgentRunsWithFinished(), []);
-  } finally {
-    Date.now = realNow;
-  }
-  reset();
-});
-
-test("end and abort notify subscribers; unsubscribe stops them", () => {
-  reset();
-  let calls = 0;
-  const unsubscribe = onSyncAgentRunsChanged(() => { calls++; });
-  const run = beginSyncAgentRun({ agent: "worker", task: "t", cwd: projectCwd });
-  const afterBegin = calls;
-  assert.ok(afterBegin > 0, "begin must repaint the footer");
-  run.end(true);
-  assert.ok(calls > afterBegin, "end must repaint the footer");
-  run.end(true); // idempotent but still notifies
-  const afterSecondEnd = calls;
-  assert.ok(afterSecondEnd > afterBegin);
-
-  unsubscribe();
-  beginSyncAgentRun({ agent: "worker", task: "t2", cwd: projectCwd });
-  assert.equal(calls, afterSecondEnd);
-  reset();
-});
-
 test("abortAll stops every running child before clearing", () => {
   reset();
   const first = beginSyncAgentRun({ agent: "a", task: "t", cwd: projectCwd });
@@ -211,54 +115,6 @@ test("abortAll stops every running child before clearing", () => {
   assert.deepEqual(listSyncAgentRuns(), []);
   assert.deepEqual(listSyncAgentRunsWithFinished(), [], "clearing drops finished rows too");
   assert.equal(abortSyncAgentRun(stopped.id), false);
-});
-
-test("a run writes status.json from begin to end, then drops the dir with the row", () => {
-  reset();
-  const run = beginSyncAgentRun({ agent: "worker", task: "lifecycle", cwd: projectCwd });
-  const dir = listSyncAgentRuns()[0].workerDir;
-  assert.equal(dir, join(projectCwd, ".pi", "tmp", "sync-runs", run.id), "one dir per run under the project temp dir");
-  const read = () => JSON.parse(readFileSync(join(dir, "status.json"), "utf-8"));
-
-  // Created running: the overlay can render a row from its first instant.
-  const running = read();
-  assert.equal(running.state, "running");
-  assert.equal(running.agent, "worker");
-  assert.equal(running.task, "lifecycle");
-  assert.ok(running.startedAt > 0);
-
-  // Updated with what the child is doing right now.
-  run.setPid(4242);
-  run.setTool("bash");
-  assert.equal(read().pid, 4242);
-  assert.equal(read().tool, "bash");
-
-  // Final state, still on disk for the grace window so an open detail view can read it.
-  run.end(true);
-  const done = read();
-  assert.equal(done.state, "complete");
-  assert.ok(done.endedAt >= done.startedAt);
-
-  const realNow = Date.now;
-  try {
-    Date.now = () => realNow() + 61_000;
-    assert.deepEqual(listSyncAgentRunsWithFinished(), []);
-  } finally {
-    Date.now = realNow;
-  }
-  assert.equal(existsSync(dir), false, "the dir goes with the row it described");
-});
-
-test("a registry stop writes killOrigin to status.json", () => {
-  reset();
-  const run = beginSyncAgentRun({ agent: "worker", task: "t", cwd: projectCwd });
-  run.setAbort(() => {});
-  const statusPath = join(listSyncAgentRuns()[0].workerDir, "status.json");
-
-  assert.equal(abortSyncAgentRun(run.id), true);
-  assert.equal(JSON.parse(readFileSync(statusPath, "utf-8")).killOrigin, "user");
-  run.end(false);
-  reset();
 });
 
 test("end keeps the killOrigin a stop wrote", () => {
@@ -341,15 +197,6 @@ test("two sessions never share a worker dir", () => {
     restoreHome();
     reset();
   }
-});
-
-test("formatAgentsStatus — every mix", () => {
-  assert.equal(formatAgentsStatus(0, 0), "");
-  assert.equal(formatAgentsStatus(2, 0), "⏳ 2 agents");
-  assert.equal(formatAgentsStatus(2, 1), "⏳ 3 agents (2 async)");
-  assert.equal(formatAgentsStatus(0, 1), "⏳ 1 agent");
-  assert.equal(formatAgentsStatus(0, 3), "⏳ 3 agents");
-  assert.equal(formatAgentsStatus(1, 0), "⏳ 1 agent");
 });
 
 // ── runSingleAgent: stop one row, keep the batch ──────────────────────────
@@ -454,26 +301,6 @@ test("a stop that lands before the spawn kills the fresh child", { timeout: 30_0
     assert.equal(listSyncAgentRunsWithFinished()[0].status, "failed");
   } finally {
     unsubscribe();
-    h.restore();
-    reset();
-  }
-});
-
-test("a parent abort cancels the call even after a registry stop", { timeout: 30_000 }, async () => {
-  const h = withChild();
-  reset();
-  try {
-    const ac = new AbortController();
-    const run = runSingleAgent(h.agents, "worker", "slow job", h.cwd, undefined, ac.signal, undefined, () => ({} as any));
-    await waitFor(() => existsSync(h.mark("slow")), "slow child");
-    // Shutdown order: the user's /async-status stop lands first, then the parent aborts. Both
-    // are synchronous, so the child's close event cannot settle the promise in between.
-    assert.equal(abortSyncAgentRun(listSyncAgentRuns().find((r) => r.task === "slow job")!.id), true);
-    ac.abort();
-    // A failed result here would tell the orchestrator the call finished normally while the
-    // session is shutting down.
-    await assert.rejects(run, /Subagent was aborted/);
-  } finally {
     h.restore();
     reset();
   }

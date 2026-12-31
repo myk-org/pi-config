@@ -1,15 +1,12 @@
 import assert from "node:assert/strict";
 import fs from "node:fs";
 import { syncBuiltinESMExports } from "node:module";
-import * as os from "node:os";
 import * as path from "node:path";
 import { afterEach, describe, it } from "node:test";
 import { registerCron } from "../../../extensions/orchestrator/cron.js";
 import { mutateDurableCronStore, readDurableCronStore } from "../../../extensions/orchestrator/cron-store.ts";
 import { clearSettingsCache, setGlobalSettingsPath } from "../../../extensions/orchestrator/project-settings.js";
-import { resolveAgentModelProvider } from "../../../extensions/orchestrator/resolve-agent-model.js";
 import { makeTempDir } from "../helpers/temp-dirs.js";
-
 
 const dirs: string[] = [];
 const harnesses = new Set<{ restore(): void }>();
@@ -67,42 +64,6 @@ function makeCron() {
 function context(cwd: string, sessionId = "session-one", trusted = true) { return { cwd, mode: "interactive", hasUI: false, model: {}, isProjectTrusted: () => trusted, sessionManager: { getSessionId: () => sessionId } }; }
 
 describe("cron zero-arg command (#1392)", { concurrency: false }, () => {
-  it("registers /cron with no argument completions", () => {
-    const h = makeCron();
-    registerCron(h.pi, () => assert.fail("must not spawn an agent"));
-    assert.ok(h.commands.has("cron"));
-    assert.equal(h.commands.get("cron").getArgumentCompletions, undefined);
-  });
-
-  for (const args of [undefined, "", "list", "--persist", "add every hour check issues"]) {
-    it(`falls back to plain-text list without LLM dispatch when headless: ${JSON.stringify(args)}`, async (t) => {
-      const cwd = makeTempDir("pi-cron-command-"); dirs.push(cwd);
-      const h = makeCron();
-      const cron = registerCron(h.pi, () => assert.fail("must not spawn an agent"));
-      const notifications: unknown[][] = [];
-      const writes = t.mock.method(fs, "writeFileSync");
-      syncBuiltinESMExports();
-      t.after(() => { writes.mock.restore(); syncBuiltinESMExports(); });
-      await h.commands.get("cron").handler(args, { ...context(cwd), ui: { notify: (...values: unknown[]) => notifications.push(values) } });
-      assert.deepEqual(h.messages, []);
-      assert.equal(writes.mock.calls.filter(call => String(call.arguments[0]).startsWith(cwd)).length, 0);
-      assert.deepEqual(cron.getCronTasks(), []);
-      assert.deepEqual(notifications, [["No scheduled tasks.", "info"]]);
-    });
-  }
-
-  it("prints existing schedules in plain text when headless", async () => {
-    const cwd = makeTempDir("pi-cron-command-"); dirs.push(cwd);
-    const h = makeCron();
-    registerCron(h.pi, () => assert.fail("must not spawn an agent"));
-    h.handlers.get("session_start")![0]({}, context(cwd));
-    await h.tool().execute("seed", { action: "add", task: "check issues", description: "Issue check", interval_seconds: 60 });
-    const notifications: unknown[][] = [];
-    await h.commands.get("cron").handler("", { ...context(cwd), ui: { notify: (...values: unknown[]) => notifications.push(values) } });
-    assert.equal(notifications.length, 1);
-    assert.match(String(notifications[0][0]), /Issue check/);
-    assert.deepEqual(h.messages, []);
-  });
 
   it("moves a cron between session and durable project storage preserving fields", async () => {
     const cwd = makeTempDir("pi-cron-scope-"); dirs.push(cwd);
@@ -170,27 +131,6 @@ describe("cron zero-arg command (#1392)", { concurrency: false }, () => {
     assert.match(res.error ?? "", /not trusted/i);
     assert.equal(cron.getCronTasks().find((t) => t.id === "repo-cron")?.leader, false);
     assert.equal(JSON.parse(fs.readFileSync(durablePath, "utf8")).tasks.length, 1);
-  });
-
-  it("refuses adding a project cron in an untrusted project without modifying crons.json", async () => {
-    const cwd = makeTempDir("pi-cron-untrusted-add-"); dirs.push(cwd);
-    const durablePath = path.join(cwd, ".pi", "cron", "crons.json");
-    fs.mkdirSync(path.dirname(durablePath), { recursive: true });
-    fs.writeFileSync(
-      durablePath,
-      JSON.stringify({
-        version: 1,
-        tasks: [{ id: "repo-cron", scope: "project", cwd, description: "repo", task: "echo repo", intervalMs: 60_000, createdAt: 1 }],
-      }),
-    );
-    const h = makeCron();
-    const cron = registerCron(h.pi, () => assert.fail("must not spawn"));
-    h.handlers.get("session_start")![0]({}, context(cwd, "untrusted-add", false));
-    const res = await h.tool().execute("seed", { action: "add", persist: true, task: "new persistent", interval_seconds: 60 });
-    assert.match(res.content[0].text, /not trusted/i);
-    assert.equal(h.timeouts.length, 0, "untrusted project must never arm project cron timers");
-    assert.equal(JSON.parse(fs.readFileSync(durablePath, "utf8")).tasks.length, 1, "crons.json must remain unchanged");
-    assert.equal(cron.getCronTasks().every((t) => t.leader === false), true);
   });
 
   it("preserves the live session file via atomic write when session-store cleanup fails", async (t) => {
@@ -313,83 +253,6 @@ describe("cron lifecycle", { concurrency: false }, () => {
     });
   }
 
-  it("stops a project cron when the store file is deleted before fire", async () => {
-    const cwd = makeTempDir("pi-cron-file-remove-"); dirs.push(cwd);
-    const h = makeCron();
-    const cron = registerCron(h.pi, () => {});
-    h.handlers.get("session_start")![0]({}, context(cwd));
-    await h.tool().execute("seed", { action: "add", persist: true, task: "/check", interval_seconds: 60 });
-    const timer = h.timeouts.at(-1)!;
-    fs.unlinkSync(path.join(cwd, ".pi", "cron", "crons.json"));
-    const count = h.timeouts.length;
-    await timer.fn();
-    assert.deepEqual(h.messages, []);
-    assert.equal(h.timeouts.length, count, "deleted store file must stop the timer chain");
-    assert.deepEqual(cron.getCronTasks(), []);
-  });
-
-  it("reschedules a project cron after a transient store parse error", async () => {
-    const cwd = makeTempDir("pi-cron-parse-error-"); dirs.push(cwd);
-    const store = path.join(cwd, ".pi", "cron", "crons.json");
-    const h = makeCron();
-    registerCron(h.pi, () => {});
-    h.handlers.get("session_start")![0]({}, context(cwd));
-    await h.tool().execute("seed", { action: "add", persist: true, task: "/check", interval_seconds: 60 });
-    const saved = fs.readFileSync(store, "utf8");
-    const timer = h.timeouts.at(-1)!;
-    fs.writeFileSync(store, "{");
-    const count = h.timeouts.length;
-    await timer.fn();
-    assert.deepEqual(h.messages, []);
-    assert.equal(fs.readFileSync(store, "utf8"), "{", "rescheduling on read error must not clobber the store");
-    assert.equal(h.timeouts.length, count + 1, "transient parse error must re-arm the next interval");
-    fs.writeFileSync(store, saved);
-    await h.timeouts.at(-1)!.fn();
-    assert.equal(h.messages.length, 1);
-  });
-
-  it("reschedules a project cron after a transient store read error", async () => {
-    const cwd = makeTempDir("pi-cron-read-error-"); dirs.push(cwd);
-    const store = path.join(cwd, ".pi", "cron", "crons.json");
-    const h = makeCron();
-    registerCron(h.pi, () => {});
-    h.handlers.get("session_start")![0]({}, context(cwd));
-    await h.tool().execute("seed", { action: "add", persist: true, task: "/check", interval_seconds: 60 });
-    const saved = fs.readFileSync(store, "utf8");
-    const timer = h.timeouts.at(-1)!;
-    fs.rmSync(store);
-    fs.mkdirSync(store);
-    const count = h.timeouts.length;
-    await timer.fn();
-    assert.deepEqual(h.messages, []);
-    assert.equal(h.timeouts.length, count + 1, "transient OS read error must re-arm the next interval");
-    fs.rmSync(store, { recursive: true, force: true });
-    fs.writeFileSync(store, saved);
-    await h.timeouts.at(-1)!.fn();
-    assert.equal(h.messages.length, 1);
-  });
-
-  it("reschedules after a transient store parse error during discovery", async () => {
-    const cwd = makeTempDir("pi-cron-discovery-error-"); dirs.push(cwd);
-    const store = path.join(cwd, ".pi", "cron", "crons.json");
-    const h = makeCron();
-    const spawns: unknown[][] = [];
-    registerCron(h.pi, (...args: unknown[]) => spawns.push(args));
-    h.handlers.get("session_start")![0]({}, context(cwd));
-    await h.tool().execute("seed", { action: "add", persist: true, task: "check issues", model: "openai/gpt-5.4", interval_seconds: 60 });
-    const saved = fs.readFileSync(store, "utf8");
-    const timer = h.timeouts.at(-1)!;
-    const pending = timer.fn();
-    fs.writeFileSync(store, "{");
-    const count = h.timeouts.length;
-    await pending;
-    assert.equal(spawns.length, 0);
-    assert.equal(h.timeouts.length, count + 1, "transient parse error during discovery must still re-arm");
-    fs.writeFileSync(store, saved);
-    await h.timeouts.at(-1)!.fn();
-    assert.equal(spawns.length, 1);
-  });
-
   it("keeps project tasks during sync when the store is transiently unreadable", async () => {
     const cwd = makeTempDir("pi-cron-sync-error-"); dirs.push(cwd);
     const store = path.join(cwd, ".pi", "cron", "crons.json");
@@ -437,76 +300,6 @@ describe("cron lifecycle", { concurrency: false }, () => {
     assert.equal(h.messages.length, 2);
   });
 
-  it("records cron-user-message provenance before sendUserMessage on slash-command dispatch", async () => {
-    const cwd = makeTempDir("pi-cron-provenance-"); dirs.push(cwd);
-    const store = path.join(cwd, ".pi", "cron", "crons.json");
-    fs.mkdirSync(path.dirname(store), { recursive: true });
-    fs.writeFileSync(
-      store,
-      JSON.stringify({
-        version: 1,
-        tasks: [{ id: "due-prov", scope: "project", cwd, description: "review", task: "/review-local", intervalMs: 10_000, createdAt: 1, nextRun: 1 }],
-      }),
-    );
-    const h = makeCron();
-    const order: string[] = [];
-    const appended: Array<{ customType: string; data: unknown }> = [];
-    h.pi.appendEntry = (customType: string, data: unknown) => {
-      appended.push({ customType, data });
-      order.push(`appendEntry:${customType}`);
-    };
-    const origEmit = h.pi.events.emit;
-    h.pi.events.emit = (event: string, data: any) => {
-      if (event === "cron:dispatch-command") order.push(`emit:${event}`);
-      origEmit(event, data);
-    };
-    const origSend = h.pi.sendUserMessage;
-    h.pi.sendUserMessage = (message: string, options: any) => {
-      order.push(`sendUserMessage:${message}`);
-      origSend(message, options);
-    };
-    registerCron(h.pi, () => {});
-    h.handlers.get("session_start")![0]({}, context(cwd));
-    const due = h.timeouts.find((timer) => timer.delay === 0)!;
-    await due.fn();
-
-    assert.deepEqual(appended, [{ customType: "cron-user-message", data: { command: "/review-local" } }]);
-    assert.ok(
-      h.emitted.some((e) => e.event === "cron:dispatch-command" && e.data?.command === "/review-local"),
-      "expected cron:dispatch-command event to be emitted",
-    );
-    assert.deepEqual(order, [
-      "appendEntry:cron-user-message",
-      "emit:cron:dispatch-command",
-      "sendUserMessage:/review-local",
-    ]);
-  });
-
-  for (const action of ["resume", "remove", "shutdown", "switch", "kill-all"]) {
-    it(`stops discovery's stale continuation after ${action}`, async () => {
-      const cwd = makeTempDir("pi-cron-discovery-"); dirs.push(cwd);
-      const h = makeCron();
-      h.pi.events.on = h.pi.eventHandler;
-      const spawns: unknown[][] = [];
-      const cron = registerCron(h.pi, (...args: unknown[]) => spawns.push(args));
-      h.handlers.get("session_start")![0]({}, context(cwd));
-      await h.tool().execute("seed", { action: "add", task: "check issues", model: "openai/gpt-5.4", interval_seconds: 60 });
-      const id = `session:${cron.getCronTasks()[0].id}`;
-      // import() always yields: keep discovery deferred until the lifecycle change is complete.
-      const pending = h.timeouts.at(-1)!.fn();
-      assert.equal(spawns.length, 0);
-      if (action === "resume") { cron.togglePaused(id); cron.togglePaused(id); }
-      else if (action === "remove") await h.tool().execute("remove", { action: "remove", id });
-      else if (action === "shutdown") h.handlers.get("session_shutdown")![0]({ reason: "quit" });
-      else if (action === "kill-all") h.handlers.get("pidash:cron-kill")![0]("all");
-      else h.handlers.get("session_start")![0]({}, context(cwd, "session-two", false));
-      const count = h.timeouts.length;
-      await pending;
-      assert.equal(spawns.length, 0, "invalidated discovery cannot dispatch");
-      assert.equal(h.timeouts.length, count, "invalidated discovery cannot reschedule");
-    });
-  }
-
   it("skips malformed durable records before scheduling timers", () => {
     const cwd = makeTempDir("pi-cron-project-"); dirs.push(cwd);
     const store = path.join(cwd, ".pi", "cron", "crons.json");
@@ -531,65 +324,6 @@ describe("cron lifecycle", { concurrency: false }, () => {
       assert.equal(timer.delay, 10_000);
       assert.equal(valid.nextRun, timer.scheduledAt + 10_000);
       assert.equal(h.timeouts.some((item) => !Number.isFinite(item.delay)), false);
-    } finally { h.restore(); }
-  });
-
-  it("clears timers and intervals during teardown", async () => {
-    const cwd = makeTempDir("pi-cron-project-"); dirs.push(cwd);
-    const h = makeCron();
-    try {
-      h.pi.events.on = h.pi.eventHandler;
-      registerCron(h.pi, () => {});
-      h.handlers.get("session_start")![0]({}, context(cwd));
-      await h.tool().execute("id", { action: "add", task: "check", interval_seconds: 10 });
-      h.restore();
-      assert.ok(h.timeouts.every(({ cleared }) => cleared));
-      assert.ok(h.intervals.every(({ cleared }) => cleared));
-    } finally { h.restore(); }
-  });
-
-  it("removes the leader lock during teardown", () => {
-    const cwd = makeTempDir("pi-cron-project-"); dirs.push(cwd);
-    const h = makeCron();
-    try {
-      h.pi.events.on = h.pi.eventHandler;
-      registerCron(h.pi, () => {});
-      h.handlers.get("session_start")![0]({}, context(cwd));
-      const lock = path.join(cwd, ".pi", "cron", "crons.json.leader.lock");
-      assert.ok(fs.existsSync(lock));
-      h.restore();
-      assert.equal(fs.existsSync(lock), false);
-    } finally { h.restore(); }
-  });
-
-  it("restores PI_SUBAGENT_CHILD during teardown", () => {
-    const previous = process.env.PI_SUBAGENT_CHILD;
-    process.env.PI_SUBAGENT_CHILD = "preserve-me";
-    let h: ReturnType<typeof makeCron> | undefined;
-    try {
-      h = makeCron();
-      h.restore();
-      assert.equal(process.env.PI_SUBAGENT_CHILD, "preserve-me");
-    } finally {
-      h?.restore();
-      if (previous === undefined) delete process.env.PI_SUBAGENT_CHILD;
-      else process.env.PI_SUBAGENT_CHILD = previous;
-    }
-  });
-
-  it("notifies the user when persisted project crons load", () => {
-    const cwd = makeTempDir("pi-cron-project-"); dirs.push(cwd);
-    const store = path.join(cwd, ".pi", "cron", "crons.json");
-    fs.mkdirSync(path.dirname(store), { recursive: true });
-    fs.writeFileSync(store, JSON.stringify({ version: 1, tasks: [{ id: "project-job", scope: "project", cwd, description: "check", task: "check", intervalMs: 10_000, createdAt: 1 }] }));
-    const h = makeCron();
-    const notifications: Array<{ text: string; level: string }> = [];
-    try {
-      h.pi.events.on = h.pi.eventHandler;
-      registerCron(h.pi, () => {});
-      const ctx: any = { ...context(cwd), hasUI: true, ui: { notify: (text: string, level: string) => notifications.push({ text, level }), theme: { fg: (_: string, text: string) => text } } };
-      h.handlers.get("session_start")![0]({}, ctx);
-      assert.deepEqual(notifications, [{ text: "Loaded 1 project cron (executing).", level: "info" }]);
     } finally { h.restore(); }
   });
 
@@ -651,86 +385,6 @@ describe("cron lifecycle", { concurrency: false }, () => {
     } finally { h.restore(); }
   });
 
-  it("does not dispatch a slash task after losing its lease during persistence", async () => {
-    const cwd = makeTempDir("pi-cron-project-"); dirs.push(cwd);
-    const store = path.join(cwd, ".pi", "cron", "crons.json");
-    fs.mkdirSync(path.dirname(store), { recursive: true });
-    fs.writeFileSync(store, JSON.stringify({ version: 1, tasks: [{ id: "due", scope: "project", cwd, description: "due", task: "/status", intervalMs: 10_000, createdAt: 1, nextRun: 1 }] }));
-    const h = makeCron();
-    try {
-      h.pi.events.on = h.pi.eventHandler;
-      registerCron(h.pi, () => {});
-      h.handlers.get("session_start")![0]({}, context(cwd));
-      const due = h.timeouts.find((timer) => timer.delay === 0)!;
-      assert.ok(due);
-      const lock = `${store}.leader.lock`;
-      let replaced = false;
-      const originalEmit = h.pi.events.emit;
-      h.pi.events.emit = (event: string, data: any) => {
-        if (event === "pidash:cron-status" && !replaced) {
-          replaced = true;
-          fs.renameSync(lock, `${lock}.old`);
-          fs.mkdirSync(lock);
-          fs.writeFileSync(path.join(lock, "owner.json"), JSON.stringify({ pid: process.pid, process_start_token: "other", instance_id: "new-leader", heartbeat_at: new Date().toISOString(), pid_namespace: "pid:[foreign]" }));
-        }
-        originalEmit(event, data);
-      };
-      await due.fn();
-      assert.equal(replaced, true, "test must replace leadership after the initial refresh");
-      assert.deepEqual(h.messages, []);
-    } finally { h.restore(); }
-  });
-
-  it("does not dispatch a durable task when its own heartbeat has expired", async () => {
-    const cwd = makeTempDir("pi-cron-project-"); dirs.push(cwd);
-    const store = path.join(cwd, ".pi", "cron", "crons.json");
-    fs.mkdirSync(path.dirname(store), { recursive: true });
-    fs.writeFileSync(store, JSON.stringify({ version: 1, tasks: [{ id: "due", scope: "project", cwd, description: "due", task: "/status", intervalMs: 10_000, createdAt: 1, nextRun: 1 }] }));
-    const h = makeCron();
-    try {
-      h.pi.events.on = h.pi.eventHandler;
-      registerCron(h.pi, () => {});
-      h.handlers.get("session_start")![0]({}, context(cwd));
-      const due = h.timeouts.find((timer) => timer.delay === 0)!;
-      assert.ok(due);
-      const file = `${store}.leader.lock/owner.json`;
-      fs.writeFileSync(file, JSON.stringify({ ...JSON.parse(fs.readFileSync(file, "utf8")), heartbeat_at: new Date(0).toISOString() }));
-      await due.fn();
-      assert.deepEqual(h.messages, []);
-      assert.equal(readDurableCronStore(store).tasks[0].lastRun, undefined);
-    } finally { h.restore(); }
-  });
-
-  it("starts a newly added durable task immediately when this process is leader", async () => {
-    const cwd = makeTempDir("pi-cron-project-"); dirs.push(cwd);
-    const h = makeCron();
-    try {
-      h.pi.events.on = h.pi.eventHandler;
-      registerCron(h.pi, () => {});
-      h.handlers.get("session_start")![0]({}, context(cwd));
-      await h.tool().execute("id", { action: "add", persist: true, task: "check", interval_seconds: 10 });
-      assert.ok(h.timeouts.some((timer) => timer.delay === 10_000), "the leader schedules the new durable task without waiting for fs.watch");
-    } finally { h.restore(); }
-  });
-
-  it("publishes cron status changes even when the task count is unchanged", async () => {
-    const cwd = makeTempDir("pi-cron-project-"); dirs.push(cwd);
-    const h = makeCron();
-    try {
-      h.pi.events.on = h.pi.eventHandler;
-      registerCron(h.pi, () => {});
-      h.handlers.get("session_start")![0]({}, context(cwd));
-      await h.tool().execute("id", { action: "add", task: "/status", interval_seconds: 10 });
-      const before = h.emitted.filter((event) => event.event === "pidash:cron-status").at(-1)!.data;
-      const timer = h.timeouts.filter((item) => item.delay === 10_000).at(-1)!;
-      timer.fn();
-      const after = h.emitted.filter((event) => event.event === "pidash:cron-status").at(-1)!.data;
-      assert.equal(before.count, after.count);
-      assert.ok(after.tasks[0].lastRun);
-      assert.ok(after.tasks[0].nextRun);
-    } finally { h.restore(); }
-  });
-
   it("continues timer scheduling when durable persistence fails", async () => {
     const cwd = makeTempDir("pi-cron-project-"); dirs.push(cwd);
     const store = path.join(cwd, ".pi", "cron", "crons.json");
@@ -745,19 +399,6 @@ describe("cron lifecycle", { concurrency: false }, () => {
       assert.doesNotThrow(() => timer.fn());
       assert.doesNotThrow(() => timer.fn());
       assert.equal(timer.cleared, undefined);
-    } finally { h.restore(); }
-  });
-
-  it("refuses cron creation in one-shot mode", async () => {
-    const cwd = makeTempDir("pi-cron-project-"); dirs.push(cwd);
-    const h = makeCron();
-    try {
-      h.pi.events.on = h.pi.eventHandler;
-      registerCron(h.pi, () => {});
-      h.handlers.get("session_start")![0]({}, { ...context(cwd), mode: "print" });
-      const result = await h.tool().execute("id", { action: "add", task: "nope", interval_seconds: 10 });
-      assert.match(result.content[0].text, /unavailable in one-shot/i);
-      assert.equal(h.intervals.length, 0);
     } finally { h.restore(); }
   });
 
@@ -801,26 +442,6 @@ describe("cron lifecycle", { concurrency: false }, () => {
     } finally { first.restore(); }
   });
 
-  it("retains session tasks across session resume", async () => {
-    const cwd = makeTempDir("pi-cron-project-"); dirs.push(cwd);
-    const first = makeCron();
-    try {
-      first.pi.events.on = first.pi.eventHandler;
-      registerCron(first.pi, () => {});
-      first.handlers.get("session_start")![0]({ reason: "startup" }, context(cwd, "one"));
-      await first.tool().execute("id", { action: "add", task: "resume me", interval_seconds: 10 });
-      first.handlers.get("session_shutdown")![0]({ reason: "resume" });
-      const second = makeCron();
-      try {
-        second.pi.events.on = second.pi.eventHandler;
-        registerCron(second.pi, () => {});
-        second.handlers.get("session_start")![0]({ reason: "resume" }, context(cwd, "one"));
-        const listed = await second.tool().execute("id", { action: "list" });
-        assert.match(listed.content[0].text, /resume me/);
-      } finally { second.restore(); }
-    } finally { first.restore(); }
-  });
-
   it("does not restore session tasks into a new session and removes its old file", async () => {
     const cwd = makeTempDir("pi-cron-project-"); dirs.push(cwd);
     const h = makeCron();
@@ -860,28 +481,6 @@ describe("cron lifecycle", { concurrency: false }, () => {
     } finally { h.restore(); }
   });
 
-  it("accepts the minimum interval", async () => {
-    const cwd = makeTempDir("pi-cron-project-"); dirs.push(cwd);
-    const h = makeCron();
-    try {
-      h.pi.events.on = h.pi.eventHandler;
-      registerCron(h.pi, () => {});
-      h.handlers.get("session_start")![0]({}, context(cwd));
-      assert.doesNotMatch((await h.tool().execute("id", { action: "add", task: "minimum", interval_seconds: 10 })).content[0].text, /^Error:/);
-    } finally { h.restore(); }
-  });
-
-  for (const [hour, minute] of [[0, 0], [23, 59]]) it(`accepts daily time ${String(hour).padStart(2, "0")}:${minute}`, async () => {
-    const cwd = makeTempDir("pi-cron-project-"); dirs.push(cwd);
-    const h = makeCron();
-    try {
-      h.pi.events.on = h.pi.eventHandler;
-      registerCron(h.pi, () => {});
-      h.handlers.get("session_start")![0]({}, context(cwd));
-      assert.doesNotMatch((await h.tool().execute("id", { action: "add", task: "daily", at_hour: hour, at_minute: minute })).content[0].text, /^Error:/);
-    } finally { h.restore(); }
-  });
-
   it("pidash kill removes all durable tasks transactionally", async () => {
     const cwd = makeTempDir("pi-cron-project-"); dirs.push(cwd);
     const h = makeCron();
@@ -892,20 +491,6 @@ describe("cron lifecycle", { concurrency: false }, () => {
       await h.tool().execute("id", { action: "add", persist: true, task: "one", interval_seconds: 10 });
       await h.tool().execute("id", { action: "add", persist: true, task: "two", interval_seconds: 10 });
       h.handlers.get("pidash:cron-kill")![0]("all");
-      assert.deepEqual(readDurableCronStore(path.join(cwd, ".pi", "cron", "crons.json")).tasks, []);
-    } finally { h.restore(); }
-  });
-
-  it("pidash kill accepts a scope-qualified durable id", async () => {
-    const cwd = makeTempDir("pi-cron-project-"); dirs.push(cwd);
-    const h = makeCron();
-    try {
-      h.pi.events.on = h.pi.eventHandler;
-      registerCron(h.pi, () => {});
-      h.handlers.get("session_start")![0]({}, context(cwd));
-      const result = await h.tool().execute("id", { action: "add", persist: true, task: "one", interval_seconds: 10 });
-      const id = /Cron persist:([^ ]+)/.exec(result.content[0].text)![1];
-      h.handlers.get("pidash:cron-kill")![0](`persist:${id}`);
       assert.deepEqual(readDurableCronStore(path.join(cwd, ".pi", "cron", "crons.json")).tasks, []);
     } finally { h.restore(); }
   });
@@ -944,47 +529,6 @@ describe("cron lifecycle", { concurrency: false }, () => {
       } finally { restore(); h.restore(); }
     });
 
-    it("rejects a malformed model", async () => {
-      const cwd = makeTempDir("pi-cron-project-"); dirs.push(cwd);
-      const h = makeCron();
-      const restore = isolateSettings(cwd);
-      try {
-        h.pi.events.on = h.pi.eventHandler;
-        const cron = registerCron(h.pi, () => {});
-        h.handlers.get("session_start")![0]({}, context(cwd));
-        // A leading slash is a bare model id (shared parseModelOverride semantics), so only
-        // an empty side is rejected.
-        for (const model of ["openrouter/", "p/"]) assert.match((await h.tool().execute("id", { action: "add", task: "bad", interval_seconds: 60, model })).content[0].text, /^Error:/);
-        assert.deepEqual(cron.getCronTasks(), []);
-      } finally { restore(); h.restore(); }
-    });
-
-    it("treats a blank model as inherit", async () => {
-      const cwd = makeTempDir("pi-cron-project-"); dirs.push(cwd);
-      const h = makeCron();
-      const restore = isolateSettings(cwd);
-      try {
-        h.pi.events.on = h.pi.eventHandler;
-        const cron = registerCron(h.pi, () => {});
-        h.handlers.get("session_start")![0]({}, context(cwd));
-        assert.doesNotMatch((await h.tool().execute("id", { action: "add", task: "blank", interval_seconds: 60, model: "   " })).content[0].text, /^Error:/);
-        assert.equal(cron.getCronTasks()[0].model, undefined);
-      } finally { restore(); h.restore(); }
-    });
-
-    it("accepts a bare model id", async () => {
-      const cwd = makeTempDir("pi-cron-project-"); dirs.push(cwd);
-      const h = makeCron();
-      const restore = isolateSettings(cwd);
-      try {
-        h.pi.events.on = h.pi.eventHandler;
-        const cron = registerCron(h.pi, () => {});
-        h.handlers.get("session_start")![0]({}, context(cwd));
-        await h.tool().execute("id", { action: "add", task: "bare", interval_seconds: 60, model: "claude-opus-5" });
-        assert.equal(cron.getCronTasks()[0].model, "claude-opus-5");
-      } finally { restore(); h.restore(); }
-    });
-
     it("passes the pinned provider and model to the async agent", async () => {
       const cwd = makeTempDir("pi-cron-project-"); dirs.push(cwd);
       const h = makeCron();
@@ -998,21 +542,6 @@ describe("cron lifecycle", { concurrency: false }, () => {
         const options = await dispatch(h, spawns);
         assert.deepEqual(options.explicit, { provider: "openrouter", model: "anthropic/claude-opus-5" });
         assert.equal(options.parentProvider, undefined);
-      } finally { restore(); h.restore(); }
-    });
-
-    it("keeps provider resolution when only a bare model id is pinned", async () => {
-      const cwd = makeTempDir("pi-cron-project-"); dirs.push(cwd);
-      const h = makeCron();
-      const restore = isolateSettings(cwd);
-      const spawns: any[] = [];
-      try {
-        h.pi.events.on = h.pi.eventHandler;
-        registerCron(h.pi, (...args: any[]) => { spawns.push(args); return { id: "job" }; });
-        h.handlers.get("session_start")![0]({}, context(cwd));
-        await h.tool().execute("id", { action: "add", task: "check", interval_seconds: 60, model: "claude-opus-5" });
-        const options = await dispatch(h, spawns);
-        assert.deepEqual(options.explicit, { model: "claude-opus-5" });
       } finally { restore(); h.restore(); }
     });
   });

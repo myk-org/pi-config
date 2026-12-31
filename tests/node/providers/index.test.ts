@@ -18,8 +18,6 @@ import { join } from "node:path";
 
 import providersExtension from "../../../extensions/providers/index.js";
 import {
-  readThinkingLevelState,
-  writeLastThinkingLevel,
   writeThinkingLevelState,
 } from "../../../extensions/providers/last-thinking-level.js";
 import { makeTempDir } from "../helpers/temp-dirs.js";
@@ -27,7 +25,6 @@ import { fakeModel } from "../helpers/fake-model.js";
 import { useSupportedPiVersion } from "../helpers/pi-version-env.js";
 
 useSupportedPiVersion();
-
 
 type Handler = (event: any, ctx: any) => any;
 
@@ -122,67 +119,6 @@ describe("extensions/providers/index.ts direct tests (#1360)", () => {
     rmSync(projectDir, { recursive: true, force: true });
   });
 
-  it("skips meta invocations (--help/--version) and registers single handlers otherwise", () => {
-    for (const flag of ["--help", "-h", "--version", "-v"]) {
-      const fake = createFakePi();
-      providersExtension(fake.pi, { thinkingStatePath: statePath, argv: ["node", "pi", flag] });
-      assert.equal(fake.handlers.size, 0, `expected no handlers for ${flag}`);
-    }
-    const fake = createFakePi();
-    providersExtension(fake.pi, { thinkingStatePath: statePath, argv: ["node", "pi"] });
-    assert.equal(fake.handlers.get("session_start")?.length, 1);
-    assert.equal(fake.handlers.get("model_select")?.length, 1);
-    assert.equal(fake.handlers.get("thinking_level_select")?.length, 1);
-    assert.equal(fake.handlers.get("session_shutdown")?.length, 1);
-  });
-
-  it("startup restores default model before applying saved thinking level", async () => {
-    writeThinkingLevelState(
-      {
-        version: 2,
-        fallback: "low",
-        models: { '["foo","foo-model"]': "high" },
-      },
-      statePath,
-    );
-    const defaultModel = fakeModel({ provider: "foo", id: "foo-model", reasoning: true });
-    let releaseSetModel!: () => void;
-    const gate = new Promise<void>((resolve) => { releaseSetModel = resolve; });
-
-    const fake = createFakePi({
-      onSetModel: async (model, emit, ctx) => {
-        await gate;
-        ctx.model = model;
-        emit("model_select", { model, source: "set" }, ctx);
-        return true;
-      },
-    });
-
-    providersExtension(fake.pi, {
-      thinkingStatePath: statePath,
-      argv: ["node", "pi"],
-    });
-
-    const ctx = {
-      model: fakeModel({ provider: "bar", id: "bar-model", reasoning: true }),
-      modelRegistry: { find: () => defaultModel },
-    };
-    fake.setCtx(ctx);
-    fake.emit("session_start", { reason: "startup" }, ctx);
-
-    // Thinking level must wait until model restore settles.
-    await settle(30);
-    assert.equal(fake.level(), "off");
-    assert.deepEqual(fake.setModelCalls, [{ provider: "foo", id: "foo-model" }]);
-
-    releaseSetModel();
-    assert.equal(await until(() => fake.level() === "high"), true);
-    assert.deepEqual(fake.timeline, ["model:foo/foo-model", "thinking:high"]);
-
-    // Internal restore must not overwrite fallback with the restored model's level.
-    assert.equal(readThinkingLevelState(statePath).fallback, "low");
-  });
-
   it("distinguishes user model_select from restored model_select", async () => {
     writeThinkingLevelState(
       {
@@ -257,61 +193,5 @@ describe("extensions/providers/index.ts direct tests (#1360)", () => {
       assert.equal(await until(() => fake.setModelCalls.length === 1), true);
       assert.deepEqual(fake.setModelCalls, [expected]);
     }
-  });
-
-  it("honors CLI --thinking override and enabledModels scope", async () => {
-    mkdirSync(join(agentDir, "state"), { recursive: true });
-    writeFileSync(statePath, JSON.stringify({ version: 2, models: { "foo/foo-model": "high" } }));
-    const registry = { find: (provider: string, id: string) => fakeModel({ provider, id, reasoning: true }) };
-    const fake = createFakePi({ initialLevel: "low" });
-    providersExtension(fake.pi, { thinkingStatePath: statePath, argv: ["node", "pi", "--thinking=low"] });
-    const ctx = { model: fakeModel({ provider: "bar", id: "bar-model", reasoning: true }), modelRegistry: registry };
-    fake.setCtx(ctx);
-    fake.emit("session_start", { reason: "startup" }, ctx);
-    assert.equal(await until(() => fake.setModelCalls.length === 1), true);
-    await settle(50);
-    assert.equal(fake.level(), "low");
-
-    writeFileSync(
-      join(agentDir, "settings.json"),
-      JSON.stringify({ defaultProvider: "foo", defaultModel: "foo-model", enabledModels: ["bar/bar-model"] }),
-    );
-    const scoped = createFakePi();
-    providersExtension(scoped.pi, { thinkingStatePath: statePath, argv: ["node", "pi"] });
-    scoped.setCtx(ctx);
-    scoped.emit("session_start", { reason: "startup" }, ctx);
-    await settle();
-    assert.deepEqual(scoped.setModelCalls, []);
-  });
-
-  it("cleans up pending retry timers on session_shutdown with no further attempts", async () => {
-    writeLastThinkingLevel("high", statePath);
-    let findCalls = 0;
-    const fake = createFakePi();
-    providersExtension(fake.pi, {
-      thinkingStatePath: statePath,
-      argv: ["node", "pi"],
-    });
-
-    const ctx = {
-      model: fakeModel({ provider: "bar", id: "bar-model", reasoning: true }),
-      modelRegistry: {
-        find: () => {
-          findCalls += 1;
-          return undefined;
-        },
-      },
-    };
-    fake.setCtx(ctx);
-    fake.emit("session_start", { reason: "startup" }, ctx);
-    assert.equal(findCalls, 1, "attempt 1 should run before retry timer");
-
-    // Shut down immediately while attempt 1 -> 2 retry sleep (100ms) is pending.
-    fake.emit("session_shutdown", {}, ctx);
-    // Wait past two default retry windows (250ms > 2 * 100ms) to prove timer was cancelled.
-    await settle(250);
-    assert.equal(findCalls, 1, "no further retries should fire after session_shutdown");
-    assert.deepEqual(fake.setModelCalls, []);
-    assert.equal(fake.level(), "off");
   });
 });

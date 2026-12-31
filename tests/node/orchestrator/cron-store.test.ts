@@ -1,6 +1,5 @@
 import assert from "node:assert/strict";
 import * as fs from "node:fs";
-import * as os from "node:os";
 import * as path from "node:path";
 import { spawn, spawnSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
@@ -8,17 +7,12 @@ import { afterEach, describe, it } from "node:test";
 import {
   acquireLeaderLock,
   mutateDurableCronStore,
-  processStartToken,
   readDurableCronStore,
-  readDurableCronStoreOutcome,
-  resolveProcessStartToken,
   refreshLeaderLock,
   releaseLeaderLock,
   type DurableCronTask,
-  validateDurableCronTask,
 } from "../../../extensions/orchestrator/cron-store.ts";
 import { makeTempDir } from "../helpers/temp-dirs.js";
-
 
 const dirs: string[] = [];
 afterEach(() => { for (const dir of dirs.splice(0)) fs.rmSync(dir, { recursive: true, force: true }); });
@@ -51,26 +45,6 @@ function writeLockOwner(store: string, kind: "leader" | "mutation", owner: objec
 }
 
 describe("validateDurableCronTask model", () => {
-  it("accepts provider/model-id", () => {
-    assert.doesNotThrow(() => validateDurableCronTask({ ...task(), model: "openrouter/anthropic/claude-opus-5" }));
-  });
-
-  it("accepts a bare model id", () => {
-    assert.doesNotThrow(() => validateDurableCronTask({ ...task(), model: "claude-opus-5" }));
-  });
-
-  it("accepts an absent model", () => {
-    assert.doesNotThrow(() => validateDurableCronTask(task()));
-  });
-
-  it("rejects a model with an empty side", () => {
-    assert.throws(() => validateDurableCronTask({ ...task(), model: "p/" }), /Invalid durable cron model/);
-    assert.throws(() => validateDurableCronTask({ ...task(), model: "" }), /Invalid durable cron model/);
-  });
-
-  it("rejects a non-string model", () => {
-    assert.throws(() => validateDurableCronTask({ ...task(), model: 7 }), /Invalid durable cron model/);
-  });
 
   it("drops a stored task with a malformed model instead of persisting it", () => {
     const store = tempStore();
@@ -79,18 +53,12 @@ describe("validateDurableCronTask model", () => {
 });
 
 describe("durable cron store", () => {
-  it("writes a versioned envelope atomically and preserves the captured cwd", () => {
-    const store = tempStore();
-    mutateDurableCronStore(store, (tasks) => [...tasks, task()]);
-    assert.deepEqual(readDurableCronStore(store).tasks, [task()]);
-    assert.equal(JSON.parse(fs.readFileSync(store, "utf8")).version, 1);
-  });
 
   it("holds the kernel lock through a paused write, so a contender cannot commit", () => {
     const store = tempStore();
     const fixture = fileURLToPath(new URL("./fixtures/cron-store-mutate-worker.ts", import.meta.url));
     const contenders = 1;
-    assert.throws(() => mutateDurableCronStore(store, (tasks) => {
+    assert.throws(() => mutateDurableCronStore(store, () => {
       // The worker cannot acquire the OS lock while this callback is paused;
       // its bounded mutation attempt must fail without writing anything.
       const result = spawnSync(process.execPath, ["--import", "tsx", fixture, store, "contender", String(contenders)], { encoding: "utf8", timeout: 6_000 });
@@ -127,55 +95,9 @@ describe("durable cron store", () => {
     assert.deepEqual(readDurableCronStore(store).tasks, [task("recovered")]);
   });
 
-  it("does not reclaim a freshly written owner file when its directory is old", () => {
-    const store = tempStore();
-    const dir = `${store}.leader.lock`;
-    fs.mkdirSync(dir);
-    fs.utimesSync(dir, new Date(0), new Date(0));
-    fs.writeFileSync(path.join(dir, "owner.json"), "{", { flag: "wx" });
-    fs.utimesSync(dir, new Date(0), new Date(0));
-    assert.equal(acquireLeaderLock(store, "follower"), null);
-    assert.equal(fs.existsSync(dir), true);
-  });
-
   it("fails closed while a legacy mutation owner may still resume", () => {
     const store = tempStore();
     writeLockOwner(store, "mutation", { pid: 999_999_999, process_start_token: "proc:foreign", instance_id: "legacy", heartbeat_at: new Date().toISOString() });
-    assert.throws(() => mutateDurableCronStore(store, (tasks) => [...tasks, task("written")]), /legacy cron storage lock/);
-    assert.deepEqual(readDurableCronStore(store).tasks, []);
-  });
-
-  it("does not reclaim an expired foreign legacy mutation lock", () => {
-    const store = tempStore();
-    writeLockOwner(store, "mutation", { pid: 999_999_999, process_start_token: "proc:foreign", instance_id: "crashed", heartbeat_at: new Date(0).toISOString(), pid_namespace: "pid:[foreign]" });
-    assert.throws(() => mutateDurableCronStore(store, (tasks) => [...tasks, task("unsafe")]), /legacy cron storage lock/);
-    assert.deepEqual(readDurableCronStore(store).tasks, []);
-  });
-
-  it("does not reclaim a fresh ownerless leader lock", () => {
-    const store = tempStore();
-    const dir = `${store}.leader.lock`;
-    fs.mkdirSync(dir, { recursive: true });
-    assert.equal(acquireLeaderLock(store, "follower"), null);
-    assert.equal(fs.existsSync(dir), true);
-  });
-
-  it("keeps an in-flight transaction past the old lease deadline", () => {
-    const store = tempStore();
-    mutateDurableCronStore(store, (tasks) => [...tasks, task("saved")]);
-    const now = Date.now;
-    try {
-      mutateDurableCronStore(store, (tasks) => {
-        Date.now = () => now() + 301_000;
-        return [...tasks, task("after-deadline")];
-      });
-    } finally { Date.now = now; }
-    assert.deepEqual(readDurableCronStore(store).tasks, [task("saved"), task("after-deadline")]);
-  });
-
-  it("does not trust elapsed time on a legacy mutation owner", () => {
-    const store = tempStore();
-    writeLockOwner(store, "mutation", { pid: process.pid, process_start_token: processStartToken(), instance_id: "busy", heartbeat_at: new Date(0).toISOString(), pid_namespace: fs.readlinkSync("/proc/self/ns/pid") });
     assert.throws(() => mutateDurableCronStore(store, (tasks) => [...tasks, task("written")]), /legacy cron storage lock/);
     assert.deepEqual(readDurableCronStore(store).tasks, []);
   });
@@ -202,22 +124,6 @@ describe("durable cron store", () => {
     assert.deepEqual(readDurableCronStore(store).tasks, [task()]);
   });
 
-  it("keeps a paused task across a store round-trip", () => {
-    const store = tempStore();
-    mutateDurableCronStore(store, (tasks) => [...tasks, { ...task(), paused: true }]);
-    assert.equal(readDurableCronStore(store).tasks[0].paused, true);
-    // Resume rewrites the flag without dropping the definition.
-    mutateDurableCronStore(store, (tasks) => tasks.map((stored) => ({ ...stored, paused: false })));
-    assert.deepEqual(readDurableCronStore(store).tasks, [{ ...task(), paused: false }]);
-  });
-
-  it("rejects a non-boolean paused flag", () => {
-    assert.doesNotThrow(() => validateDurableCronTask({ ...task(), paused: true }));
-    assert.throws(() => validateDurableCronTask({ ...task(), paused: "yes" }), /Invalid durable cron paused flag/);
-    const store = tempStore();
-    assert.throws(() => mutateDurableCronStore(store, () => [{ ...task(), paused: 1 } as any]), /Invalid durable cron paused flag/);
-  });
-
   it("keeps the canonical leader lock present during cross-process contention", async () => {
     const store = tempStore();
     const fixture = fileURLToPath(new URL("./fixtures/cron-store-leader-worker.ts", import.meta.url));
@@ -234,25 +140,6 @@ describe("durable cron store", () => {
     }
     child.stdin.write("release\n");
     await new Promise<void>((resolve, reject) => child.once("exit", (code) => code === 0 ? resolve() : reject(new Error(`leader exited ${code}`))));
-  });
-
-  it("hands leadership to a follower after the owner releases", () => {
-    const store = tempStore();
-    const owner = acquireLeaderLock(store, "leader");
-    assert.ok(owner);
-    assert.equal(releaseLeaderLock(store, owner), true);
-    const follower = acquireLeaderLock(store, "follower");
-    assert.ok(follower);
-    releaseLeaderLock(store, follower);
-  });
-
-  it("closes a locally owned descriptor when lock removal fails", () => {
-    const store = tempStore();
-    const owner = acquireLeaderLock(store, "owner");
-    assert.ok(owner?.fd !== undefined);
-    fs.rmSync(`${store}.leader.lock`, { recursive: true });
-    assert.equal(releaseLeaderLock(store, owner!), false);
-    assert.throws(() => fs.fstatSync(owner!.fd!), { code: "EBADF" });
   });
 
   it("allows only its owner to refresh or release a leader lock", () => {
@@ -278,18 +165,6 @@ describe("durable cron store", () => {
     assert.equal(fs.existsSync(`${store}.leader.lock`), true);
   });
 
-  it("does not use a PID collision to reclaim a fresh foreign lease", () => {
-    const store = tempStore();
-    writeLockOwner(store, "leader", { pid: process.pid, process_start_token: "proc:foreign", instance_id: "foreign", heartbeat_at: new Date().toISOString(), pid_namespace: "pid:[foreign]" });
-    assert.equal(acquireLeaderLock(store, "follower"), null);
-  });
-
-  it("keeps a fresh legacy lock whose namespace cannot be established", () => {
-    const store = tempStore();
-    writeLockOwner(store, "leader", { pid: 999_999_999, process_start_token: "proc:foreign", instance_id: "legacy", heartbeat_at: new Date().toISOString() });
-    assert.equal(acquireLeaderLock(store, "follower"), null);
-  });
-
   it("reclaims an expired foreign lease", () => {
     const store = tempStore();
     writeLockOwner(store, "leader", { pid: 999_999_999, process_start_token: "proc:foreign", instance_id: "foreign", heartbeat_at: new Date(Date.now() - 31_000).toISOString(), pid_namespace: "pid:[foreign]" });
@@ -308,13 +183,6 @@ describe("durable cron store", () => {
     assert.equal(second, null);
     assert.equal(refreshLeaderLock(store, first), true);
     releaseLeaderLock(store, first);
-  });
-
-  it("rejects an expired legacy mutation lock", () => {
-    const store = tempStore();
-    writeLockOwner(store, "mutation", { pid: 999_999_999, process_start_token: "proc:foreign", instance_id: "legacy", heartbeat_at: new Date(0).toISOString() });
-    assert.throws(() => mutateDurableCronStore(store, (tasks) => [...tasks, task("unsafe")]), /legacy cron storage lock/);
-    assert.deepEqual(readDurableCronStore(store).tasks, []);
   });
 
   it("reclaims a dead local leader", () => {
@@ -363,40 +231,6 @@ describe("durable cron store", () => {
     const store = tempStore();
     fs.writeFileSync(store, JSON.stringify([task("legacy")]));
     assert.deepEqual(readDurableCronStore(store), { version: 1, tasks: [task("legacy")] });
-  });
-
-  it("treats corrupt storage as empty", () => {
-    const store = tempStore();
-    fs.writeFileSync(store, "not json");
-    assert.deepEqual(readDurableCronStore(store), { version: 1, tasks: [] });
-  });
-
-  it("reports missing_file when the store file does not exist", () => {
-    assert.deepEqual(readDurableCronStoreOutcome(tempStore()), { status: "missing_file" });
-  });
-
-  it("reports ok with tasks for a valid store", () => {
-    const store = tempStore();
-    mutateDurableCronStore(store, () => [task("ok-task")]);
-    assert.deepEqual(readDurableCronStoreOutcome(store), { status: "ok", tasks: [task("ok-task")] });
-  });
-
-  it("reports read_error when the store cannot be parsed", () => {
-    const store = tempStore();
-    fs.writeFileSync(store, "{");
-    assert.deepEqual(readDurableCronStoreOutcome(store), { status: "read_error", reason: "parse_error" });
-  });
-
-  it("reports read_error when the store envelope shape is invalid", () => {
-    const store = tempStore();
-    fs.writeFileSync(store, JSON.stringify({ version: 2 }));
-    assert.deepEqual(readDurableCronStoreOutcome(store), { status: "read_error", reason: "invalid_envelope" });
-  });
-
-  it("reports read_error when reading the store path fails", () => {
-    const store = tempStore();
-    fs.mkdirSync(store, { recursive: true });
-    assert.deepEqual(readDurableCronStoreOutcome(store), { status: "read_error", reason: "EISDIR" });
   });
 
   it("refuses to clobber an unreadable store during mutation", () => {

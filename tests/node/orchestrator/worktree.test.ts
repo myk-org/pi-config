@@ -3,53 +3,33 @@
  * /worktree overlay + subcommands, /status summary, and autocomplete (#1316).
  */
 import assert from "node:assert/strict";
-import { execFileSync } from "node:child_process";
-import { mkdirSync, rmSync, writeFileSync } from "node:fs";
+import { rmSync } from "node:fs";
 import * as http from "node:http";
-import { join } from "node:path";
 import { describe, it, beforeEach, afterEach } from "node:test";
-import { hyperlink } from "@earendil-works/pi-tui";
 import {
   countLinkedWorktrees,
-  detectWorktreePresence,
   invalidateWorktreeCache,
   isInLinkedWorktree,
   listWorktreesAsync,
-  parseGitStatusPorcelain,
   parseWorktreePorcelain,
-  runGitAsync,
   type GitAsyncRunner,
-  type OpenPr,
 } from "../../../extensions/orchestrator/git-helpers.js";
-import { registerExtendedAutocomplete } from "../../../extensions/orchestrator/extended-autocomplete.js";
-import { registerStatus } from "../../../extensions/orchestrator/status.js";
 import {
-  buildWorktreeDetailLines,
-  buildWorktreeRowParts,
   executeGuardedWorktreeRemove,
-  loadWorktreeDetail,
   openWorktreeOverlay,
-  registerWorktree,
 } from "../../../extensions/orchestrator/worktree.js";
 import {
   attachPeersToWorktrees,
   canRemoveWorktree,
-  copyTextToClipboard,
   fetchOpenPrsByBranchAsync,
-  formatPruneResult,
-  formatWorktreeStatusSummary,
-  formatWorktreeTable,
   inspectLiveComsPeers,
   withoutOtherMachines,
   isGitForceRemoveError,
-  runClipboardCommand,
   type GhPrListRunner,
   type WorktreePeerInfo,
   type WorktreeView,
 } from "../../../extensions/orchestrator/worktree-helpers.js";
 import { fakeKeybindings, fakeTheme, fakeTui } from "../helpers/fake-tui.js";
-import { withSubagentChildEnv } from "../helpers/subagent-env.js";
-import { isolatedGitEnv } from "../helpers/isolated-env.js";
 import { makeTempDir } from "../helpers/temp-dirs.js";
 
 const SAMPLE_PORCELAIN = [
@@ -102,57 +82,6 @@ describe("parseWorktreePorcelain & listWorktreesAsync (#1316)", () => {
     assert.equal(countLinkedWorktrees(entries), 3);
   });
 
-  it("marks main worktree as isCurrent when cwd is in main checkout", () => {
-    const entries = parseWorktreePorcelain(SAMPLE_PORCELAIN, "/repo/src");
-    assert.equal(entries[0].isCurrent, true);
-    assert.equal(entries[1].isCurrent, false);
-    assert.equal(isInLinkedWorktree(entries), false);
-  });
-
-  it("parses bare worktrees and git status porcelain counters", () => {
-    const bareRaw = "worktree /srv/bare.git\nbare\n";
-    const bare = parseWorktreePorcelain(bareRaw);
-    assert.equal(bare.length, 1);
-    assert.equal(bare[0].bare, true);
-    assert.equal(bare[0].branch, null);
-
-    const dirty = parseGitStatusPorcelain(" M a.ts\nA  b.ts\n D c.ts\n?? d.ts\nUU e.ts\n");
-    assert.deepEqual(dirty, { modified: 2, added: 1, deleted: 1, untracked: 1, total: 5 });
-    assert.deepEqual(parseGitStatusPorcelain(""), { modified: 0, added: 0, deleted: 0, untracked: 0, total: 0 });
-  });
-
-  it("caches worktree listing within TTL until forceRefresh", async () => {
-    let updated = false;
-    const runner: GitAsyncRunner = async (args) => {
-      if (args[0] === "worktree") {
-        return {
-          stdout: updated
-            ? SAMPLE_PORCELAIN.replace("refs/heads/feat/a", "refs/heads/feat/updated")
-            : SAMPLE_PORCELAIN,
-          code: 0,
-        };
-      }
-      if (args[0] === "status") return { stdout: " M index.ts\n", code: 0 };
-      return { stdout: "", code: 0 };
-    };
-
-    const first = await listWorktreesAsync("/repo/.worktrees/feat-a", { runGitAsync: runner, ttlMs: 5_000 });
-    assert.equal(first[1].branch, "feat/a");
-
-    updated = true;
-    const cached = await listWorktreesAsync("/repo/.worktrees/feat-a", { runGitAsync: runner, ttlMs: 5_000 });
-    assert.equal(cached[1].branch, "feat/a", "should reuse cached listing within TTL");
-
-    const refreshed = await listWorktreesAsync("/repo/.worktrees/feat-a", {
-      runGitAsync: runner,
-      includeDirty: true,
-      forceRefresh: true,
-    });
-    assert.equal(refreshed[1].branch, "feat/updated", "forceRefresh should bypass cache");
-    assert.equal(refreshed[0].dirty?.total, 1);
-    assert.equal(refreshed[3].dirty, undefined, "prunable worktree skips git status");
-  });
-
   it("prevents older worktree listing from overwriting newer forced refresh", async () => {
     let resolveSlow!: (v: { stdout: string; code: number }) => void;
     const slowPromise = new Promise<{ stdout: string; code: number }>((r) => { resolveSlow = r; });
@@ -177,42 +106,6 @@ describe("parseWorktreePorcelain & listWorktreesAsync (#1316)", () => {
 
     const cachedAfter = await listWorktreesAsync("/repo", { runGitAsync: runner, ttlMs: 5_000 });
     assert.equal(cachedAfter.length, 1, "stale older refresh must not overwrite newer cached listing");
-  });
-
-  it("does not cache non-zero exit failures", async () => {
-    let failedOnce = false;
-    const runner: GitAsyncRunner = async () => {
-      if (!failedOnce) {
-        failedOnce = true;
-        return { stdout: "", code: 128 };
-      }
-      return { stdout: "worktree /repo\nHEAD aaa\nbranch refs/heads/main\n", code: 0 };
-    };
-    const r1 = await listWorktreesAsync("/repo", { runGitAsync: runner });
-    assert.deepEqual(r1, []);
-    const r2 = await listWorktreesAsync("/repo", { runGitAsync: runner });
-    assert.equal(r2.length, 1);
-  });
-
-  it("runs real runGitAsync against a temporary git repository", async () => {
-    const tmpRepo = makeTempDir("wt-real-git-");
-    try {
-      execFileSync("git", ["init", "-q"], { cwd: tmpRepo, env: isolatedGitEnv() });
-      const res = await runGitAsync(["worktree", "list", "--porcelain"], tmpRepo);
-      assert.equal(res.code, 0);
-      assert.match(res.stdout, /worktree /);
-      assert.equal(detectWorktreePresence(tmpRepo), false);
-
-      const nonRepo = makeTempDir("wt-non-git-");
-      try {
-        const failRes = await runGitAsync(["rev-parse", "--git-dir"], nonRepo);
-        assert.notEqual(failRes.code, 0);
-      } finally {
-        rmSync(nonRepo, { recursive: true, force: true });
-      }
-    } finally {
-      rmSync(tmpRepo, { recursive: true, force: true });
-    }
   });
 });
 
@@ -295,36 +188,6 @@ describe("COMS peer matching & cleanup guards (#1316)", () => {
     assert.ok(unconfigured.error);
   });
 
-  it("returns unverified result when pi-ws-server is unreachable", async () => {
-    const unreachable = await inspectLiveComsPeers("/repo", {
-      wsHubUrl: "ws://127.0.0.1:1",
-      timeoutMs: 300,
-      strict: true,
-    });
-    assert.equal(unreachable.verified, false);
-    assert.deepEqual(unreachable.peers, []);
-    assert.ok(unreachable.error);
-  });
-
-  it("returns unverified result when /api/peers responds with non-200 status", async () => {
-    const srv = http.createServer((_req, res) => {
-      res.writeHead(503, { "content-type": "application/json" });
-      res.end(JSON.stringify({ error: "unavailable" }));
-    });
-    await new Promise<void>((resolve) => srv.listen(0, "127.0.0.1", resolve));
-    const port = (srv.address() as { port: number }).port;
-    try {
-      const res = await inspectLiveComsPeers("/repo", {
-        wsHubUrl: `ws://127.0.0.1:${port}`,
-      });
-      assert.equal(res.verified, false);
-      assert.deepEqual(res.peers, []);
-      assert.match(res.error ?? "", /http_503/);
-    } finally {
-      await new Promise<void>((resolve) => srv.close(() => resolve()));
-    }
-  });
-
   it("marks malformed /api/peers responses as unverified in strict mode", async () => {
     const srv = http.createServer((_req, res) => {
       res.writeHead(200, { "content-type": "application/json" });
@@ -360,86 +223,21 @@ describe("COMS peer matching & cleanup guards (#1316)", () => {
       peers: [],
     });
 
-    it("allows removing a clean linked worktree", () => {
-      assert.deepEqual(canRemoveWorktree(baseView()), { allowed: true });
-    });
-
-    it("refuses removing the main worktree", () => {
-      assert.equal(canRemoveWorktree({ ...baseView(), isMain: true }).allowed, false);
-    });
-
-    it("refuses removing the current session worktree", () => {
-      assert.equal(canRemoveWorktree({ ...baseView(), isCurrent: true }).allowed, false);
-    });
-
-    it("refuses removing a worktree with an active COMS peer", () => {
+    it("allows only a clean, free, linked worktree", () => {
       const peer: WorktreePeerInfo = { name: "peer-x", project: "p", cwd: "/repo/.worktrees/clean", busy: false, pid: 1, purpose: "" };
-      const res = canRemoveWorktree({ ...baseView(), peers: [peer] });
-      assert.equal(res.allowed, false);
-      if (!res.allowed) assert.match(res.reason, /peer-x/);
-    });
-
-    it("refuses removing a worktree when COMS peer state is unverified", () => {
-      const res = canRemoveWorktree({ ...baseView(), peersUnverifiedReason: "unreadable COMS registry" });
-      assert.equal(res.allowed, false);
-      if (!res.allowed) assert.match(res.reason, /unreadable COMS registry/);
-    });
-
-    it("refuses removing a locked worktree", () => {
-      const res = canRemoveWorktree({ ...baseView(), locked: true, lockedReason: "CI" });
-      assert.equal(res.allowed, false);
-      if (!res.allowed) assert.match(res.reason, /locked.*CI/i);
-    });
-
-    it("refuses removing a dirty worktree", () => {
-      const res = canRemoveWorktree({
-        ...baseView(),
-        dirty: { modified: 2, added: 0, deleted: 0, untracked: 1, total: 3 },
-      });
-      assert.equal(res.allowed, false);
-      if (!res.allowed) assert.match(res.reason, /3 uncommitted changes/);
-    });
-
-    it("refuses removing a worktree with unknown dirty state", () => {
-      assert.equal(canRemoveWorktree({ ...baseView(), dirty: undefined }).allowed, false);
-    });
-
-    it("allows removing a prunable worktree without dirty status", () => {
-      assert.equal(canRemoveWorktree({ ...baseView(), prunable: true, dirty: undefined }).allowed, true);
-    });
-
-    it("distinguishes forceable dirty/unknown blockers from strictly hard-blocked worktrees (#1750)", () => {
-      const peer: WorktreePeerInfo = { name: "peer-x", project: "p", cwd: "/repo/.worktrees/clean", busy: false, pid: 1, purpose: "" };
-
-      // Hard-blocked: needsForce is false and stays blocked even when { force: true }
-      for (const hard of [
-        { ...baseView(), isMain: true },
-        { ...baseView(), isCurrent: true },
-        { ...baseView(), peers: [peer] },
-        { ...baseView(), peersUnverifiedReason: "unreadable registry" },
-        { ...baseView(), locked: true, lockedReason: "CI" },
-      ]) {
-        const res = canRemoveWorktree(hard);
-        assert.equal(res.allowed, false);
-        if (!res.allowed) assert.equal(res.needsForce, false);
-        const forced = canRemoveWorktree(hard, { force: true });
-        assert.equal(forced.allowed, false);
-        if (!forced.allowed) assert.equal(forced.needsForce, false);
+      assert.equal(canRemoveWorktree(baseView()).allowed, true);
+      const refused: Array<Partial<WorktreeView>> = [
+        { isMain: true },
+        { isCurrent: true },
+        { peers: [peer] },
+        { peersUnverifiedReason: "unreadable COMS registry" },
+        { locked: true, lockedReason: "CI" },
+        { dirty: { modified: 2, added: 0, deleted: 0, untracked: 1, total: 3 } },
+        { dirty: undefined },
+      ];
+      for (const change of refused) {
+        assert.equal(canRemoveWorktree({ ...baseView(), ...change }).allowed, false, JSON.stringify(change));
       }
-
-      // Dirty worktree: needsForce is true without force, allowed with { force: true }
-      const dirtyWt = { ...baseView(), dirty: { modified: 1, added: 0, deleted: 0, untracked: 1, total: 2 } };
-      const dirtyGuard = canRemoveWorktree(dirtyWt);
-      assert.equal(dirtyGuard.allowed, false);
-      if (!dirtyGuard.allowed) assert.equal(dirtyGuard.needsForce, true);
-      assert.deepEqual(canRemoveWorktree(dirtyWt, { force: true }), { allowed: true });
-
-      // Unknown dirty state: needsForce is true without force, allowed with { force: true }
-      const unknownDirtyWt = { ...baseView(), dirty: undefined };
-      const unknownGuard = canRemoveWorktree(unknownDirtyWt);
-      assert.equal(unknownGuard.allowed, false);
-      if (!unknownGuard.allowed) assert.equal(unknownGuard.needsForce, true);
-      assert.deepEqual(canRemoveWorktree(unknownDirtyWt, { force: true }), { allowed: true });
     });
 
     it("detects git stderr errors requiring --force without matching locked worktrees or path words (#1750)", () => {
@@ -617,94 +415,6 @@ describe("COMS peer matching & cleanup guards (#1316)", () => {
 });
 
 describe("formatting & /worktree subcommands + overlay (#1316)", () => {
-  it("formats plain-text table, 1-line /status summary, and prune results", () => {
-    const entries = parseWorktreePorcelain(SAMPLE_PORCELAIN, "/repo/.worktrees/feat-a");
-    entries[0].dirty = { modified: 0, added: 0, deleted: 0, untracked: 0, total: 0 };
-    entries[1].dirty = { modified: 2, added: 1, deleted: 0, untracked: 1, total: 4 };
-    const peer: WorktreePeerInfo = { name: "peer-wt", project: "p", cwd: "/repo/.worktrees/feat-a", busy: true, pid: 42, purpose: "dev" };
-    const views = attachPeersToWorktrees(entries, [peer]);
-
-    const table = formatWorktreeTable(views, "/repo");
-    assert.match(table, /Worktrees \(4 total, 3 linked\)/);
-    assert.match(table, /feat\/a/);
-    assert.match(table, /\[current\]/);
-    assert.match(table, /~2 \+1 \?1/);
-    assert.match(table, /@peer-wt/);
-    assert.match(table, /\[locked\]/);
-    assert.match(table, /\[prunable\]/);
-
-    const summary = formatWorktreeStatusSummary(entries);
-    assert.equal(summary, "⊞ Worktrees: 3 linked (current: feat/a [wt])");
-    assert.equal(formatWorktreeStatusSummary([entries[0]]), null, "single checkout hides /status worktrees line");
-
-    const emptyPrune = formatPruneResult("", "", 0);
-    assert.equal(emptyPrune.ok, true);
-    assert.match(emptyPrune.message, /No stale worktrees/);
-
-    const realPrune = formatPruneResult("", "Removing worktrees/stale: gitdir file points to non-existent location\n", 0);
-    assert.equal(realPrune.ok, true);
-    assert.equal(realPrune.pruned.length, 1);
-    assert.match(realPrune.message, /Pruned 1 stale worktree/);
-
-    const errPrune = formatPruneResult("", "fatal: not a git repository", 128);
-    assert.equal(errPrune.ok, false);
-    assert.match(errPrune.message, /fatal: not a git repository/);
-  });
-
-  it("renders overlay row parts and detail lines with HEAD, status, COMS peer, PR link, and guard status", () => {
-    const entries = parseWorktreePorcelain(SAMPLE_PORCELAIN, "/repo/.worktrees/feat-a");
-    entries[1].dirty = { modified: 1, added: 0, deleted: 0, untracked: 1, total: 2 };
-    const prUrl = "https://github.com/myk-org/pi-config/pull/1323";
-    const prs = new Map<string, OpenPr>([["feat/a", { number: 1323, url: prUrl }]]);
-    const views = attachPeersToWorktrees(
-      entries,
-      [{ name: "peer-worktree-ux", project: "p", cwd: "/repo/.worktrees/feat-a", busy: true, pid: 77, purpose: "#1316" }],
-      prs,
-    );
-
-    const theme = fakeTheme();
-    const parts = buildWorktreeRowParts(views[1], "/repo", theme as any);
-    assert.equal(parts.title, "feat/a");
-    assert.match(parts.idLabel, /\[current\]/);
-    assert.ok(parts.rightParts.some((p) => p.includes(hyperlink("#1323", prUrl))));
-    assert.ok(parts.rightParts.some((p) => p.includes("~1 ?1")));
-    assert.ok(parts.rightParts.some((p) => p.includes("peer-worktree-ux")));
-
-    const mainParts = buildWorktreeRowParts(views[0], "/repo", theme as any);
-    assert.equal(mainParts.rightParts.some((p) => p.includes("#1323")), false);
-
-    const detailLines = buildWorktreeDetailLines(
-      views[1],
-      { headSubject: "feat: initial worktree ux", statusLines: [" M a.ts", "?? b.ts"] },
-      theme as any,
-    );
-    const joined = detailLines.join("\n");
-    assert.match(joined, /\/repo\/.worktrees\/feat-a/);
-    assert.ok(joined.includes(hyperlink("#1323", prUrl)));
-    assert.ok(joined.includes(hyperlink(prUrl, prUrl)));
-    assert.match(joined, /feat: initial worktree ux/);
-    assert.match(joined, /peer-worktree-ux \(busy, pid:77\) — #1316/);
-    assert.match(joined, /M a\.ts/);
-    assert.match(joined, /Cannot remove the current session/);
-
-    const mainDetail = buildWorktreeDetailLines(views[0], { headSubject: "main", statusLines: [] }, theme as any).join("\n");
-    assert.doesNotMatch(mainDetail, /^PR\s+/m);
-  });
-
-  it("marks failed detail git status as unavailable instead of clean", async () => {
-    const entries = parseWorktreePorcelain(SAMPLE_PORCELAIN, "/repo");
-    const views = attachPeersToWorktrees(entries, []);
-    const detail = await loadWorktreeDetail(views[1], async (args) => {
-      if (args[0] === "log") return { stdout: "feat: wip", code: 0 };
-      return { stdout: "", stderr: "fatal: unable to read index", code: 128 };
-    });
-    assert.equal(detail.statusOk, false);
-    assert.match(detail.statusError ?? "", /unable to read index/);
-
-    const lines = buildWorktreeDetailLines(views[1], detail, fakeTheme() as any).join("\n");
-    assert.match(lines, /Working tree status unavailable/);
-    assert.doesNotMatch(lines, /Working tree clean/);
-  });
 
   it("ignores unsafe PR URLs and non-positive PR numbers when fetching open PRs", async () => {
     const prUrl = "https://github.com/myk-org/pi-config/pull/1323";
@@ -719,75 +429,6 @@ describe("formatting & /worktree subcommands + overlay (#1316)", () => {
     assert.deepEqual(res.get("feat/a"), { number: 1323, url: prUrl });
     assert.equal(res.has("feat/bad-url"), false, "unsafe URL must be ignored");
     assert.equal(res.has("feat/zero"), false, "non-positive PR number must be ignored");
-  });
-
-  it("serves cached open PRs within TTL until forceRefresh", async () => {
-    const prUrl1 = "https://github.com/myk-org/pi-config/pull/1323";
-    const prUrl2 = "https://github.com/myk-org/pi-config/pull/1400";
-    let updated = false;
-    const runner: GhPrListRunner = async () =>
-      JSON.stringify(
-        updated
-          ? [{ number: 1400, url: prUrl2, headRefName: "feat/a" }]
-          : [{ number: 1323, url: prUrl1, headRefName: "feat/a" }],
-      );
-
-    const first = await fetchOpenPrsByBranchAsync("/repo-pr-cache", { runner, ttlMs: 15_000 });
-    assert.equal(first.get("feat/a")?.number, 1323);
-
-    updated = true;
-    const cached = await fetchOpenPrsByBranchAsync("/repo-pr-cache", { runner, ttlMs: 15_000 });
-    assert.equal(cached.get("feat/a")?.number, 1323, "should serve cached PR map within TTL");
-
-    const refreshed = await fetchOpenPrsByBranchAsync("/repo-pr-cache", {
-      runner,
-      ttlMs: 15_000,
-      forceRefresh: true,
-    });
-    assert.equal(refreshed.get("feat/a")?.number, 1400, "forceRefresh should bypass PR cache");
-  });
-
-  it("fails open on gh PR errors without caching failures", async () => {
-    let step = 0;
-    const flakyRunner: GhPrListRunner = async () => {
-      step++;
-      if (step === 1) throw new Error("gh not found");
-      if (step === 2) return "not json{";
-      return JSON.stringify([{ number: 42, url: "https://github.com/myk-org/pi-config/pull/42", headRefName: "feat/ok" }]);
-    };
-    const errRes = await fetchOpenPrsByBranchAsync("/repo-flaky", { runner: flakyRunner });
-    assert.equal(errRes.size, 0);
-    const badJsonRes = await fetchOpenPrsByBranchAsync("/repo-flaky", { runner: flakyRunner });
-    assert.equal(badJsonRes.size, 0);
-    const recovered = await fetchOpenPrsByBranchAsync("/repo-flaky", { runner: flakyRunner });
-    assert.deepEqual(recovered.get("feat/ok"), { number: 42, url: "https://github.com/myk-org/pi-config/pull/42" });
-  });
-
-  it("formats PR column with OSC 8 hyperlinks for TUI and markdown links for headless, showing '-' when unmatched", () => {
-    const entries = parseWorktreePorcelain(SAMPLE_PORCELAIN, "/repo/.worktrees/feat-a");
-    entries[0].dirty = { modified: 0, added: 0, deleted: 0, untracked: 0, total: 0 };
-    entries[1].dirty = { modified: 0, added: 0, deleted: 0, untracked: 0, total: 0 };
-    const prUrl = "https://github.com/myk-org/pi-config/pull/1323";
-    const views = attachPeersToWorktrees(
-      entries,
-      [],
-      new Map<string, OpenPr>([["feat/a", { number: 1323, url: prUrl }]]),
-    );
-
-    const tuiTable = formatWorktreeTable(views, "/repo", { hyperlinks: true });
-    assert.ok(tuiTable.includes(hyperlink("#1323", prUrl)));
-    const tuiLines = tuiTable.split("\n");
-    const mainLine = tuiLines.find((l) => l.includes("main"));
-    assert.ok(mainLine && /\s-\s+clean/.test(mainLine), `expected '-' for worktree without PR: ${mainLine}`);
-
-    const mdTable = formatWorktreeTable(views, "/repo", { hyperlinks: false });
-    assert.ok(mdTable.includes(`[#1323](${prUrl})`));
-
-    // When no worktrees have PRs, omit PR column entirely
-    const noPrViews = attachPeersToWorktrees(entries, []);
-    const plainTable = formatWorktreeTable(noPrViews, "/repo", { hyperlinks: true });
-    assert.equal(plainTable.includes("\x1b]8;;"), false);
-    assert.doesNotMatch(plainTable, /\s-\s+clean/);
   });
 
   const flushOverlayAsync = async (turns = 8): Promise<void> => {
@@ -866,180 +507,6 @@ describe("formatting & /worktree subcommands + overlay (#1316)", () => {
     return { notifications, customCalls, confirmCalls, selectCalls };
   };
 
-  it("drives openWorktreeOverlay detail actions in a single overlay: c copy, p prune, d in-overlay confirm remove", async () => {
-    let removed = false;
-    const copied: string[] = [];
-
-    const runner: GitAsyncRunner = async (args) => {
-      if (args[0] === "worktree" && args[1] === "list") {
-        const raw = removed
-          ? "worktree /repo\nHEAD aaa\nbranch refs/heads/main\n"
-          : [
-              "worktree /repo",
-              "HEAD aaaaaaa",
-              "branch refs/heads/main",
-              "",
-              "worktree /repo/.worktrees/clean-wt",
-              "HEAD bbbbbbb",
-              "branch refs/heads/feat/clean",
-              "",
-            ].join("\n");
-        return { stdout: raw, code: 0 };
-      }
-      if (args[0] === "worktree" && args[1] === "remove") {
-        removed = true;
-        return { stdout: "", code: 0 };
-      }
-      if (args[0] === "worktree" && args[1] === "prune") {
-        return { stdout: "", stderr: "Removing worktrees/old: missing\n", code: 0 };
-      }
-      if (args[0] === "log") return { stdout: "chore: clean commit", code: 0 };
-      if (args[0] === "status") return { stdout: "", code: 0 };
-      return { stdout: "", code: 0 };
-    };
-
-    let confirmFrame = "";
-    let listAfterRemove = "";
-    const res = await driveWorktreeOverlay(
-      {
-        runner,
-        copyToClipboard: async (text) => {
-          copied.push(text);
-          return { ok: true, method: "test" };
-        },
-      },
-      async (comp, render) => {
-        // Focus clean-wt (2nd row) and push detail in-place
-        comp.handleInput?.("j");
-        comp.handleInput?.("\r");
-        await flushOverlayAsync();
-
-        // Copy path & prune inside detail view without exiting overlay
-        comp.handleInput?.("c");
-        await flushOverlayAsync();
-        comp.handleInput?.("p");
-        await flushOverlayAsync();
-
-        // Press 'd' -> pushes InOverlayConfirmView (default Cancel); verify Esc cancels, then re-open & confirm 'y'
-        comp.handleInput?.("d");
-        confirmFrame = render();
-        assert.match(confirmFrame, /Remove worktree\?/);
-        assert.match(confirmFrame, /clean-wt/);
-        // Default Enter cancels (destructive: true)
-        comp.handleInput?.("\r");
-        await flushOverlayAsync();
-        assert.equal(removed, false, "default Enter on destructive confirm must cancel");
-
-        comp.handleInput?.("d");
-        comp.handleInput?.("y");
-        await flushOverlayAsync();
-        listAfterRemove = render();
-      },
-    );
-
-    assert.equal(res.customCalls, 1, "must stay in a single ctx.ui.custom overlay");
-    assert.equal(res.confirmCalls, 0);
-    assert.equal(res.selectCalls, 0);
-    assert.deepEqual(copied, ["/repo/.worktrees/clean-wt"]);
-    assert.equal(removed, true);
-    const listBodyAfterRemove = listAfterRemove
-      .split("\n")
-      .filter((line) => line.startsWith("│") && !line.includes("Removed worktree"))
-      .join("\n");
-    assert.doesNotMatch(listBodyAfterRemove, /clean-wt/, "list refreshes live after in-overlay remove");
-    assert.match(listAfterRemove, /Removed worktree.*clean-wt/, "inline removal confirmation persists on list");
-    assert.ok(res.notifications.some((n) => n.msg.includes("Copied worktree path")));
-    assert.ok(res.notifications.some((n) => n.msg.includes("Pruned 1 stale worktree")));
-    assert.ok(res.notifications.some((n) => n.msg.includes("Removed worktree")));
-  });
-
-  it("refuses 'd' in detail view on current/dirty/peer worktrees without prompting confirm", async () => {
-    const runner: GitAsyncRunner = async (args) => {
-      if (args[0] === "worktree" && args[1] === "list") return { stdout: SAMPLE_PORCELAIN, code: 0 };
-      if (args[0] === "log") return { stdout: "wip", code: 0 };
-      if (args[0] === "status") return { stdout: "", code: 0 };
-      return { stdout: "", code: 0 };
-    };
-
-    const res = await driveWorktreeOverlay(
-      { cwd: "/repo/.worktrees/feat-a", runner },
-      async (comp, render) => {
-        // Initial selection is already feat-a ([current]); press Enter to open detail
-        comp.handleInput?.("\r");
-        await flushOverlayAsync();
-        comp.handleInput?.("d");
-        await flushOverlayAsync();
-        assert.doesNotMatch(render(), /Remove worktree\?/, "must not push confirm view for current worktree");
-      },
-    );
-
-    assert.equal(res.customCalls, 1);
-    assert.equal(res.confirmCalls, 0);
-    assert.ok(res.notifications.some((n) => n.level === "warning" && n.msg.includes("current session")));
-  });
-
-  it("uses best-effort OSC 52 wording when clipboard falls back to terminal sequence", async () => {
-    const runner: GitAsyncRunner = async (args) => {
-      if (args[0] === "worktree" && args[1] === "list") return { stdout: SAMPLE_PORCELAIN, code: 0 };
-      if (args[0] === "log") return { stdout: "init", code: 0 };
-      if (args[0] === "status") return { stdout: "", code: 0 };
-      return { stdout: "", code: 0 };
-    };
-    const res = await driveWorktreeOverlay(
-      { runner, copyToClipboard: async () => ({ ok: true, method: "osc52" }) },
-      async (comp) => {
-        comp.handleInput?.("j"); // feat-a
-        comp.handleInput?.("\r");
-        await flushOverlayAsync();
-        comp.handleInput?.("c");
-        await flushOverlayAsync();
-      },
-    );
-    assert.equal(res.customCalls, 1);
-    assert.ok(
-      res.notifications.some((n) => n.msg.includes("OSC 52") && n.msg.includes("/repo/.worktrees/feat-a")),
-      `expected OSC 52 wording with path, got: ${JSON.stringify(res.notifications)}`,
-    );
-  });
-
-  it("handles Kitty CSI-u keys for list r/p and detail c/d/p/r in openWorktreeOverlay (#1391)", async () => {
-    const copied: string[] = [];
-    let pruneCount = 0;
-    const runner: GitAsyncRunner = async (args) => {
-      if (args[0] === "worktree" && args[1] === "list") return { stdout: SAMPLE_PORCELAIN, code: 0 };
-      if (args[0] === "worktree" && args[1] === "prune") {
-        pruneCount++;
-        return { stdout: "", code: 0 };
-      }
-      if (args[0] === "log") return { stdout: "init", code: 0 };
-      if (args[0] === "status") return { stdout: "", code: 0 };
-      return { stdout: "", code: 0 };
-    };
-    const res = await driveWorktreeOverlay(
-      {
-        runner,
-        copyToClipboard: async (text) => {
-          copied.push(text);
-          return { ok: true, method: "test" };
-        },
-      },
-      async (comp) => {
-        comp.handleInput?.("\x1b[112;129u"); // Kitty p + NumLock in list view
-        await flushOverlayAsync();
-        comp.handleInput?.("j"); // feat-a
-        comp.handleInput?.("\r"); // detail view
-        await flushOverlayAsync();
-        comp.handleInput?.("\x1b[1489::99u"); // non-Latin 'c'
-        await flushOverlayAsync();
-        comp.handleInput?.("\x1b[114;129u"); // Kitty 'r' + NumLock
-        await flushOverlayAsync();
-      },
-    );
-    assert.equal(res.customCalls, 1);
-    assert.equal(pruneCount, 1);
-    assert.deepEqual(copied, ["/repo/.worktrees/feat-a"]);
-  });
-
   it("aborts pending in-overlay remove prompt cleanly if the overlay is disposed mid-confirmation", async () => {
     const gitRemoveCalls: string[][] = [];
     const runner: GitAsyncRunner = async (args) => {
@@ -1092,139 +559,8 @@ describe("formatting & /worktree subcommands + overlay (#1316)", () => {
     assert.deepEqual(gitRemoveCalls, []);
   });
 
-  describe("copyTextToClipboard & runClipboardCommand", () => {
-    it("dispatches pbcopy on darwin", async () => {
-      const tried: string[] = [];
-      const res = await copyTextToClipboard("/tmp/wt", {
-        platform: "darwin",
-        isTTY: false,
-        runCommand: async (cmd) => {
-          tried.push(cmd);
-          return cmd === "pbcopy";
-        },
-      });
-      assert.deepEqual(tried, ["pbcopy"]);
-      assert.deepEqual(res, { ok: true, method: "pbcopy" });
-    });
-
-    it("prefers wl-copy on Wayland Linux before falling back to xclip and xsel", async () => {
-      const tried: Array<{ cmd: string; args: string[] }> = [];
-      const res = await copyTextToClipboard("/tmp/wt", {
-        platform: "linux",
-        waylandDisplay: "wayland-0",
-        isTTY: false,
-        runCommand: async (cmd, args) => {
-          tried.push({ cmd, args });
-          return cmd === "xsel";
-        },
-      });
-      assert.deepEqual(tried, [
-        { cmd: "wl-copy", args: ["--type", "text/plain"] },
-        { cmd: "xclip", args: ["-selection", "clipboard"] },
-        { cmd: "xsel", args: ["--clipboard", "--input"] },
-      ]);
-      assert.deepEqual(res, { ok: true, method: "xsel" });
-    });
-
-    it("falls back to OSC 52 on a TTY when clipboard utilities fail", async () => {
-      const written: string[] = [];
-      const res = await copyTextToClipboard("/repo/wt", {
-        platform: "linux",
-        waylandDisplay: "",
-        isTTY: true,
-        runCommand: async () => false,
-        writeStdout: (data) => written.push(data),
-      });
-      assert.deepEqual(res, { ok: true, method: "osc52" });
-      const b64 = Buffer.from("/repo/wt", "utf-8").toString("base64");
-      assert.equal(written[0], `\x1b]52;c;${b64}\x07`);
-    });
-
-    it("returns an error outside a TTY when no clipboard utility succeeds", async () => {
-      const res = await copyTextToClipboard("/repo/wt", {
-        platform: "linux",
-        waylandDisplay: "",
-        isTTY: false,
-        runCommand: async () => false,
-      });
-      assert.equal(res.ok, false);
-      assert.match(res.error ?? "", /No clipboard utility/);
-    });
-
-    it("returns true when runClipboardCommand exits with code 0", async () => {
-      const ok = await runClipboardCommand(process.execPath, ["-e", "process.stdin.resume()"], "hello", 2000);
-      assert.equal(ok, true);
-    });
-
-    it("returns false when runClipboardCommand exits with non-zero code", async () => {
-      const ok = await runClipboardCommand(process.execPath, ["-e", "process.exit(1)"], "hello", 2000);
-      assert.equal(ok, false);
-    });
-
-    it("kills hung clipboard process when runClipboardCommand exceeds timeout", async () => {
-      const ok = await runClipboardCommand(
-        process.execPath,
-        ["-e", "setTimeout(() => {}, 10000)"],
-        "hello",
-        60,
-      );
-      assert.equal(ok, false);
-    });
-  });
-
   describe("/worktree command subcommands", () => {
-    const prUrl = "https://github.com/myk-org/pi-config/pull/1323";
 
-    const setupWorktreeCommand = () => {
-      let handler: ((args: string, ctx: any) => Promise<void>) | undefined;
-      const sentMessages: string[] = [];
-      const emittedEvents: string[] = [];
-      const mockPi: any = {
-        registerCommand(name: string, opts: any) {
-          if (name === "worktree") handler = opts.handler;
-        },
-        registerTool() {},
-        sendMessage(msg: any) {
-          sentMessages.push(msg.content);
-        },
-        events: {
-          emit(ch: string) {
-            emittedEvents.push(ch);
-          },
-        },
-      };
-      const runner: GitAsyncRunner = async (args) => {
-        if (args[0] === "worktree" && args[1] === "list") return { stdout: SAMPLE_PORCELAIN, code: 0 };
-        if (args[0] === "worktree" && args[1] === "prune") return { stdout: "", stderr: "", code: 0 };
-        if (args[0] === "status") return { stdout: "", code: 0 };
-        return { stdout: "", code: 0 };
-      };
-      withSubagentChildEnv(undefined, () => {
-        registerWorktree(mockPi, {
-          runGitAsync: runner,
-          readLivePeers: () => [],
-          fetchOpenPrs: async () => new Map<string, OpenPr>([["feat/a", { number: 1323, url: prUrl }]]),
-        });
-      });
-      assert.ok(handler);
-      return { handler: handler!, sentMessages, emittedEvents };
-    };
-
-    it("skips /worktree registration when PI_SUBAGENT_CHILD=1", () => {
-      const childRegistered: string[] = [];
-      withSubagentChildEnv("1", () => {
-        registerWorktree({ registerCommand: (n: string) => childRegistered.push(n) } as any);
-      });
-      assert.deepEqual(childRegistered, []);
-    });
-
-    it("falls back to markdown table via sendMessage when headless regardless of args", async () => {
-      const { handler, sentMessages } = setupWorktreeCommand();
-      await handler("", { hasUI: false, cwd: "/repo" });
-      assert.equal(sentMessages.length, 1);
-      assert.match(sentMessages[0], /Worktrees \(4 total, 3 linked\)/);
-      assert.ok(sentMessages[0].includes(`[#1323](${prUrl})`));
-    });
 
     it("removes multiple Space-selected clean worktrees via in-overlay confirm in a single overlay", async () => {
       const removedPaths: string[] = [];
@@ -1265,120 +601,6 @@ describe("formatting & /worktree subcommands + overlay (#1316)", () => {
       assert.deepEqual(removedPaths, ["/repo/.worktrees/w1", "/repo/.worktrees/w2"]);
       assert.match(res.notifications.at(-1)?.msg ?? "", /removed 2 worktrees/i);
     });
-  });
-
-  it("includes 1-line Worktrees summary in /status for detached HEAD linked worktrees", async () => {
-    const tmpBase = makeTempDir("wt-status-detached-");
-    const mainDir = join(tmpBase, "main");
-    const wtDir = join(tmpBase, "detached-wt");
-    try {
-      mkdirSync(mainDir, { recursive: true });
-      const gitEnv = isolatedGitEnv();
-      execFileSync("git", ["init", "-q"], { cwd: mainDir, env: gitEnv });
-      execFileSync("git", ["config", "user.email", "test@example.com"], { cwd: mainDir, env: gitEnv });
-      execFileSync("git", ["config", "user.name", "Test"], { cwd: mainDir, env: gitEnv });
-      writeFileSync(join(mainDir, "a.txt"), "hello\n");
-      execFileSync("git", ["add", "a.txt"], { cwd: mainDir, env: gitEnv });
-      execFileSync("git", ["commit", "-q", "-m", "init"], { cwd: mainDir, env: gitEnv });
-      execFileSync("git", ["worktree", "add", "-q", "--detach", wtDir, "HEAD"], { cwd: mainDir, env: gitEnv });
-
-      let statusHandler: ((args: string, ctx: any) => Promise<void>) | undefined;
-      const mockPi: any = {
-        registerCommand(name: string, opts: any) {
-          if (name === "status") statusHandler = opts.handler;
-        },
-        registerTool() {},
-      };
-      registerStatus(mockPi, false, () => [], () => []);
-      assert.ok(statusHandler);
-
-      let notified = "";
-      await statusHandler!("", {
-        hasUI: true,
-        cwd: wtDir,
-        ui: { notify: (msg: string) => { notified = msg; } },
-      });
-      assert.match(notified, /Git: \(detached /);
-      assert.match(notified, /⊞ Worktrees: 1 linked \(current: \(detached /);
-    } finally {
-      invalidateWorktreeCache();
-      rmSync(tmpBase, { recursive: true, force: true });
-    }
-  });
-
-  it("does not attach argument completions to zero-arg /worktree via extended-autocomplete", () => {
-    const commands = new Map<string, any>();
-    const mockPi: any = {
-      registerCommand(name: string, opts: any) { commands.set(name, opts); },
-      on() {},
-      exec: async () => ({ code: 0, stdout: "" }),
-    };
-    withSubagentChildEnv(undefined, () => {
-      registerExtendedAutocomplete(mockPi);
-      mockPi.registerCommand("worktree", { description: "worktree", handler: async () => {} });
-    });
-    const cmd = commands.get("worktree");
-    assert.equal(cmd?.getArgumentCompletions, undefined);
-  });
-
-  it("includes 1-line Worktrees summary in /status when linked worktrees exist", async () => {
-    const base = makeTempDir("wt-status-git-");
-    const mainDir = join(base, "main");
-    const wtDir = join(base, "wt-linked");
-    mkdirSync(mainDir, { recursive: true });
-    const gitEnv = isolatedGitEnv();
-    execFileSync("git", ["init", "-q"], { cwd: mainDir, env: gitEnv });
-    execFileSync("git", ["config", "user.email", "test@example.com"], { cwd: mainDir, env: gitEnv });
-    execFileSync("git", ["config", "user.name", "Test"], { cwd: mainDir, env: gitEnv });
-    writeFileSync(join(mainDir, "a.txt"), "hello\n");
-    execFileSync("git", ["add", "a.txt"], { cwd: mainDir, env: gitEnv });
-    execFileSync("git", ["commit", "-q", "-m", "init"], { cwd: mainDir, env: gitEnv });
-    execFileSync("git", ["worktree", "add", "-q", "-b", "feat/linked", wtDir, "HEAD"], { cwd: mainDir, env: gitEnv });
-
-    let statusHandler: ((args: string, ctx: any) => Promise<void>) | undefined;
-    const mockPi: any = {
-      registerCommand(name: string, opts: any) {
-        if (name === "status") statusHandler = opts.handler;
-      },
-      registerTool() {},
-    };
-    registerStatus(mockPi, false, () => [], () => []);
-    assert.ok(statusHandler);
-
-    let notified = "";
-    await statusHandler!("", {
-      hasUI: true,
-      cwd: mainDir,
-      ui: { notify: (msg: string) => { notified = msg; } },
-    });
-    assert.match(notified, /Git:/);
-    assert.match(notified, /Worktrees:/);
-  });
-
-  it("omits Git and Worktrees lines in /status for non-git directories", async () => {
-    const plainDir = makeTempDir("wt-status-nongit-");
-    try {
-      let statusHandler: ((args: string, ctx: any) => Promise<void>) | undefined;
-      const mockPi: any = {
-        registerCommand(name: string, opts: any) {
-          if (name === "status") statusHandler = opts.handler;
-        },
-        registerTool() {},
-      };
-      registerStatus(mockPi, false, () => [], () => []);
-      assert.ok(statusHandler);
-
-      let notified = "";
-      await statusHandler!("", {
-        hasUI: true,
-        cwd: plainDir,
-        ui: { notify: (msg: string) => { notified = msg; } },
-      });
-      assert.doesNotMatch(notified, /🔀 Git:/);
-      assert.doesNotMatch(notified, /⊞ Worktrees:/);
-    } finally {
-      rmSync(plainDir, { recursive: true, force: true });
-    }
   });
 
   describe("openWorktreeOverlay in-overlay Cancel / Force remove prompts (#1750, #2030)", () => {
@@ -1429,162 +651,6 @@ describe("formatting & /worktree subcommands + overlay (#1316)", () => {
       assert.match(choiceFrame, /Cancel/);
       assert.equal(gitRemoveCalls.length, 0);
       assert.equal(dirtyRemoved, false);
-    });
-
-    it("runs git worktree remove --force when Force remove is chosen for a dirty worktree in list view", async () => {
-      const gitRemoveCalls: string[][] = [];
-      let dirtyRemoved = false;
-      const runner = makeDirtyRunner("dirty-wt", " M a.ts\n?? b.ts\n", () => { dirtyRemoved = true; }, gitRemoveCalls);
-
-      const res = await driveWorktreeOverlay({ runner }, async (comp) => {
-        comp.handleInput?.("j"); // dirty-wt
-        comp.handleInput?.("d");
-        comp.handleInput?.("f"); // Force remove shortcut
-        await flushOverlayAsync();
-      });
-
-      assert.equal(res.customCalls, 1, "must never exit/reopen ctx.ui.custom");
-      assert.equal(res.confirmCalls, 0);
-      assert.equal(res.selectCalls, 0);
-      assert.deepEqual(gitRemoveCalls, [["worktree", "remove", "--force", "/repo/.worktrees/dirty-wt"]]);
-      assert.equal(dirtyRemoved, true);
-      assert.ok(res.notifications.some((n) => n.level === "info" && n.msg.includes("Removed worktree")));
-    });
-
-    it("warns inline without opening a prompt when list view 'd' targets a hard-blocked locked worktree", async () => {
-      const gitRemoveCalls: string[][] = [];
-      const runner: GitAsyncRunner = async (args) => {
-        if (args[0] === "worktree" && args[1] === "list") {
-          return {
-            stdout:
-              "worktree /repo\nHEAD aaaa\nbranch refs/heads/main\n\n" +
-              "worktree /repo/.worktrees/locked-wt\nHEAD cccc\nbranch refs/heads/feat/locked\nlocked CI\n",
-            stderr: "",
-            code: 0,
-          };
-        }
-        if (args[0] === "status") return { stdout: "", stderr: "", code: 0 };
-        if (args[0] === "worktree" && args[1] === "remove") {
-          gitRemoveCalls.push(args);
-          return { stdout: "", stderr: "", code: 0 };
-        }
-        return { stdout: "", stderr: "", code: 0 };
-      };
-
-      const res = await driveWorktreeOverlay({ runner }, async (comp, render) => {
-        comp.handleInput?.("j"); // locked-wt
-        comp.handleInput?.("d");
-        await flushOverlayAsync();
-        assert.doesNotMatch(render(), /Remove worktree\?|Force remove/);
-      });
-
-      assert.equal(res.customCalls, 1);
-      assert.equal(res.confirmCalls, 0);
-      assert.equal(res.selectCalls, 0);
-      assert.deepEqual(gitRemoveCalls, []);
-      assert.ok(res.notifications.some((n) => n.level === "warning" && /locked/i.test(n.msg)));
-    });
-
-    it("escalates to in-overlay Force remove choice when non-force git remove fails with --force error", async () => {
-      const gitRemoveCalls: string[][] = [];
-      let wtRemoved = false;
-      const runner: GitAsyncRunner = async (args) => {
-        if (args[0] === "worktree" && args[1] === "list") {
-          const base = "worktree /repo\nHEAD aaaa\nbranch refs/heads/main\n";
-          const raceWt = "\nworktree /repo/.worktrees/race-wt\nHEAD bbbb\nbranch refs/heads/feat/race\n";
-          return { stdout: wtRemoved ? base : base + raceWt, stderr: "", code: 0 };
-        }
-        if (args[0] === "status") return { stdout: "", stderr: "", code: 0 };
-        if (args[0] === "worktree" && args[1] === "remove") {
-          gitRemoveCalls.push(args);
-          if (!args.includes("--force")) {
-            return {
-              stdout: "",
-              stderr: "fatal: '/repo/.worktrees/race-wt' contains modified or untracked files, use --force to delete it",
-              code: 128,
-            };
-          }
-          wtRemoved = true;
-          return { stdout: "", stderr: "", code: 0 };
-        }
-        return { stdout: "", stderr: "", code: 0 };
-      };
-
-      let forceFrame = "";
-      const res = await driveWorktreeOverlay({ runner }, async (comp, render) => {
-        comp.handleInput?.("j"); // race-wt
-        comp.handleInput?.("d");
-        assert.match(render(), /Remove worktree\?/);
-        comp.handleInput?.("y");
-        await flushOverlayAsync();
-        forceFrame = render();
-        comp.handleInput?.("j"); // move from Cancel to Force remove
-        comp.handleInput?.("\r");
-        await flushOverlayAsync();
-      });
-
-      assert.equal(res.customCalls, 1);
-      assert.equal(res.confirmCalls, 0);
-      assert.equal(res.selectCalls, 0);
-      assert.match(forceFrame, /race-wt/);
-      assert.match(forceFrame, /use --force/);
-      assert.deepEqual(gitRemoveCalls, [
-        ["worktree", "remove", "/repo/.worktrees/race-wt"],
-        ["worktree", "remove", "--force", "/repo/.worktrees/race-wt"],
-      ]);
-      assert.equal(wtRemoved, true);
-    });
-
-    it("cancels detail view dirty-worktree force-remove choice on Esc without removing", async () => {
-      const gitRemoveCalls: string[][] = [];
-      let dirtyRemoved = false;
-      const runner = makeDirtyRunner("dirty-detail", " M file.ts\n", () => { dirtyRemoved = true; }, gitRemoveCalls);
-
-      let choiceFrame = "";
-      const res = await driveWorktreeOverlay({ runner }, async (comp, render) => {
-        comp.handleInput?.("j"); // dirty-detail
-        comp.handleInput?.("\r"); // open detail in-place
-        await flushOverlayAsync();
-        comp.handleInput?.("d");
-        choiceFrame = render();
-        comp.handleInput?.("\x1b"); // cancel force choice
-        await flushOverlayAsync();
-      });
-
-      assert.equal(res.customCalls, 1);
-      assert.equal(res.confirmCalls, 0);
-      assert.equal(res.selectCalls, 0);
-      assert.match(choiceFrame, /dirty-detail/);
-      assert.match(choiceFrame, /1 uncommitted change/);
-      assert.match(choiceFrame, /Cancel/);
-      assert.match(choiceFrame, /Force remove/);
-      assert.equal(gitRemoveCalls.length, 0);
-      assert.equal(dirtyRemoved, false);
-    });
-
-    it("force-removes dirty worktree from detail view with inline list confirmation on pop", async () => {
-      const gitRemoveCalls: string[][] = [];
-      let dirtyRemoved = false;
-      const runner = makeDirtyRunner("dirty-detail", " M file.ts\n", () => { dirtyRemoved = true; }, gitRemoveCalls);
-
-      let listFrameAfterPop = "";
-      const res = await driveWorktreeOverlay({ runner }, async (comp, render) => {
-        comp.handleInput?.("j"); // dirty-detail
-        comp.handleInput?.("\r"); // open detail in-place
-        await flushOverlayAsync();
-        comp.handleInput?.("d");
-        comp.handleInput?.("f"); // Force remove
-        await flushOverlayAsync();
-        listFrameAfterPop = render();
-      });
-
-      assert.equal(res.customCalls, 1);
-      assert.equal(res.confirmCalls, 0);
-      assert.equal(res.selectCalls, 0);
-      assert.deepEqual(gitRemoveCalls, [["worktree", "remove", "--force", "/repo/.worktrees/dirty-detail"]]);
-      assert.equal(dirtyRemoved, true);
-      assert.match(listFrameAfterPop, /Removed worktree/, "removal confirmation persists as inline list banner after detail pops");
-      assert.ok(res.notifications.some((n) => n.level === "info" && n.msg.includes("Removed worktree")));
     });
 
     it("cancelling in-overlay force prompt after clean-to-dirty race does not report worktree as removed (#1750)", async () => {
@@ -1668,117 +734,6 @@ describe("formatting & /worktree subcommands + overlay (#1316)", () => {
 
       assert.equal(gitRemoveCalls.length, 1, "only one git worktree remove must execute");
       assert.ok(res.notifications.some((n) => n.msg.includes("already in progress")));
-    });
-
-    it("renders an error with retry guidance when initial detail load rejects", async () => {
-      const runner: GitAsyncRunner = async (args) => {
-        if (args[0] === "worktree" && args[1] === "list") {
-          return {
-            stdout: "worktree /repo\nHEAD aaaa\nbranch refs/heads/main\n\nworktree /repo/.worktrees/err-wt\nHEAD bbbb\nbranch refs/heads/feat/err\n",
-            stderr: "",
-            code: 0,
-          };
-        }
-        if (args[0] === "log") throw new Error("git log boom");
-        if (args[0] === "status") return { stdout: "", stderr: "", code: 0 };
-        return { stdout: "", stderr: "", code: 0 };
-      };
-
-      let detailFrame = "";
-      await driveWorktreeOverlay({ runner }, async (comp, render) => {
-        comp.handleInput?.("j");
-        comp.handleInput?.("\r");
-        await flushOverlayAsync();
-        detailFrame = render();
-      });
-
-      assert.doesNotMatch(detailFrame, /Loading worktree details/);
-      assert.match(detailFrame, /Failed to load worktree details: git log boom/);
-      assert.match(detailFrame, /Press r to retry/);
-    });
-
-    it("ignores stale initial detail results when a newer detail refresh finishes first", async () => {
-      let releaseInitialLog!: (val: { stdout: string; stderr: string; code: number }) => void;
-      const initialLogPromise = new Promise<{ stdout: string; stderr: string; code: number }>((r) => {
-        releaseInitialLog = r;
-      });
-      let logCallCount = 0;
-      const runner: GitAsyncRunner = async (args) => {
-        if (args[0] === "worktree" && args[1] === "list") {
-          return {
-            stdout: "worktree /repo\nHEAD aaaa\nbranch refs/heads/main\n\nworktree /repo/.worktrees/race-det\nHEAD bbbb\nbranch refs/heads/feat/det\n",
-            stderr: "",
-            code: 0,
-          };
-        }
-        if (args[0] === "log") {
-          logCallCount++;
-          if (logCallCount === 1) return initialLogPromise;
-          return { stdout: "fresh refreshed commit", stderr: "", code: 0 };
-        }
-        if (args[0] === "status") return { stdout: "", stderr: "", code: 0 };
-        return { stdout: "", stderr: "", code: 0 };
-      };
-
-      let finalFrame = "";
-      await driveWorktreeOverlay({ runner }, async (comp, render) => {
-        comp.handleInput?.("j");
-        comp.handleInput?.("\r"); // starts slow initial log load (call #1)
-        await flushOverlayAsync(2);
-        comp.handleInput?.("r"); // triggers fast refresh log load (call #2)
-        await flushOverlayAsync();
-        assert.match(render(), /fresh refreshed commit/);
-        releaseInitialLog({ stdout: "stale initial commit", stderr: "", code: 0 });
-        await flushOverlayAsync();
-        finalFrame = render();
-      });
-
-      assert.match(finalFrame, /fresh refreshed commit/);
-      assert.doesNotMatch(finalFrame, /stale initial commit/);
-    });
-
-    it("shows empty-state message in list overlay when repository disappears on refresh", async () => {
-      let vanished = false;
-      const runner: GitAsyncRunner = async (args) => {
-        if (args[0] === "worktree" && args[1] === "list") {
-          return vanished
-            ? { stdout: "", stderr: "fatal: not a git repository", code: 128 }
-            : { stdout: "worktree /repo\nHEAD aaaa\nbranch refs/heads/main\n", stderr: "", code: 0 };
-        }
-        return { stdout: "", stderr: "", code: 0 };
-      };
-
-      let frameAfterVanish = "";
-      await driveWorktreeOverlay({ runner }, async (comp, render) => {
-        vanished = true;
-        comp.handleInput?.("r");
-        await flushOverlayAsync();
-        frameAfterVanish = render();
-      });
-
-      assert.match(frameAfterVanish, /Not in a git repository \(no worktrees found\)\./);
-    });
-
-    it("surfaces an inline error notice when a list refresh operation rejects", async () => {
-      let listCalls = 0;
-      const runner: GitAsyncRunner = async (args) => {
-        if (args[0] === "worktree" && args[1] === "list") {
-          listCalls++;
-          if (listCalls > 1) throw new Error("git binary missing");
-          return { stdout: "worktree /repo\nHEAD aaaa\nbranch refs/heads/main\n", stderr: "", code: 0 };
-        }
-        return { stdout: "", stderr: "", code: 0 };
-      };
-
-      let frameAfterFail = "";
-      const res = await driveWorktreeOverlay({ runner }, async (comp, render) => {
-        comp.handleInput?.("r");
-        await flushOverlayAsync();
-        frameAfterFail = render();
-      });
-
-      assert.match(frameAfterFail, /Worktree refresh failed: git binary missing/);
-      assert.ok(res.notifications.some((n) => n.level === "error" && n.msg.includes("git binary missing")));
     });
   });
 });

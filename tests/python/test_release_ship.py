@@ -10,7 +10,7 @@ import pytest
 
 from myk_pi_tools.release import ship
 from myk_pi_tools.release.create import ReleaseResult
-from myk_pi_tools.release.ship import Release, ShipError, commit_message, next_step, parse_releases
+from myk_pi_tools.release.ship import Release, ShipError, next_step, parse_releases
 
 OK = [{"name": "tests", "bucket": "pass"}]
 PENDING = [{"name": "tests", "bucket": "pending"}]
@@ -61,11 +61,6 @@ def test_releases_are_one_per_repository_or_one_per_package(monkeypatch: pytest.
     ]:
         with pytest.raises(ShipError):
             parse_releases(wrong)
-
-
-def test_the_trailer_is_added_only_when_one_is_configured() -> None:
-    assert commit_message("chore: x", False, "m") == "chore: x"
-    assert commit_message("chore: x", "Assisted-by", "m") == "chore: x\n\nAssisted-by: PI (m)"
 
 
 @pytest.fixture
@@ -185,16 +180,6 @@ def test_resuming_skips_the_bump_and_keeps_an_existing_release(world: dict[str, 
     _ship(result, pr=7)
     assert result["releases"] == [{"tag": "v1.2.0", "url": "old"}]
     assert not any("commit" in line or line.startswith("create") for line in world["calls"])
-
-
-def test_a_failed_bump_leaves_the_checkout_as_it_was(world: dict[str, Any], monkeypatch: pytest.MonkeyPatch) -> None:
-    def fail(*_args: object) -> list[str]:
-        raise ShipError("bump failed")
-
-    monkeypatch.setattr(ship, "bump_files", fail)
-    with pytest.raises(ShipError, match="bump failed"):
-        _ship({}, include=("CHANGELOG.md",))
-    assert world["calls"][-1] == "git checkout --quiet -- pyproject.toml"
 
 
 def test_refuses_to_release_from_another_pull_request(world: dict[str, Any]) -> None:

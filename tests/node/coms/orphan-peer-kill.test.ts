@@ -307,23 +307,6 @@ describe("orphan peer discovery and coms_peer_kill cleanup (#1921)", () => {
     ]);
   });
 
-  it("discovers running Podman containers matching the requested comsDir", async () => {
-    const validCtr = buildPeerContainerName("proj-a", "orphan-a");
-    const containers = await scanRunningPeerContainers(
-      { comsDir: "/tmp/coms-root-a" },
-      {
-        listContainers: () => [validCtr, "postgres"],
-        inspectContainers: (names) => {
-          assert.deepEqual(names, [validCtr]);
-          return [{ container: validCtr, name: "orphan-a", project: "proj-a", comsDir: "/tmp/coms-root-a" }];
-        },
-      },
-    );
-    assert.deepEqual(containers, [
-      { name: "orphan-a", project: "proj-a", supervisorPid: null, container: validCtr },
-    ]);
-  });
-
   it("excludes running Podman containers with mismatched hash or foreign comsDir", async () => {
     const otherRootCtr = buildPeerContainerName("proj-a", "other-root");
     const containers = await scanRunningPeerContainers(

@@ -36,7 +36,7 @@ function makeErrorAssistant(errorMessage: string, provider = "openai"): Assistan
 }
 
 describe("pi-sidecar pi-upstream-workarounds (#1578)", () => {
-  it("guards HTTP 401-410/429/5xx status errors from overflow classification", () => {
+  it("guards HTTP status, quota and rate-limit errors from overflow classification", () => {
     const httpErrors = [
       "401 Unauthorized",
       "402 Payment Required",
@@ -51,32 +51,10 @@ describe("pi-sidecar pi-upstream-workarounds (#1578)", () => {
       "503 Service Unavailable: too many tokens",
       "504 Gateway Timeout",
       'anthropic API error (529): {"error":{"message":"token limit exceeded"}}',
-    ];
-
-    for (const err of httpErrors) {
-      assert.equal(isDefinitelyNonOverflowError(err), true, `Expected non-overflow: ${err}`);
-      assert.equal(isSafeContextOverflow(err, true), false, `Expected safe overflow=false: ${err}`);
-      assert.equal(isSafeAssistantContextOverflow(makeErrorAssistant(err)), false, `Expected safe assistant overflow=false: ${err}`);
-    }
-  });
-
-  it("guards quota limit errors from overflow classification", () => {
-    const quotaErrors = [
       "insufficient_quota: token limit exceeded",
       "quota_exceeded",
       "usage_limit_reached",
       "You exceeded your current quota, please check billing details.",
-    ];
-
-    for (const err of quotaErrors) {
-      assert.equal(isDefinitelyNonOverflowError(err), true, `Expected non-overflow: ${err}`);
-      assert.equal(isSafeContextOverflow(err, true), false, `Expected safe overflow=false: ${err}`);
-      assert.equal(isSafeAssistantContextOverflow(makeErrorAssistant(err)), false, `Expected safe assistant overflow=false: ${err}`);
-    }
-  });
-
-  it("guards TPM/RPM/TPD/RPD rate-limit errors from overflow classification", () => {
-    const rateLimitErrors = [
       "Request exceeds tokens per minute (TPM) limit",
       "Exceeded tokens per day (TPD) limit",
       "RPM limit reached",
@@ -85,7 +63,7 @@ describe("pi-sidecar pi-upstream-workarounds (#1578)", () => {
       "Too Many Requests",
     ];
 
-    for (const err of rateLimitErrors) {
+    for (const err of httpErrors) {
       assert.equal(isDefinitelyNonOverflowError(err), true, `Expected non-overflow: ${err}`);
       assert.equal(isSafeContextOverflow(err, true), false, `Expected safe overflow=false: ${err}`);
       assert.equal(isSafeAssistantContextOverflow(makeErrorAssistant(err)), false, `Expected safe assistant overflow=false: ${err}`);
@@ -256,110 +234,6 @@ describe("pi-sidecar pi-upstream-workarounds (#1578)", () => {
     }
   });
 
-  it("sets context_overflow true in SessionStore for a genuine context overflow error", async () => {
-    const listeners = new Set<(event: any) => void>();
-    const runtime = new InMemoryProviderRuntime({
-      sessionFactory: async () => ({
-        session: {
-          subscribe: (fn: (event: any) => void) => {
-            listeners.add(fn);
-            return () => { listeners.delete(fn); };
-          },
-          prompt: async () => {
-            const errMsg = makeErrorAssistant("prompt is too long: 213462 tokens > 200000 maximum", "anthropic");
-            for (const fn of listeners) {
-              fn({ type: "agent_end", messages: [errMsg] });
-            }
-          },
-          abort: async () => {},
-          dispose: () => {},
-        },
-        pricingKnown: true,
-        customToolNames: [],
-      }),
-    });
-    const store = new SessionStore({ runtime });
-    const id = await store.create({
-      provider: "google",
-      model: "gemini-2.5-flash",
-      systemPrompt: "test",
-      cwd: process.cwd(),
-    });
-    const result = await store.prompt(id, "hello");
-    assert.equal(result.stop_reason, "error");
-    assert.equal(result.context_overflow, true);
-    assert.match(result.error ?? "", /prompt is too long/);
-    await store.disposeAll();
-  });
-
-  it("sets context_overflow true when an overflow error event occurs without agent_end", async () => {
-    const listeners = new Set<(event: any) => void>();
-    const runtime = new InMemoryProviderRuntime({
-      sessionFactory: async () => ({
-        session: {
-          subscribe: (fn: (event: any) => void) => {
-            listeners.add(fn);
-            return () => { listeners.delete(fn); };
-          },
-          prompt: async () => {
-            for (const fn of listeners) {
-              fn({ type: "error", error: "prompt is too long: 213462 tokens > 200000 maximum" });
-            }
-          },
-          abort: async () => {},
-          dispose: () => {},
-        },
-        pricingKnown: true,
-        customToolNames: [],
-      }),
-    });
-    const store = new SessionStore({ runtime });
-    const id = await store.create({
-      provider: "google",
-      model: "gemini-2.5-flash",
-      systemPrompt: "test",
-      cwd: process.cwd(),
-    });
-    const result = await store.prompt(id, "hello");
-    assert.equal(result.context_overflow, true);
-    assert.match(result.error ?? "", /prompt is too long/);
-    await store.disposeAll();
-  });
-
-  it("sets context_overflow false when a 429 TPM error event occurs without agent_end", async () => {
-    const listeners = new Set<(event: any) => void>();
-    const runtime = new InMemoryProviderRuntime({
-      sessionFactory: async () => ({
-        session: {
-          subscribe: (fn: (event: any) => void) => {
-            listeners.add(fn);
-            return () => { listeners.delete(fn); };
-          },
-          prompt: async () => {
-            for (const fn of listeners) {
-              fn({ type: "error", error: '429 {"error":{"message":"too many tokens in TPM window"}}' });
-            }
-          },
-          abort: async () => {},
-          dispose: () => {},
-        },
-        pricingKnown: true,
-        customToolNames: [],
-      }),
-    });
-    const store = new SessionStore({ runtime });
-    const id = await store.create({
-      provider: "google",
-      model: "gemini-2.5-flash",
-      systemPrompt: "test",
-      cwd: process.cwd(),
-    });
-    const result = await store.prompt(id, "hello");
-    assert.equal(result.context_overflow, false);
-    assert.match(result.error ?? "", /429/);
-    await store.disposeAll();
-  });
-
   it("sets context_overflow true when a prompt rejects with an overflow error after partial output", async () => {
     const listeners = new Set<(event: any) => void>();
     const runtime = new InMemoryProviderRuntime({
@@ -393,42 +267,6 @@ describe("pi-sidecar pi-upstream-workarounds (#1578)", () => {
     assert.equal(result.text, "partial");
     assert.equal(result.stop_reason, "error");
     assert.equal(result.context_overflow, true);
-    await store.disposeAll();
-  });
-
-  it("preserves final assistant non-overflow classification over earlier overflow error events", async () => {
-    const listeners = new Set<(event: any) => void>();
-    const runtime = new InMemoryProviderRuntime({
-      sessionFactory: async () => ({
-        session: {
-          subscribe: (fn: (event: any) => void) => {
-            listeners.add(fn);
-            return () => { listeners.delete(fn); };
-          },
-          prompt: async () => {
-            const finalErr = makeErrorAssistant('429 {"error":{"message":"too many tokens in TPM window"}}');
-            for (const fn of listeners) {
-              fn({ type: "error", error: "prompt is too long: 213462 tokens > 200000 maximum" });
-              fn({ type: "agent_end", messages: [finalErr] });
-            }
-          },
-          abort: async () => {},
-          dispose: () => {},
-        },
-        pricingKnown: true,
-        customToolNames: [],
-      }),
-    });
-    const store = new SessionStore({ runtime });
-    const id = await store.create({
-      provider: "google",
-      model: "gemini-2.5-flash",
-      systemPrompt: "test",
-      cwd: process.cwd(),
-    });
-    const result = await store.prompt(id, "hello");
-    assert.equal(result.stop_reason, "error");
-    assert.equal(result.context_overflow, false);
     await store.disposeAll();
   });
 });

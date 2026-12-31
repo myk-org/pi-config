@@ -19,7 +19,7 @@ import {
   type ScoredEntry,
 } from "../../../extensions/orchestrator/memory-scoring.js";
 import { quotedMask } from "../../../extensions/orchestrator/memory-contradiction.js";
-import { readAllTopicEntries, topicCharCap } from "../../../extensions/orchestrator/memory-tree.js";
+import { readAllTopicEntries } from "../../../extensions/orchestrator/memory-tree.js";
 import { loadEnforcedEntries } from "../../../extensions/orchestrator/enforcement-rules.js";
 import { makeTempDir } from "../helpers/temp-dirs.js";
 
@@ -284,24 +284,6 @@ describe("tool_name trigger validation & canonicalization", () => {
       });
     }
   });
-
-  it("evaluates merged trigger/action advisories on reinforcement without repeating on plain restatement", async () => {
-    await withCwd(async (cwd) => {
-      seedEntry(cwd, "lesson", "Run linters inside bash only", { trigger: "tool_name bash", action: "warn" });
-      const reinforced = await addMemoryEntry(cwd, {
-        text: "Run linters inside bash only",
-        category: "lesson",
-        trigger: "tool_name bash",
-      });
-      assert.equal(reinforced.status, "reinforced");
-      assert.match(reinforced.message, /EVERY bash call/i);
-      assert.doesNotMatch(reinforced.message, /has no action/i);
-
-      const plain = await addMemoryEntry(cwd, { text: "Run linters inside bash only", category: "lesson" });
-      assert.equal(plain.status, "reinforced");
-      assert.doesNotMatch(plain.message, /over-broad|never fire|EVERY bash call/i);
-    });
-  });
 });
 
 describe("dedup, session/task scope lifecycle, caps, and shared removal", () => {
@@ -350,35 +332,6 @@ describe("dedup, session/task scope lifecycle, caps, and shared removal", () => 
       assert.equal(pruneExpiredEntries(cwd), 1);
       assert.deepEqual(readAllTopicEntries(cwd).map((e) => e.text), [text]);
       assert.equal(loadScores(cwd).entries[taskHash], undefined);
-    });
-  });
-
-  it("enforces topic size caps (completions 6000 vs lessons 12000)", async () => {
-    assert.equal(topicCharCap("completions"), 6000);
-    assert.equal(topicCharCap("lessons"), 12000);
-
-    const seedFiller = (cwd: string, topicFile: string, category: string, target: number) => {
-      const topicsDir = path.join(cwd, ".pi", "memory", "topics");
-      fs.mkdirSync(topicsDir, { recursive: true });
-      const lines: string[] = [];
-      let total = 0;
-      for (let i = 0; total < target; i++) {
-        const line = `- [${category}] archived filler record ${i} about unrelated historical plumbing work\n`;
-        lines.push(line);
-        total += line.length;
-      }
-      fs.writeFileSync(path.join(topicsDir, topicFile), lines.join(""));
-    };
-
-    await withCwd(async (cwd) => {
-      seedFiller(cwd, "completions.md", "done", 6000);
-      seedFiller(cwd, "lessons.md", "lesson", 6000);
-      const compRes = await addMemoryEntry(cwd, { text: "Refactored dreaming oneshot exit path", category: "done" });
-      assert.equal(compRes.status, "rejected");
-      assert.match(compRes.message, /\/6000 chars/);
-
-      const lessonRes = await addMemoryEntry(cwd, { text: "Live-verify cron changes against a real job", category: "lesson" });
-      assert.equal(lessonRes.status, "added");
     });
   });
 

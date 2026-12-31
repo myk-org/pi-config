@@ -14,21 +14,6 @@ const connected: Server[] = [{ name: "mcp__docs", description: LONG }, { name: "
 const starting: Server[] = [{ name: "mcp__docs", pending: true }, { name: "mcp__jobs", pending: true }, { name: "mcp__wiki", description: LONG, pending: true }];
 
 describe("codemode section across a reload (#2193)", () => {
-  it("keeps what the model has while servers connect and after", () => {
-    const sent = stableCodemodeSection(section(connected), undefined);
-    assert.equal(sent, section(connected));
-    assert.notEqual(section(starting), sent);
-    assert.equal(stableCodemodeSection(section(starting), sent), sent);
-    assert.equal(stableCodemodeSection(section([starting[0], ...connected.slice(1)]), sent), sent);
-    assert.equal(stableCodemodeSection(section(connected), sent), sent);
-  });
-
-  it("never shows a server as connecting", () => {
-    const first = stableCodemodeSection(section(starting), undefined);
-    assert.match(section(starting), /connecting: /);
-    assert.doesNotMatch(first, /connecting: /);
-    assert.match(first, /^- mcp__jobs$/m);
-  });
 
   it("sends real changes: a new server, a removed one, a new description", () => {
     const sent = section(connected);

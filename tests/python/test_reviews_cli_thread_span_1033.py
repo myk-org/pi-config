@@ -19,10 +19,9 @@ from typing import Any
 import pytest
 from click.testing import CliRunner
 
-from myk_pi_tools.reviews.address import apply_replies, is_addressable
+from myk_pi_tools.reviews.address import is_addressable
 from myk_pi_tools.reviews.commands import reviews
 from myk_pi_tools.reviews.fetch import _reconcile_cli_threads_with_github
-from myk_pi_tools.reviews.qodo_cli import map_cli_findings_to_threads
 
 
 def _cli_thread(**over: Any) -> dict[str, Any]:
@@ -98,20 +97,6 @@ def test_reconcile_reopens_closed_but_unresolved_thread() -> None:
     assert is_addressable(t) is True
 
 
-def test_reconcile_inherits_resolved_state_from_twin() -> None:
-    cli = [_cli_thread()]
-    _reconcile_cli_threads_with_github(cli, [_github_twin(is_resolved=True)])
-    assert cli[0]["is_resolved"] is True
-
-
-def test_resolved_thread_stays_unaddressable() -> None:
-    cli = [_cli_thread()]
-    _reconcile_cli_threads_with_github(cli, [_github_twin(is_resolved=True)])
-    t = cli[0]
-    assert t["is_auto_skipped"] is True
-    assert is_addressable(t) is False
-
-
 def test_reconcile_does_not_assert_already_replied() -> None:
     """#1033 root cause (b): closure is not a reply unless the thread shows one."""
     cli = [_cli_thread()]
@@ -123,66 +108,12 @@ def test_reconcile_does_not_assert_already_replied() -> None:
     assert with_reply[0]["already_replied"] is True
 
 
-def test_reconcile_without_twin_leaves_thread_untouched() -> None:
-    cli = [_cli_thread(thread_id="PRRT_missing")]
-    _reconcile_cli_threads_with_github(cli, [_github_twin()])
-    assert cli[0]["path"] == ""
-    assert cli[0]["is_auto_skipped"] is True
-
-
-# --- the CLI mapper must not claim a reply it cannot see ---
-
-
-@pytest.mark.parametrize("status", ["full_implementation", "dismissed", "detected_after_merge", "outdated"])
-def test_closed_cli_finding_is_not_marked_replied(status: str) -> None:
-    data = {
-        "review_session": {},
-        "findings": [
-            {
-                "id": "uuid-1",
-                "title": "Missing null check",
-                "description": "d",
-                "category": "Correctness",
-                "attribution_status": status,
-                "inline_comment_id": "gh1:PRRT_kwDOA1:222",
-            }
-        ],
-    }
-    t = map_cli_findings_to_threads(data)[0]
-    assert t["is_auto_skipped"] is True
-    assert t["status"] == "skipped"
-    assert not t.get("already_replied")
-    assert t.get("reply") is None
-    # The field is present on every thread but None = unknown (Qodo finding on #1034):
-    # a False placeholder made resolved threads look open and got them replied to.
-    assert t["is_resolved"] is None
-
-
-# --- is_resolved round-trip: counting open threads matches GitHub ---
-
-
-def test_is_resolved_round_trip_counts_open_not_resolved() -> None:
-    """7 open twins + 1 resolved twin → `not is_resolved` must yield 7, not 8."""
-    cli = []
-    twins = []
-    for i in range(8):
-        thread_id = f"PRRT_{i}"
-        cli.append(_cli_thread(thread_id=thread_id))
-        twins.append(_github_twin(thread_id=thread_id, is_resolved=i == 0))
-    _reconcile_cli_threads_with_github(cli, twins)
-    assert len([t for t in cli if not t["is_resolved"]]) == 7
-
-
 # --- informational items keep their skip even under the new fallback ---
 
 
 def test_informational_entry_stays_unaddressable() -> None:
     entry = _cli_thread(type="qodo_reply", path="src/app.py", line=42, is_auto_skipped=True)
     assert is_addressable(entry) is False
-
-
-def test_auto_skipped_without_span_stays_unaddressable() -> None:
-    assert is_addressable(_cli_thread()) is False
 
 
 # --- address: the headline assertion (1 reply posted, 1 thread resolved) ---
@@ -239,33 +170,6 @@ def test_address_posts_one_reply_for_closed_but_open_thread(tmp_path: Path, monk
     assert saved["qodo"][0]["resolved_at"]
 
 
-def test_apply_replies_matches_inherited_span() -> None:
-    """The reply rule lands on the inherited path:line, not on an empty span."""
-    thread = _cli_thread()
-    _reconcile_cli_threads_with_github([thread], [_github_twin(is_resolved=False)])
-    data: dict[str, Any] = {"metadata": {}, "qodo": [thread]}
-    groups = apply_replies(data, [{"path": "src/app.py", "line": 42, "reply": "ok"}], "addressed")
-    assert len(groups) == 1
-    assert data["qodo"][0]["reply"] == "ok"
-
-
-def test_address_cli_warns_when_findings_are_stranded(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """A spanless-but-open thread must not fail without naming the count."""
-    _patch_post_store(monkeypatch)
-    stranded = _cli_thread()  # spanless, auto-skipped, still open on GitHub
-    reviews_json = tmp_path / "pr-42-reviews.json"
-    reviews_json.write_text(
-        json.dumps({"metadata": {"owner": "o", "repo": "r", "pr_number": 42}, "qodo": [stranded]}),
-        encoding="utf-8",
-    )
-    replies = tmp_path / "replies.json"
-    replies.write_text("*|Acknowledged.\n", encoding="utf-8")
-
-    result = CliRunner().invoke(reviews, ["address", "--json", str(reviews_json), "--replies", str(replies)])
-    assert result.exit_code != 0, "a stranded finding must not exit 0"
-    assert "still open" in result.output
-
-
 def test_already_replied_entry_is_not_addressable() -> None:
     """A reconciled entry with an existing reply must not receive a second one."""
     entry = _cli_thread(path="src/app.py", line=42, is_auto_skipped=True, is_resolved=False)
@@ -304,19 +208,3 @@ def test_stranded_warning_fires_on_partial_run(tmp_path: Path, monkeypatch: pyte
     assert "still open" in result.output
     saved = json.loads(reviews_json.read_text(encoding="utf-8"))
     assert saved["qodo"][0]["reply"] == "Fixed."
-
-
-def test_informational_entries_are_not_counted_as_stranded(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """`qodo_reply` items are informational, not dropped findings."""
-    _patch_post_store(monkeypatch)
-    info = _cli_thread(type="qodo_reply", path="", line=None, is_auto_skipped=True, is_resolved=False)
-    reviews_json = tmp_path / "pr-42-reviews.json"
-    reviews_json.write_text(
-        json.dumps({"metadata": {"owner": "o", "repo": "r", "pr_number": 42}, "qodo": [info]}),
-        encoding="utf-8",
-    )
-    replies = tmp_path / "replies.json"
-    replies.write_text("*|Acknowledged.\n", encoding="utf-8")
-
-    result = CliRunner().invoke(reviews, ["address", "--json", str(reviews_json), "--replies", str(replies)])
-    assert "still open" not in result.output

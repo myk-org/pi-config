@@ -76,6 +76,7 @@ pi-config/
 │   │   ├── enforcement-rules.ts     # Enforcement rules engine — trigger matching + action execution for memory-based enforcement
 │   │   ├── restricted-folders.ts    # Symlink-safe, boundary-safe restricted_folders gate, Stage-A HMAC-SHA256 grant checks, Stage-B decision handler, and /forget-approvals (#1416, #1856)
 │   │   ├── pi-own-paths.ts          # Global skill folders and the folder with this project's sessions
+│   │   ├── project-deletes.ts       # Which deletes inside the project lose no work and run without a question
 │   │   ├── own-skill-script.ts      # Which `bash <script>` calls are the user's own skills and run without a question
 │   │   ├── tool-permissions.ts      # Declarative last-match-wins glob tool_permissions, Pi 1.6 annotations selectors, per-host fetch_content approvals, and HMAC SQLite grants (#1450)
 │   │   ├── secret-obfuscation.ts    # Opt-in reversible secret obfuscation for context/tool_result (via redaction-spans.ts) and tool_call placeholder restoration (#1413, #1582; 100% local/static)

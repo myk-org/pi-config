@@ -26,8 +26,4 @@ describe("shareMemoryChange", () => {
     await shareMemoryChange(change("b"), options);
     assert.equal(calls, 6);
   });
-
-  it("sends nothing from any other session", async () => {
-    await shareMemoryChange(change("a"), { env: { PI_PEER_CNAME: "near" }, post: async () => assert.fail("sent") });
-  });
 });

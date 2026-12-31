@@ -55,6 +55,7 @@ import {
   type EnforceAgentRoutingPolicySnapshot,
 } from "./bash-policy.js";
 import { isPlainReadCommand } from "./plain-read-command.js";
+import { type DeleteDisk, readDeletes } from "./project-deletes.js";
 import {
   checkRestrictedFolderStageA,
   evaluateRestrictedFolderStatic,
@@ -154,6 +155,8 @@ export interface EvaluateBashTwoStageInput extends BashPolicyInput {
   statsStore?: DecisionModelStatsStore;
   /** Optional override for restricted folders (primarily for tests). */
   restrictedFolders?: readonly string[];
+  /** Optional files and Git data for the check of deletes (for tests). */
+  deleteDisk?: DeleteDisk;
   dbPath?: string;
   hmacKeyPath?: string;
   homeDir?: string;
@@ -203,12 +206,23 @@ function readStrictBoolProbability(answers: Record<string, DecisionAnswer>, key:
   return ans.probability;
 }
 
+function readDeletesOf(command: string, input: EvaluateBashTwoStageInput, restrictedFolders: readonly string[]) {
+  return readDeletes(command, {
+    cwd: input.cwd,
+    restrictedFolders,
+    home: input.homeDir,
+    cdpath: (input.env ?? process.env).CDPATH,
+    disk: input.deleteDisk,
+  });
+}
+
 async function runStaticStageB(
   input: EvaluateBashTwoStageInput,
   stageA: BashStageAContinue,
   source: "static" | "decision_model_fallback",
+  restrictedFolders: readonly string[],
 ): Promise<BashTwoStageDecision> {
-  const staticBash = await evaluateBashStageBStatic(input, stageA);
+  const staticBash = await evaluateBashStageBStatic(input, stageA, readDeletesOf(input.command, input, restrictedFolders));
   if (staticBash.action === "block") {
     return { action: "block", reason: staticBash.reason, stageBSource: source };
   }
@@ -277,10 +291,12 @@ export async function evaluateBashTwoStage(
     return { action: "block", reason: rfStageA.block.reason, stageBSource: "stage_a" };
   }
 
+  const restrictedFolders = rfStageA.folders;
+
   // ── Check opt-in decision model setting ─────────────────────────────
   const config = resolveDecisionModelConfig(input.cwd, input.decisionOptions?.config, env);
   if (!config.enabled) {
-    return runStaticStageB(input, stageA, "static");
+    return runStaticStageB(input, stageA, "static", restrictedFolders);
   }
 
   // ── Build Stage-A context snapshot for bundled Stage-B call ─────────
@@ -292,14 +308,17 @@ export async function evaluateBashTwoStage(
     homeDir: input.homeDir,
   });
 
+  // Deletes that lose no work are settled here, so the model is not asked about them.
+  const deletes = readDeletesOf(effectiveCommand, input, restrictedFolders);
+
   // Every question below is "no" for a command that only reads, so asking only costs time.
-  if (stageAContext.restricted_folders.length === 0 && isPlainReadCommand(effectiveCommand)) {
+  if (stageAContext.restricted_folders.length === 0 && isPlainReadCommand(deletes.command)) {
     log.debug("bash_decision_stage_b_plain_read");
-    return runStaticStageB(input, stageA, "static");
+    return runStaticStageB(input, stageA, "static", restrictedFolders);
   }
 
   const decisionState: JsonObject = {
-    command: effectiveCommand,
+    command: deletes.command,
     workspace_cwd: stageAContext.workspace_cwd,
     restricted_folders: stageAContext.restricted_folders,
     inContainer: stageAContext.inContainer,
@@ -349,7 +368,7 @@ export async function evaluateBashTwoStage(
       latencyMs: res.latencyMs,
     });
     recordDecisionModelSecurityMetric("bash_fallback", callCtx.pi, 1, input.statsStore);
-    return runStaticStageB(input, stageA, "decision_model_fallback");
+    return runStaticStageB(input, stageA, "decision_model_fallback", restrictedFolders);
   }
 
   const pDangerous = readStrictBoolProbability(res.answers, "dangerous_command");
@@ -369,7 +388,7 @@ export async function evaluateBashTwoStage(
       latencyMs: res.latencyMs,
     });
     recordDecisionModelSecurityMetric("bash_fallback", callCtx.pi, 1, input.statsStore);
-    return runStaticStageB(input, stageA, "decision_model_fallback");
+    return runStaticStageB(input, stageA, "decision_model_fallback", restrictedFolders);
   }
 
   recordDecisionModelSecurityMetric("bash_call", callCtx.pi, 1, input.statsStore);
@@ -482,6 +501,7 @@ export async function evaluateBashTwoStage(
   if (pDangerous >= BASH_STAGE_B_DECISION_THRESHOLD) {
     const dangerDecision = await handleDecisionFlaggedDangerousBash({
       command: effectiveCommand,
+      deletes,
       rawCommand: input.command,
       cwd: input.cwd,
       sessionId: stageA.sessionId,

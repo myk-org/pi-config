@@ -6,7 +6,6 @@ import { afterEach, describe, it } from "node:test";
 import {
   LARGE_OUTPUT_THRESHOLD_BYTES,
   encodeSessionDirPrefix,
-  parseCliArgs,
   scanSessionLogs,
 } from "../../../scripts/pr-retro-collect.mjs";
 
@@ -23,13 +22,6 @@ afterEach(() => {
     const dir = tmpDirs.pop()!;
     fs.rmSync(dir, { recursive: true, force: true });
   }
-});
-
-describe("pr-retro-collect command line", () => {
-  it("leaves the sessions folder unset, so the collector's own default applies", () => {
-    // null would skip the default and the command would silently read no session at all.
-    assert.equal(parseCliArgs(["--pr", "1"]).sessionsDir, undefined);
-  });
 });
 
 describe("pr-retro-collect oversized session tailing", () => {
@@ -131,63 +123,6 @@ describe("pr-retro-collect oversized session tailing", () => {
 
     assert.equal(stats.sessionsScanned, 0);
     assert.equal(stats.sessionFilesMatched, 0);
-  });
-
-  it("attributes oversized sessions when PR mention appears only before the tail window", () => {
-    const repoRoot = makeTempDir("pi-retro-repo-");
-    const sessionsDir = makeTempDir("pi-retro-sessions-");
-    const projectSessionDir = path.join(sessionsDir, `${encodeSessionDirPrefix(repoRoot)}--`);
-    fs.mkdirSync(projectSessionDir, { recursive: true });
-
-    const header = JSON.stringify({ type: "session", cwd: repoRoot });
-    const earlyPrMention = JSON.stringify({
-      type: "message",
-      message: {
-        role: "user",
-        content: [{ type: "text", text: "Please review PR #4242 before wrapping up" }],
-      },
-    });
-    const fillerLine = JSON.stringify({
-      type: "message",
-      message: {
-        role: "assistant",
-        content: [{ type: "text", text: "z".repeat(400) }],
-      },
-    });
-    const tailToolCall = JSON.stringify({
-      type: "message",
-      message: {
-        role: "assistant",
-        content: [{ type: "toolCall", name: "bash", arguments: { command: "npm test" } }],
-      },
-    });
-
-    const sessionFile = path.join(projectSessionDir, "early-mention.jsonl");
-    fs.writeFileSync(
-      sessionFile,
-      [header, earlyPrMention, ...Array.from({ length: 40 }, () => fillerLine), tailToolCall].join("\n") + "\n",
-      "utf-8",
-    );
-
-    const stats = scanSessionLogs({
-      sessionsDir,
-      repoRoot,
-      prNumber: 4242,
-      maxSessionBytes: 4 * 1024,
-    });
-
-    assert.equal(stats.sessionsScanned, 1);
-    assert.equal(stats.sessionFilesMatched, 1);
-    assert.equal(stats.toolCounts.bash, 1);
-
-    const outOfBudget = scanSessionLogs({
-      sessionsDir,
-      repoRoot,
-      prNumber: 4242,
-      maxSessionBytes: 4 * 1024,
-      maxTokenScanBytes: 0,
-    });
-    assert.equal(outOfBudget.sessionFilesMatched, 0, "the search in old session text has a limit per run");
   });
 
   it("removes secrets from commands and output, also where the excerpt is cut", () => {

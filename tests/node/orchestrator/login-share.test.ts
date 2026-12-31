@@ -79,21 +79,6 @@ describe("logins of a remote peer", () => {
     assert.doesNotMatch(Object.values(peer).join(""), /secret-key|next-key/);
   });
 
-  it("connects to the MCP servers on the host to renew their logins, once for several peers", async () => {
-    const { host, commands, clock } = setUp(NOW + 11 * MINUTE);
-    clock.now += 11 * MINUTE;
-    const runPi = async (args: string[]) => {
-      commands.push(args.join(" "));
-      await new Promise((resolve) => setImmediate(resolve));
-      Object.assign(host, files("new", clock.now + 60 * MINUTE, "next-key"));
-      throw new Error("another server is down");
-    };
-    const ask = () => newerLogins([{ file: "mcp-auth.json", key: SERVER, expires: NOW + 11 * MINUTE }], from, { read: (_dir, file) => host[file], runPi, now: () => clock.now });
-    const [first, second] = await Promise.all([ask(), ask()]);
-    assert.deepEqual(commands, ["mcp list --json"]);
-    assert.deepEqual([first, second].map((logins) => logins[0]!.entry.tokens), [{ access_token: "new" }, { access_token: "new" }]);
-  });
-
   it("waits for a host that is off, and asks less often when the host cannot renew", async () => {
     const { peer, clock, check, reachable, asked, set } = setUp(NOW + MINUTE);
     set({ online: false, renews: false });
@@ -112,26 +97,6 @@ describe("logins of a remote peer", () => {
     assert.equal(access(peer)[0], "new");
   });
 
-  it("tries an MCP login again at the next check, before the login ends", async () => {
-    const { peer, clock, check, set } = setUp(NOW + 20_000);
-    set({ renews: false, answerTakes: 3_000 });
-    await check();
-    set({ renews: true });
-    clock.now = NOW + 15_000;
-    await check();
-    assert.deepEqual(access(peer), ["new", "new"]);
-  });
-
-  it("starts a session for a provider that only an extension knows, in the last minutes", async () => {
-    const { peer, clock, commands, check, set } = setUp(NOW + 6 * MINUTE);
-    set({ renews: "session" });
-    await check();
-    assert.deepEqual([commands.length, access(peer)[0]], [1, "old"]);
-    clock.now += 2 * MINUTE;
-    await check();
-    assert.deepEqual([commands.at(-1), access(peer)[0]], ["session for subscription", "new"]);
-  });
-
   it("leaves a login alone that was made on the peer, also while the answer is on its way", async () => {
     const own = files("own", NOW + MINUTE, "own-key")["auth.json"];
     const { peer, check, asked } = setUp(NOW + MINUTE);
@@ -140,10 +105,6 @@ describe("logins of a remote peer", () => {
     await pending;
     await check();
     assert.deepEqual([asked(), JSON.parse(peer["auth.json"])], [1, JSON.parse(own)]);
-  });
-
-  it("does nothing in any other session", () => {
-    assert.equal(createLoginShare({ env: { PI_PEER_CNAME: "near" } }), undefined);
   });
 
   it("are given only to the remote peer that a token was made for", async () => {

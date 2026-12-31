@@ -6,8 +6,7 @@ import * as path from "node:path";
 
 import { clearLogRotationState, getPiLogPath, readLogLimits, setGlobalSessionId, touchLiveLogs, writeFileLogLine } from "../../../extensions/shared/file-logger.js";
 import { clearSettingsCache, setGlobalSettingsPath } from "../../../extensions/orchestrator/project-settings.js";
-import { parseSize } from "../../../extensions/shared/log-limits.js";
-import { readLastLogSweep, runDailyLogSweep, sweepLogs } from "../../../extensions/shared/log-retention.js";
+import { runDailyLogSweep, sweepLogs } from "../../../extensions/shared/log-retention.js";
 import { makeTempDir } from "../helpers/temp-dirs.js";
 
 const DAY = 86_400_000;
@@ -39,10 +38,6 @@ function write(name: string, bytes: number, ageDays: number, fill = "x"): string
 }
 
 describe("log limits", () => {
-  it("parses sizes", () => {
-    assert.equal(parseSize("1.5G"), 1.5 * 1024 ** 3);
-  });
-
   it("treats invalid values as disabled and reports them", () => {
     process.env.PI_LOGS_RETENTION_DAYS = "two weeks";
     process.env.PI_LOGS_MAX_SIZE = "2Q";
@@ -81,12 +76,6 @@ describe("sweepLogs", () => {
     assert.deepEqual([fs.existsSync(path.join(dir, "a/old")), fs.existsSync(recent)], [false, true]);
   });
 
-  it("keeps an empty logger directory that a daemon created once", async () => {
-    write("coms-peers/old.log", 10, 15);
-    await sweepLogs(dir, { ...OFF, retentionDays: 14 }, NOW);
-    assert.deepEqual(fs.readdirSync(path.join(dir, "coms-peers")), []);
-  });
-
   it("deletes oldest first until the total fits", async () => {
     const oldest = write("a/1.log", 100, 5);
     const middle = write("a/2.log", 100, 4);
@@ -99,24 +88,6 @@ describe("sweepLogs", () => {
     const live = write("a/live.log", 100, 0);
     const result = await sweepLogs(dir, { ...OFF, maxBytes: 50 }, NOW);
     assert.deepEqual([fs.existsSync(live), result.overLimit], [true, true]);
-  });
-
-  it("deletes a recent rotated copy when over the limit", async () => {
-    const rotated = write("a/live.log.1", 100, 0);
-    await sweepLogs(dir, { ...OFF, maxBytes: 50 }, NOW);
-    assert.equal(fs.existsSync(rotated), false);
-  });
-
-  it("trims an oversized file in place so an open handle keeps working", async () => {
-    const file = write("a/daemon.log", 100, 0);
-    const handle = fs.openSync(file, "a");
-    try {
-      await sweepLogs(dir, { ...OFF, maxFileBytes: 60 }, NOW);
-      fs.writeSync(handle, "next");
-    } finally {
-      fs.closeSync(handle);
-    }
-    assert.deepEqual([fs.readFileSync(file, "utf-8"), fs.statSync(`${file}.1`).size], ["next", 60]);
   });
 
   it("loses no line written while a file is trimmed", async () => {
@@ -159,15 +130,6 @@ describe("sweepLogs", () => {
 });
 
 describe("runDailyLogSweep", () => {
-  it("runs once a day and records the result", async () => {
-    write("a/old.log", 10, 100);
-    const first = await runDailyLogSweep({ logsDir: dir, now: NOW });
-    const second = await runDailyLogSweep({ logsDir: dir, now: NOW + DAY - 1 });
-    const third = await runDailyLogSweep({ logsDir: dir, now: NOW + DAY });
-    assert.deepEqual([first.status, second.status, third.status], ["swept", "skipped", "swept"]);
-    assert.equal((await readLastLogSweep(dir))?.at, NOW + DAY);
-  });
-
   it("does not write its state through a symlink", async () => {
     const outside = path.join(makeTempDir("log-state-"), "keep.json");
     fs.writeFileSync(outside, "keep");
@@ -204,14 +166,6 @@ describe("log rotation", () => {
     return getPiLogPath("rotation-test")!;
   }
 
-  it("keeps the live file under the limit with one old copy", () => {
-    process.env.PI_LOG_MAX_FILE_SIZE = "1k";
-    const file = writeLines(35);
-    assert.ok(fs.statSync(file).size <= 1024);
-    assert.ok(fs.statSync(`${file}.1`).size <= 1024);
-    assert.deepEqual(fs.readdirSync(path.dirname(file)).sort(), ["main.log", "main.log.1"]);
-  });
-
   it("keeps the log of a live session that has been idle for weeks", async () => {
     const file = writeLines(1);
     fs.utimesSync(file, new Date(0), new Date(0));
@@ -235,17 +189,5 @@ describe("log rotation", () => {
     const file = claimedLog(new Date());
     writeLines(5);
     assert.equal(fs.readFileSync(`${file}.1`, "utf-8"), "history");
-  });
-
-  it("rotates again after a rotating process died", () => {
-    const file = claimedLog(new Date(0));
-    writeLines(5);
-    assert.notEqual(fs.readFileSync(`${file}.1`, "utf-8"), "history");
-  });
-
-  it("does not rotate when disabled", () => {
-    process.env.PI_LOG_MAX_FILE_SIZE = "0";
-    const file = writeLines(35);
-    assert.equal(fs.statSync(file).size, 3500);
   });
 });

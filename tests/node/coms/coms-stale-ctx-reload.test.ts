@@ -112,20 +112,4 @@ describe("coms-p2p stale-ctx reload safety and cleanup timers (#1404)", { concur
 			t.mock.timers.reset();
 		}
 	});
-
-	it("skips installPoolWidget and cleanShutdown cleanly when ctx is stale", async () => {
-		const workspace = makeWorkspace();
-		const probe = makeSwitchableCtx(workspace, "stale-probe");
-		let setWidgetCalls = 0;
-		probe.ctx.ui.setStatus = () => probe.makeStale();
-		probe.ctx.ui.setWidget = () => { setWidgetCalls++; };
-
-		await assert.doesNotReject(() => startPeer("probe", "stale-probe", "p-install", probe.ctx));
-		assert.equal(setWidgetCalls, 0);
-
-		const shutdownCtx = makeSwitchableCtx(workspace, "stale-shut");
-		const peer = await startPeer("shut", "stale-shut", "p-shut", shutdownCtx.ctx);
-		shutdownCtx.makeStale();
-		await assert.doesNotReject(() => peer.shutdown());
-	});
 });

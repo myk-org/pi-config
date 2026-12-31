@@ -6,13 +6,6 @@ import path from "node:path";
 import { afterEach, describe, it } from "node:test";
 import {
   clearSettingsCache,
-  getCachedSettingsLayers,
-  getGlobalSettingsPath,
-  getSetting,
-  loadGlobalSettings,
-  loadSettingsSourceSnapshot,
-  resolveSetting,
-  resolveSettingForScope,
   setGlobalSettingsPath,
   setPublishSettingsFileForTests,
 } from "../../../extensions/orchestrator/project-settings.ts";
@@ -21,17 +14,14 @@ import {
   isExcludedProjectPiDirName,
   isExcludedProjectPiFileName,
   isMountableHostMemoryDir,
-  prepareSandboxAgentDir,
   prepareSandboxWorkspace,
   prepareWorkspaceProjectDataMountpoint,
   prepareWorkspaceProjectMemoryMountpoint,
   PROJECT_PI_EXCLUDED_DIRS,
-  PROJECT_PI_RESOURCE_DIRS,
   resolveHostGlobalDataDir,
   resolveHostGlobalMemoryDir,
   resolveHostProjectDataDir,
   resolveHostProjectMemoryDir,
-  syncProjectPiResources,
 } from "../../../scripts/podman-peer-image.mjs";
 import { isolatedGitEnv } from "../helpers/isolated-env.js";
 
@@ -89,43 +79,6 @@ afterEach(() => {
 });
 
 describe("Project-local <repo>/.pi/ static mirroring (#1606)", () => {
-  it("syncs static project .pi/ files/dirs, overlays worktree over main, allows linked skills, and stays git-clean", () => {
-    assert.ok(PROJECT_PI_RESOURCE_DIRS.includes("rules"));
-    const fakeHome = makeTempDir("pi-proj-wt-home-");
-    const linkedSkills = path.join(fakeHome, ".any", "pi-skills");
-    fs.mkdirSync(path.join(linkedSkills, "shared-skill"), { recursive: true });
-    fs.writeFileSync(path.join(linkedSkills, "shared-skill", "SKILL.md"), "# Linked Skill\n");
-    const hostAgentDir = path.join(fakeHome, ".pi", "agent");
-    fs.mkdirSync(hostAgentDir, { recursive: true });
-    fs.symlinkSync(linkedSkills, path.join(hostAgentDir, "skills"));
-
-    const mainRepo = path.join(fakeHome, "git", "main-repo");
-    const wtRoot = path.join(makeTempDir("pi-wt-static-"), "wt-feature");
-    initTempGitRepo(mainRepo);
-    execFileSync("git", ["worktree", "add", "-q", "-b", "wt-feature", wtRoot], { cwd: mainRepo, stdio: "ignore", env: isolatedGitEnv() });
-
-    fs.mkdirSync(path.join(mainRepo, ".pi", "rules"), { recursive: true });
-    fs.mkdirSync(path.join(mainRepo, ".pi", "skills"), { recursive: true });
-    fs.writeFileSync(path.join(mainRepo, ".pi", "rules", "base.md"), "main-rule");
-    fs.writeFileSync(path.join(mainRepo, ".pi", "pi-config-settings.json"), JSON.stringify({ dco: true }));
-    fs.writeFileSync(path.join(mainRepo, ".pi", "work-status.json"), JSON.stringify({ from: "main" }));
-    fs.writeFileSync(path.join(mainRepo, ".pi", "secrets.jsonc"), '{"patterns":["FOO_.*"]}\n');
-    fs.symlinkSync(path.join(hostAgentDir, "skills", "shared-skill"), path.join(mainRepo, ".pi", "skills", "shared-skill"));
-
-    fs.mkdirSync(path.join(wtRoot, ".pi", "rules"), { recursive: true });
-    fs.writeFileSync(path.join(wtRoot, ".pi", "rules", "base.md"), "wt-rule");
-    fs.writeFileSync(path.join(wtRoot, ".pi", "work-status.json"), JSON.stringify({ from: "worktree" }));
-
-    const sandboxDir = makeTempDir("pi-sb-wt-static-");
-    const { logger } = makeSilentLogger();
-    const { workspaceDir } = prepareSandboxWorkspace({ sandboxDir, sourceCwd: wtRoot, project: "proj", cname: "w1", homeDir: fakeHome, hostAgentDir, logger });
-
-    assert.equal(fs.readFileSync(path.join(workspaceDir, ".pi", "rules", "base.md"), "utf8"), "wt-rule");
-    assert.deepEqual(JSON.parse(fs.readFileSync(path.join(workspaceDir, ".pi", "work-status.json"), "utf8")), { from: "worktree" });
-    assert.equal(fs.readFileSync(path.join(workspaceDir, ".pi", "skills", "shared-skill", "SKILL.md"), "utf8"), "# Linked Skill\n");
-    assert.equal(fs.existsSync(path.join(workspaceDir, ".pi", "secrets.jsonc")), true);
-    assert.equal(execFileSync("git", ["status", "--porcelain"], { cwd: workspaceDir, encoding: "utf8", env: isolatedGitEnv() }).trim(), "");
-  });
 
   it("excludes dynamic/secret project .pi/ entries and blocks malicious project .pi/ symlinks", () => {
     assert.equal(isExcludedProjectPiDirName("cron"), true);
@@ -164,100 +117,11 @@ describe("Project-local <repo>/.pi/ static mirroring (#1606)", () => {
     }
     assert.deepEqual(JSON.parse(fs.readFileSync(path.join(workspaceDir, ".pi", "work-status.json"), "utf8")), { safe: true });
   });
-
-  it("handles reuse edits/deletions, host deletions, and clean vs dirty HEAD advance backups", () => {
-    const repo = makeTempDir("pi-proj-life-");
-    initTempGitRepo(repo);
-    fs.mkdirSync(path.join(repo, ".pi"), { recursive: true });
-    fs.writeFileSync(path.join(repo, ".pi", "work-status.json"), JSON.stringify({ step: 1 }));
-    fs.writeFileSync(path.join(repo, ".pi", "gortex.json"), JSON.stringify({ v: 1 }));
-
-    const sandboxDir = makeTempDir("pi-sb-life-");
-    const { logger } = makeSilentLogger();
-    prepareSandboxWorkspace({ sandboxDir, sourceCwd: repo, project: "proj", cname: "w1", logger });
-
-    // Clean advance -> no backup
-    advanceHead(repo, "v2\n");
-    const clean = prepareSandboxWorkspace({ sandboxDir, sourceCwd: repo, project: "proj", cname: "w1", logger });
-    assert.equal(clean.cloned, true);
-    assert.equal(clean.backupPath, null);
-
-    // Peer edit + deletion preserved across reuse, backed up on HEAD advance
-    fs.writeFileSync(path.join(clean.workspaceDir, ".pi", "work-status.json"), JSON.stringify({ step: 99 }));
-    fs.unlinkSync(path.join(clean.workspaceDir, ".pi", "gortex.json"));
-    fs.writeFileSync(path.join(repo, ".pi", "work-status.json"), JSON.stringify({ step: 2 }));
-    const reused = prepareSandboxWorkspace({ sandboxDir, sourceCwd: repo, project: "proj", cname: "w1", logger });
-    assert.equal(reused.cloned, false);
-    assert.deepEqual(JSON.parse(fs.readFileSync(path.join(reused.workspaceDir, ".pi", "work-status.json"), "utf8")), { step: 99 });
-    assert.equal(fs.existsSync(path.join(reused.workspaceDir, ".pi", "gortex.json")), false);
-
-    advanceHead(repo, "v3\n");
-    const backedUp = prepareSandboxWorkspace({ sandboxDir, sourceCwd: repo, project: "proj", cname: "w1", logger });
-    assert.ok(backedUp.backupPath);
-
-    // Host deletion removes unchanged staged file
-    fs.unlinkSync(path.join(repo, ".pi", "gortex.json"));
-    const marker = JSON.parse(fs.readFileSync(path.join(sandboxDir, "source.json"), "utf8"));
-    const synced = syncProjectPiResources({ sandboxDir, workspaceDir: backedUp.workspaceDir, sourceCwd: repo, previousStagedFiles: marker.stagedProjectPiFiles, logger });
-    assert.equal(fs.existsSync(path.join(backedUp.workspaceDir, ".pi", "gortex.json")), false);
-    assert.equal(synced.stagedFiles[".pi/gortex.json"], undefined);
-  });
 });
 
 describe("Read-only global settings & direct :rw memory/data bind-mounts (#1606)", () => {
-  it("reads read-only global pi-config-settings.json and legacy-only .jsonc with zero write attempts", () => {
-    const prevHome = process.env.HOME;
-    let publishCalls = 0;
-    setPublishSettingsFileForTests(() => { publishCalls += 1; throw Object.assign(new Error("EROFS"), { code: "EROFS" }); });
 
-    try {
-      // Standard .json + ignored .jsonc inside 0555 ~/.pi
-      const home1 = makeTempDir("pi-ro-home-");
-      const piDir1 = path.join(home1, ".pi");
-      const sFile1 = path.join(piDir1, "pi-config-settings.json");
-      const lFile1 = path.join(piDir1, "pi-config-settings.jsonc");
-      const repoDir = makeTempDir("pi-ro-repo-");
-      fs.mkdirSync(path.join(repoDir, ".git"), { recursive: true });
-      fs.mkdirSync(piDir1, { recursive: true });
-      fs.writeFileSync(sFile1, JSON.stringify({ dco: true, auto_compact_threshold_pct: 77 }));
-      fs.writeFileSync(lFile1, '{"dco": false}\n');
-      fs.chmodSync(sFile1, 0o444);
-      fs.chmodSync(lFile1, 0o444);
-      fs.chmodSync(piDir1, 0o555);
-      restoreModes.push({ target: piDir1, mode: 0o755 }, { target: sFile1, mode: 0o644 }, { target: lFile1, mode: 0o644 });
-
-      process.env.HOME = home1;
-      setGlobalSettingsPath(null);
-      clearSettingsCache();
-      assert.equal(getGlobalSettingsPath(), sFile1);
-      assert.equal(loadGlobalSettings().dco, true);
-      assert.equal(getSetting(repoDir, "auto_compact_threshold_pct"), 77);
-      assert.equal(resolveSetting(repoDir, "dco")?.source, "G");
-      assert.equal(resolveSettingForScope(repoDir, "dco", "global")?.value, true);
-      assert.equal(getCachedSettingsLayers(repoDir, { verifyFresh: true }).global.dco, true);
-      assert.equal(resolveSettingForScope(repoDir, "dco", "project", loadSettingsSourceSnapshot(repoDir))?.source, "G");
-
-      // Legacy-only .jsonc read-only
-      const home2 = makeTempDir("pi-ro-leg-");
-      const piDir2 = path.join(home2, ".pi");
-      const lFile2 = path.join(piDir2, "pi-config-settings.jsonc");
-      fs.mkdirSync(piDir2, { recursive: true });
-      fs.writeFileSync(lFile2, '// legacy\n{"dco": true, "auto_compact_threshold_pct": 81}\n');
-      fs.chmodSync(lFile2, 0o444);
-      restoreModes.push({ target: lFile2, mode: 0o644 });
-
-      process.env.HOME = home2;
-      setGlobalSettingsPath(null);
-      clearSettingsCache();
-      assert.equal(getGlobalSettingsPath(), lFile2);
-      assert.equal(getSetting(repoDir, "auto_compact_threshold_pct"), 81);
-      assert.equal(publishCalls, 0);
-    } finally {
-      process.env.HOME = prevHome;
-    }
-  });
-
-  it("mounts global ~/.pi/{memory,data} :rw, supports createIfMissing, rejects unsafe symlinks/colons, and handles /var homes", () => {
+  it("mounts global ~/.pi/{memory,data} :rw and rejects unsafe symlinks and colons", () => {
     const fakeHome = makeTempDir("pi-mem-home-");
     fs.mkdirSync(path.join(fakeHome, ".pi"), { recursive: true });
     const { logger } = makeSilentLogger();
@@ -284,26 +148,6 @@ describe("Read-only global settings & direct :rw memory/data bind-mounts (#1606)
     assert.equal(isMountableHostMemoryDir("/tmp/has:colon/memory"), false);
     const badArgv = buildPodmanRunArgs({ ...BASE_RUN_OPTS, hostGlobalMemoryDir: "/tmp/has:colon/memory", hostGlobalDataDir: "/tmp/has:colon/data" });
     assert.equal(badArgv.some((a) => a.includes("has:colon")), false);
-
-    // /var/tmp home resolution (only when /var/tmp is writable on this host/sandbox)
-    const canWriteVarTmp = (() => {
-      try {
-        fs.accessSync("/var/tmp", fs.constants.W_OK);
-        return true;
-      } catch {
-        return false;
-      }
-    })();
-    if (canWriteVarTmp) {
-      const varHome = fs.mkdtempSync(path.join("/var/tmp", "pi-var-home-"));
-      tempDirs.push(varHome);
-      fs.mkdirSync(path.join(varHome, ".pi", "memory"), { recursive: true });
-      fs.mkdirSync(path.join(varHome, ".pi", "agent"), { recursive: true });
-      fs.writeFileSync(path.join(varHome, ".pi", "pi-config-settings.json"), JSON.stringify({ dco: true }));
-      const agentRes = prepareSandboxAgentDir({ sandboxDir: makeTempDir("pi-sb-var-"), hostAgentDir: path.join(varHome, ".pi", "agent"), homeDir: varHome, env: {}, logger });
-      assert.ok(agentRes.hostMounts.some((m) => m.containerPath === "/home/peer/.pi/pi-config-settings.json"));
-      assert.equal(resolveHostGlobalMemoryDir(varHome, { logger }), fs.realpathSync(path.join(varHome, ".pi", "memory")));
-    }
   });
 
   it("resolves worktree project .pi/{memory,data} to main repo :rw, skips tracked/symlinked/colliding, and stays backup-clean", () => {

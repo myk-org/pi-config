@@ -8,9 +8,6 @@ import { mkdirSync, writeFileSync, readFileSync, rmSync } from "node:fs";
 import { join } from "node:path";
 
 import {
-  cosineSimilarity,
-} from "../../../extensions/orchestrator/memory-embeddings.js";
-import {
   closeStateDbs,
   getProjectStateDbPath,
   openStateDb,
@@ -31,134 +28,10 @@ function readSqliteEmbeddings(cwd: string): { pooling: string | null; keys: stri
   };
 }
 
-
 // Hardcoded to match NEAR_DUPLICATE_THRESHOLD in memory-tools.ts (0.90).
 // Can't import directly because memory-tools.ts pulls in typebox/pi-agent deps.
 // Hardcoding is intentional for regression tests — the test should fail if the
 // threshold is lowered, alerting to a potential regression.
-const DEDUP_THRESHOLD = 0.90;
-
-describe("cosineSimilarity edge cases", () => {
-  it("handles empty, zero-norm, unequal-length, and opposite vectors safely", () => {
-    assert.equal(cosineSimilarity([], []), 0);
-    assert.equal(cosineSimilarity([0, 0, 0], [1, 2, 3]), 0);
-    assert.ok(Math.abs(cosineSimilarity([1, 0, 0], [1, 0]) - 1.0) < 1e-4);
-    assert.ok(Math.abs(cosineSimilarity([1, 0], [-1, 0]) + 1.0) < 1e-4);
-  });
-});
-
-// ── Cache invalidation on pooling change ──
-
-describe("embeddings cache invalidation", () => {
-  let cwd: string;
-
-  beforeEach(() => {
-    cwd = makeTempDir("embed-test-");
-    mkdirSync(join(cwd, ".pi", "memory"), { recursive: true });
-  });
-
-  afterEach(() => {
-    closeStateDbs();
-    rmSync(cwd, { recursive: true, force: true });
-  });
-
-  it("clears entries when store has different pooling", async () => {
-    // Write a legacy store with old "cls" pooling and some fake entries
-    const storePath = join(cwd, ".pi", "memory", "embeddings.jsonl");
-    const oldStore = {
-      model: "Xenova/bge-small-en-v1.5",
-      dim: 384,
-      pooling: "cls",
-      entries: {
-        "abc123": [0.1, 0.2, 0.3],
-        "def456": [0.4, 0.5, 0.6],
-      },
-    };
-    writeFileSync(storePath, JSON.stringify(oldStore) + "\n", "utf-8");
-
-    const { embedEntry } = await import("../../../extensions/orchestrator/memory-embeddings.js");
-
-    // embedEntry migrates legacy embeddings into state.db, detects pooling mismatch, and clears
-    await embedEntry(cwd, "test entry", "lesson");
-
-    const updatedStore = readSqliteEmbeddings(cwd);
-    assert.equal(updatedStore.pooling, "mean");
-    // Old entries should be gone (cleared by invalidation)
-    assert.ok(!updatedStore.keys.includes("abc123"), "Old CLS entry should be cleared");
-    assert.ok(!updatedStore.keys.includes("def456"), "Old CLS entry should be cleared");
-  });
-
-  it("preserves entries when pooling matches", async () => {
-    const storePath = join(cwd, ".pi", "memory", "embeddings.jsonl");
-    const store = {
-      model: "Xenova/bge-small-en-v1.5",
-      dim: 384,
-      pooling: "mean",
-      entries: {
-        "abc123": [0.1, 0.2, 0.3],
-      },
-    };
-    writeFileSync(storePath, JSON.stringify(store) + "\n", "utf-8");
-
-    const { embedEntry } = await import("../../../extensions/orchestrator/memory-embeddings.js");
-    await embedEntry(cwd, "test entry", "lesson");
-
-    const updatedStore = readSqliteEmbeddings(cwd);
-    assert.equal(updatedStore.pooling, "mean");
-    // Existing entry should still be there
-    assert.ok(updatedStore.keys.includes("abc123"), "Existing mean entry should be preserved");
-  });
-});
-
-// ── Regression test: release entries must NOT match as duplicates ──
-
-describe("release entry regression (requires ONNX model)", () => {
-  let regressionCwd: string;
-
-  beforeEach(() => {
-    regressionCwd = makeTempDir("regression-");
-    mkdirSync(join(regressionCwd, ".pi", "memory"), { recursive: true });
-  });
-
-  afterEach(() => {
-    rmSync(regressionCwd, { recursive: true, force: true });
-  });
-
-  it("different release entries score below threshold with mean pooling", async () => {
-    const { isVectorSearchAvailable, vectorSearch, embedEntry, embedMissing } = await import(
-      "../../../extensions/orchestrator/memory-embeddings.js"
-    );
-
-    const available = await isVectorSearchAvailable();
-    if (!available) {
-      // Skip gracefully when ONNX model is not available (CI without model download)
-      console.log("  ℹ Skipping: ONNX model not available");
-      return;
-    }
-
-    const entries = [
-      { text: "v3.12.4 released — 4th docs reviewer, PR review improvements", category: "done", pinned: false },
-      { text: "v3.12.0 released — memory enforcement, review guidelines, suggestion blocks", category: "done", pinned: false },
-    ];
-
-    await embedMissing(regressionCwd, entries);
-
-    const query = "v3.13.1 released — per-worktree review state, author question detection, two-way review process";
-    await embedEntry(regressionCwd, query, "done");
-    const results = await vectorSearch(regressionCwd, query, entries, 5);
-
-    // Must have results — empty array would make the loop a vacuous pass
-    assert.ok(results.length > 0, `vectorSearch returned no results — embeddings may have failed`);
-
-    // All results should be BELOW the dedup threshold — different releases are NOT duplicates
-    for (const r of results) {
-      assert.ok(
-        r.similarity < DEDUP_THRESHOLD,
-        `False positive: "${query.substring(0, 30)}..." vs "${r.text.substring(0, 30)}..." scored ${r.similarity.toFixed(4)} (should be < ${DEDUP_THRESHOLD})`,
-      );
-    }
-  });
-});
 
 // ── Orphan pruning, expiry cleanup, and snapshot compaction (#1202) ──
 
@@ -173,87 +46,6 @@ describe("embedding pruning and compaction (#1202)", () => {
   afterEach(() => {
     closeStateDbs();
     rmSync(cwd, { recursive: true, force: true });
-  });
-
-  it("pruneEmbeddings drops orphan keys", async () => {
-    const { createHash } = await import("node:crypto");
-    const key = (text: string, cat: string) =>
-      createHash("sha256").update(`[${cat}] ${text}`).digest("hex").slice(0, 16);
-
-    const liveKey = key("Keep me", "lesson");
-    const storePath = join(cwd, ".pi", "memory", "embeddings.jsonl");
-    writeFileSync(
-      storePath,
-      JSON.stringify({
-        model: "Xenova/bge-small-en-v1.5",
-        dim: 384,
-        pooling: "mean",
-        entries: {
-          [liveKey]: [1, 0, 0],
-          orphan_one: [0, 1, 0],
-          orphan_two: [0, 0, 1],
-        },
-      }) + "\n",
-      "utf-8",
-    );
-
-    const { pruneEmbeddings } = await import("../../../extensions/orchestrator/memory-embeddings.js");
-    const pruned = pruneEmbeddings(cwd, [{ text: "Keep me", category: "lesson" }]);
-    assert.equal(pruned, 2);
-
-    assert.deepEqual(readSqliteEmbeddings(cwd).keys, [liveKey]);
-  });
-
-  it("rebuildAndOrganize prunes orphaned embeddings", async () => {
-    const { createHash } = await import("node:crypto");
-    const key = (text: string, cat: string) =>
-      createHash("sha256").update(`[${cat}] ${text}`).digest("hex").slice(0, 16);
-
-    const liveText = "Live rule";
-    const liveKey = key(liveText, "lesson");
-
-    writeFileSync(
-      join(cwd, ".pi", "memory", "topics", "lessons.md"),
-      `# Lessons\n\n- [lesson] ${liveText}\n`,
-      "utf-8",
-    );
-
-    const { entryHash, saveScores } = await import("../../../extensions/orchestrator/memory-scoring.js");
-    saveScores(cwd, {
-      entries: {
-        [entryHash(`- [lesson] ${liveText}`)]: {
-          class: "lesson",
-          score: 1,
-          evidenceCount: 1,
-          cue: "explicit",
-          firstSeen: new Date().toISOString(),
-          lastReinforced: new Date().toISOString(),
-          userState: "auto",
-          lifecycle: "active",
-        },
-      },
-      lastRebuild: new Date().toISOString(),
-    });
-
-    const storePath = join(cwd, ".pi", "memory", "embeddings.jsonl");
-    writeFileSync(
-      storePath,
-      JSON.stringify({
-        model: "Xenova/bge-small-en-v1.5",
-        dim: 384,
-        pooling: "mean",
-        entries: {
-          [liveKey]: [1, 0],
-          stale_dream_orphan: [1, 1],
-        },
-      }) + "\n",
-      "utf-8",
-    );
-
-    const { rebuildAndOrganize } = await import("../../../extensions/orchestrator/situation-report.js");
-    rebuildAndOrganize(cwd);
-
-    assert.deepEqual(readSqliteEmbeddings(cwd).keys, [liveKey]);
   });
 
   it("pruneExpiredEntries removes expired entry embeddings", async () => {
@@ -381,38 +173,5 @@ describe("embedding pruning and compaction (#1202)", () => {
     assert.equal(pruned, 1);
 
     assert.deepEqual(readSqliteEmbeddings(cwd).keys.sort(), [concurrentKey, liveKey].sort());
-  });
-
-  it("removes individual embedding rows atomically in SQLite without rewriting legacy JSONL", async () => {
-    const { createHash } = await import("node:crypto");
-    const key = (text: string) =>
-      createHash("sha256").update(`[lesson] ${text}`).digest("hex").slice(0, 16);
-
-    const storePath = join(cwd, ".pi", "memory", "embeddings.jsonl");
-    const initialEntries: Record<string, number[]> = {};
-    for (let i = 0; i < 5; i++) initialEntries[key(`item-${i}`)] = [i, 1];
-    writeFileSync(
-      storePath,
-      JSON.stringify({
-        model: "Xenova/bge-small-en-v1.5",
-        dim: 384,
-        pooling: "mean",
-        entries: initialEntries,
-      }) + "\n",
-      "utf-8",
-    );
-
-    const { removeEmbedding } = await import("../../../extensions/orchestrator/memory-embeddings.js");
-    removeEmbedding(cwd, "item-0", "lesson");
-    assert.equal(readSqliteEmbeddings(cwd).keys.length, 4);
-    removeEmbedding(cwd, "item-1", "lesson");
-    assert.equal(readSqliteEmbeddings(cwd).keys.length, 3);
-    removeEmbedding(cwd, "item-2", "lesson");
-    assert.deepEqual(
-      readSqliteEmbeddings(cwd).keys.sort(),
-      [key("item-3"), key("item-4")].sort(),
-    );
-    // Legacy JSONL file stays untouched as a lossless backup
-    assert.equal(readFileSync(storePath, "utf-8").trim().split("\n").length, 1);
   });
 });

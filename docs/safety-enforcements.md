@@ -146,6 +146,24 @@ through the normal gates: an "always allow" then binds to exactly one folder
 you know. Absolute `rm -rf <project>/.pi/tmp/…` and `/tmp/<sub>` targets keep
 their silent exemption.
 
+### Deletes that need no approval
+
+`rm` and `find <folder> -delete` inside the project run without a question when no work gets lost. Code decides this, not
+a model:
+
+| Target | Result |
+|---|---|
+| Anything in the project's `.pi/tmp` | Runs |
+| Another file or folder in the project, linked worktrees included, when Git shows no changed or new file in it | Runs |
+| The same with changed or new files, commits that are on no branch, or a repository of its own | Asks, and names the files |
+| The project folder itself, `.git`, `.pi` apart from `.pi/tmp`, a restricted folder, a path outside the project, a link that leads out | Asks or is blocked, as before |
+
+Variables with a known value, loops over fixed names, `cd <folder> && rm …` and `*` as the last part of a path work too. When
+the command contains something that cannot be read for certain before the delete, the normal checks apply.
+
+> [!WARNING]
+> Files that Git ignores (`node_modules`, `dist`, but also `.env`) are deleted without a question.
+
 ### Temp files and downloads
 
 `mktemp` without a path, or with a template directly in `/tmp` or `$TMPDIR`, is rewritten to a file in the

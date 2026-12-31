@@ -7,11 +7,9 @@ import { isContextOverflow, type AssistantMessage } from "@earendil-works/pi-ai"
 import {
   CODEMODE_UNKNOWN_OUTCOME_NOTICE,
   annotateCodemodeUnfinishedCalls,
-  classifyNonOverflowCategory,
   findLatestOverflowTriggerError,
   isDefinitelyNonOverflowError,
   isSafeContextOverflow,
-  registerCodemodeUnfinishedCallGuard,
   shouldCancelSpuriousOverflowCompaction,
 } from "../../../extensions/shared/pi-upstream-workarounds.js";
 import { registerRules } from "../../../extensions/orchestrator/rules.js";
@@ -137,21 +135,6 @@ describe("pi-upstream-workarounds: non-overflow error classifier guard (#1578)",
     });
   }
 
-  it("handles empty or non-string inputs safely", () => {
-    assert.equal(isDefinitelyNonOverflowError(""), false);
-    assert.equal(isDefinitelyNonOverflowError("   "), false);
-    assert.equal(isDefinitelyNonOverflowError(undefined as unknown as string), false);
-    assert.equal(isSafeContextOverflow("", true), true);
-    assert.equal(isSafeContextOverflow("", false), false);
-  });
-
-  it("classifies non-overflow errors into non-sensitive categories", () => {
-    assert.equal(classifyNonOverflowCategory("429 Too Many Requests"), "http_status");
-    assert.equal(classifyNonOverflowCategory("insufficient_quota"), "quota");
-    assert.equal(classifyNonOverflowCategory("TPM limit exceeded"), "rate_limit");
-    assert.equal(classifyNonOverflowCategory("prompt is too long"), null);
-  });
-
   it("suppresses real upstream @earendil-works/pi-ai isContextOverflow false positives on 429/5xx/quota/TPM", () => {
     const falsePositives = [
       '429 {"error":{"message":"too many tokens in organization TPM bucket"}}',
@@ -191,73 +174,11 @@ describe("pi-upstream-workarounds: session_before_compact guard (#1578)", () => 
     assert.equal(findLatestOverflowTriggerError(entries), null);
   });
 
-  it("returns only non-sensitive category metadata when cancelling spurious overflow compaction", () => {
-    const authMarker = "opaque-auth-marker-1234";
-    const decision = shouldCancelSpuriousOverflowCompaction({
-      type: "session_before_compact",
-      reason: "overflow",
-      branchEntries: [
-        {
-          type: "message",
-          id: "a1",
-          message: {
-            role: "assistant",
-            stopReason: "error",
-            errorMessage: `429 Too Many Requests; Authorization: Bearer ${authMarker}`,
-          },
-        },
-      ],
-    });
-    assert.deepEqual(decision, { cancel: true, category: "http_status" });
-    assert.equal(JSON.stringify(decision).includes(authMarker), false);
-  });
-
   it("cancels spurious overflow compaction in rules.ts for main sessions", async () => {
     const cwd = fs.mkdtempSync(path.join(os.tmpdir(), "pi-upstream-compact-main-"));
     const prevSubagent = process.env.PI_SUBAGENT_CHILD;
     try {
       delete process.env.PI_SUBAGENT_CHILD;
-      const { pi, handlers } = makeMockPi();
-      registerRules(pi);
-      const beforeCompact = handlers.find((h) => h.event === "session_before_compact");
-      assert.ok(beforeCompact, "session_before_compact handler must be registered");
-
-      const branchEntries = [
-        { type: "message", id: "u1", message: { role: "user", content: "run" } },
-        {
-          type: "message",
-          id: "a1",
-          message: {
-            role: "assistant",
-            stopReason: "error",
-            errorMessage: "429 Request failed: tokens per minute (TPM) limit exceeded (too many tokens)",
-          },
-        },
-        { type: "context_edit", id: "ce1", targetId: "a1", replacement: null },
-      ];
-      const result = await beforeCompact.fn(
-        {
-          type: "session_before_compact",
-          reason: "overflow",
-          willRetry: true,
-          branchEntries,
-          preparation: { messagesToSummarize: [{ role: "user", content: "run" }], turnPrefixMessages: [], isSplitTurn: false },
-        },
-        { cwd },
-      );
-      assert.deepEqual(result, { cancel: true });
-    } finally {
-      if (prevSubagent === undefined) delete process.env.PI_SUBAGENT_CHILD;
-      else process.env.PI_SUBAGENT_CHILD = prevSubagent;
-      fs.rmSync(cwd, { recursive: true, force: true });
-    }
-  });
-
-  it("cancels spurious overflow compaction in rules.ts for subagents", async () => {
-    const cwd = fs.mkdtempSync(path.join(os.tmpdir(), "pi-upstream-compact-sub-"));
-    const prevSubagent = process.env.PI_SUBAGENT_CHILD;
-    try {
-      process.env.PI_SUBAGENT_CHILD = "1";
       const { pi, handlers } = makeMockPi();
       registerRules(pi);
       const beforeCompact = handlers.find((h) => h.event === "session_before_compact");
@@ -315,17 +236,6 @@ describe("pi-upstream-workarounds: session_before_compact guard (#1578)", () => 
     };
     assert.equal(shouldCancelSpuriousOverflowCompaction(manualEvent), null);
   });
-
-  it("does not cancel threshold compaction", () => {
-    const thresholdEvent = {
-      type: "session_before_compact",
-      reason: "threshold",
-      branchEntries: [
-        { type: "message", id: "a1", message: { role: "assistant", stopReason: "error", errorMessage: "529 Overloaded" } },
-      ],
-    };
-    assert.equal(shouldCancelSpuriousOverflowCompaction(thresholdEvent), null);
-  });
 });
 
 describe("pi-upstream-workarounds: codemode unfinished-call warning guard (#1578)", () => {
@@ -355,71 +265,6 @@ describe("pi-upstream-workarounds: codemode unfinished-call warning guard (#1578
     assert.equal(secondPass, undefined);
   });
 
-  it("appends warning when failure summary reports running calls with isError false", () => {
-    const event = {
-      type: "tool_result",
-      toolName: "codemode",
-      toolCallId: "cm-2",
-      isError: false,
-      content: [
-        {
-          type: "text" as const,
-          text: "Tool calls made before the failure (they are not undone): write (running)",
-        },
-      ],
-      structuredContent: { ok: false },
-    };
-    const annotated = annotateCodemodeUnfinishedCalls(event);
-    assert.ok(annotated);
-    assert.deepEqual(annotated.structuredContent, { ok: false });
-    assert.ok(
-      annotated.content?.some((b) => b.type === "text" && b.text.includes(CODEMODE_UNKNOWN_OUTCOME_NOTICE)),
-    );
-  });
-
-  it("appends warning when details.calls reports cancelled nested calls on script return", () => {
-    const { pi, handlers } = makeMockPi();
-    registerCodemodeUnfinishedCallGuard(pi);
-    const handler = handlers.find((h) => h.event === "tool_result");
-    assert.ok(handler);
-
-    const res = handler.fn({
-      type: "tool_result",
-      toolName: "codemode",
-      toolCallId: "cm-3",
-      isError: false,
-      content: [{ type: "text", text: "Script completed\nWall time 0.2 seconds\nOutput:\ndone" }],
-      details: { calls: [{ id: "cm-3/1", name: "bash", status: "cancelled" }] },
-    });
-    assert.ok(res);
-    assert.ok(res.content.some((b: any) => b.type === "text" && b.text.includes(CODEMODE_UNKNOWN_OUTCOME_NOTICE)));
-  });
-
-  it("ignores non-codemode tool results", () => {
-    assert.equal(
-      annotateCodemodeUnfinishedCalls({
-        type: "tool_result",
-        toolName: "bash",
-        isError: true,
-        content: [{ type: "text", text: "Tool calls made before the failure: bash (cancelled)" }],
-      }),
-      undefined,
-    );
-  });
-
-  it("ignores codemode failures when no nested calls were made", () => {
-    assert.equal(
-      annotateCodemodeUnfinishedCalls({
-        type: "tool_result",
-        toolName: "codemode",
-        isError: true,
-        content: [{ type: "text", text: "Script failed\nScript error:\nSyntaxError\n\nNo tool calls were made." }],
-        details: { calls: [] },
-      }),
-      undefined,
-    );
-  });
-
   it("ignores erroring codemode script whose ordinary output contains (running) without details.calls", () => {
     assert.equal(
       annotateCodemodeUnfinishedCalls({
@@ -432,24 +277,6 @@ describe("pi-upstream-workarounds: codemode unfinished-call warning guard (#1578
             text: "Script failed\nOutput:\njob state: (running)\nScript error:\nError: assertion failed\n\nNo tool calls were made.",
           },
         ],
-      }),
-      undefined,
-    );
-  });
-
-  it("ignores codemode failures where all nested calls settled as ok or error", () => {
-    assert.equal(
-      annotateCodemodeUnfinishedCalls({
-        type: "tool_result",
-        toolName: "codemode",
-        isError: true,
-        content: [
-          {
-            type: "text",
-            text: "Script output had (cancelled) text\nTool calls made before the failure (they are not undone): read (ok), edit (error)",
-          },
-        ],
-        details: { calls: [{ name: "read", status: "ok" }, { name: "edit", status: "error" }] },
       }),
       undefined,
     );

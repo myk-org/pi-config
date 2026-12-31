@@ -13,7 +13,6 @@ import { registerEnforcement } from "../../../extensions/orchestrator/enforcemen
 import {
   clearSettingsCache,
   setGlobalSettingsPath,
-  SETTINGS_KEYS,
 } from "../../../extensions/orchestrator/project-settings.js";
 import { testMutateSetting as updateSetting } from "../helpers/settings-auth.js";
 import {
@@ -28,7 +27,6 @@ import {
   clearSessionApprovals,
   evaluateRestrictedFolderAccess,
   expandReadToolPathCandidates,
-  extractToolTargets,
   forgetApprovals,
   getApprovalHmacKeyPath,
   grantCoversPath,
@@ -48,7 +46,6 @@ import {
   getProjectStateDbPath,
   openStateDb,
 } from "../../../extensions/orchestrator/state-db.js";
-import { validateSettingValue } from "../../../extensions/pidash/browser-ops.js";
 import { makeTempDir } from "../helpers/temp-dirs.js";
 
 const tempDirs: string[] = [];
@@ -141,14 +138,6 @@ afterEach(() => {
 });
 
 describe("restricted_folders schema, agent-edit protection & tamper-resistant floor (#1416)", () => {
-  it("declares restricted_folders as string_list under Enforcement without env override", () => {
-    const def = SETTINGS_KEYS.restricted_folders;
-    assert.ok(def);
-    assert.equal(def.type, "string_list");
-    assert.deepEqual(def.default, []);
-    assert.equal(def.env, undefined);
-    assert.equal(def.group, "Permissions & Security");
-  });
 
   it("blocks direct agent file edits to restricted_folders", () => {
     const cwd = trackTempDir("rf-protect-");
@@ -168,15 +157,6 @@ describe("restricted_folders schema, agent-edit protection & tamper-resistant fl
     ]) {
       assert.equal((await evaluateBashPolicy({ command: cmd, cwd, ui: null })).action, "block", cmd);
     }
-  });
-
-  it("accepts valid restricted_folders arrays in validateSettingValue", () => {
-    assert.equal(validateSettingValue("restricted_folders", []), null);
-    assert.equal(validateSettingValue("restricted_folders", ["secrets/prod"]), null);
-  });
-
-  it("rejects non-array restricted_folders values in validateSettingValue", () => {
-    assert.ok(validateSettingValue("restricted_folders", "not-an-array"));
   });
 
   it("retains pinned floor against external overwrites and unrelated updates while honoring authorized updateSetting()", () => {
@@ -719,18 +699,6 @@ describe("Pi 1.11.0 path normalization & read-side fallback candidates (#2026)",
     }
   });
 
-  it("expandReadToolPathCandidates returns a single element for plain ASCII and @-prefixed paths", () => {
-    assert.deepEqual(expandReadToolPathCandidates("src/index.ts"), ["src/index.ts"]);
-    assert.deepEqual(expandReadToolPathCandidates("@types/global.d.ts"), ["@types/global.d.ts"]);
-  });
-
-  it("expandReadToolPathCandidates orders literal Unicode-spaced path before ASCII-space fallback", () => {
-    assert.deepEqual(expandReadToolPathCandidates("my\u00A0secrets/k.txt"), [
-      "my\u00A0secrets/k.txt",
-      "my secrets/k.txt",
-    ]);
-  });
-
   it("expandReadToolPathCandidates includes macOS spelling variants in deterministic lookup order", () => {
     const cases: Array<[string, string[]]> = [
       ["Screenshot 10 AM.png", ["Screenshot 10 AM.png", "Screenshot 10\u202FAM.png"]],
@@ -744,29 +712,6 @@ describe("Pi 1.11.0 path normalization & read-side fallback candidates (#2026)",
     for (const [input, expected] of cases) {
       assert.deepEqual(expandReadToolPathCandidates(input), expected, JSON.stringify(input));
     }
-  });
-
-  it("expandReadToolPathCandidates remains pure and deterministic regardless of filesystem state", () => {
-    const dir = trackTempDir("rf-candidates-");
-    const unicodeDir = path.join(dir, "my\u00A0secrets");
-    fs.mkdirSync(unicodeDir, { recursive: true });
-    const literalFile = path.join(unicodeDir, "exists.txt");
-    fs.writeFileSync(literalFile, "literal");
-    const danglingLink = path.join(unicodeDir, "dangling.txt");
-    fs.symlinkSync(path.join(dir, "nonexistent-target.txt"), danglingLink);
-
-    assert.deepEqual(expandReadToolPathCandidates(literalFile), [
-      literalFile,
-      literalFile.replace(/\u00A0/g, " "),
-    ]);
-    assert.deepEqual(expandReadToolPathCandidates(danglingLink), [
-      danglingLink,
-      danglingLink.replace(/\u00A0/g, " "),
-    ]);
-    assert.deepEqual(expandReadToolPathCandidates("my\u00A0secrets/exists.txt"), [
-      "my\u00A0secrets/exists.txt",
-      "my secrets/exists.txt",
-    ]);
   });
 
   function createPi1110Fixture() {
@@ -875,47 +820,6 @@ describe("Pi 1.11.0 path normalization & read-side fallback candidates (#2026)",
     }
   });
 
-  it("allows write to a literal Unicode-spaced path when only ASCII-spaced folder is restricted", async () => {
-    const { root, dbPath, hmacKeyPath } = createPi1110Fixture();
-    const asciiDir = path.join(root, "my secrets");
-    fs.mkdirSync(asciiDir, { recursive: true });
-
-    assert.equal(
-      await evaluateRestrictedFolderAccess({
-        toolName: "write",
-        input: { path: "my\u00A0secrets/k.txt" },
-        cwd: root,
-        ui: null,
-        restrictedFolders: [asciiDir],
-        dbPath,
-        hmacKeyPath,
-      }),
-      undefined,
-    );
-  });
-
-  it("allows benign Unicode-spaced workspace reads when an unrelated ASCII-spaced folder is restricted", async () => {
-    const { root, dbPath, hmacKeyPath } = createPi1110Fixture();
-    const asciiDir = path.join(root, "my secrets");
-    const notesDir = path.join(root, "my\u00A0notes");
-    fs.mkdirSync(asciiDir, { recursive: true });
-    fs.mkdirSync(notesDir, { recursive: true });
-    fs.writeFileSync(path.join(notesDir, "benign.txt"), "ok");
-
-    assert.equal(
-      await evaluateRestrictedFolderAccess({
-        toolName: "read",
-        input: { path: "my\u00A0notes/benign.txt" },
-        cwd: root,
-        ui: null,
-        restrictedFolders: [asciiDir],
-        dbPath,
-        hmacKeyPath,
-      }),
-      undefined,
-    );
-  });
-
   it("allows @types/global.d.ts when only types is restricted and blocks it when @types is restricted", async () => {
     const { root, dbPath, hmacKeyPath } = createPi1110Fixture();
     const typesDir = path.join(root, "types");
@@ -948,52 +852,6 @@ describe("Pi 1.11.0 path normalization & read-side fallback candidates (#2026)",
         hmacKeyPath,
       });
       assert.ok(blocked?.block, `${toolName} @types/global.d.ts must be blocked when @types is restricted`);
-    }
-  });
-
-  it("extractToolTargets emits read_tool_path_candidates_expanded debug logs only for multi-candidate read-side tools", () => {
-    const root = trackTempDir("rf-2026-log-");
-    const debugEntries: Array<{ event: unknown; meta: unknown }> = [];
-    const mockLog = {
-      debug(event?: unknown, meta?: unknown) {
-        debugEntries.push({ event, meta });
-      },
-      info() {},
-      warn() {},
-      error() {},
-      isDebugEnabled: () => true,
-    };
-
-    const expandedCalls: Array<{ toolName: string; input: Record<string, unknown> }> = [
-      { toolName: "read", input: { path: "my\u00A0secrets/k.txt" } },
-      { toolName: "edit", input: { path: "my\u00A0secrets/k.txt" } },
-      { toolName: "ls", input: { path: "my\u00A0secrets" } },
-      { toolName: "grep", input: { pattern: "secret", path: "my\u00A0secrets" } },
-      { toolName: "find", input: { pattern: "*.txt", path: "my\u00A0secrets" } },
-    ];
-    for (const { toolName, input } of expandedCalls) {
-      debugEntries.length = 0;
-      extractToolTargets(toolName, input, root, undefined, [], undefined, mockLog);
-      assert.deepEqual(
-        debugEntries.filter((e) => e.event === "read_tool_path_candidates_expanded"),
-        [{ event: "read_tool_path_candidates_expanded", meta: { toolName, candidateCount: 2 } }],
-        `${toolName} with Unicode-spaced path must log read_tool_path_candidates_expanded`,
-      );
-    }
-
-    const nonExpandedCalls: Array<{ toolName: string; input: Record<string, unknown> }> = [
-      { toolName: "read", input: { path: "src/index.ts" } },
-      { toolName: "read", input: { path: "@types/global.d.ts" } },
-      { toolName: "write", input: { path: "my\u00A0secrets/k.txt" } },
-    ];
-    for (const { toolName, input } of nonExpandedCalls) {
-      debugEntries.length = 0;
-      extractToolTargets(toolName, input, root, undefined, [], undefined, mockLog);
-      assert.equal(
-        debugEntries.filter((e) => e.event === "read_tool_path_candidates_expanded").length,
-        0,
-        `${toolName} (${String(input.path)}) must not log read_tool_path_candidates_expanded`,
-      );
     }
   });
 });

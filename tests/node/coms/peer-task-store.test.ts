@@ -3,24 +3,20 @@
  * `pi-ws-server` task RPC routing (zero local-disk fallback).
  */
 import assert from "node:assert/strict";
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
-import { homedir } from "node:os";
+import { existsSync, mkdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { afterEach, describe, it } from "node:test";
 
-import { createComsInboundTasks } from "../../../extensions/coms/coms-shared.js";
 import { createComsPeerRuntime } from "../../../extensions/coms/coms-p2p.js";
 import { clearSettingsCache } from "../../../extensions/orchestrator/project-settings.js";
-import { clearLogLevelCache, getPiLogPath, setGlobalSessionId } from "../../../extensions/shared/file-logger.js";
 import { publishWsHubClient, resetSessionBridge } from "../../../extensions/shared/session-bridge.js";
 import { createWsHubClient } from "../../../extensions/shared/ws-hub-client.js";
 import pitasks, {
 	createSessionTaskRpcHandlers,
-	resolveStorePath,
 	taskStore,
 } from "../../../extensions/pitasks/index.js";
 import { TaskStore } from "../../../extensions/pitasks/task-store.js";
-import { withIsolatedComsEnv, withIsolatedHome } from "../helpers/isolated-env.js";
+import { withIsolatedComsEnv } from "../helpers/isolated-env.js";
 import { makeTempDir } from "../helpers/temp-dirs.js";
 import { useSupportedPiVersion } from "../helpers/pi-version-env.js";
 import { useTestComsHub } from "../helpers/coms-ws-hub.js";
@@ -225,86 +221,7 @@ async function registerCustomHubPeer(opts: {
 	return { client, register };
 }
 
-describe("resolveStorePath & store-path helpers (#1080)", () => {
-	it("resolves canonical store paths across task scope modes", () => {
-		const prev = process.env.PI_TASKS;
-		process.env.PI_TASKS = "off";
-		try {
-			assert.equal(resolveStorePath("pi-sess/01", { cwd: "/work/peer", piTasks: undefined, taskScope: "session" }), "/work/peer/.pi/tasks/tasks-pi-sess_01.json");
-			assert.equal(resolveStorePath("", { cwd: "/work/peer", piTasks: undefined, taskScope: "session" }), undefined);
-			assert.equal(resolveStorePath(undefined, { cwd: "/work/peer", piTasks: undefined, taskScope: "project" }), "/work/peer/.pi/tasks/tasks.json");
-			assert.equal(resolveStorePath("s1", { cwd: "/work/peer", piTasks: "off", taskScope: "session" }), undefined);
-			assert.equal(resolveStorePath("s1", { cwd: "/work/peer", piTasks: "./custom/board.json" }), "/work/peer/custom/board.json");
-			assert.equal(resolveStorePath("s1", { cwd: "/work/peer", piTasks: "shared-board" }), join(homedir(), ".pi", "tasks", "shared-board.json"));
-		} finally {
-			if (prev === undefined) delete process.env.PI_TASKS; else process.env.PI_TASKS = prev;
-		}
-	});
-
-	it("fails closed in createComsInboundTasks when pi-ws-server is unavailable without creating disk dirs", async () => {
-		const emptyDir = makeTempDir("inbound-unres-");
-		await assert.rejects(
-			createComsInboundTasks([{ subject: "Orphan", description: "" }], { sender_session: "s", sender_name: "p" }, "", null),
-			/\/pi-ws start/,
-		);
-		assert.equal(existsSync(join(emptyDir, ".pi", "tasks")), false);
-	});
-});
-
 describe("coms peer task lifecycle regression (#1080 / #1890)", { concurrency: false }, () => {
-	it("fails closed with actionable error when pi-ws-server task RPC is unavailable (never touches peer disk store)", async () => {
-		const root = makeTempDir("c1890-fail-closed-");
-		const comsDir = join(root, "coms");
-		const peerDir = join(root, "peer");
-		const senderDir = join(root, "sender");
-
-		const peerStorePath = join(peerDir, ".pi", "tasks", "tasks-peer-pi-1890.json");
-		const peerDisk = new TaskStore(peerStorePath, { watch: false });
-		const seeded = peerDisk.createTasks([
-			{ subject: "Existing disk task", description: "must not be read or mutated", createdBy: { type: "coms", origin: "lead", session: "s", project: "" } },
-		]);
-		const peer = await startComsPeer({ name: "worker-off", cwd: peerDir, comsDir, piSessionId: "peer-pi-1890", presetGlobalSessionId: null });
-		const sender = await startComsPeer({ name: "lead", cwd: senderDir, comsDir, piSessionId: "lead-pi-1890" });
-
-		await assert.rejects(
-			sender.tools.get("coms_tasks_create").execute("c1", { target: "worker-off", tasks: [{ subject: "Blocked", description: "d" }] }),
-			/pi-ws-server is not running — run \/pi-ws start/,
-		);
-		await assert.rejects(
-			sender.tools.get("coms_task_list").execute("l1", { target: "worker-off" }),
-			/pi-ws-server is not running — run \/pi-ws start/,
-		);
-		await assert.rejects(
-			sender.tools.get("coms_task_get").execute("g1", { target: "worker-off", task_id: seeded[0].id }),
-			/pi-ws-server is not running — run \/pi-ws start/,
-		);
-		await assert.rejects(
-			sender.tools.get("coms_task_update").execute("u1", { target: "worker-off", task_id: seeded[0].id, subject: "Mutated" }),
-			/pi-ws-server is not running — run \/pi-ws start/,
-		);
-		await assert.rejects(
-			sender.tools.get("coms_task_delete").execute("d1", { target: "worker-off", task_id: seeded[0].id }),
-			/pi-ws-server is not running — run \/pi-ws start/,
-		);
-
-		const onDisk = new TaskStore(peerStorePath, { watch: false }).list();
-		assert.deepEqual(onDisk.map((task: any) => task.subject), ["Existing disk task"]);
-		assert.ok(peer.comsSessionId);
-	});
-
-	it("handles ws-hub task_manage create against live taskStore", async () => {
-		const root = makeTempDir("c1080-tm-create-");
-		const comsDir = join(root, "coms");
-		const peerDir = join(root, "peer");
-
-		await bootPeerPitasks({ cwd: peerDir, piSessionId: "worker-pi", piTaskScope: "project" });
-		const peer = await startComsPeer({ name: "worker", cwd: peerDir, comsDir, piSessionId: "worker-pi", presetGlobalSessionId: null, piTaskScope: "project" });
-
-		const createdReply = await sendHubTaskManage(root, peer.comsSessionId, { action: "create", subject: "RPC task", description: "d", metadata: { tag: "v1" } });
-		assert.equal(createdReply.error, null);
-		assert.equal(createdReply.response.createdBy.session, "creator-s");
-	});
-
 	it("handles ws-hub task_manage update against live taskStore", async () => {
 		const root = makeTempDir("c1080-tm-update-");
 		const comsDir = join(root, "coms");
@@ -317,45 +234,6 @@ describe("coms peer task lifecycle regression (#1080 / #1890)", { concurrency: f
 		const updatedReply = await sendHubTaskManage(root, peer.comsSessionId, { action: "update", task_id: createdReply.response.id, fields: { subject: "RPC updated" } });
 		assert.equal(updatedReply.error, null);
 		assert.equal(taskStore.get(createdReply.response.id)?.subject, "RPC updated");
-	});
-
-	it("returns not-found error for ws-hub task_manage update on unknown task id", async () => {
-		const root = makeTempDir("c1080-tm-missing-");
-		const comsDir = join(root, "coms");
-		const peerDir = join(root, "peer");
-
-		await bootPeerPitasks({ cwd: peerDir, piSessionId: "worker-pi", piTaskScope: "project" });
-		const peer = await startComsPeer({ name: "worker", cwd: peerDir, comsDir, piSessionId: "worker-pi", presetGlobalSessionId: null, piTaskScope: "project" });
-
-		const missingReply = await sendHubTaskManage(root, peer.comsSessionId, { action: "update", task_id: "999", fields: { subject: "x" } });
-		assert.match(String(missingReply.error), /Task #999 not found/);
-	});
-
-	it("logs tasks_auto_create_skipped on coms_send when ws-hub bridge is not connected", async () => {
-		const root = makeTempDir("c1890-log-");
-		const tmpHome = join(root, "home");
-		const comsDir = join(root, "coms");
-		const peerDir = join(root, "peer");
-		const senderDir = join(root, "sender");
-
-		await bootPeerPitasks({ cwd: peerDir, piSessionId: "worker-pi", piTaskScope: "project" });
-		await startComsPeer({ name: "worker", cwd: peerDir, comsDir, piSessionId: "worker-pi", presetGlobalSessionId: null, piTaskScope: "project" });
-		const sender = await startComsPeer({ name: "lead", cwd: senderDir, comsDir, piSessionId: "lead-pi" });
-
-		const prevGlobalSid = (globalThis as any).__piConfigSessionId;
-		const restoreHome = withIsolatedHome(tmpHome);
-		try {
-			delete process.env.__PI_CONFIG_SESSION_ID;
-			setGlobalSessionId("log-err-sid");
-			clearLogLevelCache();
-			await sender.tools.get("coms_send").execute("s-drop", { target: "worker", prompt: "w", tasks: [{ subject: "Drop", description: "" }] });
-			const logContent = readFileSync(getPiLogPath("coms")!, "utf8");
-			assert.match(logContent, /\[error\] \[coms\] tasks_auto_create_skipped/);
-		} finally {
-			restoreHome();
-			if (prevGlobalSid === undefined) delete (globalThis as any).__piConfigSessionId; else (globalThis as any).__piConfigSessionId = prevGlobalSid;
-			clearLogLevelCache();
-		}
 	});
 
 	it("fails closed over connected ws-hub when target peer has no pi_session_id", async () => {

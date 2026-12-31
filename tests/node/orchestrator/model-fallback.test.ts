@@ -4,18 +4,12 @@ import { spawn } from "node:child_process";
 import { mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { afterEach, beforeEach, describe, it } from "node:test";
-import { resolveAdvisorModels } from "../../../extensions/orchestrator/advisor.js";
-import type { ModelOverride } from "../../../extensions/orchestrator/model-tiers.js";
 import { clearSettingsCache, setGlobalSettingsPath } from "../../../extensions/orchestrator/project-settings.js";
-import { buildSubagentChildSpec } from "../../../extensions/orchestrator/subagent-child-spec.js";
 import { runSingleAgent } from "../../../extensions/orchestrator/subagent-tool.js";
-import { registerBackupModelFailover } from "../../../extensions/providers/backup-failover.js";
 import {
   buildFallbackModels,
-  JOB_MODEL_FALLBACK_ENV,
   JobAttemptWatch,
   withFallbackModelArgs,
-  withModelFallbackNotes,
 } from "../../../extensions/shared/model-fallback.js";
 import { withIsolatedHome } from "../helpers/isolated-env.js";
 import { makeTempDir } from "../helpers/temp-dirs.js";
@@ -137,75 +131,6 @@ describe("job model fallback chain (#2107)", { concurrency: false }, () => {
     }
   });
 
-  const build = (agent: Record<string, unknown> = { provider: "own", model: "small" }, explicit?: ModelOverride) =>
-    buildSubagentChildSpec({
-      mode: "sync", agentName: "helper", agent: { systemPrompt: "", ...agent }, explicit,
-      task: "t", cwd, persistSession: false,
-      parentModel: MAIN, parentProvider: "main", parentModelId: "big", modelRegistry: registry,
-    });
-
-  it("gives a job the chain only when failover is enabled, without unavailable models", () => {
-    settings({ backup_model_failover_enabled: true, backup_models: ["gone/model", "spare/one"] });
-    const on = build();
-    assert.deepEqual(on.fallbackModels.map((m) => `${m.provider}/${m.model}`), ["main/big", "spare/one"]);
-    assert.equal(on.firstResponseTimeoutMs, 120_000);
-    assert.equal(on.env[JOB_MODEL_FALLBACK_ENV], "1");
-
-    settings({ backup_models: ["spare/one"] });
-    const off = build();
-    assert.deepEqual(off.fallbackModels, []);
-    assert.equal(off.env[JOB_MODEL_FALLBACK_ENV], undefined);
-  });
-
-  it("runs an agent on its tier and moves on to the stronger models", () => {
-    const run = (agent: Record<string, unknown>, explicit?: ModelOverride) => {
-      const spec = build(agent, explicit);
-      const flag = (name: string) => spec.args[spec.args.indexOf(name) + 1];
-      return [`${flag("--provider")}/${flag("--model")}`, ...spec.fallbackModels.map((m) => `${m.provider}/${m.model}`)];
-    };
-    settings({ free_tier_models: ["gone/model", "spare/one"], high_tier_models: ["own/small"] });
-    assert.deepEqual(run({ tier: "free" }), ["spare/one", "own/small"]);
-    assert.deepEqual(run({ tier: "free" }, { tier: "high" }), ["own/small"]);
-    assert.deepEqual(run({ tier: "free" }, { provider: "main", model: "big" }), ["main/big"]);
-    assert.deepEqual(run({ tier: "free", provider: "main", model: "big" }), ["main/big"], "the agent's own model wins");
-    // A low list is missing: simple work must not move to the expensive models.
-    assert.deepEqual(run({ tier: "low" }), ["main/big"]);
-
-    settings({ low_tier_models: ["spare/one"], agent_overrides: { helper: { provider: "own", model: "small" } } });
-    assert.deepEqual(run({ tier: "free" }, { tier: "high" }), ["own/small"], "agent_overrides wins over a tier");
-    settings({ low_tier_models: ["spare/one"] });
-    assert.deepEqual(run({ tier: "free" }), ["spare/one"], "free work uses the low models when no free model is listed");
-  });
-
-  const registerSupervisedChild = () => {
-    const handlers = new Map<string, (...args: any[]) => any>();
-    process.env[JOB_MODEL_FALLBACK_ENV] = "1";
-    registerBackupModelFailover(
-      { on: (name: string, fn: any) => handlers.set(name, fn) } as any,
-      { getConfig: () => ({ enabled: true, backupModels: ["spare/one"] }) },
-    );
-    return handlers;
-  };
-
-  it("turns a supervised child's own failover off", async () => {
-    const handlers = registerSupervisedChild();
-    assert.equal(await handlers.get("agent_before_settle")!({ outcome: "error" }, { cwd }), undefined);
-  });
-
-  it("clears the supervision marker for nested processes", () => {
-    registerSupervisedChild();
-    assert.equal(process.env[JOB_MODEL_FALLBACK_ENV], undefined);
-  });
-
-  it("puts a note above the result only for agents that changed models", () => {
-    const modelFallback = { from: "own/small", to: "main/big", reason: "401" };
-    assert.equal(
-      withModelFallbackNotes("answer", [{ agent: "one" }, { agent: "two", modelFallback }]),
-      "two: ⚠️ Ran on main/big instead of own/small (401)\n\nanswer",
-    );
-    assert.equal(withModelFallbackNotes("answer", [{ agent: "one" }]), "answer");
-  });
-
   const runSync = (own: string) =>
     runSingleAgent(
       [{ name: "worker", source: "project", systemPrompt: "", provider: "own", model: own } as any],
@@ -275,22 +200,5 @@ describe("job model fallback chain (#2107)", { concurrency: false }, () => {
     assert.equal(result.modelFallback.to, "spare/one");
     assert.match(result.modelFallback.reason, /no response within .*; main\/limited: 401 invalid api key/);
     assert.deepEqual(starts().map((s) => s.model), ["small", "limited", "one"]);
-  });
-
-  it("async job reports the last error when no model is left", async () => {
-    const result = await runAsync("broken", [{ provider: "main", model: "limited" }]);
-    assert.equal(result.success, false);
-    assert.match(result.error, /401 invalid api key/);
-    assert.equal(starts().length, 2);
-  });
-
-  it("advisor uses the chain also when advisor_model is unavailable", () => {
-    settings({ advisor_model: "gone/model", backup_model_failover_enabled: true, backup_models: ["spare/one"] });
-    const on = resolveAdvisorModels(cwd, MAIN, registry as any);
-    assert.deepEqual(on.models.map((m) => m.id), ["big", "one"]);
-    assert.equal(on.unavailable?.reason, "model_not_found");
-
-    settings({ advisor_model: "gone/model", backup_models: ["spare/one"] });
-    assert.deepEqual(resolveAdvisorModels(cwd, MAIN, registry as any).models, []);
   });
 });

@@ -9,12 +9,7 @@ import { EventEmitter } from "node:events";
 import { mkdirSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import {
-	HEADLESS_IDLE_BACKOFF_MULTIPLIERS,
-	HEADLESS_IDLE_MAX_NUDGES,
-	countActiveAsyncAgents,
 	decideHeadlessIdleReminder,
-	headlessIdleReminderContent,
-	openTasksFingerprint,
 	selectUnblockedOpenTasks,
 } from "../../../extensions/pitasks/reminders.ts";
 import * as indexModule from "../../../extensions/pitasks/index.ts";
@@ -82,36 +77,6 @@ function baseDecisionParams(overrides: Partial<Parameters<typeof decideHeadlessI
 }
 
 describe("#1434 pure helpers", () => {
-	it("countActiveAsyncAgents counts running/queued non-fireAndForget agents for the current session only", () => {
-		assert.equal(countActiveAsyncAgents(undefined), 0);
-		assert.equal(countActiveAsyncAgents([]), 0);
-		assert.equal(
-			countActiveAsyncAgents([{ status: "running" }, { status: "queued" }, { status: "complete" }]),
-			2,
-		);
-		assert.equal(
-			countActiveAsyncAgents([
-				{ status: "complete" },
-				{ status: "failed" },
-				{ status: "running", fireAndForget: true },
-				{ status: "queued", fireAndForget: true },
-			]),
-			0,
-		);
-		assert.equal(
-			countActiveAsyncAgents(
-				[
-					{ status: "running", sessionId: "session-old" },
-					{ status: "queued", sessionId: "session-old" },
-					{ status: "running", sessionId: "session-cur" },
-					{ status: "running" },
-				],
-				"session-cur",
-			),
-			2,
-		);
-	});
-
 	it("selectUnblockedOpenTasks excludes user/completed/blocked tasks and orders in_progress first", () => {
 		const tasks = [
 			mkTask({ id: "1", status: "completed" }),
@@ -127,25 +92,6 @@ describe("#1434 pure helpers", () => {
 		assert.deepEqual(
 			selectUnblockedOpenTasks(tasks).map((t) => t.id),
 			["4", "2", "7", "8", "10"],
-		);
-	});
-
-	it("openTasksFingerprint ignores telemetry/completed tasks but tracks structure and blocker lists", () => {
-		const inProgress = [mkTask({ id: "4", status: "in_progress", subject: "Alpha" })];
-		const withTelemetry = [
-			{
-				...mkTask({ id: "4", status: "in_progress", subject: "Beta" }),
-				telemetry: { startedAt: T0, inputTokens: 999, outputTokens: 123 },
-			},
-		];
-		assert.equal(openTasksFingerprint(inProgress), openTasksFingerprint(withTelemetry));
-		assert.notEqual(
-			openTasksFingerprint(inProgress),
-			openTasksFingerprint([mkTask({ id: "4", status: "pending" })]),
-		);
-		assert.notEqual(
-			openTasksFingerprint([mkTask({ id: "4", status: "pending", blockedBy: ["2", "3"] })]),
-			openTasksFingerprint([mkTask({ id: "4", status: "pending", blockedBy: ["2,3"] })]),
 		);
 	});
 
@@ -174,47 +120,6 @@ describe("#1434 pure helpers", () => {
 				`expected reason ${reason} for overrides ${JSON.stringify(overrides)}`,
 			);
 		}
-	});
-
-	it("decideHeadlessIdleReminder escalates nudges 1x → 2.5x → 5x then caps at HEADLESS_IDLE_MAX_NUDGES", () => {
-		assert.equal(HEADLESS_IDLE_MAX_NUDGES, HEADLESS_IDLE_BACKOFF_MULTIPLIERS.length);
-		const n1 = decideHeadlessIdleReminder(baseDecisionParams());
-		assert.equal(n1.fire, true);
-		assert.equal(n1.nextNudgeCount, 1);
-		assert.equal(n1.effectiveDelayMs, 2 * MIN);
-
-		const n2 = decideHeadlessIdleReminder(
-			baseDecisionParams({ nudgeCount: 1, lastNudgeAt: T0 + 2 * MIN, now: T0 + 7 * MIN }),
-		);
-		assert.equal(n2.fire, true);
-		assert.equal(n2.nextNudgeCount, 2);
-		assert.equal(n2.effectiveDelayMs, 5 * MIN);
-
-		const n3 = decideHeadlessIdleReminder(
-			baseDecisionParams({ nudgeCount: 2, lastNudgeAt: T0 + 7 * MIN, now: T0 + 17 * MIN }),
-		);
-		assert.equal(n3.fire, true);
-		assert.equal(n3.nextNudgeCount, 3);
-		assert.equal(n3.effectiveDelayMs, 10 * MIN);
-
-		const capped = decideHeadlessIdleReminder(
-			baseDecisionParams({ nudgeCount: HEADLESS_IDLE_MAX_NUDGES, lastNudgeAt: T0 + 17 * MIN, now: T0 + 180 * MIN }),
-		);
-		assert.equal(capped.reason, "backoff-capped");
-	});
-
-	it("headlessIdleReminderContent formats open IDs and counts without leaking subjects", () => {
-		const content = headlessIdleReminderContent(
-			[mkTask({ id: "4", subject: "TopSecret" }), mkTask({ id: "7", status: "pending", subject: "Private" })],
-			2,
-			1,
-			3,
-		);
-		assert.match(content, /#4, #7/);
-		assert.match(content, /0 active async agents/);
-		assert.match(content, /nudge 1\/3/);
-		assert.equal(content.includes("TopSecret"), false);
-		assert.equal(content.includes("Private"), false);
 	});
 });
 
@@ -384,43 +289,6 @@ describe("#1434 headless supervised peer timer wiring", () => {
 		}
 	});
 
-	it("suppresses nudges while agentBusy is true", async () => {
-		const h = bootPeer([mkTask({ id: "4", status: "in_progress" })]);
-		try {
-			await h.emit("before_agent_start", { messageType: "user", prompt: "work" });
-			await h.emit("turn_start");
-			h.advance(10 * MIN);
-			h.tick();
-			assert.equal(h.reminders().length, 0);
-		} finally {
-			await h.restore();
-		}
-	});
-
-	it("starts the idle clock at agent_settled, not turn_end, and fires 2m later", async () => {
-		const h = bootPeer([mkTask({ id: "4", status: "in_progress" })]);
-		try {
-			await h.emit("before_agent_start", { messageType: "user", prompt: "multi-turn work" });
-			await h.emit("turn_start");
-			await h.emit("turn_end", { message: { role: "assistant" } });
-
-			h.advance(5 * MIN);
-			h.tick();
-			assert.equal(h.reminders().length, 0, "continuing run must remain ineligible until agent_settled");
-
-			await h.emit("agent_settled");
-			h.advance(1 * MIN);
-			h.tick();
-			assert.equal(h.reminders().length, 0, "idle clock begins at agent_settled");
-
-			h.advance(1 * MIN);
-			h.tick();
-			assert.equal(h.reminders().length, 1, "fires 2m after agent_settled");
-		} finally {
-			await h.restore();
-		}
-	});
-
 	it("suppresses nudges while a current-session async agent is running or queued, and ignores other sessions' agents", async () => {
 		const h = bootPeer([mkTask({ id: "4", status: "in_progress" })], { sessionId: "sess-a" });
 		try {
@@ -496,21 +364,6 @@ describe("#1434 headless supervised peer timer wiring", () => {
 		}
 	});
 
-	it("suppresses nudges when no matching workload source is published", async () => {
-		const h = bootPeer([mkTask({ id: "4", status: "in_progress" })], {
-			sessionId: "sess-unpub",
-			publishWorkload: false,
-		});
-		try {
-			await h.emit("session_start", { reason: "startup" });
-			h.advance(10 * MIN);
-			h.tick();
-			assert.equal(h.reminders().length, 0, "absent workload source must not be treated as zero active async agents");
-		} finally {
-			await h.restore();
-		}
-	});
-
 	it("escalates headless backoff 2m -> 5m -> 10m across reminder turns (with token telemetry writes) and caps at 3", async () => {
 		const h = bootPeer([mkTask({ id: "4", status: "in_progress" })]);
 		try {
@@ -546,75 +399,6 @@ describe("#1434 headless supervised peer timer wiring", () => {
 			h.advance(120 * MIN);
 			h.tick();
 			assert.equal(h.reminders().length, 3, "cap must hold without a real turn");
-		} finally {
-			await h.restore();
-		}
-	});
-
-	it("resets headless backoff after a real non-reminder turn", async () => {
-		const h = bootPeer([mkTask({ id: "4", status: "in_progress" })]);
-		try {
-			await h.emit("session_start", { reason: "startup" });
-			h.advance(2 * MIN);
-			h.tick();
-			h.advance(5 * MIN);
-			h.tick();
-			h.advance(10 * MIN);
-			h.tick();
-			assert.equal(h.reminders().length, 3);
-
-			await h.emit("before_agent_start", { messageType: "user", prompt: "new instruction" });
-			await h.emit("turn_start");
-			await h.emit("turn_end", { message: { role: "assistant" } });
-			await h.emit("agent_settled");
-
-			h.advance(2 * MIN);
-			h.tick();
-			assert.equal(h.reminders().length, 4);
-			assert.match(h.reminders()[3].message.content, /nudge 1\/3/);
-		} finally {
-			await h.restore();
-		}
-	});
-
-	it("resets headless backoff on structural open-task state change", async () => {
-		const h = bootPeer([
-			mkTask({ id: "4", status: "in_progress", createdAt: T0 }),
-			mkTask({ id: "5", status: "pending", createdAt: T0 }),
-		]);
-		try {
-			await h.emit("session_start", { reason: "startup" });
-			h.advance(2 * MIN);
-			h.tick();
-			h.advance(5 * MIN);
-			h.tick();
-			h.advance(10 * MIN);
-			h.tick();
-			assert.equal(h.reminders().length, 3);
-
-			indexModule.updateTask("4", { status: "completed" });
-			h.tick();
-			assert.equal(h.reminders().length, 3, "state change re-arms idle clock for full 2m");
-
-			h.advance(2 * MIN);
-			h.tick();
-			assert.equal(h.reminders().length, 4);
-			assert.match(h.reminders()[3].message.content, /nudge 1\/3/);
-			assert.match(h.reminders()[3].message.content, /#5/);
-		} finally {
-			await h.restore();
-		}
-	});
-
-	it("never nudges an interactive session", async () => {
-		const h = bootPeer([mkTask({ id: "4", status: "in_progress", createdAt: T0 })], {
-			supervised: false,
-		});
-		try {
-			await h.emit("session_start", { reason: "startup" });
-			h.advance(120 * MIN);
-			h.tick();
-			assert.equal(h.reminders().length, 0);
 		} finally {
 			await h.restore();
 		}

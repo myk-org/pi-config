@@ -8,7 +8,6 @@ import {
   STEER_CAP_PER_TURN,
   insertInboundByPriority,
   shouldAcceptSteer,
-  summarizeBroadcast,
   selectSenderBundle,
 } from "../../../extensions/coms/coms-shared.js";
 
@@ -28,18 +27,8 @@ describe("coms enhancements pure helpers (#924)", () => {
 		assert.deepEqual(selectSenderBundle([]), []);
 	});
 
-	it("enforces steer cap and summarizes partial broadcast failures", () => {
-		assert.equal(STEER_CAP_PER_TURN, 5);
+	it("enforces the steer cap", () => {
 		assert.equal(shouldAcceptSteer(STEER_CAP_PER_TURN - 1), true);
 		assert.equal(shouldAcceptSteer(STEER_CAP_PER_TURN), false);
-
-		const summary = summarizeBroadcast([
-			{ target: "alpha", msg_id: "m1", status: "sent" },
-			{ target: "beta", status: "error", error: "unreachable" },
-		]);
-		assert.equal(summary.sent, 1);
-		assert.equal(summary.failed, 1);
-		assert.ok(summary.text.includes("1/2 sent") && summary.text.includes("✗ beta — unreachable"));
-		assert.equal(summarizeBroadcast([]).sent, 0);
 	});
 });

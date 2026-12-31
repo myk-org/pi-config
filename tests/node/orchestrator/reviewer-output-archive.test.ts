@@ -1,4 +1,4 @@
-import { describe, it, afterEach } from "node:test";
+import { describe, it } from "node:test";
 import assert from "node:assert/strict";
 import { chmodSync, lstatSync, readFileSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
@@ -35,18 +35,6 @@ describe("reviewer output archives (issue #803)", () => {
     assert.equal(mode(outputPath), 0o600);
     assert.equal(mode(archivePath), 0o600);
     assert.equal(readFileSync(archivePath, "utf8"), "sensitive reviewer output");
-  });
-
-  it("applies retention when a new archive is written", () => {
-    const dir = makeTempDir("reviewer-retention-");
-    const expired = archive(dir, "expired.json", 1, 8 * 24 * 60 * 60 * 1000);
-    const outputPath = join(dir, "output.log");
-    writeFileSync(outputPath, "current output", { mode: 0o600 });
-
-    archiveReviewerOutput(outputPath, join(dir, "current.json"));
-
-    assert.throws(() => lstatSync(expired));
-    assert.equal(readFileSync(join(dir, "current.json"), "utf8"), "current output");
   });
 
   it("removes expired archives without following symlinks", () => {

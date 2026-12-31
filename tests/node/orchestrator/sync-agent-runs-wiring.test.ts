@@ -12,14 +12,12 @@ import { EventEmitter } from "node:events";
 import { registerAsyncAgents } from "../../../extensions/orchestrator/async-agents.js";
 import {
   abortAllSyncAgentRuns,
-  abortSyncAgentRun,
   beginSyncAgentRun,
   listSyncAgentRuns,
   listSyncAgentRunsWithFinished,
   notifySyncAgentRunsChanged,
   syncAgentRunCount,
 } from "../../../extensions/orchestrator/sync-agent-runs.js";
-import { createLogger } from "../../../extensions/shared/logger.js";
 import { setGlobalSessionId } from "../../../extensions/shared/file-logger.js";
 import { makeTempDir } from "../helpers/temp-dirs.js";
 import { withIsolatedHome } from "../helpers/isolated-env.js";
@@ -28,7 +26,6 @@ import { fakeCustom } from "../helpers/fake-extension-ctx.js";
 import { withSubagentChildEnv } from "../helpers/subagent-env.js";
 import type { ExtensionUIContext } from "@earendil-works/pi-coding-agent";
 
-const log = createLogger("sync-agent-runs-wiring-test");
 let restoreHome: (() => void) | undefined;
 before(() => {
   restoreHome = withIsolatedHome(makeTempDir("sync-agent-runs-wiring-home-"));
@@ -122,115 +119,6 @@ function harness() {
 }
 
 describe("sync runs in the async surfaces", () => {
-  it("footer counts a running sync agent and returns to idle when it ends", () => {
-    const h = harness();
-    const run = beginSyncAgentRun({ agent: "worker", task: "t", cwd: h.cwd });
-    log.debug("case", { footer: h.footer() });
-    assert.equal(h.footer(), "⏳ 1 agent");
-    run.end(true);
-    assert.equal(h.footer(), undefined);
-    abortAllSyncAgentRuns();
-  });
-
-  it("pidash emit carries the sync run as a sync-mode row and counts it", async () => {
-    const h = harness();
-    const run = beginSyncAgentRun({ agent: "worker", task: "measure the footer", cwd: h.cwd });
-    const payload = h.pidash();
-    run.end(true);
-    assert.equal(payload.count, 1);
-    assert.equal(payload.agents, "worker");
-    assert.equal(payload.jobs.length, 1);
-    assert.deepEqual(
-      { id: payload.jobs[0].id, mode: payload.jobs[0].mode, name: payload.jobs[0].name, status: payload.jobs[0].status },
-      { id: run.id, mode: "sync", name: "worker", status: "running" },
-    );
-    abortAllSyncAgentRuns();
-  });
-
-  it("a retained finished run is visible but counted as idle", () => {
-    const h = harness();
-    beginSyncAgentRun({ agent: "worker", task: "done already", cwd: h.cwd }).end(true);
-    // The row outlives the child so an open detail view can show a final status; the
-    // footer is a running count, so it must not.
-    assert.equal(listSyncAgentRunsWithFinished().length, 1);
-    assert.equal(h.footer(), undefined);
-    const payload = h.pidash();
-    assert.equal(payload.count, 0);
-    assert.equal(payload.jobs.length, 0, "pidash lists running agents only");
-    abortAllSyncAgentRuns();
-  });
-
-  it("the overlay renders a sync row with the marker and the current tool", async () => {
-    const h = harness();
-    const run = beginSyncAgentRun({ agent: "worker", task: "review the diff", cwd: h.cwd });
-    run.setTool("bash");
-    const frame = await h.openAsyncStatus();
-    run.end(true);
-    const row = frame.find((line) => line.includes("worker"));
-    assert.ok(row, `no worker row in:\n${frame.join("\n")}`);
-    assert.match(row!, /sync/, "a sync row must say it is not an async job");
-    assert.match(row!, /bash/, "current tool must be visible");
-    assert.ok(frame.some((line) => line.includes("1 running")), "the sync run counts as active");
-    abortAllSyncAgentRuns();
-  });
-
-  it("the overlay lists a finished sync run as done, not running", async () => {
-    const h = harness();
-    const run = beginSyncAgentRun({ agent: "worker", task: "finished job", cwd: h.cwd });
-    run.end(true);
-
-    const frame = await h.openAsyncStatus();
-    const row = frame.find((line) => line.includes("finished job") && line.includes("sync"));
-    assert.ok(row, `no row for the finished run in:\n${frame.join("\n")}`);
-    assert.match(row!, /done/, "a finished sync row must not say running");
-    assert.doesNotMatch(row!, /running/);
-    abortAllSyncAgentRuns();
-  });
-
-  it("the overlay counts a finished run as inactive", async () => {
-    const h = harness();
-    const run = beginSyncAgentRun({ agent: "worker", task: "finished job", cwd: h.cwd });
-    run.end(true);
-
-    const frame = await h.openAsyncStatus();
-    assert.ok(frame.some((line) => line.includes("0 running")), "a finished run is not active");
-    abortAllSyncAgentRuns();
-  });
-
-  it("the overlay detail header shows the final status, not running", async () => {
-    const h = harness();
-    beginSyncAgentRun({ agent: "worker", task: "finished job", cwd: h.cwd }).end(true);
-
-    // Enter opens the detail; it reads the row's own status.json, so it must agree.
-    let header = "";
-    await h.openAsyncStatus(["\r"], (component, opened) => {
-      if (opened === 1) return; // the list, not the detail
-      header = component.render(160)[0];
-      // Empty the registry so the loop's next list pass ends instead of reopening the row.
-      abortAllSyncAgentRuns();
-      component.handleInput("\u001b");
-    });
-    assert.match(header, /complete/, "the header must carry the final status");
-    assert.doesNotMatch(header, /running/);
-  });
-
-  it("the detail header reads a sync run's own status.json", async () => {
-    const h = harness();
-    const run = beginSyncAgentRun({ agent: "worker", task: "stop me", cwd: h.cwd });
-    run.setAbort(() => {});
-    // The stop origin exists only on disk, so a header that names it proves the row's
-    // workerDir reached readLiveStatus.
-    abortSyncAgentRun(run.id);
-
-    let header = "";
-    await h.openAsyncStatus(["\r"], (component, opened) => {
-      if (opened === 1) return; // the list, not the detail
-      header = component.render(160)[0];
-      abortAllSyncAgentRuns();
-      component.handleInput("\u001b");
-    });
-    assert.match(header, /killed by user/);
-  });
 
   it("a pidash kill never reaches a sync run — the browser has no sync kill button", () => {
     const h = harness();

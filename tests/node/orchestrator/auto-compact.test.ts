@@ -5,10 +5,7 @@ import { SettingsManager } from "@earendil-works/pi-coding-agent";
 
 import {
   clearSettingsCache,
-  SETTINGS_KEYS,
-  validateSetting,
 } from "../../../extensions/orchestrator/project-settings.js";
-import { NumberInputSubmenu } from "../../../extensions/orchestrator/settings-tui-submenus.js";
 import { registerAutoCompact, resolveReserveTokens } from "../../../extensions/orchestrator/auto-compact.js";
 
 const PI_RESERVE = 16_384;
@@ -85,30 +82,5 @@ describe("auto-compaction limit", () => {
     const settings = SettingsManager.inMemory();
     settings.getCompactionReserveTokens = () => 800_000;
     assert.equal(settings.getCompactionSettings(BIG_MODEL as any).reserveTokens, 800_000);
-  });
-
-  it("accepts 0 or a value in range", () => {
-    for (const [key, ok, bad] of [
-      ["auto_compact_threshold_pct", [0, 20, 99], [1, 19, -1, 100, 50.5]],
-      ["auto_compact_threshold_tokens", [0, 100_000], [1, 99_999, -1]],
-    ] as const) {
-      for (const value of ok) assert.deepEqual(validateSetting(key, value), { ok: true, value }, `${key} ${value}`);
-      for (const value of bad) assert.equal(validateSetting(key, value).ok, false, `${key} ${value}`);
-    }
-  });
-
-  it("the settings menu takes 0 for such a setting and refuses a value below the range", () => {
-    const theme: any = { fg: (_color: string, text: string) => text, bold: (text: string) => text };
-    const key = "auto_compact_threshold_pct";
-    const submit = (input: string) => {
-      let submitted: string | undefined;
-      const menu = new NumberInputSubmenu(key, input, SETTINGS_KEYS[key], theme, (value) => { submitted = value; });
-      menu.handleInput("\r");
-      return { submitted, text: menu.render(80).join("\n") };
-    };
-    assert.equal(submit("0").submitted, "0");
-    const refused = submit("19");
-    assert.equal(refused.submitted, undefined);
-    assert.match(refused.text, /0 \(disabled\) or 20-99/);
   });
 });

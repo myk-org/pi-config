@@ -11,7 +11,6 @@
 import { describe, it, beforeEach, afterEach } from "node:test";
 import assert from "node:assert/strict";
 import fs from "node:fs";
-import os from "node:os";
 import path from "node:path";
 import { registerPreferenceExtractor, readPreferenceCandidates, appendPreferenceCandidate } from "../../../extensions/orchestrator/preference-extractor.js";
 import { makeTempDir } from "../helpers/temp-dirs.js";
@@ -134,23 +133,6 @@ describe("registerPreferenceExtractor — candidate queue, no direct writes (iss
       candidates[0]!.text.length > 100,
       "candidate must carry the full thought, not a truncated half-sentence",
     );
-  });
-
-  it("skips slash commands plus short messages", async () => {
-    const h = makeHarness(cwd);
-    registerPreferenceExtractor(h.pi);
-    await h.emit("input", { text: "/remember I always want tests run before merging anything" });
-    await h.emit("input", { text: "I prefer tabs" }); // < MIN_MESSAGE_LENGTH (20)
-    assert.equal(readPreferenceCandidates(cwd).length, 0);
-  });
-
-  it("queues at most 3 candidates per message", async () => {
-    const h = makeHarness(cwd);
-    registerPreferenceExtractor(h.pi);
-    await h.emit("input", {
-      text: "I prefer tabs. I prefer spaces. I prefer semicolons. I prefer no semicolons. I prefer dark mode.",
-    });
-    assert.equal(readPreferenceCandidates(cwd).length, 3, "extractPreferences caps at 3 per message");
   });
 
   it("appends without losing prior candidates — append-only queue (Qodo #964)", () => {

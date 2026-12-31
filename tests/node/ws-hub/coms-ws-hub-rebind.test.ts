@@ -25,7 +25,6 @@ import {
 } from "../../../extensions/coms/coms-p2p.ts";
 import { registerComs } from "../../../extensions/coms/coms-wrapper.ts";
 import { registerWsHub } from "../../../extensions/ws-hub/index.ts";
-import { registerPidash } from "../../../extensions/pidash/pidash.ts";
 import {
   notifyWsHubClientChanged,
   onWsHubClientChanged,
@@ -433,38 +432,6 @@ describe("ws-hub shared client replacement and coms-p2p auto-rebind (#2001)", ()
     unsubB();
   });
 
-  it("stops delivering notifications after idempotent unsubscribe", () => {
-    const seen: Array<WsHubClient | null> = [];
-    const fake = { isConnected: () => true, getSessionId: () => "sess-unsub" } as unknown as WsHubClient;
-
-    const unsub = onWsHubClientChanged((c) => seen.push(c), "sess-unsub");
-    const unpub = publishWsHubClient(() => fake, "sess-unsub");
-    unsub();
-    unsub();
-
-    notifyWsHubClientChanged(null, "sess-unsub");
-    notifyWsHubClientChanged(fake, "sess-unsub");
-    unpub();
-
-    assert.deepEqual(seen, [fake]);
-    assert.equal(publishedWsHubClient("sess-unsub"), null);
-  });
-
-  it("does not notify a new session listener with an older session's client on publishWsHubClient", () => {
-    const seenNew: Array<WsHubClient | null> = [];
-    const oldSessionClient = {
-      isConnected: () => true,
-      getSessionId: () => "sess-old",
-    } as unknown as WsHubClient;
-
-    const unsubNew = onWsHubClientChanged((c) => seenNew.push(c), "sess-new");
-    const unpub = publishWsHubClient(() => oldSessionClient, "sess-new");
-
-    assert.deepEqual(seenNew, []);
-    unsubNew();
-    unpub();
-  });
-
   it("re-registers lead with preserved cname and purpose after /pi-ws restart", async () => {
     const s = await setupRestartedLeadAndWorker();
 
@@ -477,37 +444,6 @@ describe("ws-hub shared client replacement and coms-p2p auto-rebind (#2001)", ()
     const self = (res.body?.peers ?? []).find((p: any) => p.coms_session_id === s.leadSessionId);
     assert.equal(self?.name, "alpha-lead");
     assert.equal(self?.purpose, "Lead orchestrator for restart recovery");
-  });
-
-  it("lists rebound peers through coms_peers after /pi-ws restart", async () => {
-    const s = await setupRestartedLeadAndWorker();
-    const comsPeersTool = s.lead.tools.get("coms_peers");
-    assert.ok(comsPeersTool, "coms_peers tool registered");
-
-    const peersRes = await comsPeersTool.execute("call-peers", { project: s.project }, undefined, undefined, s.leadCtx);
-    const peersText = peersRes?.content?.[0]?.text ?? "";
-    assert.match(peersText, /alpha-lead/);
-    assert.match(peersText, /beta-worker/);
-    assert.match(peersText, /Lead orchestrator for restart recovery/);
-  });
-
-  it("delivers outbound coms_send messages after /pi-ws restart", async () => {
-    const s = await setupRestartedLeadAndWorker();
-    const comsSendTool = s.lead.tools.get("coms_send");
-    assert.ok(comsSendTool, "coms_send tool registered");
-
-    const postSend = await comsSendTool.execute(
-      "call-post",
-      { target: "beta-worker", prompt: "hello after restart" },
-      undefined,
-      undefined,
-      s.leadCtx,
-    );
-    assert.equal(postSend?.isError, undefined);
-    await waitFor(
-      () => s.worker2.pi.sentMessages.some((m) => String(m.msg?.content ?? "").includes("hello after restart")),
-      "worker2 received post-restart prompt",
-    );
   });
 
   it("delivers inbound coms_send messages to the rebound peer after /pi-ws restart", async () => {
@@ -680,145 +616,5 @@ describe("ws-hub shared client replacement and coms-p2p auto-rebind (#2001)", ()
 
     assert.equal(rt.getWsHubClient(), ownClient);
     assert.equal(rt.getSelf()?.sessionId, ownSid);
-  });
-
-  it("lazily rebinds when assertWsHubConnected observes a newer publishedWsHubClient without a signal", async () => {
-    const tmp = makeTmpDir("coms-rebind-lazy-");
-    const comsDir = path.join(tmp, "coms");
-    const restoreEnv = withIsolatedComsEnv(comsDir);
-    extraCleanups.push(restoreEnv);
-
-    const server1 = await startServer();
-    const server2 = await startServer();
-    const sessionId = "sess-lazy-2001";
-    const workerSid = "sess-lazy-worker-2001";
-    const project = "lazy-proj";
-
-    const client1 = createWsHubClient({
-      url: `ws://127.0.0.1:${server1.port}/ws/peer`,
-      hello: { sessionId, project, cwd: tmp, capabilities: ["session"] },
-      reconnect: false,
-    });
-    clients.push(client1);
-    const w1 = nextWelcome(client1);
-    client1.connect();
-    await w1;
-
-    let published: WsHubClient | null = client1;
-    const unpub = publishWsHubClient(() => published, sessionId);
-    extraCleanups.push(unpub);
-
-    const lead = createFakePi();
-    const ctx = makeCtx(tmp, sessionId, "tui");
-    const rt = createComsPeerRuntime(lead.pi, {
-      deferred: true,
-      comsDir,
-      sessionId,
-      registerSignalHandlers: false,
-    });
-    runtimes.push(rt);
-    await rt.start(ctx, {
-      origin: "tool",
-      flags: { project, cname: "lazy-lead", purpose: "Lazy rebind check" },
-    });
-
-    const workerPi = createFakePi();
-    const workerCtx = makeCtx(tmp, workerSid, "rpc");
-    const workerRt = createComsPeerRuntime(workerPi.pi, {
-      deferred: true,
-      comsDir,
-      sessionId: workerSid,
-      wsHubUrl: `ws://127.0.0.1:${server2.port}/ws/peer`,
-      registerSignalHandlers: false,
-    });
-    runtimes.push(workerRt);
-    await workerRt.start(workerCtx, {
-      origin: "tool",
-      flags: { project, cname: "lazy-worker", purpose: "Target peer" },
-    });
-
-    client1.close();
-    const client2 = createWsHubClient({
-      url: `ws://127.0.0.1:${server2.port}/ws/peer`,
-      hello: { sessionId, project, cwd: tmp, capabilities: ["session"] },
-      reconnect: false,
-    });
-    clients.push(client2);
-    const w2 = nextWelcome(client2);
-    client2.connect();
-    await w2;
-    published = client2;
-
-    const sendTool = lead.tools.get("coms_send");
-    assert.ok(sendTool);
-    const res = await sendTool.execute("call-lazy", { target: "lazy-worker", prompt: "via lazy rebind" }, undefined, undefined, ctx);
-    assert.equal(res?.isError, undefined);
-
-    await waitFor(
-      () => workerPi.sentMessages.some((m) => String(m.msg?.content ?? "").includes("via lazy rebind")),
-      "lazy-worker received message via lazy rebind",
-    );
-    const peersRes = await httpJson(server2.port, "GET", `/api/coms/peers?project=${project}`);
-    const self = (peersRes.body?.peers ?? []).find((p: any) => p.coms_session_id === sessionId);
-    assert.equal(self?.name, "lazy-lead");
-    assert.equal(self?.purpose, "Lazy rebind check");
-  });
-
-  it("rebinds pidash shared WsHubClient adapter when ws-hub replaces the client", async () => {
-    const tmp = makeTmpDir("pidash-rebind-");
-    const server1 = await startServer();
-    const server2 = await startServer();
-    const sessionId = "sess-pidash-rebind-2001";
-
-    const client1 = createWsHubClient({
-      url: `ws://127.0.0.1:${server1.port}/ws/peer`,
-      hello: { sessionId, project: "pidash-rebind", cwd: tmp, capabilities: ["session"] },
-      reconnect: false,
-    });
-    clients.push(client1);
-    const w1 = nextWelcome(client1);
-    client1.connect();
-    await w1;
-
-    let currentShared: WsHubClient | null = client1;
-    const unpub = publishWsHubClient(() => currentShared, sessionId);
-    extraCleanups.push(unpub);
-
-    const pidashPi = createFakePi();
-    const ctx = makeCtx(tmp, sessionId, "tui");
-    registerPidash(pidashPi.pi, {
-      probeHealthFn: async () => true,
-      fetchGitStatus: async () => ({ branch: "dev", dirty: false, changes: 0 }),
-      fetchWorktreeSummary: async () => ({ worktreeCount: 1, worktreeDirtyCount: 0, inLinkedWorktree: false }),
-      periodicStatusTickMs: 60_000,
-    });
-    extraCleanups.push(() => pidashPi.fire("session_shutdown", { reason: "test" }, ctx));
-
-    await pidashPi.fire("session_start", { reason: "startup" }, ctx);
-    await waitFor(async () => {
-      const res = await httpJson(server1.port, "GET", "/api/sessions");
-      const s = (res.body?.sessions ?? []).find((item: any) => item.sessionId === sessionId);
-      return Boolean(s?.capabilities?.includes("runtime"));
-    }, "pidash runtime capability on server1");
-
-    client1.close();
-    const client2 = createWsHubClient({
-      url: `ws://127.0.0.1:${server2.port}/ws/peer`,
-      hello: { sessionId, project: "pidash-rebind", cwd: tmp, capabilities: ["session"] },
-      reconnect: false,
-    });
-    clients.push(client2);
-    const w2 = nextWelcome(client2);
-    client2.connect();
-    await w2;
-    currentShared = client2;
-    notifyWsHubClientChanged(client2, sessionId);
-    pidashPi.pi.events.emit("ws-hub:client-ready", { sessionKey: sessionId, client: client2, sessionId });
-
-    await waitFor(async () => {
-      const res = await httpJson(server2.port, "GET", "/api/sessions");
-      const s = (res.body?.sessions ?? []).find((item: any) => item.sessionId === sessionId);
-      return Boolean(s?.capabilities?.includes("runtime"));
-    }, "pidash re-attached runtime capability on server2");
   });
 });

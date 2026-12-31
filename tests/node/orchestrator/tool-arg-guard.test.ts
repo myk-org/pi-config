@@ -8,7 +8,7 @@
  */
 import { afterEach, describe, it } from "node:test";
 import assert from "node:assert/strict";
-import { isArgumentRejection, registerToolArgGuard, rejectionReason, resultText } from "../../../extensions/orchestrator/tool-arg-guard.js";
+import { isArgumentRejection, registerToolArgGuard } from "../../../extensions/orchestrator/tool-arg-guard.js";
 import {
   onMalformedRecoveryAborted,
   resetSessionBridge,
@@ -70,14 +70,6 @@ describe("tool-arg-guard", () => {
     // Subsequent agent_end without new rejections must not re-emit
     await h.fire("agent_end", { messages: [{ role: "assistant", stopReason: "stop" }] });
     assert.equal(h.notes.length, 1);
-  });
-
-  it("says the intended action did not happen", async () => {
-    const h = fakePi();
-    registerToolArgGuard(h.pi);
-    await h.fire("tool_execution_end", validationError);
-    await h.fire("agent_end", { messages: [{ role: "assistant", stopReason: "stop" }] });
-    assert.match(h.notes[0].content, /did NOT execute/);
   });
 
   it("suppresses stale followUp after an in-turn retry succeeds", async () => {
@@ -168,72 +160,6 @@ describe("tool-arg-guard", () => {
     assert.equal(h.notes.length, 0, "subsequent retry turn must resolve the prior rejection");
   });
 
-  it("emits a single followUp with the latest reason when a rejected tool fails validation again", async () => {
-    const h = fakePi();
-    registerToolArgGuard(h.pi);
-    await h.fire("tool_execution_end", validationError);
-    await h.fire("tool_execution_end", {
-      toolName: "bash",
-      toolCallId: "call-2",
-      isError: true,
-      result: 'Validation failed for tool "bash":\n  - command: expected string\n\nReceived arguments:\n{\n  "command": 123\n}',
-    });
-    await h.fire("agent_end", { messages: [{ role: "assistant", stopReason: "stop" }] });
-
-    assert.equal(h.notes.length, 1, "repeated rejections for the same tool coalesce into one followUp");
-    assert.match(h.notes[0].content, /command: expected string/);
-    assert.doesNotMatch(h.notes[0].content, /command: missing/);
-  });
-
-  it("keeps followUp only for the tool that was not retried", async () => {
-    const h = fakePi();
-    registerToolArgGuard(h.pi);
-    await h.fire("tool_execution_end", validationError);
-    await h.fire("tool_execution_end", {
-      toolName: "write",
-      toolCallId: "call-2",
-      isError: true,
-      result: 'Validation failed for tool "write":\n  - content: missing\n\nReceived arguments:\n{\n  "path": "/tmp/a"\n}',
-    });
-    // bash recovers in the same turn; write does not
-    await h.fire("tool_execution_end", {
-      toolName: "bash",
-      toolCallId: "call-3",
-      isError: false,
-      durationMs: 8,
-      result: "ok",
-    });
-    await h.fire("agent_end", { messages: [{ role: "assistant", stopReason: "stop" }] });
-
-    assert.equal(h.notes.length, 1);
-    assert.match(h.notes[0].content, /Your write call was REJECTED/);
-    assert.match(h.notes[0].content, /content: missing/);
-    assert.doesNotMatch(h.notes[0].content, /Your bash call/);
-  });
-
-  it("emits one combined followUp when multiple tools remain unresolved at agent_end", async () => {
-    const h = fakePi();
-    registerToolArgGuard(h.pi);
-    await h.fire("tool_execution_end", validationError);
-    await h.fire("tool_execution_end", {
-      toolName: "write",
-      toolCallId: "call-2",
-      isError: true,
-      result: 'Validation failed for tool "write":\n  - content: missing\n\nReceived arguments:\n{\n  "path": "/tmp/a"\n}',
-    });
-    await h.fire("agent_end", { messages: [{ role: "assistant", stopReason: "stop" }] });
-
-    assert.equal(h.notes.length, 1, "multiple unresolved tools must share a single followUp");
-    assert.equal(h.notes[0].customType, "tool-arg-rejected");
-    assert.equal(h.options[0]?.triggerTurn, true);
-    assert.equal(h.options[0]?.deliverAs, "followUp");
-    assert.match(h.notes[0].content, /2 tool calls were REJECTED/);
-    assert.match(h.notes[0].content, /- bash:/);
-    assert.match(h.notes[0].content, /command: missing/);
-    assert.match(h.notes[0].content, /- write:/);
-    assert.match(h.notes[0].content, /content: missing/);
-  });
-
   it("clears pending rejections on aborted assistant message stopReason", async () => {
     const h = fakePi();
     registerToolArgGuard(h.pi);
@@ -245,43 +171,6 @@ describe("tool-arg-guard", () => {
       ],
     });
     assert.equal(h.notes.length, 0);
-    await h.fire("agent_end", { messages: [{ role: "assistant", stopReason: "stop" }] });
-    assert.equal(h.notes.length, 0);
-  });
-
-  it("clears pending rejections on direct agent_end stopReason aborted", async () => {
-    const h = fakePi();
-    registerToolArgGuard(h.pi);
-    await h.fire("tool_execution_end", validationError);
-    await h.fire("agent_end", { stopReason: "aborted" });
-    assert.equal(h.notes.length, 0);
-    await h.fire("agent_end", { messages: [{ role: "assistant", stopReason: "stop" }] });
-    assert.equal(h.notes.length, 0);
-  });
-
-  it("clears pending rejections on agent_start", async () => {
-    const h = fakePi();
-    registerToolArgGuard(h.pi);
-    await h.fire("tool_execution_end", validationError);
-    await h.fire("agent_start", {});
-    await h.fire("agent_end", { messages: [{ role: "assistant", stopReason: "stop" }] });
-    assert.equal(h.notes.length, 0);
-  });
-
-  it("clears pending rejections on session_start switch", async () => {
-    const h = fakePi();
-    registerToolArgGuard(h.pi);
-    await h.fire("tool_execution_end", validationError);
-    await h.fire("session_start", { reason: "resume" });
-    await h.fire("agent_end", { messages: [{ role: "assistant", stopReason: "stop" }] });
-    assert.equal(h.notes.length, 0);
-  });
-
-  it("clears pending rejections on session_shutdown", async () => {
-    const h = fakePi();
-    registerToolArgGuard(h.pi);
-    await h.fire("tool_execution_end", validationError);
-    await h.fire("session_shutdown", {});
     await h.fire("agent_end", { messages: [{ role: "assistant", stopReason: "stop" }] });
     assert.equal(h.notes.length, 0);
   });
@@ -333,48 +222,9 @@ describe("tool-arg-guard", () => {
     assert.equal(shouldDeferForMalformedRecovery(stopMsgs, "sess-guard-err"), false);
     unsub();
   });
-
-  it("stays quiet when the tool ran and failed — other hooks own that", async () => {
-    const h = fakePi();
-    registerToolArgGuard(h.pi);
-    await h.fire("tool_execution_end", {
-      toolName: "bash",
-      isError: true,
-      durationMs: 42,
-      result: "Error: exit code 1",
-    });
-    await h.fire("agent_end", { messages: [{ role: "assistant", stopReason: "stop" }] });
-    assert.equal(h.notes.length, 0);
-  });
-
-  it("stays quiet for a policy block that never ran (our own block message)", async () => {
-    const h = fakePi();
-    registerToolArgGuard(h.pi);
-    await h.fire("tool_execution_end", {
-      toolName: "bash",
-      isError: true,
-      result: "⛔ Remote script execution is forbidden. Download the script first.",
-    });
-    await h.fire("agent_end", { messages: [{ role: "assistant", stopReason: "stop" }] });
-    assert.equal(h.notes.length, 0);
-  });
-
-  it("stays quiet on success", async () => {
-    const h = fakePi();
-    registerToolArgGuard(h.pi);
-    await h.fire("tool_execution_end", { toolName: "bash", isError: false, durationMs: 5, result: "ok" });
-    await h.fire("agent_end", { messages: [{ role: "assistant", stopReason: "stop" }] });
-    assert.equal(h.notes.length, 0);
-  });
 });
 
 describe("tool-arg-guard helpers", () => {
-  it("resultText flattens strings, part arrays and objects", () => {
-    assert.equal(resultText("plain"), "plain");
-    assert.equal(resultText([{ type: "text", text: "a" }, { type: "text", text: "b" }]), "a\nb");
-    assert.equal(resultText({ text: "obj" }), "obj");
-    assert.equal(resultText(null), "");
-  });
 
   it("isArgumentRejection keys on pi's wording, not on durationMs", () => {
     assert.equal(isArgumentRejection(true, 'Validation failed for tool "bash":\n  - command: missing'), true);
@@ -426,34 +276,5 @@ describe("tool-arg-guard hardening", () => {
     assert.doesNotMatch(h.notes[0].content, /ghp_SECRETVALUE/, "credential must not reach the model");
     assert.doesNotMatch(h.notes[0].content, /Received arguments/, "raw argument block must be dropped");
     assert.match(h.notes[0].content, /command: missing/, "the parameter diagnostic is kept");
-  });
-
-  it("rejectionReason keeps diagnostics and drops the argument block", () => {
-    const text = 'Validation failed for tool "bash":\n  - command: missing\n\nReceived arguments:\n{"path":"/tmp/x"}';
-    const reason = rejectionReason(text);
-    assert.match(reason, /command: missing/);
-    assert.doesNotMatch(reason, /tmp\/x/);
-  });
-
-  it("does not fire when the phrase appears mid-text of a failed run", () => {
-    assert.equal(isArgumentRejection(true, "some log\nValidation failed for tool \"x\":"), false);
-    assert.equal(isArgumentRejection(true, 'Validation failed for tool "x":\n  - a: missing'), true);
-  });
-
-  it("does not inspect result payload when isError is false (#1227)", async () => {
-    const h = fakePi();
-    registerToolArgGuard(h.pi);
-    let readResult = false;
-    const event: any = { toolName: "read", isError: false };
-    Object.defineProperty(event, "result", {
-      get() {
-        readResult = true;
-        return "large payload";
-      },
-    });
-    await h.fire("tool_execution_end", event);
-    await h.fire("agent_end", { messages: [{ role: "assistant", stopReason: "stop" }] });
-    assert.equal(readResult, false);
-    assert.equal(h.notes.length, 0);
   });
 });

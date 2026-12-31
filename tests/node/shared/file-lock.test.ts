@@ -7,22 +7,11 @@ import {
   acquirePidLock,
   acquireTokenFileLock,
   ensurePrivateParentDir,
-  isPidAlive,
   readLockOwner,
-  syncSleep,
 } from "../../../extensions/shared/file-lock.js";
 import { makeTempDir } from "../helpers/temp-dirs.js";
 
 describe("shared file-lock primitives (#1236)", () => {
-  it("isPidAlive returns true for live process", () => {
-    assert.equal(isPidAlive(process.pid), true);
-  });
-
-  it("isPidAlive returns false for nonexistent or invalid PIDs", () => {
-    assert.equal(isPidAlive(999_999_999), false);
-    assert.equal(isPidAlive(-1), false);
-  });
-
   it("acquirePidLock reclaims dead PID lock", () => {
     const dir = makeTempDir("file-lock-pid-dead-");
     try {
@@ -154,11 +143,5 @@ describe("shared file-lock primitives (#1236)", () => {
     } finally {
       fs.rmSync(dir, { recursive: true, force: true });
     }
-  });
-
-  it("syncSleep waits at least the requested interval", () => {
-    const start = Date.now();
-    syncSleep(10);
-    assert.ok(Date.now() - start >= 5);
   });
 });

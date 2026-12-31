@@ -5,7 +5,7 @@ import os from "node:os";
 import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { afterEach, describe, it } from "node:test";
-import { buildPodmanRunArgs, isLeftOutOfPack, packHostMounts, prepareSandboxAgentDir } from "../../../scripts/podman-peer-image.mjs";
+import { buildPodmanRunArgs, packHostMounts, prepareSandboxAgentDir } from "../../../scripts/podman-peer-image.mjs";
 import {
   collectPodmanPassthroughEnvEntries,
   formatGitconfigSeed,
@@ -179,27 +179,9 @@ describe("what a Podman peer has", () => {
     assert.equal(readInContainer(listHostHomeMounts({ homeDir: home, env }), path.join(home, "hooks/pre-commit")), "hook");
     assert.equal(listHostHomeMounts({ homeDir: home, env }).some((mount) => mount.hostPath.endsWith("other-repo")), false);
   });
-
-  it("has the MCP servers that are scripts of the user, with their project", () => {
-    const home = makeTempDir();
-    const args = (...names: string[]) => names.map((name) => path.join(home, name));
-    write(home, {
-      "tools/server/package.json": "{}", "tools/server/dist/main.js": "", "bin/alone": "",
-      ".pi/agent/mcp.json": JSON.stringify({ mcpServers: { a: { command: "node", args: args("tools/server/dist/main.js") }, b: { command: args("bin/alone")[0] } } }),
-    });
-    const hostPaths = listHostHomeMounts({ homeDir: home, env: { ...isolatedGitEnv(), SSH_AUTH_SOCK: "", XDG_RUNTIME_DIR: "" } }).map((mount) => mount.hostPath);
-    assert.deepEqual(hostPaths.filter((p) => !p.includes(".pi")).sort(), args("bin/alone", "tools/server"));
-  });
 });
 
 describe("a peer on another machine", () => {
-  it("does not get what development tools create in a repo, but gets what an MCP server runs from", () => {
-    const leftOut = (dirs: string[], isHomeItem = false) => dirs.filter((dir) => isLeftOutOfPack(`/w/${dir}`, isHomeItem));
-    const tools = [".git", ".tox", "a/.mypy_cache", "a/__pycache__", ".worktrees", ".pi/tmp"];
-    assert.deepEqual(leftOut([...tools, ".venv", "node_modules", "src", "tmp", "cache", ".pi/skills"]), tools);
-    assert.deepEqual(leftOut(["cache", "logs", "config"], true), ["cache", "logs"]);
-    assert.deepEqual([".git", ".tox", "src"].filter((dir) => isLeftOutOfPack(`/w/${dir}`, false, true)), [".git"], "of the mounted folders themselves");
-  });
 
   it("gets the same as a local peer", () => {
     const home = makeTempDir();

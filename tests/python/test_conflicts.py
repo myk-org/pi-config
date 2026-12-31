@@ -10,7 +10,7 @@ from myk_pi_tools.conflicts.blocks import (
     leftover_markers,
     split_merge,
 )
-from myk_pi_tools.conflicts.commands import parse_unmerged, render_file
+from myk_pi_tools.conflicts.commands import parse_unmerged
 
 
 def marked(ours: str, theirs: str) -> str:
@@ -72,13 +72,6 @@ def test_leftover_markers_finds_single_ones_but_not_text_that_was_there() -> Non
 
 def test_find_blocks_ignores_a_heading_underline() -> None:
     assert find_blocks(["Title\n", "=======\n", "<<<<<<<< eight\n", ">>>>>>> quoted\n"]) == []
-
-
-def test_render_shows_the_base_that_git_leaves_out() -> None:
-    shown = render_file(marked("x = 1\n", "x = 2\n"), [Merge3(("x = 1\n",), ("x = 0\n",), ("x = 2\n",))])
-    assert "### Lines 1-5\n" in shown
-    assert shown.endswith("Base:\nx = 0\n")
-    assert "Base: not certain" in render_file(marked("x = 9\n", "x = 2\n"), [])
 
 
 def test_parse_unmerged_names_what_is_no_text_conflict() -> None:

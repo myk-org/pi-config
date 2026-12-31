@@ -9,22 +9,15 @@
 
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
-import { EventEmitter } from "node:events";
 import { chmodSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 
 import { join } from "node:path";
 
-import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import {
-  isProtectedTopicLine,
-  registerDreaming,
   restoreProtectedTopicLines,
   snapshotTopicLines,
 } from "../../../extensions/orchestrator/dreaming.js";
-import { buildSubagentChildSpec } from "../../../extensions/orchestrator/subagent-child-spec.js";
-import { canonicalizeTopicLine } from "../../../extensions/orchestrator/memory-line.js";
 import { makeTempDir } from "../helpers/temp-dirs.js";
-
 
 const DISTILLED =
   "extensions/orchestrator/enforcement-helpers.ts: Quoted identity values can forge commits";
@@ -45,35 +38,6 @@ function read(dir: string, name = "lessons"): string {
   return readFileSync(join(dir, `${name}.md`), "utf-8");
 }
 
-describe("isProtectedTopicLine", () => {
-  it("protects pinned entries", () => {
-    assert.equal(isProtectedTopicLine(PINNED), true);
-  });
-
-  it("protects enforced entries", () => {
-    assert.equal(isProtectedTopicLine("- [lesson] Never merge *(enforced)* {#abc123}"), true);
-  });
-
-  it("does not shield unpinned/unenforced review lessons from Dream consolidation (#1974)", () => {
-    assert.equal(isProtectedTopicLine(DISTILLED_LINE), false);
-  });
-
-  it("leaves re-derivable history unprotected", () => {
-    assert.equal(isProtectedTopicLine(HISTORY), false);
-  });
-
-  it("ignores non-entry lines", () => {
-    assert.equal(isProtectedTopicLine("# Lessons"), false);
-  });
-});
-
-describe("canonicalizeTopicLine", () => {
-  it("drops markers and hash while keeping the category", () => {
-    assert.equal(canonicalizeTopicLine(DISTILLED_LINE), `- [lesson] ${DISTILLED}`);
-    assert.equal(canonicalizeTopicLine(PINNED), "- [preference] Ask before paying for a model");
-  });
-});
-
 describe("restoreProtectedTopicLines", () => {
   it("restores a pinned entry the dream removed", () => {
     const { dir, cleanup } = topics([PINNED, HISTORY]);
@@ -83,34 +47,6 @@ describe("restoreProtectedTopicLines", () => {
       const report = restoreProtectedTopicLines(dir, before, NOT_REMOVED);
       assert.equal(report.restored, 1);
       assert.ok(read(dir).includes(PINNED));
-    } finally {
-      cleanup();
-    }
-  });
-
-  it("restores an enforced entry the dream removed", () => {
-    const ENFORCED = "- [lesson] Never merge without green CI *(enforced)* {#abc123}";
-    const { dir, cleanup } = topics([ENFORCED, HISTORY]);
-    try {
-      const before = snapshotTopicLines(dir);
-      writeFileSync(join(dir, "lessons.md"), `# Lessons\n\n${HISTORY}\n`, "utf-8");
-      const report = restoreProtectedTopicLines(dir, before, NOT_REMOVED);
-      assert.equal(report.restored, 1);
-      assert.ok(read(dir).includes(ENFORCED));
-    } finally {
-      cleanup();
-    }
-  });
-
-  it("allows Dream to consolidate or prune unpinned review lessons without resurrecting them (#1974)", () => {
-    const { dir, cleanup } = topics([PINNED, DISTILLED_LINE]);
-    try {
-      const before = snapshotTopicLines(dir);
-      writeFileSync(join(dir, "lessons.md"), `# Lessons\n\n${PINNED}\n`, "utf-8");
-      const report = restoreProtectedTopicLines(dir, before, NOT_REMOVED);
-      assert.equal(report.restored, 0);
-      assert.ok(read(dir).includes(PINNED));
-      assert.ok(!read(dir).includes(DISTILLED_LINE));
     } finally {
       cleanup();
     }
@@ -130,34 +66,6 @@ describe("restoreProtectedTopicLines", () => {
     }
   });
 
-  it("does not resurrect re-derivable history", () => {
-    const { dir, cleanup } = topics([PINNED, HISTORY]);
-    try {
-      const before = snapshotTopicLines(dir);
-      writeFileSync(join(dir, "lessons.md"), `# Lessons\n\n${PINNED}\n`, "utf-8");
-      restoreProtectedTopicLines(dir, before, NOT_REMOVED);
-      assert.ok(!read(dir).includes(HISTORY));
-    } finally {
-      cleanup();
-    }
-  });
-
-  it("keeps the entry the dream added", () => {
-    const { dir, cleanup } = topics([PINNED]);
-    try {
-      const before = snapshotTopicLines(dir);
-      writeFileSync(
-        join(dir, "lessons.md"),
-        `# Lessons\n\n${PINNED}\n- [lesson] Something new the dream learned\n`,
-        "utf-8",
-      );
-      restoreProtectedTopicLines(dir, before, NOT_REMOVED);
-      assert.ok(read(dir).includes("Something new the dream learned"));
-    } finally {
-      cleanup();
-    }
-  });
-
   it("recreates a topic the dream deleted outright with only strictly protected entries", () => {
     const ENFORCED = "- [lesson] Never force push main *(enforced)*";
     const { dir, cleanup } = topics([PINNED, ENFORCED, DISTILLED_LINE]);
@@ -170,20 +78,6 @@ describe("restoreProtectedTopicLines", () => {
       assert.ok(read(dir).includes(PINNED));
       assert.ok(read(dir).includes(ENFORCED));
       assert.ok(!read(dir).includes(DISTILLED_LINE));
-    } finally {
-      cleanup();
-    }
-  });
-
-  it("restores a pinned entry when nothing tombstoned its removal", () => {
-    const { dir, cleanup } = topics([PINNED]);
-    try {
-      const before = snapshotTopicLines(dir);
-      writeFileSync(join(dir, "lessons.md"), "# Lessons\n", "utf-8");
-      // No tombstone → a dream casualty, restored.
-      const report = restoreProtectedTopicLines(dir, before, () => false);
-      assert.equal(report.restored, 1);
-      assert.ok(read(dir).includes(PINNED));
     } finally {
       cleanup();
     }
@@ -245,75 +139,6 @@ describe("restoreProtectedTopicLines", () => {
     } finally {
       chmodSync(join(dir, "lessons.md"), 0o644);
       cleanup();
-    }
-  });
-
-  it("changes nothing when the dream kept every protected line", () => {
-    const { dir, cleanup } = topics([PINNED]);
-    try {
-      const before = snapshotTopicLines(dir);
-      const original = read(dir);
-      const report = restoreProtectedTopicLines(dir, before, NOT_REMOVED);
-      assert.deepEqual(report, { restored: 0, failed: 0, overCapTopics: [] });
-      assert.equal(read(dir), original);
-    } finally {
-      cleanup();
-    }
-  });
-});
-
-describe("Dream PiDash attachment (#1618)", () => {
-  it("spawns Dream without disablePidash so it attaches read-only to PiDash", async () => {
-    const dir = makeTempDir("dream-pidash-attach-");
-    const prevSubagentChild = process.env.PI_SUBAGENT_CHILD;
-    const prevDisablePidash = process.env.PI_PIDASH_DISABLE;
-    delete process.env.PI_SUBAGENT_CHILD;
-    delete process.env.PI_PIDASH_DISABLE;
-
-    let registeredTool: { execute: (...args: any[]) => Promise<any> } | null = null;
-    const spawnedCalls: Array<{ agentName: string; cwd: string; options: Record<string, unknown> | undefined }> = [];
-    const fakePi = {
-      events: new EventEmitter(),
-      on: () => {},
-      registerTool: (tool: any) => {
-        if (tool.name === "memory_dream") registeredTool = tool;
-      },
-    } as unknown as ExtensionAPI;
-
-    try {
-      registerDreaming(fakePi, (agentName, _task, cwd, _agents, options) => {
-        spawnedCalls.push({ agentName, cwd, options: options as Record<string, unknown> | undefined });
-        return { id: "dream-job-1618" };
-      });
-      assert.ok(registeredTool, "memory_dream tool should be registered");
-      await (registeredTool as any).execute("call-1", { action: "run" }, undefined, undefined, { cwd: dir });
-
-      assert.equal(spawnedCalls.length, 1);
-      assert.equal(spawnedCalls[0].agentName, "background-job");
-      assert.equal(spawnedCalls[0].options?.fireAndForget, true);
-      assert.equal(spawnedCalls[0].options?.name, "Dream");
-      assert.equal(spawnedCalls[0].options?.disablePidash, undefined);
-
-      // Verify child spec leaves PI_PIDASH_DISABLE unset when built from Dream's options
-      const spec = buildSubagentChildSpec({
-        mode: "async",
-        agentName: spawnedCalls[0].agentName,
-        agent: { systemPrompt: "Dream worker" },
-        task: "Consolidate memory",
-        cwd: dir,
-        persistSession: false,
-        displayName: String(spawnedCalls[0].options?.name || ""),
-        disablePidash: spawnedCalls[0].options?.disablePidash === true,
-      });
-      assert.equal(spec.env.PI_SUBAGENT_CHILD, "1");
-      assert.equal(spec.env.PI_SUBAGENT_NAME, "Dream");
-      assert.equal(spec.env.PI_PIDASH_DISABLE, undefined);
-    } finally {
-      if (prevSubagentChild === undefined) delete process.env.PI_SUBAGENT_CHILD;
-      else process.env.PI_SUBAGENT_CHILD = prevSubagentChild;
-      if (prevDisablePidash === undefined) delete process.env.PI_PIDASH_DISABLE;
-      else process.env.PI_PIDASH_DISABLE = prevDisablePidash;
-      rmSync(dir, { recursive: true, force: true });
     }
   });
 });

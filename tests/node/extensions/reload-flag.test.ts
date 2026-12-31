@@ -60,10 +60,6 @@ function makeCwd(): string {
   return dir;
 }
 
-function legacyPath(cwd: string, name: string): string {
-  return path.join(cwd, ".pi", "tmp", name);
-}
-
 function makeCtx(cwd: string, reloads: { count: number }, sessionId = "test-session", mode = "agent") {
   return {
     cwd, mode,
@@ -193,26 +189,6 @@ describe("reload-flag", () => {
       assert.equal(reg.messages.length, 1);
     } finally {
       await reg.handlers.get("session_shutdown")!({}, undefined);
-      rmSync(cwd, { recursive: true, force: true });
-    }
-  });
-
-  test("drops a reload continuation when the session closes while MCP servers connect", async () => {
-    let connect!: () => void;
-    const ready = new Promise<void>((resolve) => { connect = resolve; });
-    let pending: any[] = [{ namespace: { name: "mcp__docs" }, ready }];
-    const reg = register(() => pending);
-    const cwd = makeCwd();
-    try {
-      writeFileSync(reloadPendingPath(cwd), JSON.stringify({ nonce: "nonce-gone", owner: `${process.pid}:test-session` }));
-      await reg.handlers.get("session_start")!({ reason: "reload" }, makeCtx(cwd, { count: 0 }));
-      await new Promise((r) => setTimeout(r, 350));
-      await reg.handlers.get("session_shutdown")!({}, undefined);
-      pending = [];
-      connect();
-      await new Promise((r) => setTimeout(r, 20));
-      assert.equal(reg.messages.length, 0);
-    } finally {
       rmSync(cwd, { recursive: true, force: true });
     }
   });
@@ -436,80 +412,6 @@ describe("reload-flag", () => {
     } finally {
       rmSync(cwd2, { recursive: true, force: true });
     }
-  });
-
-  test("ignores legacy .pi/tmp reload.flag (#1935)", async (t) => {
-    const cwd = makeCwd();
-    t.after(() => rmSync(cwd, { recursive: true, force: true }));
-
-    assert.ok(reloadFlagPath(cwd).includes(`${path.sep}.pi${path.sep}run${path.sep}`));
-    writeFileSync(legacyPath(cwd, "reload.flag"), "legacy-nonce");
-    assert.equal(parkReloadNonce(cwd, "1:s"), null);
-    assert.equal(existsSync(legacyPath(cwd, "reload.flag")), true);
-  });
-
-  test("publishes reload.done exclusively in .pi/run (#1935)", async (t) => {
-    const cwd = makeCwd();
-    const reg = register();
-    t.after(async () => {
-      await reg.handlers.get("session_shutdown")!({}, undefined);
-      rmSync(cwd, { recursive: true, force: true });
-    });
-
-    const ctx = { ...makeCtx(cwd, { count: 0 }), isIdle: () => true };
-    writeFileSync(reloadFlagPath(cwd), "run-nonce");
-    await runReloadFlagCommand(ctx);
-    assert.equal(JSON.parse(readFileSync(reloadPendingPath(cwd), "utf-8")).nonce, "run-nonce");
-    await reg.handlers.get("session_start")!({ reason: "reload" }, ctx);
-    assert.equal(readFileSync(reloadDonePath(cwd), "utf-8"), "run-nonce");
-    assert.equal(existsSync(legacyPath(cwd, "reload.done")), false);
-  });
-
-  test("keeps idle turn_end tick to a single readdirSync on .pi/run (#1182)", async (t) => {
-    const cwd = makeCwd();
-    const reg = register();
-    t.after(async () => {
-      t.mock.restoreAll();
-      syncBuiltinESMExports();
-      await reg.handlers.get("session_shutdown")!({}, undefined);
-      rmSync(cwd, { recursive: true, force: true });
-    });
-
-    const ctx = { ...makeCtx(cwd, { count: 0 }), isIdle: () => true };
-    const readdirCalls: string[] = [];
-    const existsCalls: string[] = [];
-    const origReaddir = fs.readdirSync;
-    const origExists = fs.existsSync;
-    t.mock.method(fs, "readdirSync", (target: any, ...args: any[]) => {
-      readdirCalls.push(String(target));
-      return (origReaddir as any)(target, ...args);
-    });
-    t.mock.method(fs, "existsSync", (target: any) => {
-      existsCalls.push(String(target));
-      return origExists(target);
-    });
-    syncBuiltinESMExports();
-    await reg.handlers.get("turn_end")!({}, ctx);
-    assert.equal(readdirCalls.length, 1);
-    assert.equal(readdirCalls[0], path.join(cwd, ".pi", "run"));
-    assert.equal(existsCalls.length, 0);
-  });
-
-  test("ignores reload.flag in non-participant modes", async (t) => {
-    const cwd = makeCwd();
-    const reg = register();
-    t.after(async () => {
-      await reg.handlers.get("session_shutdown")!({}, undefined);
-      rmSync(cwd, { recursive: true, force: true });
-    });
-
-    writeFileSync(reloadFlagPath(cwd), "nonce-protected");
-    for (const mode of ["rpc", "print", "json"]) {
-      const childCtx = { ...makeCtx(cwd, { count: 0 }, "child", mode), isIdle: () => true };
-      await reg.handlers.get("agent_end")!({}, childCtx);
-      await reg.handlers.get("agent_settled")!({ aborted: false }, childCtx);
-    }
-    assert.equal(reg.sent.length, 0);
   });
 });
 

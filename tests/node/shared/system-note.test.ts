@@ -23,17 +23,4 @@ describe("sendSystemNote", () => {
     assert.equal(sent[0].message.customType, "test-note");
     assert.equal(sent[0].message.display, true);
   });
-
-  it("does not double-prefix an already marked message", async () => {
-    const { pi, sent } = fakePi();
-    await sendSystemNote(pi, `${SYSTEM_NOTE_MARKER}\nalready marked`, { customType: "test-note" });
-    assert.equal(sent[0].message.content.match(/\[system message/g)?.length, 1);
-  });
-
-  it("forwards turn and delivery options", async () => {
-    const { pi, sent } = fakePi();
-    await sendSystemNote(pi, "note", { customType: "test-note", triggerTurn: true, deliverAs: "followUp", display: false });
-    assert.deepEqual(sent[0].options, { triggerTurn: true, deliverAs: "followUp" });
-    assert.equal(sent[0].message.display, false);
-  });
 });

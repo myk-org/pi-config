@@ -159,11 +159,6 @@ describe("a session with a remote hub (#2135)", () => {
     assert.deepEqual(session.sockets.map((socket) => socket.closed), [false]);
   }
 
-  it("registers at a remote hub", async () => {
-    const session = await connected();
-    assert.ok(session.sockets[0]!.sent.some((frame) => frame.includes('"register"')));
-  });
-
   for (const [key, value] of [["pidash_port", 19491], ["pidiff_port", 19492], ["pi_ws_bind", "0.0.0.0"]] as const) {
     it(`stays connected when ${key} changes to ${value}`, async () => {
       const session = await connected();

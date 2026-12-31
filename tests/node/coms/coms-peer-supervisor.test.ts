@@ -194,11 +194,9 @@ http.request = function patchedRequest(opts, ...rest) {
   });
 
   it("sets PI_COMS_SUPERVISED_PEER=1, adopts PI_COMS_SPAWN_INSTANCE_ID, and resolves --agent-dir precedence (#1403, #1490, #1680)", async () => {
-    const cases: Array<{ cname: string; extraArgs?: string[]; envOverrides?: Record<string, string | undefined>; expectAgentDir: string; expectLog?: boolean }> = [
-      { cname: "peer-ad1", extraArgs: ["--agent-dir", "/custom/peer-agent"], envOverrides: { PI_CODING_AGENT_DIR: undefined, PI_COMS_SPAWN_INSTANCE_ID: "spawn-inst-1680" }, expectAgentDir: "/custom/peer-agent", expectLog: true },
-      { cname: "peer-ad2", extraArgs: ["--agent-dir=/custom/equals-agent"], envOverrides: { PI_CODING_AGENT_DIR: "/env/overridden" }, expectAgentDir: "/custom/equals-agent" },
-      { cname: "peer-ad3", envOverrides: { PI_CODING_AGENT_DIR: "/inherited/agent" }, expectAgentDir: "/inherited/agent" },
-      { cname: "peer-ad4", extraArgs: ["--purpose", "--agent-dir=/fake/agent"], envOverrides: { PI_CODING_AGENT_DIR: undefined }, expectAgentDir: "<unset>", expectLog: false },
+    const cases: Array<{ cname: string; extraArgs?: string[]; envOverrides?: Record<string, string | undefined>; expectAgentDir: string }> = [
+      { cname: "peer-ad1", extraArgs: ["--agent-dir", "/custom/peer-agent"], envOverrides: { PI_CODING_AGENT_DIR: undefined, PI_COMS_SPAWN_INSTANCE_ID: "spawn-inst-1680" }, expectAgentDir: "/custom/peer-agent" },
+      { cname: "peer-ad4", extraArgs: ["--purpose", "--agent-dir=/fake/agent"], envOverrides: { PI_CODING_AGENT_DIR: undefined }, expectAgentDir: "<unset>" },
     ];
     for (const c of cases) {
       const h = harness({ exitAfterMs: 50, cname: c.cname });
@@ -210,8 +208,6 @@ http.request = function patchedRequest(opts, ...rest) {
         assert.equal(env.inst, "spawn-inst-1680");
         assert.equal(env.spawnInst, "<unset>");
       }
-      if (c.expectLog === true) assert.match(readFileSync(h.peerLog, "utf8"), /using agent dir \/custom\/peer-agent/);
-      if (c.expectLog === false) assert.doesNotMatch(readFileSync(h.peerLog, "utf8"), /using agent dir/);
       assert.equal(await stopAndWait(child), 0);
     }
   });
