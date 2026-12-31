@@ -337,7 +337,7 @@ export function App() {
   }, [selectedSession, hasPendingPrompt]);
 
   useEffect(() => () => {
-    document.title = "pidash";
+    document.title = "PiDash";
   }, []);
 
   // Persist UI state to localStorage. Until a session is open, keep the saved one: the server may not answer yet.

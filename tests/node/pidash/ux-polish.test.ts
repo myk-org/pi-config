@@ -105,12 +105,12 @@ function makeSession(sessionId: string, overrides: Partial<SessionInfo> = {}): S
 
 describe("formatDocumentTitle (#1448)", () => {
   it("formats selected, unnamed, waiting/prompt [!] active, and offline session titles", () => {
-    assert.equal(formatDocumentTitle(null), "pidash");
-    assert.equal(formatDocumentTitle(makeSession("s1", { name: "Auth Refactor", activity: "idle" })), "Auth Refactor — pidash");
-    assert.equal(formatDocumentTitle(makeSession("s1", { name: "", cwd: "/home/dev/pi-config/" })), "pi-config — pidash");
-    assert.equal(formatDocumentTitle(makeSession("s1", { name: "Deploy", activity: "waiting_for_input", active: true })), "[!] Deploy — pidash");
-    assert.equal(formatDocumentTitle(makeSession("s1", { name: "Review", activity: "idle", active: true }), true), "[!] Review — pidash");
-    assert.equal(formatDocumentTitle(makeSession("s1", { name: "Old", activity: "waiting_for_input", active: false }), true), "Old — pidash");
+    assert.equal(formatDocumentTitle(null), "PiDash");
+    assert.equal(formatDocumentTitle(makeSession("s1", { name: "Auth Refactor", activity: "idle" })), "Auth Refactor — PiDash");
+    assert.equal(formatDocumentTitle(makeSession("s1", { name: "", cwd: "/home/dev/pi-config/" })), "pi-config — PiDash");
+    assert.equal(formatDocumentTitle(makeSession("s1", { name: "Deploy", activity: "waiting_for_input", active: true })), "[!] Deploy — PiDash");
+    assert.equal(formatDocumentTitle(makeSession("s1", { name: "Review", activity: "idle", active: true }), true), "[!] Review — PiDash");
+    assert.equal(formatDocumentTitle(makeSession("s1", { name: "Old", activity: "waiting_for_input", active: false }), true), "Old — PiDash");
   });
 });
 

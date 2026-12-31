@@ -16,3 +16,14 @@ export function renderServiceNav(nav: HTMLElement, current: ServiceId, urls: Ser
 export const SIDEBAR_WIDTH: { min: number; max: number; initial: number; step: number };
 export function loadSidebarWidth(fallback?: number): number;
 export function attachSidebarResize(handle: HTMLElement, onWidth: (width: number) => void, fallback?: number): () => void;
+export function askFirst(question: string, action: string): Promise<boolean>;
+export function loadKeys(): Record<string, string> | null;
+export function saveKeys(keys: Record<string, string>): void;
+export function matchesKeybinding(event: KeyboardEvent, binding: string): boolean;
+export interface PlacePage {
+  word: string;
+  places: () => { id: string; label: string; detail?: string }[];
+  current: () => string | null | undefined;
+  open: (id: string) => void;
+}
+export function attachPlaceKeys(page: PlacePage): { find: () => void; help: () => void; detach: () => void };

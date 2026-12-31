@@ -5503,7 +5503,7 @@ def _run_refresh(
 
     display_repo = repo or (remote.name if remote else Path(repo_path).name)
     template = (Path(__file__).parent / "statuspage.html").read_text(encoding="utf-8")
-    safe_title = html_escape(f"{display_repo} — PR status", quote=True)
+    safe_title = html_escape(f"{display_repo} — Status Page", quote=True)
     safe_heading = html_escape(f"{display_repo} PR status", quote=True)
     safe_data = json.dumps(payload).replace("</", "<\\/")
     script_template = template.split("<script>", 1)[1].rsplit("</script>", 1)[0]

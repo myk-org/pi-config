@@ -49,6 +49,7 @@ __SHARED_THEME_CSS__
   .repo-sidebar.collapsed { width: 52px; flex: 0 0 52px; padding: 14px 8px; }
   .repo-sidebar.collapsed .pi-services,
   .repo-sidebar.collapsed #theme-toggle,
+  .repo-sidebar.collapsed #keys-help,
   .repo-sidebar.collapsed .sb-title,
   .repo-sidebar.collapsed .repo-name,
   .repo-sidebar.collapsed .tab-badges,
@@ -208,11 +209,15 @@ __SHARED_THEME_CSS__
   }
   .wrap { flex: 1 1 auto; min-width: 0; max-width: 1240px; margin: 0 auto; }
   body.has-sidebar .wrap { padding: 28px 28px 64px; }
-  @media (max-width: 900px) {
-    .app-shell { flex-direction: column; }
-    .repo-sidebar { width: 100%; flex: 0 0 auto; height: auto; position: static; border-right: none; border-bottom: 1px solid var(--border); }
+  #sidebar-open, .sb-backdrop { display: none; }
+  @media (max-width: 768px) {
+    .repo-sidebar { position: fixed; inset: 0 auto 0 0; z-index: 40; width: min(300px, 86vw); height: auto; visibility: hidden; transform: translateX(-100%); transition: transform .15s ease; }
+    body.sidebar-open .repo-sidebar { visibility: visible; transform: none; }
+    body.sidebar-open .sb-backdrop { display: block; position: fixed; inset: 0; z-index: 30; background: rgb(0 0 0 / .5); }
     .sb-resize { display: none; }
-    .repo-tabs { flex-direction: row; flex-wrap: wrap; }
+    #sidebar-open { display: inline-flex; padding: 9px 13px; }
+    .repo-sidebar .sb-toggle { padding: 9px 13px; }
+    body.has-sidebar .wrap { padding: 16px 14px 48px; }
   }
 
   header { display: flex; flex-wrap: wrap; gap: 16px; align-items: baseline; justify-content: space-between; margin-bottom: 26px; }
@@ -536,7 +541,8 @@ applyTheme(loadTheme());
   <nav id="services" class="pi-services" aria-label="PiDash, PiDiff and Status Page"></nav>
   <div class="sb-head">
     <span class="sb-title">Status Page</span>
-    <button type="button" id="theme-toggle" class="sb-toggle" style="margin-left:auto"></button>
+    <button type="button" id="keys-help" class="sb-toggle" style="margin-left:auto" title="Keyboard shortcuts" aria-label="Keyboard shortcuts">⌨</button>
+    <button type="button" id="theme-toggle" class="sb-toggle"></button>
     <button type="button" id="sidebar-toggle" class="sb-toggle" title="Collapse or expand navigation sidebar">«</button>
   </div>
   <div id="usage-tree" class="sb-pinned" aria-label="Usage Navigation">
@@ -555,14 +561,15 @@ applyTheme(loadTheme());
     </div>
   </div>
   <div id="repos-section">
-    <button type="button" id="repos-section-toggle" class="sb-section-btn" aria-expanded="true" aria-controls="repo-tabs" title="Collapse or expand Repositories">
+    <button type="button" id="repos-section-toggle" class="sb-section-btn" aria-expanded="true" aria-controls="repo-tabs" title="Collapse or expand Projects">
       <span class="sb-section-chev" aria-hidden="true"><svg class="sb-chev-svg" viewBox="0 0 16 16" width="14" height="14" aria-hidden="true"><path d="M6 3.5L10.5 8L6 12.5" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg></span>
-      <span class="sb-section-label">Repositories</span>
+      <span class="sb-section-label">Projects</span>
     </button>
-    <nav id="repo-tabs" class="repo-tabs" aria-label="Repositories"></nav>
+    <nav id="repo-tabs" class="repo-tabs" aria-label="Projects"></nav>
   </div>
 </aside>
 <div id="sidebar-resize" class="sb-resize"></div>
+<div id="sidebar-backdrop" class="sb-backdrop"></div>
 <script id="sidebar-script">
 attachSidebarResize(document.getElementById("sidebar-resize"), (width) => {
   document.documentElement.style.setProperty("--sidebar-width", `${width}px`);
@@ -584,6 +591,7 @@ themeToggle.addEventListener("click", () => {
 <div class="wrap">
 
   <header>
+    <button type="button" id="sidebar-open" class="sb-toggle" title="Projects and usage" aria-label="Projects and usage">☰</button>
     <div>
       <h1 id="page-title">__HEADING__</h1>
       <div class="meta-row" id="status-meta-row" style="display:flex;flex-direction:column;align-items:flex-start;gap:8px">
@@ -1584,7 +1592,7 @@ function render(data) {
   if (e2eVisibleAny) subtitleParts.push("local verification");
   const subtitle = `— ${subtitleParts.join(", ")}`;
   lastStatusTitleHtml = `${esc(repoLabel)} PR status <span>${esc(subtitle)}</span>`;
-  lastStatusDocTitle = `${repoLabel} — PR status`;
+  lastStatusDocTitle = `${repoLabel} — Status Page`;
   if (activeView !== "usage") {
     const h1 = document.getElementById("page-title");
     if (h1) h1.innerHTML = lastStatusTitleHtml;
@@ -2137,11 +2145,16 @@ function writeStorage(key, value) {
   try { localStorage.setItem(key, value); } catch (_e) {}
 }
 
+/** On a phone the sidebar is a drawer above the page. */
+function isPhone() {
+  return typeof window !== "undefined" && typeof window.matchMedia === "function" && window.matchMedia("(max-width: 768px)").matches;
+}
+
 function applySidebarCollapsed() {
   const sb = document.getElementById("repo-sidebar");
   const btn = document.getElementById("sidebar-toggle");
   if (!sb) return;
-  const collapsed = readStorage(SIDEBAR_COLLAPSED_KEY) === "1";
+  const collapsed = readStorage(SIDEBAR_COLLAPSED_KEY) === "1" && !isPhone();
   if (sb.classList) sb.classList.toggle("collapsed", collapsed);
   if (btn) btn.textContent = collapsed ? "»" : "«";
 }
@@ -3642,7 +3655,7 @@ function setActiveView(view, opts) {
     if (metaRow) metaRow.style.display = "none";
     if (staleEl) staleEl.style.display = "none";
     if (h1) h1.innerHTML = `Pi Usage <span>— tokens &amp; cost</span>`;
-    if (typeof document !== "undefined") document.title = "Pi Usage — Status Page";
+    if (typeof document !== "undefined") document.title = "Usage — Status Page";
   } else {
     if (statusView) statusView.style.display = "";
     if (usageView) usageView.style.display = "none";
@@ -3769,6 +3782,10 @@ if (typeof document !== "undefined" && typeof document.addEventListener === "fun
       return;
     }
     const toggleBtn = event.target instanceof Element ? event.target.closest("#sidebar-toggle") : null;
+    if (toggleBtn && isPhone()) {
+      document.body.classList.remove("sidebar-open");
+      return;
+    }
     if (toggleBtn) {
       const next = readStorage(SIDEBAR_COLLAPSED_KEY) === "1" ? "0" : "1";
       writeStorage(SIDEBAR_COLLAPSED_KEY, next);
@@ -4242,6 +4259,24 @@ function applyUrlAndStorageState(fromPopstate) {
   } else {
     syncViewTabClasses();
     if (usageTreeOpen) fetchUsage(false);
+  }
+  if (typeof attachPlaceKeys === "function") {
+    const keys = attachPlaceKeys({
+      word: "project",
+      places: () => (Array.isArray(hubReposSnapshot) ? hubReposSnapshot : []).map((r) => ({ id: r.slug, label: r.name || r.label || r.slug, detail: r.path })),
+      current: () => (activeView === "usage" ? null : activeRepoSlug),
+      open: (slug) => switchRepo(slug),
+    });
+    document.getElementById("keys-help").addEventListener("click", keys.help);
+    const closeDrawer = () => document.body.classList.remove("sidebar-open");
+    document.getElementById("sidebar-open").addEventListener("click", () => {
+      document.body.classList.add("sidebar-open");
+      document.getElementById("sidebar-toggle").focus();
+    });
+    document.getElementById("sidebar-backdrop").addEventListener("click", closeDrawer);
+    document.getElementById("repo-sidebar").addEventListener("click", (event) => { if (event.target.closest(".repo-tab, .usage-tree-sess-btn, [data-usage-proj]")) closeDrawer(); });
+    document.addEventListener("keydown", (event) => { if (event.key === "Escape") closeDrawer(); });
+    window.matchMedia("(max-width: 768px)").addEventListener("change", applySidebarCollapsed);
   }
   if (typeof window !== "undefined" && typeof window.addEventListener === "function") {
     window.addEventListener("popstate", () => {

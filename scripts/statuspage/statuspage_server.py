@@ -1810,7 +1810,7 @@ def _fallback_html(target: RepoTarget | None, *, has_ready: bool | None = None, 
         "summary": {"open": 0, "qodo_approved": 0, "failing_check": 0, "ready_for_user": 0},
     }
     replacements = {
-        "__TITLE__": f"{safe_label} — PR status",
+        "__TITLE__": f"{safe_label} — Status Page",
         "__FAVICON__": _statuspage_favicon_data_uri(effective_ready),
         "__SHARED_THEME_CSS__": _load_shared_theme_css(),
         "__SHARED_WEB_UI_JS__": str(_load_statuspage_mod().load_shared_web_ui_js()),

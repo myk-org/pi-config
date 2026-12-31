@@ -207,19 +207,19 @@ export function formatDocumentTitle(
   session: Pick<SessionInfo, "sessionId" | "name" | "cwd" | "model" | "active" | "activity" | "subagentChild" | "subagentAgent" | "subagentName"> | null | undefined,
   hasPendingPrompt = false,
 ): string {
-  if (!session) return "pidash";
+  if (!session) return "PiDash";
   if (session.subagentChild) {
     const subLabel = sessionRowDisplayLabel(session);
-    return `⚡ ${subLabel} — pidash`;
+    return `⚡ ${subLabel} — PiDash`;
   }
   const label = session.name?.trim()
     || (session.cwd || "").replace(/\/+$/, "").split("/").pop()
     || session.cwd?.trim()
     || session.model?.trim()
     || "";
-  if (!label) return "pidash";
+  if (!label) return "PiDash";
   const waiting = Boolean(session.active && (session.activity === "waiting_for_input" || hasPendingPrompt));
-  return `${waiting ? "[!] " : ""}${label} — pidash`;
+  return `${waiting ? "[!] " : ""}${label} — PiDash`;
 }
 
 function readSessionIdSet(key: string, max = MAX_PERSISTED_SESSION_IDS): { ids: Set<string>; ok: boolean } {

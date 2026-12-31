@@ -512,7 +512,7 @@ describe("sidebar nesting & UI rendering for live subagents (#1610, #1618)", () 
     assert.equal(flattenSidebarSessions(parts).indexOf(mainSub), 1);
     assert.equal(sessionRowDisplayLabel(mainSub), "Edit sidebar");
     assert.equal(sessionRowDisplayLabel(peerSub), "test-runner");
-    assert.equal(formatDocumentTitle(mainSub), "⚡ Edit sidebar — pidash");
+    assert.equal(formatDocumentTitle(mainSub), "⚡ Edit sidebar — PiDash");
 
     // Prefix isolation & explicit projectSlug precedence & worktree disambiguation
     const repoA = makeSession("10:/home/dev/git/pi", { cwd: "/home/dev/git/pi" });

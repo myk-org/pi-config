@@ -167,3 +167,121 @@ export function attachSidebarResize(handle, onWidth, fallback) {
     for (const [name, listener] of Object.entries(listeners)) handle.removeEventListener(name, listener);
   };
 }
+
+/** A small DOM element. Text is always set as text, never as HTML. */
+function element(tag, properties = {}, ...children) {
+  const el = Object.assign(document.createElement(tag), properties);
+  el.append(...children);
+  return el;
+}
+
+/** Shows a dialog that removes itself when it closes. Its `returnValue` is what `close()` got. */
+function showDialog(label, onClose, ...children) {
+  const dialog = element("dialog", { className: "pi-dialog" }, ...children);
+  dialog.setAttribute("aria-label", label);
+  dialog.addEventListener("click", (event) => { if (event.target === dialog) dialog.close(""); });
+  dialog.addEventListener("close", () => { dialog.remove(); onClose?.(dialog.returnValue); });
+  document.body.append(dialog);
+  dialog.showModal();
+  return dialog;
+}
+
+/** Asks before something is lost. */
+export function askFirst(question, action) {
+  return new Promise((resolve) => {
+    const cancel = element("button", { type: "button", textContent: "Cancel" });
+    const confirm = element("button", { type: "button", textContent: action, className: "pi-danger" });
+    const dialog = showDialog(question, (value) => resolve(value === "yes"),
+      element("p", { textContent: question }), element("div", { className: "pi-dialog-actions" }, cancel, confirm));
+    cancel.addEventListener("click", () => dialog.close(""));
+    confirm.addEventListener("click", () => dialog.close("yes"));
+  });
+}
+
+/** Keys that PiDash lets the user change. Saved for all pages: `{ [id]: key }`, only the changed ones. */
+const KEYS_CHOICE = "pi-keys";
+const PLACE_KEYS = { "session-switcher": "Ctrl+K", "prev-session": "Ctrl+ArrowUp", "next-session": "Ctrl+ArrowDown" };
+for (let n = 1; n <= 9; n++) PLACE_KEYS[`session-${n}`] = `Ctrl+${n}`;
+
+/** Null when the user never changed a key. */
+export function loadKeys() {
+  try {
+    const keys = JSON.parse(loadChoice(KEYS_CHOICE) ?? "null");
+    return keys && typeof keys === "object" ? keys : null;
+  } catch {
+    return null;
+  }
+}
+
+export function saveKeys(keys) {
+  saveChoice(KEYS_CHOICE, JSON.stringify(keys));
+}
+
+export function matchesKeybinding(event, binding) {
+  const parts = binding.split("+");
+  if (parts.includes("Ctrl") !== (event.ctrlKey || event.metaKey)) return false;
+  if (parts.includes("Alt") !== event.altKey || parts.includes("Shift") !== event.shiftKey) return false;
+  const key = parts.filter((part) => !["Ctrl", "Alt", "Shift"].includes(part))[0] || "";
+  return (event.key.length === 1 ? event.key.toUpperCase() : event.key) === key;
+}
+
+/**
+ * The keys of PiDash for PiDiff and the Status Page: a finder, previous and next, and the first nine places.
+ * `page` has `word` ("session" or "project"), `places()` as `{ id, label, detail }`, `current()` and `open(id)`.
+ */
+export function attachPlaceKeys(page) {
+  const keyOf = (id) => loadKeys()?.[id] || PLACE_KEYS[id];
+
+  function find() {
+    const input = element("input", { type: "search", placeholder: `Find a ${page.word}` });
+    input.setAttribute("aria-label", input.placeholder);
+    const list = element("div", { className: "pi-dialog-list" });
+    const fill = () => {
+      const text = input.value.trim().toLowerCase();
+      const found = page.places().filter(({ label, detail }) => `${label} ${detail ?? ""}`.toLowerCase().includes(text));
+      list.replaceChildren(...found.map(({ id, label, detail }) => {
+        const row = element("button", { type: "button" }, element("span", { textContent: label }), element("small", { textContent: detail ?? "" }));
+        if (id === page.current()) row.setAttribute("aria-current", "true");
+        row.addEventListener("click", () => { dialog.close(""); page.open(id); });
+        return row;
+      }));
+      if (found.length === 0) list.append(element("p", { textContent: `No ${page.word} found` }));
+    };
+    fill();
+    const dialog = showDialog(input.placeholder, null, input, list);
+    input.addEventListener("input", fill);
+    dialog.addEventListener("keydown", (event) => {
+      const rows = [...list.querySelectorAll("button")];
+      const at = rows.indexOf(document.activeElement);
+      if (event.key === "ArrowDown") (rows[at + 1] ?? rows[at])?.focus();
+      else if (event.key === "ArrowUp") (rows[at - 1] ?? input).focus();
+      else if (event.key === "Enter" && at < 0) rows[0]?.click();
+      else return;
+      event.preventDefault();
+    });
+  }
+
+  function help() {
+    const rows = [
+      [`Find a ${page.word}`, keyOf("session-switcher")],
+      [`Previous ${page.word}`, keyOf("prev-session")],
+      [`Next ${page.word}`, keyOf("next-session")],
+      [`Jump to ${page.word} 1 to 9`, `${keyOf("session-1")} … ${keyOf("session-9")}`],
+    ].map(([label, key]) => element("div", {}, element("span", { textContent: label }), element("kbd", { textContent: key })));
+    showDialog("Keyboard shortcuts", null, element("h2", { textContent: "Keyboard shortcuts" }),
+      element("div", { className: "pi-dialog-keys" }, ...rows), element("p", { textContent: "Change them in PiDash, for all three pages." }));
+  }
+
+  function onKey(event) {
+    const id = Object.keys(PLACE_KEYS).find((name) => matchesKeybinding(event, keyOf(name)));
+    if (!id || document.querySelector("dialog[open]")) return;
+    event.preventDefault();
+    if (id === "session-switcher") return find();
+    const places = page.places();
+    const at = places.findIndex((place) => place.id === page.current());
+    const next = id === "prev-session" ? places[at - 1] : id === "next-session" ? places[at + 1] : places[Number(id.slice(8)) - 1];
+    if (next) page.open(next.id);
+  }
+  document.addEventListener("keydown", onKey);
+  return { find, help, detach: () => document.removeEventListener("keydown", onKey) };
+}
