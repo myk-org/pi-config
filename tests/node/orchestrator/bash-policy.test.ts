@@ -577,6 +577,8 @@ describe("evaluateBashPolicy quoting, dangerous commands & workflow guards", () 
         "sh -c 'P=.pi; echo x > ../b$SRANDOM'",
         "sh -c 'P=.pi; echo x > $RANDOM.log'",
         "P=.pi; echo x > $RANDOM.log",
+        `P=.pi; echo x > ../${"$RANDOM".repeat(7)}a.log`,
+        `P=.pi; echo x > ${"$RANDOM".repeat(7)}.log`,
         "P=.pi; exec {fd}>&-; echo x >&$fd",
         "[[ a ]] > $(cat n)",
         "[[ a ]] && echo x > $(cat n)",
@@ -603,6 +605,7 @@ describe("evaluateBashPolicy quoting, dangerous commands & workflow guards", () 
       for (const command of [
         "P=.pi; make >&2",
         "P=.pi; make > .pi/tmp/run-$RANDOM.log",
+        `P=.pi; for f in ${Array.from({ length: 70 }, (_, i) => `n${i}`).join(" ")}; do echo x > .pi/tmp/$f.log; done`,
         "P=.pi; make >& 2",
         "P=.pi; make 2>&1 | cat",
         "P=.pi; make >&-",

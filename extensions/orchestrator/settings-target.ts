@@ -28,12 +28,15 @@ import {
 import { LEGACY_SETTINGS_FILENAME, SETTINGS_FILENAMES } from "./project-settings.js";
 import { escapeRegExp, realpathNearestExisting } from "./utils.js";
 
-/** Text that is not known. `PART` has no `/`. `NEW` is a `PART` that `mktemp` made up, so nothing had that name before. `NUMBER` is a whole number. */
+/**
+ * Text that is not known. `PART` has no `/`. `NEW` is a `PART` that `mktemp` made up, so nothing had that name before. `NUMBER` is a whole number.
+ * `LOST` stands for more values than can be checked. */
 const ANY = Symbol("any");
 const PART = Symbol("part");
 const NEW = Symbol("new");
 const NUMBER = Symbol("number");
-type Piece = string | typeof ANY | typeof PART | typeof NEW | typeof NUMBER;
+const LOST = Symbol("lost");
+type Piece = string | typeof ANY | typeof PART | typeof NEW | typeof NUMBER | typeof LOST;
 type Value = readonly Piece[];
 
 const UNKNOWN: readonly Value[] = [[ANY]];
@@ -285,7 +288,7 @@ export function settingsTargetJudge(command: string, cwd: string, isNested: bool
       values = limited([...words.flatMap((word) => evaluate(word)), ...valueWithoutAssignment(name)]);
     }
     // Without quotes around it, the shell splits a value with spaces and fills in patterns.
-    values = values.map((value) => (value.some((piece) => typeof piece === "string" && /[\s*?[]/.test(piece)) ? [ANY] : value));
+    values = values.map((value) => (value.some((piece) => typeof piece === "string" && /[\s*?[]/.test(piece)) ? [value.includes(LOST) ? LOST : ANY] : value));
     valuesOf.set(name, values);
     return values;
   };
@@ -327,7 +330,7 @@ export function settingsTargetJudge(command: string, cwd: string, isNested: bool
     const fallback = /^:?-/.exec(rest);
     if (fallback) return [...values, ...evaluate(rest.slice(fallback[0].length))];
     // A cut value has no `/` that was not there before.
-    if (/^(?:[#%]|:[\s\d(-])/.test(rest) && values.every((value) => value.every((p) => (typeof p === "string" ? !p.includes("/") : p !== ANY)))) {
+    if (/^(?:[#%]|:[\s\d(-])/.test(rest) && values.every((value) => value.every((p) => (typeof p === "string" ? !p.includes("/") : p !== ANY && p !== LOST)))) {
       return [[PART]];
     }
     return UNKNOWN;
@@ -551,6 +554,7 @@ export function settingsTargetJudge(command: string, cwd: string, isNested: bool
   return {
     canBeSettings: (raw) =>
       evaluate(raw).some((value) => {
+        if (value.includes(LOST)) return true;
         const path = narrowed(value);
         // A folder that `read` gets from the outside can be one with a link in it.
         const isReadFolder = path[0] === ANY && isSetByName(/^"?\$\{?(\w+)/.exec(raw)?.[1] ?? "-");
@@ -595,7 +599,11 @@ const limited = (values: Value[]): Value[] => {
     const whole = joined(value);
     return [whole.map((piece) => (typeof piece === "string" ? piece : String(piece))).join("\u0000"), whole] as const;
   }));
-  return unique.size > MAX_VALUES ? [[ANY]] : [...unique.values()];
+  if (unique.size <= MAX_VALUES) return [...unique.values()];
+  // Many plain names, such as those of a long loop, are still a part of a name.
+  const areNames = [...unique.values()].every((value) =>
+    value.every((piece) => (typeof piece === "string" ? !/\/|\.\.|^\.$/.test(piece) : piece !== ANY && piece !== LOST)));
+  return [[areNames ? PART : LOST]];
 };
 
 /** Puts text next to each other into one piece. */
