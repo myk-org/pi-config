@@ -31,7 +31,7 @@ import {
 import { buildPreviewTooltipContent, wrapHoverPreview } from "../shared/tui-tooltip.js";
 import { resolveStorePath } from "../pitasks/task-store.js";
 import { openTaskBlockers } from "../pitasks/tasks-view.js";
-import { appendHistoryRecord, queryHistoryRecords, truncatePreview, type HistoryRecord } from "./coms-history.js";
+import { appendHistoryRecord, findSentPrompt, queryHistoryRecords, truncatePreview, type HistoryRecord } from "./coms-history.js";
 import { openListDetailOverlay, OverlayScrollDetail } from "../orchestrator/overlay-dashboard.js";
 import { formatRemotePeerBadge, projectProblem, userTargetProblem } from "./coms-peers.js";
 import { READ_ONLY_LOCAL_ANNOTATIONS, TOOL_NAMESPACES } from "../shared/tool-namespaces.js";
@@ -49,6 +49,7 @@ import {
 	probeWsHubHealth,
 	resolveWsHubConnection,
 	type WsHubClient,
+	WsHubRpcError,
 } from "../shared/ws-hub-client.js";
 import {
 	ComsRegistry,
@@ -3276,6 +3277,45 @@ export function createComsPeerRuntime(
 		log.debug("inbound_prompt", env.msg_id, "from", env.sender_name, "hops", env.hops);
 	}
 
+	/** Shows the answer of a peer in this session and starts a turn with it. False when Pi did not take it. */
+	function showResponse(env: ResponseEnvelope, targetName: string, peerSession: string, extraDetails: { recoveredOffline?: true } = {}): boolean {
+		const selfName = sanitizeComsName(identity?.name ?? "?");
+		const queuedMsgIds: string[] = Array.isArray(env.queued_msg_ids) ? env.queued_msg_ids.filter((id: unknown) => typeof id === "string") : [];
+		let responseBody = formatComsResponseBody(env.response, env.error ?? null);
+		const yourPending = Array.isArray(env.your_pending) ? env.your_pending : [];
+		if (yourPending.length > 0) {
+			responseBody += `\n\nPeer still has ${yourPending.length} of your messages queued:\n` +
+				yourPending.filter((p: any) => p && typeof p === "object").map((p: any, i: number) => `  ${i + 1}. [${p.msg_id ?? "?"}] "${p.preview ?? ""}…"`).join("\n");
+		}
+		try {
+			sendTurnMessage(
+				{
+					customType: COMS_RESPONSE_CUSTOM_TYPE,
+					content: formatComsResponseContent(targetName, responseBody, { error: env.error ?? null }),
+					display: true,
+					details: {
+						msg_id: env.msg_id,
+						header: formatComsResponseType(targetName, selfName, queuedMsgIds),
+						sender: sanitizeComsName(targetName),
+						target: selfName,
+						target_name: targetName,
+						error: env.error ?? null,
+						queued_msg_ids: queuedMsgIds,
+						queuedMsgIds,
+						summaryLine: extractSummaryLine(responseBody),
+						...extraDetails,
+					},
+				},
+				formatComsResponseContent(targetName, "(no response)", { error: env.error ?? null }),
+			);
+		} catch (error) {
+			log.warn("show_response_failed", { msgId: env.msg_id, error: error instanceof Error ? error.message : String(error) });
+			return false;
+		}
+		markPeerReplied(peerSession, "response");
+		return true;
+	}
+
 	function handleResponse(socket: RpcSocketLike, env: ResponseEnvelope): void {
 		const isRecoveredReplay = env.fallback_delivery === true || env.buffered_offline === true;
 		if (isRecoveredReplay && env.msg_id && receivedReplyMsgIds.has(env.msg_id)) {
@@ -3317,11 +3357,20 @@ export function createComsPeerRuntime(
 			// NOW so the widget drops it the moment the reply lands, instead of
 			// waiting for the next registry/fs-watch event.
 			maybeRefreshWidget();
+			const isInternalCode = env.error === "bundled" || env.error === "queue_cleared" || env.error === "steered";
+			// Auto-deliver response as followUp so the LLM sees it without polling
+			if (!isInternalCode && !showResponse(env, pending.target_name ?? "peer", env.sender_session || pending.target_session || "")) {
+				receivedReplyMsgIds.delete(env.msg_id);
+				schedulePendingReplyCleanup(env.msg_id);
+				nack(socket, env.msg_id, "answer not shown");
+				return;
+			}
 			log.debug("handleResponse", env.msg_id, "from", env.sender_session.slice(-8), "error", env.error ?? "none");
 			appendComsHistory({
 				direction: "response_in",
 				msg_id: env.msg_id,
 				peer: pending.target_name ?? env.sender_session,
+				session: env.sender_session,
 				...(pending.target_project ? { peer_project: pending.target_project } : {}),
 				preview: truncatePreview(typeof env.response === "string" ? env.response : JSON.stringify(env.response ?? "")),
 				status: env.error ? `error: ${env.error}` : "replied",
@@ -3332,7 +3381,7 @@ export function createComsPeerRuntime(
 			// Ack FIRST: the receiver's sendEnvelope is still waiting on this
 			// socket's ack — returning before acking would strand its connection
 			// open until its probe timeout.
-			if (env.error === "bundled" || env.error === "queue_cleared" || env.error === "steered") {
+			if (isInternalCode) {
 				const replySid = env.sender_session || pending.target_session;
 				if (replySid) {
 					cancelPeerIdleTimer(peerIdleWakeStates.get(replySid), replySid, `response_${env.error}`);
@@ -3341,42 +3390,6 @@ export function createComsPeerRuntime(
 				schedulePendingReplyCleanup(env.msg_id);
 				return;
 			}
-
-			// Auto-deliver response as followUp so the LLM sees it without polling
-			markPeerReplied(env.sender_session || pending.target_session, "response");
-			const targetName = pending.target_name ?? "peer";
-			const selfName = sanitizeComsName(identity?.name ?? "?");
-			const senderName = sanitizeComsName(targetName);
-			const responseHeader = formatComsResponseType(targetName, selfName, queuedMsgIds);
-			let responseBody = formatComsResponseBody(env.response, env.error ?? null);
-			const yourPending = Array.isArray(env.your_pending) ? env.your_pending : [];
-			if (yourPending.length > 0) {
-				responseBody += `\n\nPeer still has ${yourPending.length} of your messages queued:\n` +
-					yourPending.filter((p: any) => p && typeof p === "object").map((p: any, i: number) => `  ${i + 1}. [${p.msg_id ?? "?"}] "${p.preview ?? ""}…"`).join("\n");
-			}
-			const summaryLine = extractSummaryLine(responseBody);
-			const responseContent = formatComsResponseContent(targetName, responseBody, { error: env.error ?? null });
-			try {
-				sendTurnMessage(
-					{
-						customType: COMS_RESPONSE_CUSTOM_TYPE,
-						content: responseContent,
-						display: true,
-						details: {
-							msg_id: env.msg_id,
-							header: responseHeader,
-							sender: senderName,
-							target: selfName,
-							target_name: targetName,
-							error: env.error ?? null,
-							queued_msg_ids: queuedMsgIds,
-							queuedMsgIds,
-							summaryLine,
-						},
-					},
-					formatComsResponseContent(targetName, "(no response)", { error: env.error ?? null }),
-				);
-			} catch { /* best-effort */ }
 
 			// Clean up immediately since response was delivered
 			schedulePendingReplyCleanup(env.msg_id);
@@ -3387,7 +3400,16 @@ export function createComsPeerRuntime(
 				env.error !== "steered" &&
 				!receivedReplyMsgIds.has(env.msg_id)
 			) {
-				markReceivedReplyMsgId(env.msg_id);
+				// The question is gone after a reload or `coms_timeout_ms`. The history still knows what this session asked.
+				const { sent, answered } = identity
+					? findSentPrompt(registry.historyPath(), identity.coms_session_id, env.msg_id, env.sender_session)
+					: { sent: undefined, answered: false };
+				if (answered) {
+					markReceivedReplyMsgId(env.msg_id);
+					log.debug("coms_duplicate_reply_ignored", { msgId: env.msg_id });
+					ackOk(socket, env.msg_id);
+					return;
+				}
 				const knownPeerCard = peerCards.get(env.sender_session);
 				const verifiedSameProjectSender = Boolean(knownPeerCard || knownPeerSessions.has(env.sender_session));
 				const senderName =
@@ -3395,55 +3417,37 @@ export function createComsPeerRuntime(
 					knownPeerSessions.get(env.sender_session) ||
 					(typeof env.sender_name === "string" && env.sender_name.trim()) ||
 					env.sender_session;
-				const recoveredOffline = env.fallback_delivery === true || env.buffered_offline === true;
+				const recoveredOffline = isRecoveredReplay && verifiedSameProjectSender;
+				const show = recoveredOffline || Boolean(sent);
+				if (show && !showResponse(env, senderName, env.sender_session, recoveredOffline ? { recoveredOffline: true } : {})) {
+					nack(socket, env.msg_id, "answer not shown");
+					return;
+				}
+				// An answer that is not shown must not block the real one.
+				if (show) markReceivedReplyMsgId(env.msg_id);
+				const peerProject = sent ? sent.peer_project : identity?.project;
 				appendComsHistory({
 					direction: "response_in",
 					msg_id: env.msg_id,
 					peer: senderName,
-					...(identity?.project ? { peer_project: identity.project } : {}),
+					session: env.sender_session,
+					...(peerProject ? { peer_project: peerProject } : {}),
 					preview: truncatePreview(typeof env.response === "string" ? env.response : JSON.stringify(env.response ?? "")),
-					status: env.error
-						? `error: ${env.error}`
-						: recoveredOffline
-							? "replied_offline_recovered"
-							: "replied_orphan",
+					status: !show
+						? "replied_orphan"
+						: env.error
+							? `error: ${env.error}`
+							: recoveredOffline
+								? "replied_offline_recovered"
+								: "replied",
 					error: env.error ?? null,
 				});
-				if (recoveredOffline && verifiedSameProjectSender) {
-					const selfName = sanitizeComsName(identity?.name ?? "?");
-					const queuedMsgIds: string[] = Array.isArray(env.queued_msg_ids)
-						? env.queued_msg_ids.filter((id: unknown) => typeof id === "string")
-						: [];
-					const responseHeader = formatComsResponseType(senderName, selfName, queuedMsgIds);
-					const responseBody = formatComsResponseBody(env.response, env.error ?? null);
-					const summaryLine = extractSummaryLine(responseBody);
-					log.info("coms_offline_reply_recovered", {
+				if (show) {
+					log.info(recoveredOffline ? "coms_offline_reply_recovered" : "coms_late_reply_shown", {
 						msgId: env.msg_id,
 						sender: senderName,
 						fallback: env.fallback_delivery === true,
 					});
-					try {
-						sendTurnMessage(
-							{
-								customType: COMS_RESPONSE_CUSTOM_TYPE,
-								content: responseBody,
-								display: true,
-								details: {
-									msg_id: env.msg_id,
-									header: responseHeader,
-									sender: sanitizeComsName(senderName),
-									target: selfName,
-									target_name: senderName,
-									error: env.error ?? null,
-									queued_msg_ids: queuedMsgIds,
-									queuedMsgIds,
-									summaryLine,
-									recoveredOffline: true,
-								},
-							},
-							"(no response)",
-						);
-					} catch { /* best-effort */ }
 				} else {
 					log.warn("orphan_response", env.msg_id);
 				}
@@ -4054,6 +4058,8 @@ export function createComsPeerRuntime(
 		let onWsHubPeerEventReady: ((event: string, payload: any) => void) | null = null;
 		let pendingWsHubTaskEvents: Array<{ event: string; payload: any; sessionId?: string }> = [];
 		let onWsHubTaskEventReady: ((event: string, payload: any, sessionId?: string) => void) | null = null;
+		let identitySet: () => void = () => {};
+		const hasIdentity = new Promise<void>((resolve) => { identitySet = resolve; });
 		let onWsHubReboundRefresh: ((targetClient: WsHubClient, rebindGen: number) => void) | null = null;
 
 		let candidateHubClient: WsHubClient | null = null;
@@ -4170,10 +4176,14 @@ export function createComsPeerRuntime(
 					queued_msg_ids: Array.isArray(p.queued_msg_ids) ? (p.queued_msg_ids as string[]) : undefined,
 					your_pending: Array.isArray(p.your_pending) ? (p.your_pending as Array<{ msg_id: string; preview: string }>) : undefined,
 				};
+				// The hub can deliver a kept answer while this session still starts.
+				await hasIdentity;
 				const sink = createRpcSocketAdapter();
-				handleResponse(sink.socket, env);
+				if (identity) handleResponse(sink.socket, env);
+				else nack(sink.socket, env.msg_id, "session stopped");
 				const ack = await sink.result;
-				if (ack?.type === "nack") throw new Error(ack.error || "nack");
+				// With this code the hub keeps the answer and sends it again.
+				if (ack?.type === "nack") throw new WsHubRpcError("peer_offline", ack.error || "nack");
 				return { ok: true };
 			}));
 
@@ -4644,6 +4654,7 @@ export function createComsPeerRuntime(
 			task_store_path: taskStorePath,
 			origin: activationOrigin,
 		};
+		identitySet();
 		if (registerSignalHandlers && !signalsBound) {
 			process.on("SIGINT", handleSigint);
 			process.on("SIGTERM", handleSigterm);
@@ -5484,9 +5495,24 @@ Do not respond to this message.`;
 		if (!pendingOutbound.has(targetKey)) pendingOutbound.set(targetKey, new Set());
 		pendingOutbound.get(targetKey)!.add(msg_id);
 
+		const outRecord = {
+			direction: "out" as const,
+			msg_id,
+			peer: target.name,
+			...(entry.target_project ? { peer_project: entry.target_project } : {}),
+			session: target.coms_session_id,
+			preview: truncatePreview(promptText),
+			origin,
+		};
+		// Before sending: this session can reload before the send returns, and the answer needs the record.
+		appendComsHistory({
+			...outRecord,
+			status: [params.steer ? "steer" : null, params.priority ? "priority" : null].filter(Boolean).join("+") || "sent",
+		});
 		try {
 			await sendEnvelope(target.endpoint, env);
 		} catch (error) {
+			appendComsHistory({ ...outRecord, status: "send_failed" });
 			pendingReplies.delete(msg_id);
 			pendingOutbound.get(targetKey)?.delete(msg_id);
 			if (pendingOutbound.get(targetKey)?.size === 0) pendingOutbound.delete(targetKey);
@@ -5529,16 +5555,6 @@ Do not respond to this message.`;
 			}
 		}
 
-		appendComsHistory({
-			direction: "out",
-			msg_id,
-			peer: target.name,
-			...(entry.target_project ? { peer_project: entry.target_project } : {}),
-			session: target.coms_session_id,
-			preview: truncatePreview(promptText),
-			status: [params.steer ? "steer" : null, params.priority ? "priority" : null].filter(Boolean).join("+") || "sent",
-			origin,
-		});
 		log.debug("outbound_prompt", msg_id, "to", target.name, "hops", hops);
 		return { msg_id, hops };
 	}
@@ -6395,8 +6411,25 @@ Do not respond to this message.`;
 						response_schema: null,
 						tasks: null,
 					};
-					await sendEnvelope(target.endpoint, env);
+					const peerProject = resolveVerifiedPeerProject(target.coms_session_id);
+					const outRecord = {
+						direction: "out" as const,
+						msg_id,
+						peer: target.name,
+						...(peerProject ? { peer_project: peerProject } : {}),
+						session: target.coms_session_id,
+						preview: truncatePreview(env.prompt),
+						origin: "peer" as const,
+					};
 					pendingReplies.set(msg_id, { target_session: target.coms_session_id, target_name: target.name, sent_at: Date.now() });
+					appendComsHistory({ ...outRecord, status: "sent" });
+					try {
+						await sendEnvelope(target.endpoint, env);
+					} catch (error) {
+						pendingReplies.delete(msg_id);
+						appendComsHistory({ ...outRecord, status: "send_failed" });
+						throw error;
+					}
 				} catch (e: any) {
 					log.warn("coms_tasks_create_auto_prompt_failed", { target: target.name, error: e?.message ?? String(e) });
 				}

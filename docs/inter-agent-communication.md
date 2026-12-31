@@ -170,6 +170,7 @@ Queueing prevents dropped messages when a peer is busy, while hop limits stop ag
 
 For users, that shows up as more predictable behavior:
 - busy peers do not lose messages
+- the answer to a message you sent before a `/reload`, or longer ago than `coms_timeout_ms`, is still shown and starts a turn, once: COMS looks the question up in `history.jsonl` and accepts the answer only from the session you asked
 - queued and undelivered inbound messages survive `/reload` (manual or via `.pi/run/reload.flag`) in FIFO and priority order so waiting senders still receive their final replies; explicit `coms_stop` and real process shutdown still reply `session_closed`
 - if an active turn aborts before Pi delivers a queued `followUp` inbound, the receiver re-injects once (or fails with `aborted` and drains the next FIFO item) instead of leaving `processingInbound` wedged at idle
 - runaway agent-to-agent loops stop instead of spiraling forever

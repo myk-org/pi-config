@@ -209,6 +209,15 @@ export function queryHistoryRecords(filePath: string, filter: HistoryFilter = {}
 	return matched.reverse();
 }
 
+/** What the trail of session `owner` knows about a prompt to session `peer`: the sent record, and whether the answer was shown. */
+export function findSentPrompt(filePath: string, owner: string, msgId: string, peer: string): { sent?: HistoryRecord; answered: boolean } {
+	const records = queryHistoryRecords(filePath, { owner, msg_id: msgId }).filter((record) => peer && record.session === peer);
+	return {
+		sent: records.find((record) => record.direction === "out"),
+		answered: records.some((record) => record.direction === "response_in" && record.status !== "replied_orphan"),
+	};
+}
+
 /** Default bounded tail size for live activity views — avoids reading the full 5MB history file per poll. */
 export const HISTORY_TAIL_BYTES = 256 * 1024;
 
