@@ -24,6 +24,30 @@
 - Test isolation gate (zero-dep static rules incl. `pkill`/`killall`, `registerWsHub`, and `reload.flag` writes): `npm run check:test-isolation`
 - TypeScript gate (all 7 projects): `npm run typecheck` (test-only: `npm run typecheck:tests`)
 
+## Tests: No Useless Tests (MANDATORY, enforced in review)
+
+**The default is no new test.** Add or keep a test only when it protects one of these, and a failure means a user is harmed:
+
+1. **Security:** permissions, guards, authentication, secrets.
+2. **Parsers and data formats:** input that can be read wrong.
+3. **Data loss:** state changes that can lose, mix up or duplicate data or messages.
+4. **Contracts:** protocols, files or output that another program depends on.
+5. **A fixed bug:** one test per bug, which fails without the fix.
+
+A test outside this list must not be added. **Each of these is a rule violation, and the fix is always to delete the test:**
+
+- checks wording: messages, titles, labels, help, docs, prompts, rules;
+- checks looks: styling, colors, layout, class names, icons, rendered HTML that carries no data;
+- checks that a source, HTML, CSS, Markdown or JSON file contains some text;
+- checks a settings list, a default value, a count, or that something is registered, exported or "renders";
+- checks logging, a simple wrapper, a getter, or what the type checker already proves;
+- only checks that a mock was called, repeats the code under test, or cannot fail;
+- covers behavior that another test already covers.
+
+**How many:** one test per behavior, not per function, branch or review finding. Similar inputs go into one table in the module's
+existing test file. A review finding gets a test only when it is on the list above.
+**A change that breaks a useless test deletes it** instead of repairing it. Never ask for more tests, coverage or split tests outside the list.
+
 ## Definition of Done
 
 1. All verification gates exit 0 (`pytest` + `packages/pi-docsite/tests` when changed, plus `prek` staged gates on commit or `tox` for full-repo verification).
