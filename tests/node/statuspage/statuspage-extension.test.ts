@@ -1094,20 +1094,16 @@ describe("extensions/statuspage", () => {
       .replace("__MERGED__", "");
   };
 
-  it("places the auto-refresh chip after pidash-link in #status-meta-actions", () => {
+  it("places the auto-refresh chip after refresh in #status-meta-actions", () => {
     const dom = new JSDOM(renderStatuspageTemplate(), { url: "http://127.0.0.1:47145/" });
     const doc = dom.window.document;
     const actions = doc.getElementById("status-meta-actions");
     assert.ok(actions);
     assert.deepEqual(
       Array.from(actions.children as ArrayLike<{ id: string }>).map((el) => el.id),
-      ["refresh", "pidash-link", "auto-refresh-status"],
+      ["refresh", "auto-refresh-status"],
     );
-    for (const elId of ["pidash-link", "auto-refresh-status"]) {
-      const el = doc.getElementById(elId);
-      assert.ok(el);
-      assert.match(el.getAttribute("style") ?? "", /display\s*:\s*none/);
-    }
+    assert.match(doc.getElementById("auto-refresh-status")?.getAttribute("style") ?? "", /display\s*:\s*none/);
     dom.window.close();
   });
 
@@ -1118,7 +1114,7 @@ describe("extensions/statuspage", () => {
     for (const sheet of Array.from(doc.styleSheets as ArrayLike<{ cssRules: ArrayLike<any> }>)) {
       for (const rule of Array.from(sheet.cssRules)) rules.push(rule);
     }
-    const shared = rules.filter((r) => r.selectorText === "#refresh, #pidash-link, .auto-refresh-chip");
+    const shared = rules.filter((r) => r.selectorText === "#refresh, .auto-refresh-chip");
     assert.equal(shared.length, 1);
     assert.equal(shared[0].style.display, "inline-flex");
     assert.equal(shared[0].style.alignItems, "center");
@@ -1153,11 +1149,6 @@ describe("extensions/statuspage", () => {
       },
     });
     await new Promise((r) => setTimeout(r, 20));
-    const pidashLink = dom.window.document.getElementById("pidash-link");
-    assert.ok(pidashLink);
-    assert.equal(pidashLink.style.display, "inline-flex");
-    assert.ok(String(pidashLink.getAttribute("href") ?? "").includes("127.0.0.1:19190"));
-
     const chip = dom.window.document.getElementById("auto-refresh-status");
     assert.ok(chip);
     const pushSse = onAutoRefresh as ((ev: { data: string }) => void) | null;
