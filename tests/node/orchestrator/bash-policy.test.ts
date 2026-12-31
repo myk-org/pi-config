@@ -572,6 +572,9 @@ describe("evaluateBashPolicy quoting, dangerous commands & workflow guards", () 
         "P=.pi; (exec {fd}>a); echo x >&$fd",
         "P=.pi; echo x >&$fd; exec {fd}>a",
         "exec {fd}>a; P=.pi; echo x > ../link-$fd",
+        "P=.pi; echo x > ../link-$RANDOM",
+        "P=.pi; echo x > ../a.log$SRANDOM",
+        "sh -c 'P=.pi; echo x > ../b$SRANDOM'",
         "P=.pi; exec {fd}>&-; echo x >&$fd",
         "[[ a ]] > $(cat n)",
         "[[ a ]] && echo x > $(cat n)",
@@ -597,6 +600,7 @@ describe("evaluateBashPolicy quoting, dangerous commands & workflow guards", () 
       stubProject(t);
       for (const command of [
         "P=.pi; make >&2",
+        "P=.pi; make > .pi/tmp/run-$RANDOM.log",
         "P=.pi; make >& 2",
         "P=.pi; make 2>&1 | cat",
         "P=.pi; make >&-",

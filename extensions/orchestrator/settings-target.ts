@@ -147,7 +147,7 @@ const NAME_RE = /^[A-Za-z_]\w*/;
 const ASSIGNMENT_RE = /^([A-Za-z_]\w*)(\[[^\]]*\])?(\+?)=/;
 const DECLARING_WORDS = new Set(["export", "local", "readonly", "declare", "typeset"]);
 const LEADING_WORDS = new Set(["then", "do", "else", "elif", "if", "while", "until", "!", "{", "time"]);
-/** The shell gives them numbers. */
+/** Bash gives them numbers. In another shell or an old Bash some are ordinary variables. */
 const NUMBER_VARS = new Set(["RANDOM", "SRANDOM", "SECONDS", "LINENO", "UID", "EUID", "PPID", "EPOCHSECONDS"]);
 /** After these, any variable can have any value: code that is not visible, or a variable that is not named. */
 const HIDES_ASSIGNMENTS =
@@ -278,7 +278,7 @@ export function settingsTargetJudge(command: string, cwd: string, isNested: bool
     } else if (!words) {
       if (name === "HOME") values = [[homedir()]];
       else if (name === "PWD") values = [["."]];
-      else if (NUMBER_VARS.has(name)) values = [[NUMBER]];
+      else if (NUMBER_VARS.has(name)) values = isNested || process.env[name] !== undefined ? UNKNOWN : [[NUMBER], [""]];
     } else if (
       countAssignments(name) === (assignmentCount.get(name) ?? 0)
     ) {
