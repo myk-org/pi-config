@@ -1574,15 +1574,18 @@ export function modelInfoPayload(
  */
 export function resolveParentSessionId(sessions: Map<string, PiClient>, reported: string): string {
   if (sessions.has(reported)) return reported;
-  for (const { session } of sessions.values()) {
-    if (isParentReference(session, reported)) return session.sessionId;
-  }
-  return reported;
+  const all = [...sessions.values()].map(({ session }) => session).filter((s) => isParentReference(s, reported));
+  const active = all.filter((s) => s.active);
+  const matches = active.length > 0 ? active : all;
+  const own = matches.find((s) => !s.remote);
+  if (own) return own.sessionId;
+  // Process ids repeat on other machines: with a match on two of them the parent is not known.
+  return matches.length > 0 && new Set(matches.map((s) => s.machine)).size === 1 ? matches[0]!.sessionId : reported;
 }
 
 function isParentReference(session: SessionInfo, reported: string): boolean {
-  // Only a main session on this host reports this form: process ids repeat in containers and on other machines.
-  if (session.subagentChild || session.supervisedPeer || session.container || session.remote) return false;
+  // Only a main session is named in this form: process ids repeat in containers.
+  if (session.subagentChild || session.supervisedPeer || session.container) return false;
   return `${session.pid}:${session.cwd}` === reported;
 }
 
@@ -1698,10 +1701,11 @@ export function registerPidashSession(
   broadcast({ type: "session_added", session });
   // After a hub restart a child can register before its parent.
   for (const { session: child } of sessions.values()) {
-    if (child !== session && child.parentSessionId && isParentReference(session, child.parentSessionId)) {
-      child.parentSessionId = session.sessionId;
-      broadcast({ type: "session_updated", session: child });
-    }
+    if (child === session || !child.parentSessionId || !isParentReference(session, child.parentSessionId)) continue;
+    const parentSessionId = resolveParentSessionId(sessions, child.parentSessionId);
+    if (parentSessionId === child.parentSessionId) continue;
+    child.parentSessionId = parentSessionId;
+    broadcast({ type: "session_updated", session: child });
   }
   return client;
 }
