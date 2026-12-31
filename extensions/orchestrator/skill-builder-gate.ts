@@ -188,7 +188,7 @@ export function registerSkillBuilderGate(pi: ExtensionAPI, deps: SkillBuilderGat
     const names = skills.map((skill) => `\`${skill.name}\``).join(", ");
     log.info("skill_outdated_refused", { skills: skills.map((skill) => skill.name), version, guide });
     const why = `⛔ Not up to date with skill-builder version ${version}: ${names}.`;
-    if (!deps.canImprove) return `${why} A subagent cannot bring a skill up to date. Leave it as it is, and report that the main session has to do it and which change you wanted to make.`;
+    if (!deps.canImprove) return `${why} A subagent cannot bring a skill up to date. Leave it as it is and carry on with your other work. In your report, say that the main session has to bring ${names} up to date first, and which change you wanted to make.`;
     for (const skill of skills) waiting.add(skill.realBase);
     if (guide === "missing") {
       const texts = [builderFile, guideFile].map(readText);
@@ -257,7 +257,10 @@ export function registerSkillBuilderGate(pi: ExtensionAPI, deps: SkillBuilderGat
         .filter((skill) => [skill.baseDir, skill.realBase].some((dir) => command.includes(path.basename(dir))) || isIn(skill, ctx.cwd))
         .filter((skill) => shellWritesInto(command, ctx.cwd, (abs) => isIn(skill, abs)));
     }
-    skills = skills.filter((skill) => skill.adopted);
+    // A loaded skill without its file was deleted. Written again, it is a new skill: open, and without a tag.
+    const deleted = new Set(skills.filter((skill) => !fs.existsSync(skillFile(skill))));
+    for (const skill of deleted) opened.add(skill.realBase);
+    skills = skills.filter((skill) => skill.adopted || deleted.has(skill));
     if (skills.length === 0) return undefined;
 
     const tagged = skills.map((skill) => ({ skill, tag: tagOf(skill) }));
@@ -330,6 +333,7 @@ export function registerSkillBuilderGate(pi: ExtensionAPI, deps: SkillBuilderGat
       if (tagOf(skill) !== version) return { ok: false, message: `${skillFile(skill)} has no frontmatter for the tag.` };
       // A call that still runs must not put the old tag back.
       for (const touched of running.values()) for (const entry of touched) if (entry.skill.realBase === skill.realBase) entry.tag = version;
+      reminded.delete(skill.realBase);
       log.info("skill_marked_improved", { skill: name, version });
       return { ok: true, message: `✅ Skill "${name}" is up to date with skill-builder version ${version}.\n${result.output}` };
     },

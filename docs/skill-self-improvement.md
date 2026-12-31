@@ -81,8 +81,9 @@ Before an agent changes a file of an adopted skill, Pi compares the two:
   which fails for a broken frontmatter, a wrong name, a missing description or a missing file of the skill. A version that an
   agent writes itself is put back.
 - **Unfinished work:** when an agent changed an opened skill and ends without the last step, it gets one message to finish.
-- **New skills** are open at once and finish with the same call.
-- **Subagents,** and so the dream pass, cannot improve a skill. They are refused and report it to the main session.
+- **New skills** are open at once and finish with the same call. A skill that was deleted and written again is a new skill.
+- **Subagents,** and so the dream pass, cannot improve a skill. They are refused, carry on with
+  their other work, and report it to the main session.
 - **Not checked:** skills without `skill-maintenance: auto`, skills of packages, skills that are a single file, and every
   skill when `skill-builder` is not loaded. `/adopt-skill`, removing a skill, and Git commands such as `git pull` stay free.
 

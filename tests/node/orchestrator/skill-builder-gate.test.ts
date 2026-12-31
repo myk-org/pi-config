@@ -121,7 +121,7 @@ describe("changing an adopted skill (#2386)", () => {
 
   it("is always refused in a subagent, which cannot finish an improvement", (t) => {
     const s = startSession(t, skill(), { subagent: true });
-    assert.match(s.edit()!, /A subagent cannot/);
+    assert.match(s.edit()!, /A subagent cannot[\s\S]*carry on with your other work[\s\S]*main session has to bring `demo` up to date first/);
     s.nextStep();
     assert.match(s.edit()!, /A subagent cannot/);
     assert.equal(s.tools.size, 0);
@@ -192,6 +192,41 @@ describe("the tag of a skill (#2386)", () => {
     assert.match(finish!.content, /`demo`[\s\S]*skill_adopt\(action="improved"/);
     assert.equal(finish!.triggerTurn, true);
     assert.equal(more.length, 0);
+  });
+});
+
+describe("a skill that was deleted and written again (#2386)", () => {
+  const FILE = `${DEMO}/SKILL.md`;
+  const rewrites: Array<[string, string, any]> = [
+    ["the write tool", "write", { path: FILE, content: skill() }],
+    ["a shell command", "bash", { command: "cat > .pi/skills/demo/SKILL.md <<'EOF'\ntext\nEOF" }],
+    ["moving a copy back", "bash", { command: "mv /tmp/demo/SKILL.md .pi/skills/demo/SKILL.md" }],
+  ];
+  for (const [how, tool, input] of rewrites) {
+    for (const [state, before] of [["outdated", ""], ["current", "skill-builder: 2\n"]] as const) {
+      it(`with ${how} has no tag and is asked for at the end, when it was ${state}`, (t) => {
+        const s = startSession(t, skill(before));
+        assert.equal(s.call("bash", { command: "rm -rf .pi/skills/demo" }, () => { delete s.files[FILE]; }), null);
+        assert.equal(s.call(tool, input, () => { s.files[FILE] = skill("skill-builder: 2\n", "Rewritten"); }), null);
+        assert.equal(readFrontmatterNumber(s.files[FILE]!, "skill-builder"), null, "a tag that came with the text does not count");
+        s.emit("agent_end", { messages: [{ role: "assistant", stopReason: "stop" }] });
+        assert.match(s.ofType("skill-builder-finish")[0]!.content, /`demo`/);
+      });
+    }
+  }
+
+  it("is asked for again after it was finished once", async (t) => {
+    const s = startSession(t, skill());
+    const end = () => s.emit("agent_end", { messages: [{ role: "assistant", stopReason: "stop" }] });
+    s.edit();
+    s.nextStep();
+    s.edit();
+    end();
+    assert.equal((await s.improved()).ok, true);
+    s.call("bash", { command: "rm .pi/skills/demo/SKILL.md" }, () => { delete s.files[FILE]; });
+    s.call("write", { path: FILE, content: skill() }, () => { s.files[FILE] = skill(); });
+    end();
+    assert.equal(s.ofType("skill-builder-finish").length, 2);
   });
 });
 
