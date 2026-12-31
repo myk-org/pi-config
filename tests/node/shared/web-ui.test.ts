@@ -94,6 +94,8 @@ it("links the pages in one order, with the session and folder, and without a dea
   assert.equal(links[1].attributes["aria-current"], "page");
   assert.equal(links[2].href, undefined);
   assert.equal(links[2].attributes["aria-disabled"], "true");
+  renderServiceNav(nav, "pidash", { pidiff: "http://192.0.2.10:19290/", statuspage: "http://192.0.2.10:47145/" });
+  assert.deepEqual(links.slice(1).map((link) => link.href), ["http://192.0.2.10:19290/?view=sessions", "http://192.0.2.10:47145/"]);
 });
 
 it("jumps with the keys, but not while the user writes, and survives a damaged cookie", (t) => {

@@ -9,13 +9,10 @@ import { ProjectTile, projectName } from "@ui/project-tile";
 import { SkillsSection } from "@/components/SkillsSection";
 import { usePendingPrompts } from "@/hooks/usePendingPrompts";
 import { isSessionWaitingForInput, sessionRowDisplayLabel, type SidebarSessionPartitions } from "@/lib/pidash-ux-helpers";
-import { createLogger } from "@/lib/create-logger";
 import { cn } from "@/lib/utils";
 import type { MessageRole, SessionInfo } from "@/types";
 import { promptMessage } from "../../../../shared/pidash-transcript-reducer.ts";
 import { formatSessionCostUsd } from "../../../../shared/session-usage.ts";
-
-const log = createLogger("Overview");
 
 interface Props {
   /** All sessions that are not archived, grouped by state. */
