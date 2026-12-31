@@ -435,6 +435,16 @@ export function usesNodeImportTsx(cmd, args) {
   return false;
 }
 
+/** Node passes `--import` on to the process of each test file. */
+const UNSENT_RESULTS_CHECK = new URL("./fail-on-unsent-results.mjs", import.meta.url).href;
+
+/** The arguments of a Node test run (`node`, `tsx` or `npx tsx`) with the check loaded; other commands stay as they are. */
+export function withUnsentResultsCheck(cmd, args) {
+  if (!args.includes("--test")) return args;
+  if (cmd === "npx" && args[0] === "tsx") return ["tsx", "--import", UNSENT_RESULTS_CHECK, ...args.slice(1)];
+  return ["node", "tsx"].includes(path.basename(cmd)) ? ["--import", UNSENT_RESULTS_CHECK, ...args] : args;
+}
+
 /** pidiff-ui is an npm workspace: the root install covers it, and its own would add a second React. */
 const PIDASH_UI_DIR = "extensions/pidash/pidash-ui";
 
@@ -558,6 +568,12 @@ export function runGuardedTests(argv, options = {}) {
   }
 
   const [cmd, ...args] = argv;
+  // Node takes "_" for "-" in its options.
+  if (args.some((arg) => arg.startsWith("--") && arg.replaceAll("_", "-") === "--test-force-exit")) {
+    // A test process that is forced to exit drops the results it has not sent yet, and the run still passes (#2389).
+    stderr.write("run-guarded-tests: --test-force-exit loses test results. Remove it, and close what keeps a test file open.\n");
+    return 2;
+  }
   if (cmd === "npx" && args[0] === "tsx" && !fs.existsSync(path.join(cwd, "node_modules", ".bin", "tsx"))) {
     log.error("guarded_tests_missing_tsx", { cwd, mode: "npx-tsx" });
     stderr.write("run-guarded-tests: node_modules/.bin/tsx missing — run npm install first\n");
@@ -611,7 +627,8 @@ export function runGuardedTests(argv, options = {}) {
     autoAfkFile = !env.PI_AFK_FILE?.trim() ? childEnv.PI_AFK_FILE : null;
     const privateNetwork = options.privateNetwork ?? (spawn === spawnSync && supportsPrivateNetwork());
     if (!privateNetwork && spawn === spawnSync && options.privateNetwork === undefined) reportReducedIsolation(stderr);
-    const [runCmd, runArgs] = privateNetwork ? ["unshare", [...PRIVATE_NETWORK_PREFIX, cmd, ...args]] : [cmd, args];
+    const testArgs = withUnsentResultsCheck(cmd, args);
+    const [runCmd, runArgs] = privateNetwork ? ["unshare", [...PRIVATE_NETWORK_PREFIX, cmd, ...testArgs]] : [cmd, testArgs];
     result = spawn(runCmd, runArgs, { cwd, env: childEnv, stdio: options.stdio ?? "inherit", ...RUN_LIMIT });
     leftovers = stopLeftoverProcesses(isolation.isoRoot, options.leftovers);
   } finally {

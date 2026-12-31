@@ -343,6 +343,7 @@ pi-config/
 │   ├── build-extensions.mjs         # Pre-compiles `extensions/**/*.ts` to native ESM in content-addressed `extensions-dist/<buildId>/` + single `extensions-dist/index.mjs` barrel with same-`buildId` factory cache (`npm run build:extensions`, shipped via `prepack`; #2042, #2048)
 │   ├── check-architecture.mjs       # TypeScript AST architecture boundary gate (`npm run check:arch`, issue #1581)
 │   ├── check-test-isolation.mjs     # Zero-dependency static unit-test isolation gate (`npm run check:test-isolation`, issues #1627, #1916)
+│   ├── fail-on-unsent-results.mjs   # Loaded into each test process: a test file that exits before all its results are sent fails (#2389)
 │   ├── run-guarded-tests.mjs        # 4-layer guarded test wrapper: ephemeral HOME/XDG/TMPDIR, host env scrub, pkill/killall shims, and settings/daemon/reload.flag tripwires (issues #1659, #1916)
 │   ├── httpd.py                     # HTTP file server for file preview (used by rules/45-file-preview.md)
 │   ├── pidash-server.ts             # Pidash UI & `/api/*` daemon (subscribes to `pi-ws-server` `/ws/client` + serves `/ws/browser` + Discord bot) (#1893)
