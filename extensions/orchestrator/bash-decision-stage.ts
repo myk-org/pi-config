@@ -60,6 +60,7 @@ import {
   evaluateRestrictedFolderStatic,
   handleDecisionFlaggedRestrictedBash,
   loadRestrictedFolders,
+  reachesRestrictedFolderThroughLink,
   resolveCanonicalPath,
 } from "./restricted-folders.js";
 
@@ -443,8 +444,10 @@ export async function evaluateBashTwoStage(
   //    When the decision model succeeds, its `settings_or_restricted` verdict is authoritative
   //    (Stage A already enforces exact settings/state-DB guards and supplies `restricted_folders`);
   //    static fallback (`runStaticStageB`) applies only when disabled or on error/timeout.
-  if (pRestricted >= BASH_STAGE_B_DECISION_THRESHOLD) {
-    const restrictedDecision = await handleDecisionFlaggedRestrictedBash({
+  //    One exception: a link into a restricted folder, which the model cannot see in the command.
+  const flagged = pRestricted >= BASH_STAGE_B_DECISION_THRESHOLD;
+  if (flagged || reachesRestrictedFolderThroughLink(rfStageA.targets, input.cwd, rfStageA.folders, input.homeDir)) {
+    const restrictedInput = {
       toolName: "bash",
       input: effectiveToolInput,
       cwd: input.cwd,
@@ -456,10 +459,11 @@ export async function evaluateBashTwoStage(
       homeDir: input.homeDir,
       env,
       log,
-      provider: res.provider,
-      model: res.model,
-      probability: pRestricted,
-    });
+    };
+    const model = { provider: res.provider, model: res.model };
+    const restrictedDecision = flagged
+      ? await handleDecisionFlaggedRestrictedBash({ ...restrictedInput, ...model, probability: pRestricted })
+      : await evaluateRestrictedFolderStatic(restrictedInput, model);
     if (restrictedDecision) {
       const attr = formatDecisionModelAttribution(res.provider, res.model, "denied:settings_or_restricted");
       recordBlock();

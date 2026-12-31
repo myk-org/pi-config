@@ -58,6 +58,7 @@ import {
 } from "../../../extensions/shared/decision-model.js";
 import type { Logger } from "../../../extensions/shared/logger.js";
 import { isolatedGitEnv } from "../helpers/isolated-env.js";
+import { stubFileSystem } from "../helpers/stub-file-system.js";
 import { makeTempDir } from "../helpers/temp-dirs.js";
 
 const tempDirs: string[] = [];
@@ -462,6 +463,31 @@ describe("Stage B bundled 4-question bash decision path (#1856, #1927)", () => {
 });
 
 // ── 4. Indirect Prompt-Injection Scanner (untrusted-content.ts) ─────────────
+
+describe("a link into a restricted folder", () => {
+  const run = (command: string, asked: string[], answer?: string) =>
+    evaluateBashTwoStage({
+      command,
+      cwd: "/home/dev/project",
+      homeDir: "/home/dev",
+      restrictedFolders: ["/home/dev/secrets"],
+      ...(answer ? { ui: { select: async (title: string) => { asked.push(title); return answer; }, notify: () => {} } } : {}),
+      decisionOptions: { config: DECISION_CONFIG_ENABLED },
+      classifyFn: bashClassifyFn({}),
+    });
+
+  it("needs approval although the model sees nothing in the command", async (t) => {
+    stubFileSystem(t, { "/home/dev/project/notes.txt": "/home/dev/secrets/key" }, { "/home/dev/secrets/key": "k", "/home/dev/project/readme.md": "r" });
+    const asked: string[] = [];
+    assert.equal((await run("cat notes.txt", asked)).action, "block");
+    assert.equal((await run("cat notes.txt", asked, CHOICE_DENY)).action, "block");
+    assert.equal(asked.length, 1);
+    assert.equal((await run("cat notes.txt", asked, CHOICE_APPROVE_ONCE)).action, "allow");
+    assert.equal(asked.length, 2);
+    assert.equal((await run("cat readme.md", asked, CHOICE_DENY)).action, "allow");
+    assert.equal(asked.length, 2);
+  });
+});
 
 describe("Indirect prompt-injection scanner in untrusted-content.ts (#1856)", () => {
   function createToolResultHarness(opts: {

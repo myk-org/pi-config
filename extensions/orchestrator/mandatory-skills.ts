@@ -1365,6 +1365,18 @@ function resolveCanonicalTarget(rawTarget: string, cwd: string): string {
   return realpathNearestExisting(abs) ?? abs;
 }
 
+/** Changes when the file is written or replaced. Empty when there is no file. */
+function fileVersion(target: string, cwd: string): string {
+  for (const name of [target.trim(), target.trim().replace(/^@/, "")]) {
+    try {
+      const file = resolveCanonicalTarget(name, cwd);
+      const { ino, size, mtimeMs, ctimeMs } = fs.statSync(file);
+      return [file, ino, size, mtimeMs, ctimeMs].join(":");
+    } catch { /* `@` in front of a path is dropped by the read tool */ }
+  }
+  return "";
+}
+
 function isStrictlyUnder(root: string, target: string): boolean {
   const rel = path.relative(root, target);
   return rel !== "" && rel !== ".." && !rel.startsWith(`..${path.sep}`) && !path.isAbsolute(rel);
@@ -1389,6 +1401,8 @@ function isUnderProjectTmpDir(canonicalTarget: string, cwd: string): boolean {
 interface PendingReadCall {
   target: string;
   cwd: string;
+  /** `fileVersion` before the read. */
+  version: string;
   offset?: number;
   limit?: number;
 }
@@ -1675,6 +1689,7 @@ export function registerMandatorySkills(pi: ExtensionAPI): { registerSkillReadTr
           {
             target,
             cwd,
+            version: fileVersion(target, cwd),
             offset: finiteNumberFromInput((event as any)?.input, "offset"),
             limit: finiteNumberFromInput((event as any)?.input, "limit"),
           },
@@ -1747,9 +1762,8 @@ export function registerMandatorySkills(pi: ExtensionAPI): { registerSkillReadTr
     return blockAndDeliver(toolName, workUnread);
   });
 
-  // Deferred: index.ts calls this AFTER registerEnforcement so enforcement's
-  // tool_result hook runs first and a rejected pinned-skill read (isError
-  // replacement) is never recorded as a successful read that unlocks the gate.
+  // Deferred: index.ts calls this AFTER registerEnforcement, so a result that enforcement
+  // turned into an error is never recorded as a successful read that unlocks the gate.
   const registerSkillReadTracking = (): void => {
     pi.on("tool_result", (event, ctx) => {
         if (isNonMainSession()) return;
@@ -1799,6 +1813,12 @@ export function registerMandatorySkills(pi: ExtensionAPI): { registerSkillReadTr
 
         const matched = mandatory.find((s) => candidates.includes(s.realPath));
         if (!matched) return;
+
+        // Replaced during the read: the text can be from the old file, so it says nothing about the new one.
+        if (pending && pending.version !== fileVersion(target, cwd)) {
+          log.info("mandatory_skill_changed_during_read", { skill: matched.name, realPath: matched.realPath });
+          return;
+        }
 
         const range = getSkillInstructionLineRange(matched.realPath) ?? {
           totalLines: 1,
