@@ -278,7 +278,7 @@ export function settingsTargetJudge(command: string, cwd: string, isNested: bool
     } else if (!words) {
       if (name === "HOME") values = [[homedir()]];
       else if (name === "PWD") values = [["."]];
-      else if (NUMBER_VARS.has(name)) values = isNested || process.env[name] !== undefined ? UNKNOWN : [[NUMBER], [""]];
+      else if (NUMBER_VARS.has(name)) values = [[NUMBER], [""], ...(isNested || process.env[name] !== undefined ? UNKNOWN : [])];
     } else if (
       countAssignments(name) === (assignmentCount.get(name) ?? 0)
     ) {

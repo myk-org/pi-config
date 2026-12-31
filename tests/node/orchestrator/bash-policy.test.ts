@@ -539,8 +539,8 @@ describe("evaluateBashPolicy quoting, dangerous commands & workflow guards", () 
     };
 
     const stubProject = (t: any) => {
-      stubFileSystem(t, { "/virtual/project/a.log": `/virtual/project/.pi/${S}`, "/virtual/project/link-12": `/virtual/project/.pi/${S}` }, { "/virtual/project/.git": "" });
-      (fs.readdirSync as any).mock.mockImplementation((folder: string) => (folder === "/virtual/project" ? ["link-12"] : []));
+      stubFileSystem(t, { "/virtual/project/a.log": `/virtual/project/.pi/${S}`, "/virtual/project/link-12": `/virtual/project/.pi/${S}`, "/virtual/project/sub/7.log": `/virtual/project/.pi/${S}` }, { "/virtual/project/.git": "" });
+      (fs.readdirSync as any).mock.mockImplementation((folder: string) => (folder === "/virtual/project" ? ["link-12"] : folder === cwd ? ["7.log"] : []));
     };
 
     it("blocks a write that can reach the settings file", async (t) => {
@@ -575,6 +575,8 @@ describe("evaluateBashPolicy quoting, dangerous commands & workflow guards", () 
         "P=.pi; echo x > ../link-$RANDOM",
         "P=.pi; echo x > ../a.log$SRANDOM",
         "sh -c 'P=.pi; echo x > ../b$SRANDOM'",
+        "sh -c 'P=.pi; echo x > $RANDOM.log'",
+        "P=.pi; echo x > $RANDOM.log",
         "P=.pi; exec {fd}>&-; echo x >&$fd",
         "[[ a ]] > $(cat n)",
         "[[ a ]] && echo x > $(cat n)",
