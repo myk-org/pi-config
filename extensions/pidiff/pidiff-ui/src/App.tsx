@@ -1,18 +1,22 @@
-import { memo, useCallback, useEffect, useMemo, useRef, useState, type PointerEvent as ReactPointerEvent } from "react";
+import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { parseDiffFromFile, type FileDiffMetadata } from "@pierre/diffs";
 import { FileDiff, useWorkerPool, WorkerPoolContextProvider } from "@pierre/diffs/react";
 import type { FileContents, WorkerPoolOptions, WorkerInitializationRenderOptions } from "@pierre/diffs/react";
 import { useFileTree, FileTree, useFileTreeSelection } from "@pierre/trees/react";
-import { ChevronDown, GitBranch, Menu, Moon, Pencil, RefreshCw, Send, Sun, X } from "lucide-react";
+import { ChevronDown, GitBranch, Keyboard, Menu, Moon, PanelLeftClose, Pencil, RefreshCw, Send, Sun, X } from "lucide-react";
 import { themeToTreeStyles, type GitStatusEntry } from "@pierre/trees";
 import { cn } from "./lib/utils";
 import { countChangedLines, toPatch, type FileChange, type LineCounts } from "./lib/file-diff";
 import { pierreFileCacheKey } from "./lib/file-cache-key";
 import { createLogger } from "./lib/create-logger";
-import { useDiffSessionController, type RefreshButtonState } from "./lib/diff-session-controller";
+import { parseDeepLinkParams, resolveDeepLinkTarget, useDiffSessionController, type RefreshButtonState } from "./lib/diff-session-controller";
 import { Button } from "@ui/button";
+import { useSidebarWidth } from "@ui/useSidebarWidth.ts";
 import { CopyButton } from "@ui/copy-button";
-import { loadTheme, setTheme, type Theme } from "@ui/theme";
+import { ServiceNav } from "@ui/service-nav";
+import { useTheme } from "@ui/useTheme.ts";
+import { askFirst, attachPlaceKeys, goToPlace, type Theme } from "@ui/web-ui.js";
+import { useServiceUrls } from "./hooks/useServiceUrls";
 import { PILL, SessionList, SessionPicker, sessionTitle } from "./components/SessionPicker";
 import { DEFAULT_VIEW, Segments, TOOL_BUTTON, ViewMenu, type ViewOptions } from "./components/ViewMenu";
 import type { FileDiffData, GitCommit, OpenCommentForm, PiSession, ReviewComment, Worktree } from "./types";
@@ -277,6 +281,11 @@ export function RefreshButton({
 
 // ── App ─────────────────────────────────────────────────────────────
 
+const SIDEBAR_HIDDEN_KEY = "pidiff-sidebar-hidden";
+
+const placeOf = (session: PiSession, worktree?: Worktree | null) =>
+  `?session=${encodeURIComponent(session.sessionId)}${worktree ? `&worktree=${encodeURIComponent(worktree.path)}` : ""}`;
+
 export function App() {
   const { state, controller } = useDiffSessionController();
   const {
@@ -305,8 +314,19 @@ export function App() {
     diffStyle: typeof window !== "undefined" && window.innerWidth < 768 ? "unified" : "split",
   }));
   const changeView = useCallback((change: Partial<ViewOptions>) => setView((v) => ({ ...v, ...change })), []);
-  const [pageTheme, setPageTheme] = useState<Theme>(loadTheme);
+  const [pageTheme, toggleTheme] = useTheme();
+  const serviceUrls = useServiceUrls(connected);
   const [sidebarOpen, setSidebarOpen] = useState(false);
+  const [sidebarHidden, setSidebarHidden] = useState(() => {
+    try { return localStorage.getItem(SIDEBAR_HIDDEN_KEY) === "1"; } catch { return false; }
+  });
+  const hideSidebar = (hidden: boolean) => {
+    setSidebarHidden(hidden);
+    try { localStorage.setItem(SIDEBAR_HIDDEN_KEY, hidden ? "1" : "0"); } catch { /* Lasts as long as the page. */ }
+  };
+  const deleteComment = useCallback(async (index: number) => {
+    if (await askFirst("Delete this comment?", "Delete")) controller.deleteComment(index);
+  }, [controller]);
 
   useEffect(() => {
     if (!sidebarOpen) return;
@@ -315,8 +335,19 @@ export function App() {
     return () => document.removeEventListener("keydown", onKey);
   }, [sidebarOpen]);
 
+  useEffect(() => {
+    const onBack = () => {
+      const target = resolveDeepLinkTarget(sessions, parseDeepLinkParams(window.location.search));
+      if (target) controller.openDeepLink(target);
+      // Gone: the address follows what is shown.
+      else if (activeSession) window.history.replaceState(null, "", placeOf(activeSession, activeWorktree));
+    };
+    window.addEventListener("popstate", onBack);
+    return () => window.removeEventListener("popstate", onBack);
+  }, [sessions, controller, activeSession, activeWorktree]);
+
   const scrollRef = useRef<HTMLDivElement>(null);
-  const explorer = useExplorerWidth(280, 180, 600);
+  const sidebar = useSidebarWidth();
 
   // ── File tree ─────────────────────────────────────────────────────
 
@@ -396,9 +427,35 @@ export function App() {
   const selectSession = (next: PiSession) => {
     setSidebarOpen(false);
     controller.switchSession(next);
-    // A reload stays on the chosen session.
-    window.history?.replaceState(null, "", `?session=${encodeURIComponent(next.sessionId)}`);
+    // A reload stays on the chosen session, and Back returns to the one before.
+    if (next.sessionId !== activeSession?.sessionId) goToPlace(activeSession && placeOf(activeSession, activeWorktree), placeOf(next));
   };
+  const page = {
+    word: "session",
+    places: () => sessions
+      .map((s) => ({ id: s.sessionId, label: sessionTitle(s, formatSessionRepoLabel(s)), detail: [formatSessionRepoLabel(s), s.branch].filter(Boolean).join(", ") }))
+      .sort((a, b) => a.detail.localeCompare(b.detail)),
+    current: () => activeSession?.sessionId,
+    open: (id: string) => {
+      const next = sessions.find((s) => s.sessionId === id);
+      if (next) selectSession(next);
+    },
+  };
+  const pageRef = useRef(page);
+  pageRef.current = page;
+  const keysRef = useRef<ReturnType<typeof attachPlaceKeys> | null>(null);
+  useEffect(() => {
+    const keys = attachPlaceKeys({
+      word: page.word,
+      places: () => pageRef.current.places(),
+      current: () => pageRef.current.current(),
+      open: (id) => pageRef.current.open(id),
+    });
+    keysRef.current = keys;
+    return keys.detach;
+  }, []);
+  const title = activeSession ? sessionTitle(activeSession, formatSessionRepoLabel(activeSession)) : "";
+  useEffect(() => { document.title = title ? `${title} — PiDiff` : "PiDiff"; }, [title]);
   const publishText = `Publish ${comments.length} comment${comments.length === 1 ? "" : "s"}`;
 
   return (
@@ -413,14 +470,22 @@ export function App() {
           "flex w-[300px] shrink-0 flex-col overflow-hidden border-r border-sidebar-border bg-sidebar md:w-[var(--sidebar-width)]",
           "max-md:fixed max-md:inset-y-0 max-md:left-0 max-md:z-30 max-md:transition-transform",
           !sidebarOpen && "max-md:invisible max-md:-translate-x-full",
+          sidebarHidden && "md:hidden",
         )}
-        style={{ "--sidebar-width": `${explorer.width}px` } as React.CSSProperties}
+        style={{ "--sidebar-width": `${sidebar.width}px` } as React.CSSProperties}
       >
-        <div className="flex items-center gap-2 px-3.5 pb-2 pt-3.5">
+        <div className="px-2.5 pt-2.5">
+          <ServiceNav current="pidiff" urls={serviceUrls} session={activeSession?.sessionId} worktree={activeWorktree?.path ?? activeSession?.cwd} />
+        </div>
+        <div className="flex items-center gap-2 px-3.5 pb-2 pt-2.5">
           <span className="text-[15px] font-semibold">PiDiff</span>
           <span className={cn("text-[11px] font-medium", connected ? "text-green-700 dark:text-green-400" : "text-red-700 dark:text-red-400")}>
             ● {connected ? "connected" : "disconnected"}
           </span>
+          <button type="button" title="Hide sidebar" aria-label="Hide sidebar" onClick={() => { setSidebarOpen(false); if (window.innerWidth >= 768) hideSidebar(true); }}
+            className="ml-auto grid size-8 cursor-pointer place-items-center rounded-lg text-muted-foreground hover:bg-accent hover:text-foreground">
+            <PanelLeftClose className="size-4" />
+          </button>
         </div>
         <SessionPicker
           sessions={sessions}
@@ -486,7 +551,7 @@ export function App() {
                     className="cursor-pointer rounded p-1 text-muted-foreground hover:text-foreground">
                     <Pencil className="size-3.5" />
                   </button>
-                  <button type="button" title="Delete comment" aria-label="Delete comment" onClick={() => controller.deleteComment(i)}
+                  <button type="button" title="Delete comment" aria-label="Delete comment" onClick={() => deleteComment(i)}
                     className="cursor-pointer rounded p-1 text-muted-foreground hover:text-red-500">
                     <X className="size-3.5" />
                   </button>
@@ -497,15 +562,15 @@ export function App() {
         )}
 
         <div className="flex justify-end border-t border-sidebar-border px-2.5 py-2">
+          <button type="button" title="Keyboard shortcuts" aria-label="Keyboard shortcuts" onClick={() => keysRef.current?.help()}
+            className="grid size-8 cursor-pointer place-items-center rounded-lg text-muted-foreground hover:bg-accent hover:text-foreground">
+            <Keyboard className="size-4" />
+          </button>
           <button
             type="button"
-            title={pageTheme === "dark" ? "Switch to light" : "Switch to dark"}
-            aria-label={pageTheme === "dark" ? "Switch to light" : "Switch to dark"}
-            onClick={() => {
-              const next: Theme = pageTheme === "dark" ? "light" : "dark";
-              setTheme(next);
-              setPageTheme(next);
-            }}
+            title={pageTheme === "dark" ? "Switch to light theme" : "Switch to dark theme"}
+            aria-label={pageTheme === "dark" ? "Switch to light theme" : "Switch to dark theme"}
+            onClick={toggleTheme}
             className="grid size-8 cursor-pointer place-items-center rounded-lg text-muted-foreground hover:bg-accent hover:text-foreground"
           >
             {pageTheme === "dark" ? <Sun className="size-4" /> : <Moon className="size-4" />}
@@ -513,23 +578,16 @@ export function App() {
         </div>
       </aside>
 
-      {/* Resize handle (from @pierre/trees TreeApp pattern) */}
       <div
-        role="separator"
-        aria-orientation="vertical"
-        aria-label="Resize sidebar"
-        onPointerDown={explorer.onPointerDown}
-        onPointerMove={explorer.onPointerMove}
-        onPointerUp={explorer.onPointerUp}
-        onPointerCancel={explorer.onPointerUp}
-        className="relative z-10 block w-px shrink-0 cursor-col-resize after:absolute after:inset-y-0 after:-left-1 after:w-2 after:content-[''] max-md:hidden" />
+        ref={sidebar.handleRef}
+        className={cn("relative z-10 block w-px shrink-0 cursor-col-resize touch-none after:absolute after:inset-y-0 after:-left-1 after:w-2 after:content-[''] hover:after:bg-primary/30 focus-visible:outline-none focus-visible:after:bg-ring max-md:hidden", sidebarHidden && "hidden")} />
 
       <div className="flex min-w-0 flex-1 flex-col">
         {/* ── Top bar ──────────────────────────────────────────── */}
         <header className="min-w-0 shrink-0 border-b border-border pb-2.5">
           <div className="flex min-w-0 flex-wrap items-center gap-2 px-3 pb-2.5 pt-3 md:px-6 md:pt-4">
-            <button type="button" title="Sessions and files" aria-label="Sessions and files" onClick={() => setSidebarOpen(true)}
-              className="grid size-8 shrink-0 cursor-pointer place-items-center rounded-lg text-muted-foreground hover:bg-accent md:hidden">
+            <button type="button" title="Sessions and files" aria-label="Sessions and files" onClick={() => { setSidebarOpen(true); if (window.innerWidth >= 768) hideSidebar(false); }}
+              className={cn("grid size-8 shrink-0 cursor-pointer place-items-center rounded-lg text-muted-foreground hover:bg-accent", !sidebarHidden && "md:hidden")}>
               <Menu className="size-4" />
             </button>
             <div className="min-w-0 flex-1 max-md:basis-[70%]">
@@ -641,7 +699,7 @@ export function App() {
                   onChangeEditingDraft={controller.setEditingCommentDraft}
                   onSaveEditedComment={controller.saveEditedComment}
                   onCancelEditComment={controller.cancelEditComment}
-                  onDeleteComment={controller.deleteComment}
+                  onDeleteComment={deleteComment}
                   onResolveComment={controller.resolveComment}
                   onReplyComment={controller.replyToComment}
                 />
@@ -666,7 +724,7 @@ export function App() {
                   onChangeEditingDraft={controller.setEditingCommentDraft}
                   onSaveEditedComment={controller.saveEditedComment}
                   onCancelEditComment={controller.cancelEditComment}
-                  onDeleteComment={controller.deleteComment}
+                  onDeleteComment={deleteComment}
                   onResolveComment={controller.resolveComment}
                   onReplyComment={controller.replyToComment} />
               );
@@ -893,46 +951,10 @@ export function CommitSelect({ label, value, onChange, commits }: {
   );
 }
 
-// ── useExplorerWidth (from @pierre/trees TreeApp) ───────────────────
-
-function useExplorerWidth(initial: number, min: number, max: number) {
-  const clamp = useCallback(
-    (value: number) => Math.max(min, Math.min(max, value)),
-    [max, min],
-  );
-  const [width, setWidth] = useState(() => clamp(initial));
-  const dragStateRef = useRef<{ startX: number; startWidth: number } | null>(null);
-
-  const onPointerDown = useCallback(
-    (event: ReactPointerEvent<HTMLDivElement>) => {
-      if (event.button !== 0) return;
-      event.preventDefault();
-      event.currentTarget.setPointerCapture(event.pointerId);
-      dragStateRef.current = { startWidth: width, startX: event.clientX };
-    },
-    [width],
-  );
-
-  const onPointerMove = useCallback(
-    (event: ReactPointerEvent<HTMLDivElement>) => {
-      const dragState = dragStateRef.current;
-      if (dragState == null) return;
-      const delta = event.clientX - dragState.startX;
-      setWidth(clamp(dragState.startWidth + delta));
-    },
-    [clamp],
-  );
-
-  const endDrag = useCallback((event: ReactPointerEvent<HTMLDivElement>) => {
-    if (dragStateRef.current == null) return;
-    dragStateRef.current = null;
-    const handle = event.currentTarget;
-    if (handle.hasPointerCapture(event.pointerId)) {
-      handle.releasePointerCapture(event.pointerId);
-    }
-  }, []);
-
-  return { onPointerDown, onPointerMove, onPointerUp: endDrag, width };
+/** GitHub sends an ISO time, an own new reply says "now". */
+function formatReplyTime(timestamp = ""): string {
+  const at = Date.parse(timestamp);
+  return Number.isNaN(at) ? timestamp : new Date(at).toLocaleString();
 }
 
 // ── FileBlock ───────────────────────────────────────────────────────
@@ -1177,7 +1199,7 @@ function InlineComment({ comment, globalIndex, onEdit, onDelete, onResolve, onRe
                 <div className="min-w-0 flex-1">
                   <div className="flex items-baseline gap-2">
                     <span className="font-semibold text-foreground">{reply.author || "pi"}</span>
-                    <span className="text-sm text-muted-foreground">{reply.timestamp || ""}</span>
+                    <span className="text-sm text-muted-foreground">{formatReplyTime(reply.timestamp)}</span>
                   </div>
                   <p className="leading-relaxed text-foreground">{reply.body}</p>
                 </div>

@@ -1,4 +1,7 @@
 import { useCallback, useMemo, useState } from "react";
+import { loadKeys, matchesKeybinding, saveKeys } from "../../../../shared/ui/web-ui.js";
+
+export { matchesKeybinding };
 
 export interface Keybinding {
   id: string;
@@ -7,6 +10,7 @@ export interface Keybinding {
   key: string;
 }
 
+// Where older versions kept the keys. Now PiDiff and the Status Page use them too.
 const STORAGE_KEY = "pidash-keybindings";
 
 export const DEFAULT_KEYBINDINGS: Keybinding[] = [
@@ -32,9 +36,7 @@ export const DEFAULT_KEYBINDINGS: Keybinding[] = [
 
 function loadKeybindings(): Keybinding[] {
   try {
-    const raw = localStorage.getItem(STORAGE_KEY);
-    if (!raw) return DEFAULT_KEYBINDINGS.map(k => ({ ...k }));
-    const saved: Record<string, string> = JSON.parse(raw);
+    const saved = loadKeys() ?? (JSON.parse(localStorage.getItem(STORAGE_KEY) ?? "{}") as Record<string, string>);
     return DEFAULT_KEYBINDINGS.map(k => ({
       ...k,
       // Drop a persisted Escape->abort from older versions: it was the default
@@ -47,11 +49,7 @@ function loadKeybindings(): Keybinding[] {
 }
 
 function saveKeybindings(bindings: Keybinding[]) {
-  try {
-    const map: Record<string, string> = {};
-    for (const b of bindings) map[b.id] = b.key;
-    localStorage.setItem(STORAGE_KEY, JSON.stringify(map));
-  } catch {}
+  saveKeys(Object.fromEntries(bindings.filter((b) => b.key !== b.defaultKey).map((b) => [b.id, b.key])));
 }
 
 export function eventToKeyString(e: KeyboardEvent): string {
@@ -64,21 +62,6 @@ export function eventToKeyString(e: KeyboardEvent): string {
     parts.push(key.length === 1 ? key.toUpperCase() : key);
   }
   return parts.join("+");
-}
-
-export function matchesKeybinding(e: KeyboardEvent, keyStr: string): boolean {
-  const parts = keyStr.split("+");
-  const needCtrl = parts.includes("Ctrl");
-  const needAlt = parts.includes("Alt");
-  const needShift = parts.includes("Shift");
-  const keyPart = parts.filter(p => !["Ctrl", "Alt", "Shift"].includes(p))[0] || "";
-
-  if (needCtrl !== (e.ctrlKey || e.metaKey)) return false;
-  if (needAlt !== e.altKey) return false;
-  if (needShift !== e.shiftKey) return false;
-
-  const eventKey = e.key.length === 1 ? e.key.toUpperCase() : e.key;
-  return eventKey === keyPart;
 }
 
 /**

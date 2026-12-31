@@ -667,6 +667,9 @@ export async function startPiWsServer(opts: StartPiWsServerOptions = {}): Promis
   }
 
   let webServers: WebServers | null = null;
+  /** The ports of the pages that run now, for the links between them. They all listen on the address of the hub. */
+  const runningPages = (): Record<string, number> =>
+    Object.fromEntries(Object.entries(webServers?.states() ?? {}).filter(([, server]) => server.state === "running").map(([name, server]) => [name, server.port]));
 
   const server = http.createServer(async (req, res) => {
     let url: URL;
@@ -703,6 +706,7 @@ export async function startPiWsServer(opts: StartPiWsServerOptions = {}): Promis
         domains: hub.getDomains(),
         uptime: process.uptime(),
         ...advertisedPorts(lockfilePath),
+        runningPages: runningPages(),
       });
       return;
     }

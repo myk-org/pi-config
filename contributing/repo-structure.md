@@ -262,7 +262,7 @@ pi-config/
 │   │   ├── thinking-levels.ts       # Zero-dependency canonical Pi thinking levels (`THINKING_LEVELS`, `ThinkingLevel`, `isThinkingLevel`) shared across settings, frontmatter, subagents, providers, and TUI (#1657)
 │   │   ├── skill-frontmatter.ts     # Shared zero-dep YAML frontmatter block reader & `require-before-work` mode parser (`hasRequireBeforeWork`, `parseRequireBeforeWorkMode`) shared by `mandatory-skills.ts` and `scripts/pidash-api.ts` (#2058, #2068)
 │   │   ├── widget-visibility.ts     # Shared collapse/expand widget state (expanded/collapsed, header-always-visible), globalThis reload persistence, shortcut validation/registration, and ui:toggle-all-widgets bridge
-│   │   └── ui/                      # Shared UI components, canonical dark theme CSS (`theme-tokens.css` shared by pidash-ui, pidiff-ui, and statuspage; `light-tokens.css` shared by pidash-ui and pidiff-ui), the light/dark switch (`theme.ts`), CopyButton, ProjectTile, and browser helpers (cn, createBrowserLogger, useSharedWebSocket, copyTextInBrowser)
+│   │   └── ui/                      # Shared UI components, what all three web pages share (`web-ui.js`: theme, links, keys, sidebar width; `web-ui.css`; dark colors in `theme-tokens.css`, light ones in `light-tokens.css`), CopyButton, ProjectTile, and browser helpers (cn, createBrowserLogger, useSharedWebSocket, copyTextInBrowser)
 │   └── providers/                  # Default model restore, thinking-level persistence & opt-in backup-model failover extension
 │       ├── index.ts                # Extension entry — delegates to registerSessionRestore & registerBackupModelFailover (skips meta invocations)
 │       ├── session-restore.ts      # Unified session_start / model_select / thinking_level_select / session_shutdown restore lifecycle (#1360)
@@ -355,7 +355,7 @@ pi-config/
 │   │   ├── statuspage.py            # 2-layer PR & work status generator (Universal Core + composable gates)
 │   │   ├── statuspage_server.py     # Loopback-only SSE + multi-repo Hub HTTP server with /api/health, /api/usage & lockfile
 │   │   ├── usage_db.py              # Read-only query engine over `~/.pi/statuspage/usage.db` (written solely by pi-ws-server)
-│   │   ├── statuspage.html          # Adaptive status page template, always-visible Usage tab (`?view=usage`), & client-side SSE renderer (inlines `extensions/shared/ui/theme-tokens.css` via `__SHARED_THEME_CSS__` and dynamic SVG favicon via `__FAVICON__`)
+│   │   ├── statuspage.html          # Adaptive status page template, always-visible Usage tab (`?view=usage`), & client-side SSE renderer (inlines the stylesheets of `extensions/shared/ui/` via `__SHARED_THEME_CSS__`, its `web-ui.js` via `__SHARED_WEB_UI_JS__` and dynamic SVG favicon via `__FAVICON__`)
 │   │   ├── statuspage.render.mjs    # ESM Node SSR pre-renderer
 │   │   ├── verify_statuspage.py     # Invariant verifier (generic + strict gated repos)
 │   │   └── e2e-checks.schema.json   # Local E2E check record schema

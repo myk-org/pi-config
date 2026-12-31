@@ -67,6 +67,8 @@ _STATUSPAGE_MOD: Any | None = None
 _USAGE_DB_MOD: Any | None = None
 _NETWORK_MOUNTS_MOD: Any | None = None
 
+PIDASH_ASSETS_DIR = Path(__file__).resolve().parents[2] / "extensions" / "pidash" / "pidash-ui" / "dist" / "assets"
+
 
 def _read_running_version() -> str | None:
     try:
@@ -1636,6 +1638,36 @@ def _fetch_live_ws_sessions(timeout: float = 0.75) -> list[dict[str, Any]] | Non
     return [s for s in sessions if isinstance(s, dict)] if isinstance(sessions, list) else None
 
 
+def _fetch_service_ports() -> dict[str, int] | None:
+    """Ports of the web pages that run next to this one; ``None`` when the hub does not answer."""
+    mod = _load_statuspage_mod()
+    pages = (mod._probe_pi_ws_health(timeout=0.75) or {}).get("runningPages")
+    if not isinstance(pages, dict):
+        return None
+    return {name: port for name, raw in pages.items() if (port := mod._parse_port(raw))}
+
+
+def _session_repo_slug(sessions: list[dict[str, Any]], targets: list[RepoTarget], session_id: str) -> str:
+    """The repo a session works in, also for a peer in its own clone; ``""`` when it is not on this page."""
+    session = next((s for s in sessions if s.get("sessionId") == session_id), None)
+    if session is None:
+        return ""
+    origin = _load_statuspage_mod().session_repo_origin(session).lower()
+    folder = str(session.get("projectRoot") or session.get("cwd") or "").rstrip("/")
+    machine = str(session.get("machine") or "")
+    best, slug = (False, False, False), ""
+    for target in targets:
+        state = target.remote
+        identity = state.origin if state is not None else target.local_identity()
+        path = (state.main_path if state is not None else str(target.repo_path)).rstrip("/")
+        same_repo = bool(origin) and identity.lower() == origin
+        same_folder = bool(path) and f"{folder}/".startswith(f"{path}/")
+        score = (same_repo, machine == (state.machine if state is not None else ""), same_folder)
+        if (same_repo or same_folder) and score > best:
+            best, slug = score, target.slug
+    return slug
+
+
 def _collect_remote_repo_states(
     sessions: list[dict[str, Any]], local_identities: set[str]
 ) -> dict[tuple[str, str], RemoteRepoState]:
@@ -1808,9 +1840,10 @@ def _fallback_html(target: RepoTarget | None, *, has_ready: bool | None = None, 
         "summary": {"open": 0, "qodo_approved": 0, "failing_check": 0, "ready_for_user": 0},
     }
     replacements = {
-        "__TITLE__": f"{safe_label} — PR status",
+        "__TITLE__": f"{safe_label} — Status Page",
         "__FAVICON__": _statuspage_favicon_data_uri(effective_ready),
         "__SHARED_THEME_CSS__": _load_shared_theme_css(),
+        "__SHARED_WEB_UI_JS__": str(_load_statuspage_mod().load_shared_web_ui_js()),
         "__HEADING__": f"{safe_label} PR status <span>— CI, reviews</span>",
         "__META__": "",
         "__DATA__": json.dumps(empty_payload).replace("</", "<\\/"),
@@ -2538,14 +2571,25 @@ class StatusPageHandler(BaseHTTPRequestHandler):
             self._send_json(200, payload)
             return
 
+        if route == "/geist.woff2":
+            # The font of PiDash. Without its build the page keeps the system font.
+            fonts = sorted(PIDASH_ASSETS_DIR.glob("geist-latin-wght-normal-*.woff2"))
+            if fonts:
+                self._send_bytes(200, "font/woff2", fonts[0].read_bytes())
+            else:
+                self._send_json(404, {"error": "font not built"})
+            return
         if route == "/repos.json":
             self.server.prune_stale_targets()
             sessions = _fetch_live_ws_sessions()
             self.server.sync_remote_repos(sessions)
             targets = self.server.all_targets()
+            session_id = parse_qs(urlsplit(self.path).query).get("session", [""])[0]
             self._send_json(
                 200,
                 {
+                    "services": _fetch_service_ports() if sessions is not None else None,
+                    "session_repo": _session_repo_slug(sessions or [], targets, session_id) if session_id else "",
                     "multi": bool(self.server.multi_repo or self.server.hub_mode),
                     "hub": bool(self.server.hub_mode),
                     "repos": [

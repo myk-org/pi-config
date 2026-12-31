@@ -7,7 +7,10 @@ import { NotificationSettings } from "@/components/NotificationSettings";
 import { cn } from "@/lib/utils";
 import type { SessionInfo, NotificationPreferences } from "@/types";
 import { decisionStatsRevision, groupSidebarByState, isSessionBusy, runningAsyncAgentCount, type SidebarGrouping } from "@/lib/session-state";
-import { loadTheme, setTheme, type Theme } from "@ui/theme";
+import { ServiceNav } from "@ui/service-nav";
+import { useTheme } from "@ui/useTheme.ts";
+import { serviceUrlsOf } from "@/lib/pidash-ux-helpers";
+import type { ServiceUrls } from "@ui/web-ui.js";
 import { createLogger } from "@/lib/create-logger";
 import { DiscordStatusSection } from "@/components/DiscordStatusSection";
 import { DecisionModelSection } from "@/components/DecisionModelSection";
@@ -149,7 +152,8 @@ export function SessionSidebar({
   const [editingSessionId, setEditingSessionId] = useState<string | null>(null);
   const [editName, setEditName] = useState("");
   const [archivedSectionOpen, setArchivedSectionOpen] = useState(false);
-  const [theme, setThemeState] = useState<Theme>(() => loadTheme());
+  const [theme, toggleTheme] = useTheme();
+  const [serviceUrls, setServiceUrls] = useState<ServiceUrls>({});
   const { pinned, groups: sortedGroups, archived, subagentsByParent, orphanSubagents } = useMemo(
     () => {
       const byProject = partitionSidebarSessions(sessions, {
@@ -533,8 +537,8 @@ export function SessionSidebar({
       >
         {opts.showLocation && (
           <div className="mb-0.5 flex min-w-0 items-center gap-2 text-xs text-muted-foreground">
-            <ProjectTile cwd={s.cwd} />
-            <span className="min-w-0 flex-1 truncate" title={`Session lives in ${s.cwd}`}>{projectName(s.cwd)}</span>
+            <ProjectTile cwd={s.projectRoot || s.cwd} />
+            <span className="min-w-0 flex-1 truncate" title={`Session lives in ${s.cwd}`}>{projectName(s.projectRoot || s.cwd)}</span>
           </div>
         )}
         <div className={cn("flex min-w-0 items-center gap-1.5", isActive || isWaiting ? "font-semibold text-foreground" : s.active ? "font-medium text-foreground" : "text-muted-foreground")}>
@@ -733,15 +737,19 @@ export function SessionSidebar({
 
   const waitingCount = sessions.filter((s) => isSessionWaitingForInput(s, extraAttentionIds)).length;
   const activeCwd = sessions.find((s) => s.sessionId === activeSessionId)?.cwd ?? null;
+  const shown = overviewOpen ? null : activeCwd;
   const footerButton = "inline-flex size-8 max-md:size-10 cursor-pointer items-center justify-center rounded-md text-muted-foreground hover:bg-accent hover:text-foreground";
   const footerPopover = "w-80 max-w-[94vw] max-h-[70vh] overflow-y-auto p-0";
 
   return (
     <div className="flex flex-col h-full min-w-0 overflow-hidden bg-sidebar">
+      <div className="shrink-0 px-2.5 pt-2.5">
+        <ServiceNav current="pidash" urls={serviceUrls} session={shown && activeSessionId} worktree={shown} />
+      </div>
       <div data-testid="sidebar-header" className="flex flex-wrap items-center justify-between gap-x-1.5 gap-y-1 px-3.5 pt-2.5 pb-1.5 shrink-0 min-w-0">
         <span className="flex items-center gap-2 min-w-0 shrink-0">
           <span className="text-[15px] font-semibold">PiDash</span>
-          <HubStatus connected={connected} />
+          <HubStatus connected={connected} onDaemons={(data) => setServiceUrls(serviceUrlsOf(data, window.location?.hostname))} />
           {!connected && (
             <span role="status" className="text-xs font-medium text-red-600 dark:text-red-400" title="This page lost its connection to PiDash and tries again">Disconnected</span>
           )}
@@ -1109,11 +1117,7 @@ export function SessionSidebar({
           variant="ghost"
           size="sm"
           className="size-8 max-md:size-10 p-0 text-muted-foreground hover:text-primary"
-          onClick={() => {
-            const next: Theme = theme === "dark" ? "light" : "dark";
-            setThemeState(next);
-            setTheme(next);
-          }}
+          onClick={toggleTheme}
           title={theme === "dark" ? "Switch to light theme" : "Switch to dark theme"}
           aria-label={theme === "dark" ? "Switch to light theme" : "Switch to dark theme"}
         >

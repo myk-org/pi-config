@@ -39,6 +39,7 @@ Once the background server launches, the TUI status line shows a clickable `pi-d
 Open a specific session or supervised COMS peer directly via URL query parameters:
 
 - `http://127.0.0.1:19190/?session=<sessionId>` — selects the exact matching `sessionId` (highest priority).
+- `http://127.0.0.1:19190/?worktree=<folder>` — selects a session in this folder, else one below it, preferring an active session. PiDiff and the Status Page link this way.
 - `http://127.0.0.1:19190/?peer=<comsName>` — selects the peer with matching `comsName`, preferring an active session over inactive ones.
 - `http://127.0.0.1:19190/?peer=<comsName>&project=<comsProject>` — disambiguates peers sharing a name across projects by requiring an exact `comsProject` match (preferring active over inactive).
 
@@ -54,6 +55,18 @@ The project uses three distinct web interfaces depending on what you need to acc
 | **Port Mapping** | Fixed (`19190` by default) | Fixed (`19290` by default) | Fixed (`47145` by default) |
 | **Primary Use** | Session switching, model/thinking config, background task monitoring | Visualizing git diffs, publishing inline code review comments | Live PR readiness (`Ready for you` / `Not ready`), CI, worktrees, peers, issues |
 | **Commands** | `/pidash start`, `/pidash stop`, `/pidash restart`, `/pidash status` | `/pidiff start`, `/pidiff stop`, `/pidiff restart`, `/pidiff status` | `/statuspage`, `/statuspage start`, `/statuspage stop`, `/statuspage restart`, `/statuspage status` |
+
+### Moving Between the Three Pages
+
+PiDash, PiDiff and the Status Page work the same way:
+
+- **Links:** `PiDash`, `PiDiff` and `Status` at the top of every sidebar open the other page in the same tab and keep the session or project you look at. A page that does not run is grayed out. The links use `?session=<sessionId>&worktree=<folder>`, which all three understand.
+- **Theme and sidebar width:** a choice in one page applies to all three, in this browser. Drag the edge of the sidebar, or focus it and use the arrow keys. A double click brings the default width back. The theme is dark until you switch it.
+- **Back:** the Back button of the browser returns to the previous session or project.
+- **Keys:** `Ctrl+K` finds a session or project, `Ctrl+↑` and `Ctrl+↓` go to the previous and next one, `Ctrl+1` to `Ctrl+9` jump to the first nine. The keyboard button in the sidebar lists them. Change them in PiDash, for all three pages. In PiDiff and on the Status Page they do nothing while you write in a text field.
+- **Icons:** the same icon with another line below it. PiDash has a blue line, PiDiff a red and a green one, the Status Page three dots, and a green dot at the top when a pull request is ready.
+
+The theme, the width and the keys are saved in cookies (`pi-theme`, `pi-sidebar-width`, `pi-keys`), because the pages run on three ports of one address and only cookies are shared between ports.
 
 ### Using the Diff Viewer
 

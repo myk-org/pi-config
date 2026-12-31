@@ -86,7 +86,7 @@ SHARED_THEME_TOKENS_PATH = Path(__file__).resolve().parents[2] / "extensions" / 
 
 
 def load_shared_theme_css() -> str:
-    """Load the canonical shared dark theme CSS tokens for inline embedding.
+    """Load the canonical shared theme CSS for inline embedding.
 
     Fails fast with ``FileNotFoundError`` when the bundled asset is missing or empty,
     matching how ``statuspage.html`` is loaded so the page never silently renders
@@ -96,11 +96,21 @@ def load_shared_theme_css() -> str:
         log.error("shared theme CSS asset missing at %s", SHARED_THEME_TOKENS_PATH)
         raise FileNotFoundError(f"Shared theme CSS not found: {SHARED_THEME_TOKENS_PATH}")
     css = SHARED_THEME_TOKENS_PATH.read_text(encoding="utf-8").strip()
-    if not css:
+    if css:
+        # The light colors come first: the dark ones replace them.
+        light, looks = (SHARED_THEME_TOKENS_PATH.with_name(name) for name in ("light-tokens.css", "web-ui.css"))
+        css = "\n".join((light.read_text(encoding="utf-8").strip(), css, looks.read_text(encoding="utf-8").strip()))
+    else:
         log.error("shared theme CSS asset is empty at %s", SHARED_THEME_TOKENS_PATH)
         raise ValueError(f"Shared theme CSS is empty: {SHARED_THEME_TOKENS_PATH}")
     log.debug("loaded shared theme CSS from %s (%d bytes)", SHARED_THEME_TOKENS_PATH, len(css))
     return css
+
+
+def load_shared_web_ui_js() -> str:
+    """What the page shares with PiDash and PiDiff, as a classic script instead of a module."""
+    source = SHARED_THEME_TOKENS_PATH.with_name("web-ui.js").read_text(encoding="utf-8")
+    return re.sub(r"^export ", "", source, flags=re.MULTILINE).strip()
 
 
 STATUSPAGE_TEMPLATE_PATH = Path(__file__).with_name("statuspage.html")
@@ -5493,7 +5503,7 @@ def _run_refresh(
 
     display_repo = repo or (remote.name if remote else Path(repo_path).name)
     template = (Path(__file__).parent / "statuspage.html").read_text(encoding="utf-8")
-    safe_title = html_escape(f"{display_repo} — PR status", quote=True)
+    safe_title = html_escape(f"{display_repo} — Status Page", quote=True)
     safe_heading = html_escape(f"{display_repo} PR status", quote=True)
     safe_data = json.dumps(payload).replace("</", "<\\/")
     script_template = template.split("<script>", 1)[1].rsplit("</script>", 1)[0]
@@ -5504,6 +5514,7 @@ def _run_refresh(
         "__TITLE__": safe_title,
         "__FAVICON__": cards["favicon"] or statuspage_favicon_data_uri(has_ready),
         "__SHARED_THEME_CSS__": load_shared_theme_css(),
+        "__SHARED_WEB_UI_JS__": load_shared_web_ui_js(),
         "__HEADING__": cards["page_title"] or f"{safe_heading} <span>— CI, reviews</span>",
         "__META__": cards["meta"],
         "__DATA__": safe_data,

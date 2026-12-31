@@ -34,6 +34,8 @@ import {
   type PidashDeepLinkTarget,
 } from "@/lib/pidash-ux-helpers";
 import { cn } from "@/lib/utils";
+import { useSidebarWidth } from "@ui/useSidebarWidth.ts";
+import { goToPlace } from "@ui/web-ui.js";
 import type { SessionInfo } from "@/types";
 
 const log = createLogger("App");
@@ -78,6 +80,9 @@ function getBrowserLocationSearch(): string {
 function forgetDeepLink(): void {
   if (parsePidashDeepLink(getBrowserLocationSearch())) window.history?.replaceState(null, "", window.location.pathname);
 }
+
+const OVERVIEW_PLACE = "?view=overview";
+const placeOf = (s: SessionInfo) => `?session=${encodeURIComponent(s.sessionId)}`;
 
 export function App() {
   const { connected, send, onMessage } = useWebSocket("/ws/browser");
@@ -124,7 +129,8 @@ export function App() {
   const [sidebarCollapsed, setSidebarCollapsed] = useState(isMobileViewport ? true : saved.current.sidebarCollapsed);
   // The drawer of a narrow window is always closed at first: that must not hide the sidebar of a wide one.
   const wideCollapsedRef = useRef(saved.current.sidebarCollapsed);
-  const [sidebarWidth, setSidebarWidth] = useState(saved.current.sidebarWidth);
+  // Older versions kept the width in `pidash-state`.
+  const { width: sidebarWidth, handleRef: resizeHandleRef } = useSidebarWidth(saved.current.sidebarWidth);
   const {
     pinned: pinnedSessionIds,
     archived: archivedSessionIds,
@@ -133,7 +139,7 @@ export function App() {
     unarchive: unarchiveSession,
   } = useSidebarSessionFlags();
   const [groupBy, setGroupBy] = useState<SidebarGrouping>(saved.current.sidebarGroupBy === "project" ? "project" : "state");
-  const [overviewOpen, setOverviewOpen] = useState(saved.current.overviewOpen === true && !pendingDeepLinkRef.current);
+  const [overviewOpen, setOverviewOpen] = useState(() => getBrowserLocationSearch() === OVERVIEW_PLACE || (saved.current.overviewOpen === true && !pendingDeepLinkRef.current));
   const sidebarRef = useRef<HTMLDivElement>(null);
 
   useEffect(() => {
@@ -163,20 +169,6 @@ export function App() {
     resetHandlerState,
     setLastUserText,
   } = useMessageHandler(onMessage, session, notifications, setSession);
-
-  const startResize = useCallback((e: React.MouseEvent) => {
-    e.preventDefault();
-    const onMove = (ev: MouseEvent) => {
-      const w = Math.max(200, Math.min(500, ev.clientX));
-      setSidebarWidth(w);
-    };
-    const onUp = () => {
-      document.removeEventListener("mousemove", onMove);
-      document.removeEventListener("mouseup", onUp);
-    };
-    document.addEventListener("mousemove", onMove);
-    document.addEventListener("mouseup", onUp);
-  }, []);
 
   const watchSession = useCallback((s: SessionInfo) => {
     if (s.sessionId === session?.sessionId) return;
@@ -228,18 +220,44 @@ export function App() {
       pendingDeepLinkRef.current = null;
     }
     clearProvisionalDeepLinkTimer();
-    forgetDeepLink();
     followPiRef.current = null;
   }, [clearProvisionalDeepLinkTimer]);
 
-  const selectSession = useCallback((s: SessionInfo) => {
+  /** The address to come back to. A link to a peer or folder stays as it is: later it can mean a newer session. */
+  const shownPlace = () => {
+    if (overviewOpen || !session) return overviewOpen ? OVERVIEW_PLACE : null;
+    const search = getBrowserLocationSearch();
+    return matchDeepLinkSession(sessions, parsePidashDeepLink(search))?.sessionId === session.sessionId ? search : placeOf(session);
+  };
+  const selectSession = (s: SessionInfo) => {
     cancelDeepLink();
+    if (overviewOpen || s.sessionId !== session?.sessionId) goToPlace(shownPlace(), placeOf(s));
     restoredRef.current = true;
     setOverviewOpen(false);
     // Opening the session that is already watched returns from the overview: close the drawer here too.
     if (typeof window !== "undefined" && window.innerWidth <= 768) setSidebarCollapsed(true);
     watchSession(s);
-  }, [cancelDeepLink, watchSession]);
+  };
+  const openOverview = () => {
+    cancelDeepLink();
+    goToPlace(shownPlace(), OVERVIEW_PLACE);
+    setOverviewOpen(true);
+    if (isMobileViewport) setSidebarCollapsed(true);
+  };
+
+  // Back and Forward: the address already is the one of the place to show.
+  useEffect(() => {
+    const onBack = () => {
+      const search = getBrowserLocationSearch();
+      const target = matchDeepLinkSession(sessions, parsePidashDeepLink(search));
+      cancelDeepLink();
+      // Also for a session that is gone: the chat of another one must not stand under its address.
+      setOverviewOpen(!target);
+      if (target) watchSession(target);
+    };
+    window.addEventListener("popstate", onBack);
+    return () => window.removeEventListener("popstate", onBack);
+  }, [sessions, cancelDeepLink, watchSession]);
 
   const newSessionPis = useMemo(() => newSessionTargets(sessions), [sessions]);
   const beforeNewSessionRef = useRef<SessionInfo | null>(null);
@@ -251,6 +269,7 @@ export function App() {
       ?? newSessionPis[0];
     if (!pi) return;
     cancelDeepLink();
+    forgetDeepLink();
     restoredRef.current = true;
     beforeNewSessionRef.current = session;
     if (!session) setOverviewOpen(true);
@@ -324,7 +343,7 @@ export function App() {
   }, [selectedSession, hasPendingPrompt]);
 
   useEffect(() => () => {
-    document.title = "pidash";
+    document.title = "PiDash";
   }, []);
 
   // Persist UI state to localStorage. Until a session is open, keep the saved one: the server may not answer yet.
@@ -573,7 +592,7 @@ export function App() {
             groupBy={groupBy}
             onGroupBy={setGroupBy}
             overviewOpen={showOverview}
-            onOverview={() => { cancelDeepLink(); setOverviewOpen(true); if (isMobileViewport) setSidebarCollapsed(true); }}
+            onOverview={openOverview}
             onFindSession={() => setShowSwitcher(true)}
             collapsed={false}
             onToggle={() => setSidebarCollapsed(true)}
@@ -586,8 +605,8 @@ export function App() {
             onToggleArchive={handleToggleArchive}
           />
           <div
-            className="absolute right-0 top-0 bottom-0 w-1 cursor-col-resize hover:bg-primary/30 z-10 max-md:hidden"
-            onMouseDown={startResize}
+            ref={resizeHandleRef}
+            className="absolute right-0 top-0 bottom-0 w-1 cursor-col-resize touch-none hover:bg-primary/30 focus-visible:bg-ring focus-visible:outline-none z-10 max-md:hidden"
           />
         </div>
         </>

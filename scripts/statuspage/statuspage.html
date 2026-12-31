@@ -6,6 +6,7 @@
 <link id="statuspage-favicon" rel="icon" type="image/svg+xml" href="__FAVICON__">
 <title>__TITLE__</title>
 <style>
+  @font-face { font-family: "Geist Variable"; src: url("/geist.woff2") format("woff2"); font-weight: 100 900; font-display: swap; }
 __SHARED_THEME_CSS__
   :root {
     --surface-0: var(--background);
@@ -27,18 +28,28 @@ __SHARED_THEME_CSS__
   ::-webkit-scrollbar-thumb:hover { background: var(--pi-scrollbar-thumb-hover); }
   body {
     margin: 0; padding: 32px 28px 64px; background: var(--surface-0); color: var(--text-1);
-    font: 15px/1.55 system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+    font: 15px/1.55 "Geist Variable", system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
     -webkit-font-smoothing: antialiased;
   }
   body.has-sidebar { padding: 0; }
   .app-shell { display: flex; min-height: 100vh; }
   .repo-sidebar {
-    width: 276px; flex: 0 0 276px; background: var(--surface-1);
+    width: var(--sidebar-width, 280px); flex: 0 0 var(--sidebar-width, 280px); background: var(--sidebar);
     border-right: 1px solid var(--border); padding: 16px 10px;
     display: flex; flex-direction: column; gap: 10px;
     position: sticky; top: 0; height: 100vh; overflow-y: auto;
   }
+  .sb-resize {
+    flex: 0 0 5px; margin-left: -3px; margin-right: -2px; position: sticky; top: 0; height: 100vh; z-index: 5;
+    cursor: col-resize; touch-action: none;
+  }
+  .sb-resize:hover { background: var(--info-soft); }
+  .sb-resize:focus-visible { background: var(--info); outline: none; }
+  .repo-sidebar.collapsed + .sb-resize { display: none; }
   .repo-sidebar.collapsed { width: 52px; flex: 0 0 52px; padding: 14px 8px; }
+  .repo-sidebar.collapsed .pi-services,
+  .repo-sidebar.collapsed #theme-toggle,
+  .repo-sidebar.collapsed #keys-help,
   .repo-sidebar.collapsed .sb-title,
   .repo-sidebar.collapsed .repo-name,
   .repo-sidebar.collapsed .tab-badges,
@@ -122,12 +133,13 @@ __SHARED_THEME_CSS__
   }
   .usage-tree-orphan-btn:hover { color: var(--text-1); background: var(--surface-hover); border-color: var(--border); }
   .usage-tree-empty { padding: 4px 8px; font: 11px var(--mono); color: var(--text-3); }
+  .repo-sidebar > .pi-services { margin-bottom: 10px; }
   .sb-head {
     display: flex; align-items: center; justify-content: space-between; gap: 8px;
     padding: 2px 6px 10px; border-bottom: 1px solid var(--border);
   }
   .sb-title {
-    font: 600 11px var(--mono); text-transform: uppercase; letter-spacing: .09em; color: var(--text-3);
+    font-weight: 600; color: var(--text-1);
   }
   .sb-toggle {
     background: var(--surface-2); border: 1px solid var(--border-strong); color: var(--text-2);
@@ -159,16 +171,16 @@ __SHARED_THEME_CSS__
   }
   .repo-remove-btn:hover,
   .repo-remove-btn:focus-visible {
-    color: var(--bad); background: var(--bad-soft); border-color: #54201f; outline: none;
+    color: var(--bad); background: var(--bad-soft); border-color: color-mix(in srgb, var(--bad) 40%, transparent); outline: none;
   }
   .repo-remove-confirm {
     flex: 0 0 auto; padding: 3px 7px; border-radius: 999px;
-    border: 1px solid #7d2b26; background: var(--bad-soft); color: #ffb4ab;
+    border: 1px solid color-mix(in srgb, var(--bad) 40%, transparent); background: var(--bad-soft); color: var(--bad);
     font: 600 11px/1.2 var(--mono); cursor: pointer; white-space: nowrap;
   }
   .repo-remove-confirm:hover,
   .repo-remove-confirm:focus-visible {
-    background: #54201f; color: #fff; border-color: var(--bad); outline: none;
+    background: var(--bad); color: #fff; border-color: var(--bad); outline: none;
   }
   .repo-remove-confirm:disabled { opacity: 0.6; cursor: wait; }
   .repo-tab:hover { color: var(--text-1); background: var(--surface-hover); border-color: var(--border); }
@@ -185,22 +197,27 @@ __SHARED_THEME_CSS__
     font-size: 11px; color: var(--text-2); padding: 1px 6px;
     border-radius: 999px; background: var(--surface-2); border: 1px solid var(--border);
   }
-  .tab-count.ready { color: var(--ok); background: var(--ok-soft); border-color: #1f4d2b; }
-  .tab-count.warn { color: var(--warn); background: var(--warn-soft); border-color: #4a3a12; }
+  .tab-count.ready { color: var(--ok); background: var(--ok-soft); border-color: color-mix(in srgb, var(--ok) 40%, transparent); }
+  .tab-count.warn { color: var(--warn); background: var(--warn-soft); border-color: color-mix(in srgb, var(--warn) 40%, transparent); }
   .tab-remote {
     font-size: 10px; font-weight: 500; line-height: 1.2;
     color: var(--info); background: var(--info-soft);
-    border: 1px solid rgba(88, 166, 255, 0.35);
+    border: 1px solid color-mix(in srgb, var(--info) 40%, transparent);
     border-radius: 999px; padding: 1px 6px;
     max-width: 96px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
     flex: 0 1 auto;
   }
   .wrap { flex: 1 1 auto; min-width: 0; max-width: 1240px; margin: 0 auto; }
   body.has-sidebar .wrap { padding: 28px 28px 64px; }
-  @media (max-width: 900px) {
-    .app-shell { flex-direction: column; }
-    .repo-sidebar { width: 100%; flex: 0 0 auto; height: auto; position: static; border-right: none; border-bottom: 1px solid var(--border); }
-    .repo-tabs { flex-direction: row; flex-wrap: wrap; }
+  #sidebar-open, .sb-backdrop { display: none; }
+  @media (max-width: 768px) {
+    .repo-sidebar { position: fixed; inset: 0 auto 0 0; z-index: 40; width: min(300px, 86vw); height: auto; visibility: hidden; transform: translateX(-100%); transition: transform .15s ease; }
+    body.sidebar-open .repo-sidebar { visibility: visible; transform: none; }
+    body.sidebar-open .sb-backdrop { display: block; position: fixed; inset: 0; z-index: 30; background: rgb(0 0 0 / .5); }
+    .sb-resize { display: none; }
+    #sidebar-open { display: inline-flex; padding: 9px 13px; }
+    .repo-sidebar .sb-toggle { padding: 9px 13px; }
+    body.has-sidebar .wrap { padding: 16px 14px 48px; }
   }
 
   header { display: flex; flex-wrap: wrap; gap: 16px; align-items: baseline; justify-content: space-between; margin-bottom: 26px; }
@@ -262,9 +279,9 @@ __SHARED_THEME_CSS__
          border: 1px solid var(--border-strong); border-radius: 6px; padding: 6px 9px; }
   /* The number badge is the one-glance answer: green = ready for the maintainer, red = something
      broke (e2e or a required check), amber = not ready yet but nothing is broken. */
-  .num.yes  { color: var(--ok); background: var(--ok-soft); border-color: #1f4d2b; }
-  .num.warn { color: var(--warn); background: var(--warn-soft); border-color: #4d3d12; }
-  .num.no   { color: var(--bad); background: var(--bad-soft); border-color: #54201f; }
+  .num.yes  { color: var(--ok); background: var(--ok-soft); border-color: color-mix(in srgb, var(--ok) 40%, transparent); }
+  .num.warn { color: var(--warn); background: var(--warn-soft); border-color: color-mix(in srgb, var(--warn) 40%, transparent); }
+  .num.no   { color: var(--bad); background: var(--bad-soft); border-color: color-mix(in srgb, var(--bad) 40%, transparent); }
   /* flex-basis lives on the ROW, not the title: in the column `.head` it would become 380px of
      height, which is the empty half-card the attention panel showed. */
   .title { font-weight: 550; font-size: 15px; }
@@ -280,11 +297,11 @@ __SHARED_THEME_CSS__
           padding: 4px 10px; border-radius: 999px; border: 1px solid transparent; white-space: nowrap; }
   a.pill { text-decoration: none; }
   a.pill:hover { filter: brightness(1.15); }
-  .pill.yes { color: var(--ok); background: var(--ok-soft); border-color: #1f4d2b; }
-  .pill.no  { color: var(--bad); background: var(--bad-soft); border-color: #542321; }
-  .pill.warn{ color: var(--warn); background: var(--warn-soft); border-color: #4a3a12; }
-  .pill.queued{ color: var(--warn); background: var(--warn-soft); border-color: #4a3a12; }
-  .pill.info{ color: var(--info); background: var(--info-soft); border-color: #1b3a5c; }
+  .pill.yes { color: var(--ok); background: var(--ok-soft); border-color: color-mix(in srgb, var(--ok) 40%, transparent); }
+  .pill.no  { color: var(--bad); background: var(--bad-soft); border-color: color-mix(in srgb, var(--bad) 40%, transparent); }
+  .pill.warn{ color: var(--warn); background: var(--warn-soft); border-color: color-mix(in srgb, var(--warn) 40%, transparent); }
+  .pill.queued{ color: var(--warn); background: var(--warn-soft); border-color: color-mix(in srgb, var(--warn) 40%, transparent); }
+  .pill.info{ color: var(--info); background: var(--info-soft); border-color: color-mix(in srgb, var(--info) 40%, transparent); }
   .pill.mute{ color: var(--text-2); background: var(--surface-2); border-color: var(--border-strong); }
 
   .caption { padding: 8px 18px; font-size: 12px; color: var(--text-3); border-bottom: 1px solid var(--border); }
@@ -435,17 +452,17 @@ __SHARED_THEME_CSS__
     font: 600 12px/1.25 var(--mono); white-space: nowrap; margin: 0;
   }
   #refresh {
-    border: 1px solid #2f4d3a; background: #17331f; color: #3fb950; cursor: pointer;
+    border: 1px solid color-mix(in srgb, var(--ok) 40%, transparent); background: var(--ok-soft); color: var(--ok); cursor: pointer;
   }
   #pidash-link {
-    border: 1px solid #26486e; background: #13263d; color: #79c0ff; text-decoration: none;
+    border: 1px solid color-mix(in srgb, var(--info) 40%, transparent); background: var(--info-soft); color: var(--info); text-decoration: none;
   }
   .auto-refresh-chip {
     border: 1px solid var(--border); background: var(--surface-2); color: var(--text-3);
   }
   .auto-refresh-chip.active { color: var(--text-2); }
-  .auto-refresh-chip.running { border-color: #2f4d3a; color: #3fb950; }
-  .auto-refresh-chip.error { border-color: #6e3630; color: #f85149; }
+  .auto-refresh-chip.running { border-color: color-mix(in srgb, var(--ok) 40%, transparent); color: var(--ok); }
+  .auto-refresh-chip.error { border-color: color-mix(in srgb, var(--bad) 40%, transparent); color: var(--bad); }
   .usage-sync-meta { font: 11px var(--mono); color: var(--text-3); }
   .usage-breadcrumb {
     display: flex; flex-wrap: wrap; align-items: center; gap: 6px;
@@ -506,22 +523,26 @@ __SHARED_THEME_CSS__
   .usage-cost-val { font-weight: 600; color: var(--ok); }
   .usage-empty { padding: 24px 16px; text-align: center; color: var(--text-3); font-size: 13px; background: var(--surface-1); border: 1px solid var(--border); border-radius: 10px; }
   footer { color: var(--text-3); font-size: 12px; margin-top: 30px; border-top: 1px solid var(--border); padding-top: 14px; }
-  @media (prefers-color-scheme: light) {
-    :root, :root[data-theme="dark"] {
-      --surface-0: #f6f8fa; --surface-1: #ffffff; --surface-2: #f0f3f6; --surface-hover: #eaeef2;
-      --border: #d8dee4; --border-strong: #c6cfd8;
-      --text-1: #1f2328; --text-2: #57606a; --text-3: #6e7781;
-      --ok-soft: #dafbe1; --warn-soft: #fff8c5; --bad-soft: #ffebe9; --info-soft: #ddf4ff;
-      --info: #0969da;
-    }
+  :root[data-theme="light"] {
+    --text-3: #6b737d;
+    --ok: #1a7f37; --warn: #8a5a00; --bad: #cf222e;
+    --ok-soft: #dafbe1; --warn-soft: #fff4d6; --bad-soft: #ffebe9; --info-soft: #e3edff;
+    --pi-scrollbar-thumb: #c6cbd2; --pi-scrollbar-thumb-hover: #8c939c;
   }
 </style>
+<script id="shared-web-ui">
+__SHARED_WEB_UI_JS__
+applyTheme(loadTheme());
+</script>
 </head>
 <body class="has-sidebar">
 <div class="app-shell">
 <aside id="repo-sidebar" class="repo-sidebar" aria-label="Navigation">
+  <nav id="services" class="pi-services" aria-label="PiDash, PiDiff and Status Page"></nav>
   <div class="sb-head">
     <span class="sb-title">Status Page</span>
+    <button type="button" id="keys-help" class="sb-toggle" style="margin-left:auto" title="Keyboard shortcuts" aria-label="Keyboard shortcuts">⌨</button>
+    <button type="button" id="theme-toggle" class="sb-toggle"></button>
     <button type="button" id="sidebar-toggle" class="sb-toggle" title="Collapse or expand navigation sidebar">«</button>
   </div>
   <div id="usage-tree" class="sb-pinned" aria-label="Usage Navigation">
@@ -540,28 +561,49 @@ __SHARED_THEME_CSS__
     </div>
   </div>
   <div id="repos-section">
-    <button type="button" id="repos-section-toggle" class="sb-section-btn" aria-expanded="true" aria-controls="repo-tabs" title="Collapse or expand Repositories">
+    <button type="button" id="repos-section-toggle" class="sb-section-btn" aria-expanded="true" aria-controls="repo-tabs" title="Collapse or expand Projects">
       <span class="sb-section-chev" aria-hidden="true"><svg class="sb-chev-svg" viewBox="0 0 16 16" width="14" height="14" aria-hidden="true"><path d="M6 3.5L10.5 8L6 12.5" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg></span>
-      <span class="sb-section-label">Repositories</span>
+      <span class="sb-section-label">Projects</span>
     </button>
-    <nav id="repo-tabs" class="repo-tabs" aria-label="Repositories"></nav>
+    <nav id="repo-tabs" class="repo-tabs" aria-label="Projects"></nav>
   </div>
 </aside>
+<div id="sidebar-resize" class="sb-resize"></div>
+<div id="sidebar-backdrop" class="sb-backdrop"></div>
+<script id="sidebar-script">
+attachSidebarResize(document.getElementById("sidebar-resize"), (width) => {
+  document.documentElement.style.setProperty("--sidebar-width", `${width}px`);
+});
+const themeToggle = document.getElementById("theme-toggle");
+const showTheme = (theme) => {
+  themeToggle.textContent = theme === "dark" ? "☀" : "☾";
+  themeToggle.title = `Switch to ${theme === "dark" ? "light" : "dark"} theme`;
+  themeToggle.setAttribute("aria-label", themeToggle.title);
+};
+showTheme(loadTheme());
+followTheme(showTheme);
+themeToggle.addEventListener("click", () => {
+  const next = loadTheme() === "dark" ? "light" : "dark";
+  setTheme(next);
+  showTheme(next);
+});
+</script>
 <div class="wrap">
 
   <header>
+    <button type="button" id="sidebar-open" class="sb-toggle" title="Projects and usage" aria-label="Projects and usage">☰</button>
     <div>
       <h1 id="page-title">__HEADING__</h1>
       <div class="meta-row" id="status-meta-row" style="display:flex;flex-direction:column;align-items:flex-start;gap:8px">
         <div class="meta" id="meta">__META__</div>
         <div class="meta-actions" id="status-meta-actions" style="display:flex;align-items:center;flex-wrap:wrap;gap:8px">
           <button id="refresh" title="Regenerate now">refresh now</button>
-          <a id="pidash-link" href="#" target="_blank" rel="noopener" style="display:none" title="Open PiDash web dashboard">pi-dash ↗</a>
+          <a id="pidash-link" href="#" target="_blank" rel="noopener" style="display:none" title="Open PiDash web dashboard">PiDash ↗</a>
           <span id="auto-refresh-status" class="auto-refresh-chip" style="display:none" title="Automatic zero-LLM background refresh"></span>
         </div>
       </div>
       <div id="repo-note" class="note" style="display:none;margin:10px 0"></div>
-      <div id="stale" style="display:none;margin:10px 0;padding:10px 12px;border:1px solid #7d2b26;border-radius:6px;background:#3a1715;color:#ffb4ab;font-weight:600"></div>
+      <div id="stale" style="display:none;margin:10px 0;padding:10px 12px;border:1px solid color-mix(in srgb, var(--bad) 40%, transparent);border-radius:6px;background:var(--bad-soft);color:var(--bad);font-weight:600"></div>
     </div>
     <div class="live"><span class="dot" id="dot"></span><span id="live">live</span></div>
   </header>
@@ -934,7 +976,7 @@ function forgeWarningBanner(data) {
   const warning = String((data && data.forge_warning) || "").trim();
   if (!warning) return "";
   const badge = pill(false, "stale", "warn", warning);
-  return `<div class="card forge-warning-banner" role="alert" style="padding:10px 16px;margin-bottom:14px;border-color:#4a3a12;background:var(--warn-soft);display:flex;align-items:center;gap:10px;flex-wrap:wrap">${badge}<span>GitHub lookup degraded — showing last known state: <code style="color:var(--text-1)">${esc(warning.slice(0, 220))}</code></span></div>`;
+  return `<div class="card forge-warning-banner" role="alert" style="padding:10px 16px;margin-bottom:14px;border-color:color-mix(in srgb, var(--warn) 40%, transparent);background:var(--warn-soft);display:flex;align-items:center;gap:10px;flex-wrap:wrap">${badge}<span>GitHub lookup degraded — showing last known state: <code style="color:var(--text-1)">${esc(warning.slice(0, 220))}</code></span></div>`;
 }
 
 function podmanBuildBanner(pb) {
@@ -1098,9 +1140,9 @@ function attentionSection(entries, repo) {
       ? `<a href="https://github.com/${esc(repo)}/issues/${numText}">#${numText}</a>`
       : `#${numText}`;
     return `<li style="margin:0 0 10px"><div><b>${link}</b> ${title} ` +
-      `<code style="background:none;border:none;color:#9599a1">[${kind}]</code></div>` +
-      `<div style="color:#9599a1;margin:2px 0 0 0">${why}</div>` +
-      `<div style="color:#d29922;margin:2px 0 0 0"><b>Needs:</b> ${needs}</div></li>`;
+      `<code style="background:none;border:none;color:var(--text-3)">[${kind}]</code></div>` +
+      `<div style="color:var(--text-3);margin:2px 0 0 0">${why}</div>` +
+      `<div style="color:var(--warn);margin:2px 0 0 0"><b>Needs:</b> ${needs}</div></li>`;
   }).join("");
   return `<details class="card" data-key="attention" open>` +
     `<summary class="head" title="click to expand or collapse">` +
@@ -1550,7 +1592,7 @@ function render(data) {
   if (e2eVisibleAny) subtitleParts.push("local verification");
   const subtitle = `— ${subtitleParts.join(", ")}`;
   lastStatusTitleHtml = `${esc(repoLabel)} PR status <span>${esc(subtitle)}</span>`;
-  lastStatusDocTitle = `${repoLabel} — PR status`;
+  lastStatusDocTitle = `${repoLabel} — Status Page`;
   if (activeView !== "usage") {
     const h1 = document.getElementById("page-title");
     if (h1) h1.innerHTML = lastStatusTitleHtml;
@@ -1558,12 +1600,14 @@ function render(data) {
   }
 
   const daemons = currentData.daemons || null;
+  renderServices();
   const pidashLink = document.getElementById("pidash-link");
   if (pidashLink) {
     const pd = daemons && daemons.pidash;
     const pdUrl = pd && pd.running ? rewriteLoopbackDaemonUrl(pd.url, pd.port, pd.bind) : "";
     if (pdUrl) {
-      pidashLink.href = pdUrl;
+      const shownRepo = activeRepoEntry();
+      pidashLink.href = shownRepo && shownRepo.path ? `${pdUrl}/?worktree=${encodeURIComponent(shownRepo.path)}` : pdUrl;
       pidashLink.style.display = "inline-flex";
     } else {
       pidashLink.style.display = "none";
@@ -1693,6 +1737,11 @@ let hubReposSeq = 0;
 let repoTabsRequestSeq = 0;
 let statusRequestSeq = 0;
 let hubReposSnapshot = null;
+let servicePorts = null;
+/** The session of PiDash or PiDiff that opened this page, and its project: the links go back to it. */
+let cameFrom = null;
+/** The address that opened this page and the project it stands for, for Back. */
+let openedPlace = null;
 let lastFaviconReady = null;
 let activeView = "status";
 let usagePeriod = "today";
@@ -1738,7 +1787,7 @@ const USAGE_PROJECT_KEY = "work-status-usage-project";
 const USAGE_SESSION_KEY = "work-status-usage-session";
 const USAGE_SEARCH_KEY = "work-status-usage-search";
 
-const STATUSPAGE_FAVICON_BASE_SVG = '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32"><rect x="1" y="1" width="30" height="30" rx="7" fill="#0d1117" stroke="#30363d" stroke-width="2"/><line x1="10.5" y1="12.5" x2="10.5" y2="20.5" stroke="#e6edf3" stroke-width="2.4" stroke-linecap="round"/><circle cx="10.5" cy="10" r="2.7" fill="none" stroke="#e6edf3" stroke-width="2.2"/><circle cx="10.5" cy="22.5" r="2.7" fill="none" stroke="#e6edf3" stroke-width="2.2"/><path d="M20.5 19.5v-5.5a3.5 3.5 0 0 0-3.5-3.5h-2.2" fill="none" stroke="#388bfd" stroke-width="2.4" stroke-linecap="round"/><circle cx="20.5" cy="22.5" r="2.7" fill="none" stroke="#388bfd" stroke-width="2.2"/></svg>';
+const STATUSPAGE_FAVICON_BASE_SVG = '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32"><rect x="1" y="1" width="30" height="30" rx="7" fill="#0d1117" stroke="#30363d" stroke-width="2"/><path d="M8 8h16M12.5 8v11M19.5 8v8c0 1.9 1 2.9 2.6 2.9" fill="none" stroke="#388bfd" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"/><path d="M8.5 25h.01M16 25h.01M23.5 25h.01" fill="none" stroke="#d29922" stroke-width="3.6" stroke-linecap="round"/></svg>';
 const STATUSPAGE_FAVICON_READY_DOT = '<circle cx="25" cy="7" r="6" fill="#0d1117"/><circle cx="25" cy="7" r="4.5" fill="#3fb950"/>';
 
 function buildStatuspageFaviconHref(hasReady) {
@@ -1832,6 +1881,21 @@ function setLive(ok, label) {
   const live = document.getElementById("live");
   if (dot) dot.className = ok ? "dot" : "dot stale";
   if (live) live.textContent = label;
+}
+
+/** The links to PiDash and PiDiff: those that run now, or as the saved report of the project has them while the hub never answered. */
+function renderServices() {
+  const services = document.getElementById("services");
+  if (!services || typeof renderServiceNav !== "function") return;
+  const daemons = (currentData && currentData.daemons) || {};
+  const urlOf = (name) => {
+    if (servicePorts) return servicePorts[name] ? `http://${window.location.hostname}:${servicePorts[name]}` : "";
+    const d = daemons[name];
+    return d && d.running ? rewriteLoopbackDaemonUrl(d.url, d.port, d.bind) : "";
+  };
+  const shownRepo = activeRepoEntry();
+  const place = cameFrom && cameFrom.slug === activeRepoSlug ? cameFrom : { worktree: shownRepo && shownRepo.path };
+  renderServiceNav(services, "statuspage", { pidash: urlOf("pidash"), pidiff: urlOf("pidiff") }, place);
 }
 
 function activeRepoEntry() {
@@ -2096,11 +2160,16 @@ function writeStorage(key, value) {
   try { localStorage.setItem(key, value); } catch (_e) {}
 }
 
+/** On a phone the sidebar is a drawer above the page. */
+function isPhone() {
+  return typeof window !== "undefined" && typeof window.matchMedia === "function" && window.matchMedia("(max-width: 768px)").matches;
+}
+
 function applySidebarCollapsed() {
   const sb = document.getElementById("repo-sidebar");
   const btn = document.getElementById("sidebar-toggle");
   if (!sb) return;
-  const collapsed = readStorage(SIDEBAR_COLLAPSED_KEY) === "1";
+  const collapsed = readStorage(SIDEBAR_COLLAPSED_KEY) === "1" && !isPhone();
   if (sb.classList) sb.classList.toggle("collapsed", collapsed);
   if (btn) btn.textContent = collapsed ? "»" : "«";
 }
@@ -2448,7 +2517,9 @@ async function loadRepoTabs() {
   }
   const reqSeq = ++repoTabsRequestSeq;
   try {
-    const res = await fetch("/repos.json?ts=" + Date.now(), { cache: "no-store" });
+    const place = typeof URLSearchParams === "function" ? new URLSearchParams(loc.search || "") : null;
+    const session = !activeRepoSlug && place && !place.has("repo") && !place.has("project") ? place.get("session") : null;
+    const res = await fetch(`/repos.json?ts=${Date.now()}${session ? `&session=${encodeURIComponent(session)}` : ""}`, { cache: "no-store" });
     if (!res.ok) {
       singleRepoRemoteSessions = null;
       renderSingleRepoTab();
@@ -2458,6 +2529,9 @@ async function loadRepoTabs() {
     if (reqSeq !== repoTabsRequestSeq) return;
     if (payload && payload.auto_refresh) renderAutoRefreshStatus(payload.auto_refresh, "repos");
     const repos = (payload && payload.repos) || [];
+    servicePorts = (payload && payload.services) || servicePorts;
+    if (session && payload.session_repo) cameFrom = { slug: payload.session_repo, session, worktree: place.get("worktree") };
+    renderServices();
     hubMode = Boolean(payload && payload.hub);
     const isMulti = Boolean(nav && sidebar && (hubMode || (payload.multi && repos.length > 1)));
     clearServerHubReadyHint();
@@ -2480,7 +2554,9 @@ async function loadRepoTabs() {
       const m = String(loc.pathname || "").match(/^\/r\/([^/]+)/);
       const q = typeof URLSearchParams === "function" ? new URLSearchParams(loc.search || "").get("repo") : null;
       const saved = readStorage(ACTIVE_REPO_KEY);
-      const requested = (m && decodeURIComponent(m[1])) || q;
+      const folder = !q && typeof URLSearchParams === "function" ? new URLSearchParams(loc.search || "").get("worktree") : null;
+      const byFolder = folder && repos.filter((r) => r.path && `${folder}/`.startsWith(`${r.path}/`)).sort((a, b) => b.path.length - a.path.length)[0];
+      const requested = (m && decodeURIComponent(m[1])) || q || payload.session_repo || (byFolder && byFolder.slug);
       if (requested && !slugs.has(requested) && !prevActive) {
         showEmptyRepo(requested);
         setStale(`There is no repo "${requested}" on this Status Page. Pick one from the list.`);
@@ -2490,6 +2566,7 @@ async function loadRepoTabs() {
       }
       const candidate = requested || saved;
       const picked = (candidate && slugs.has(candidate)) ? candidate : (repos[0] ? repos[0].slug : null);
+      if (!prevActive && (session || folder)) openedPlace = { search: loc.search, slug: picked };
       const changed = picked !== prevActive;
       activeRepoSlug = picked;
       if (changed) {
@@ -2516,28 +2593,27 @@ async function loadRepoTabs() {
     }
     renderHubRepoTabs(repos);
     renderRepoNote();
+    renderServices();
   } catch (_e) {
     singleRepoRemoteSessions = null;
     renderSingleRepoTab();
   }
 }
 
-async function switchRepo(slug) {
+async function switchRepo(slug, fromHistory) {
   if (!slug) return;
   const wasUsage = activeView === "usage";
   if (wasUsage) {
     setActiveView("status", { updateUrl: false });
   }
   if (slug === activeRepoSlug && !wasUsage) return;
+  const before = wasUsage || !activeRepoSlug ? null : `/?repo=${encodeURIComponent(activeRepoSlug)}`;
   activeRepoSlug = slug;
   currentReadyCount = null;
   currentReadyGeneratedAt = "";
   writeStorage(ACTIVE_REPO_KEY, slug);
   try {
-    if (typeof history !== "undefined" && typeof history.replaceState === "function") {
-      const nextUrl = `/?repo=${encodeURIComponent(slug)}`;
-      history.replaceState(null, "", nextUrl);
-    }
+    if (!fromHistory && typeof goToPlace === "function") goToPlace(before, `/?repo=${encodeURIComponent(slug)}`);
   } catch (_e) {}
   if (loadedRepoSlug !== slug) {
     showEmptyRepo(activeRepoName());
@@ -3601,7 +3677,7 @@ function setActiveView(view, opts) {
     if (metaRow) metaRow.style.display = "none";
     if (staleEl) staleEl.style.display = "none";
     if (h1) h1.innerHTML = `Pi Usage <span>— tokens &amp; cost</span>`;
-    if (typeof document !== "undefined") document.title = "Pi Usage — Status Page";
+    if (typeof document !== "undefined") document.title = "Usage — Status Page";
   } else {
     if (statusView) statusView.style.display = "";
     if (usageView) usageView.style.display = "none";
@@ -3728,6 +3804,10 @@ if (typeof document !== "undefined" && typeof document.addEventListener === "fun
       return;
     }
     const toggleBtn = event.target instanceof Element ? event.target.closest("#sidebar-toggle") : null;
+    if (toggleBtn && isPhone()) {
+      document.body.classList.remove("sidebar-open");
+      return;
+    }
     if (toggleBtn) {
       const next = readStorage(SIDEBAR_COLLAPSED_KEY) === "1" ? "0" : "1";
       writeStorage(SIDEBAR_COLLAPSED_KEY, next);
@@ -4166,7 +4246,7 @@ function applyUrlAndStorageState(fromPopstate) {
   let resolvedView = "status";
   if (urlView === "usage" || hasUrlProject || validUrlRange) {
     resolvedView = "usage";
-  } else if (urlView === "status" || urlRepo) {
+  } else if (urlView === "status" || urlRepo || hasUrlSession || (params && params.has("worktree"))) {
     resolvedView = "status";
   } else if (!fromPopstate && readStorage(ACTIVE_VIEW_KEY) === "usage") {
     resolvedView = "usage";
@@ -4202,7 +4282,27 @@ function applyUrlAndStorageState(fromPopstate) {
     syncViewTabClasses();
     if (usageTreeOpen) fetchUsage(false);
   }
+  if (typeof attachPlaceKeys === "function") {
+    const keys = attachPlaceKeys({
+      word: "project",
+      places: () => (Array.isArray(hubReposSnapshot) ? hubReposSnapshot : []).map((r) => ({ id: r.slug, label: r.name || r.label || r.slug, detail: r.path })),
+      current: () => (activeView === "usage" ? null : activeRepoSlug),
+      open: (slug) => switchRepo(slug),
+    });
+    document.getElementById("keys-help").addEventListener("click", keys.help);
+    const closeDrawer = () => document.body.classList.remove("sidebar-open");
+    document.getElementById("sidebar-open").addEventListener("click", () => {
+      document.body.classList.add("sidebar-open");
+      document.getElementById("sidebar-toggle").focus();
+    });
+    document.getElementById("sidebar-backdrop").addEventListener("click", closeDrawer);
+    document.getElementById("repo-sidebar").addEventListener("click", (event) => { if (event.target.closest(".repo-tab, .usage-tree-sess-btn, [data-usage-proj]")) closeDrawer(); });
+    document.addEventListener("keydown", (event) => { if (event.key === "Escape") closeDrawer(); });
+    window.matchMedia("(max-width: 768px)").addEventListener("change", applySidebarCollapsed);
+  }
   if (typeof window !== "undefined" && typeof window.addEventListener === "function") {
+    // PiDash or PiDiff can have stopped or started since.
+    window.addEventListener("focus", () => { if (multiRepoMode) loadRepoTabs(); });
     window.addEventListener("popstate", () => {
       const prevPeriod = usagePeriod;
       const prevFrom = usageFromDay;
@@ -4220,6 +4320,10 @@ function applyUrlAndStorageState(fromPopstate) {
       } else if (activeView !== "status") {
         setActiveView("status", { updateUrl: false });
       }
+      const search = window.location.search;
+      const linked = openedPlace && openedPlace.search === search ? openedPlace.slug : null;
+      const repo = nextView === "usage" ? null : new URLSearchParams(search).get("repo") || linked;
+      if (repo && Array.isArray(hubReposSnapshot) && hubReposSnapshot.some((r) => r.slug === repo)) switchRepo(repo, true);
     });
   }
 })();

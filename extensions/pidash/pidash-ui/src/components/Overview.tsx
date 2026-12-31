@@ -50,11 +50,11 @@ function SessionRow({ s, nested, onOpen }: { s: SessionInfo; nested: boolean; on
       )}
     >
       <span className="flex min-w-0 items-center gap-2.5">
-        <ProjectTile cwd={s.cwd} />
+        <ProjectTile cwd={s.projectRoot || s.cwd} />
         <span className="min-w-0">
           <span className="block truncate font-medium">{sessionRowDisplayLabel(s)}</span>
           <span className="block truncate text-xs text-muted-foreground" title={s.cwd}>
-            {projectName(s.cwd)}{s.subagentChild ? ", subagent" : s.supervisedPeer ? ", peer" : ""}{s.active ? "" : ", offline"}
+            {projectName(s.projectRoot || s.cwd)}{s.subagentChild ? ", subagent" : s.supervisedPeer ? ", peer" : ""}{s.active ? "" : ", offline"}
           </span>
         </span>
       </span>
@@ -152,9 +152,9 @@ export function Overview({
               {waiting.map((s) => (
                 <div key={s.sessionId} data-overview-waiting={s.sessionId} className="rounded-xl border border-amber-500/40 bg-card p-3.5">
                   <div className="flex items-center gap-2.5">
-                    <ProjectTile cwd={s.cwd} />
+                    <ProjectTile cwd={s.projectRoot || s.cwd} />
                     <span className="min-w-0 flex-1 truncate text-sm font-semibold">
-                      {sessionRowDisplayLabel(s)} <span className="font-normal text-muted-foreground">{projectName(s.cwd)}</span>
+                      {sessionRowDisplayLabel(s)} <span className="font-normal text-muted-foreground">{projectName(s.projectRoot || s.cwd)}</span>
                     </span>
                     <Button size="sm" variant="outline" onClick={() => onOpen(s)}>Open chat</Button>
                   </div>

@@ -147,6 +147,15 @@ describe("a session asks the hub", () => {
     assert.match(failed.body.error, /jiti-cli/);
   });
 
+  it("names only the pages that run, for the links between them", async (t) => {
+    const states = { pidash: { state: "running", port: 19190, pid: 1 }, pidiff: { state: "stopped", port: 19290, pid: null }, statuspage: { state: "restarting", port: 47145, pid: null } } as const;
+    const { call } = await startHubWithoutPort(t, {
+      hubToken: HUB_TOKEN,
+      webServers: { startAll: async () => {}, stopAll: async () => {}, states: () => states, run: async () => {} },
+    });
+    assert.deepEqual((await call("GET", "/api/health", HUB_TOKEN)).body.runningPages, { pidash: 19190 });
+  });
+
   it("gets the reason when a server does not start", async () => {
     const target = { httpBaseUrl: "http://127.0.0.1:19192", token: HUB_TOKEN };
     assert.match(String(await askHubForServer("pidash", "start", { hub: target, request: fakeRequest(500, { error: "jiti-cli.mjs was not found" }) })), /jiti-cli/);

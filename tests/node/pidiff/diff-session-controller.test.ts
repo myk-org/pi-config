@@ -11,6 +11,7 @@ import {
   createDiffSessionController,
   getRefreshButtonState,
   parseDeepLinkParams,
+  resolveDeepLinkTarget,
   useDiffSessionController,
   type DiffSessionController,
   type StorageLike,
@@ -118,6 +119,16 @@ describe("createDiffSessionController — WebSocket message dispatch & reconnect
     ctrl.handleMessage({ type: "session_removed", sessionId: "a3" });
     ctrl.switchSession(other);
     assert.equal(active(), "b1", "another project when asked");
+    ctrl.dispose();
+  });
+
+  it("Back to a link shows its worktree, not the root of the session", () => {
+    const linked = { path: "/repo/a-linked", branch: "feat/a", head: "", isMain: false };
+    const session = makeSession({ sessionId: "a1", cwd: "/repo/a", worktrees: [{ path: "/repo/a", branch: "main", head: "", isMain: true }, linked] });
+    const ctrl = createDiffSessionController({ send: () => true });
+    ctrl.handleMessage({ type: "sessions-list", sessions: [session] });
+    ctrl.openDeepLink(resolveDeepLinkTarget([session], parseDeepLinkParams("?session=a1&worktree=%2Frepo%2Fa-linked"))!);
+    assert.equal(ctrl.getState().activeWorktree?.path, "/repo/a-linked");
     ctrl.dispose();
   });
 

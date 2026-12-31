@@ -192,6 +192,17 @@ function resolveWsHubUrl(opts: StartPidiffServerOptions): string {
   return `ws://${formatHostForUrl(host)}:${Number(getSetting(os.homedir(), "pi_ws_port")) || DEFAULT_PI_WS_PORT}/ws/client`;
 }
 
+/** The ports of the web pages that run now, by name. Null when the hub does not answer. */
+async function fetchRunningPages(wsHubUrl: string): Promise<Record<string, number> | null> {
+  try {
+    const res = await fetch(new URL("/api/health", wsHubUrl.replace(/^ws/, "http")), { signal: AbortSignal.timeout(2_000) });
+    return res.ok ? ((await res.json()).runningPages ?? null) : null;
+  } catch (error) {
+    slog.debug("running_pages_unknown", { error: String(error) });
+    return null;
+  }
+}
+
 function worktreesFingerprint(worktrees: readonly WorktreeInfo[]): string {
   return worktrees
     .map((w) => `${w.path}:${w.branch}:${w.isMain ? "1" : "0"}:${w.sandbox ?? ""}:${w.containerName ?? ""}:${w.peerName ?? ""}`)
@@ -900,6 +911,19 @@ export async function startPidiffServer(opts: StartPidiffServerOptions = {}): Pr
           uptime: process.uptime(),
         }),
       );
+      return;
+    }
+
+    if (url.pathname === "/api/pages") {
+      if (req.method !== "GET") {
+        res.writeHead(405, { "Content-Type": "application/json", Allow: "GET" });
+        res.end(JSON.stringify({ error: "Method Not Allowed: only GET is supported" }));
+        return;
+      }
+      void fetchRunningPages(wsHubUrl).then((pages) => {
+        res.writeHead(pages ? 200 : 503, { "Content-Type": "application/json" });
+        res.end(JSON.stringify(pages ?? { error: "The hub does not answer" }));
+      });
       return;
     }
 

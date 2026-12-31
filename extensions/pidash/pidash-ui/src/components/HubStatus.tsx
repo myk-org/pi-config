@@ -1,3 +1,4 @@
+import type { serviceUrlsOf } from "@/lib/pidash-ux-helpers";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { ChevronDown, ChevronRight, RefreshCw, Server } from "lucide-react";
 import { Popover, PopoverContent, PopoverTrigger } from "@ui/popover";
@@ -34,11 +35,16 @@ function serviceLine(service: unknown): string | undefined {
   return service === "running" || service === "stopped" ? service : "off (the hub starts with Pi)";
 }
 
+/** The part of `/api/daemons` that says where the other pages are. */
+export type DaemonsInfo = Parameters<typeof serviceUrlsOf>[0];
+
 /** State of pi-ws-server: a badge that opens the details, or a collapsible card. */
-export function HubStatus({ connected, card = false }: { connected: boolean; card?: boolean }) {
+export function HubStatus({ connected, card = false, onDaemons }: { connected: boolean; card?: boolean; onDaemons?: (data: DaemonsInfo) => void }) {
   const [daemonPiWs, setDaemonPiWs] = useState<DaemonPiWsInfo | null>(null);
   const [logsInfo, setLogsInfo] = useState<LogsInfo | null>(null);
   const [piWsOpen, setPiWsOpen] = useState(false);
+  const onDaemonsRef = useRef(onDaemons);
+  onDaemonsRef.current = onDaemons;
   const lastPiWsFetchAtRef = useRef<number>(0);
   const piWsFetchSeqRef = useRef<number>(0);
   const piWsAbortRef = useRef<AbortController | null>(null);
@@ -57,6 +63,7 @@ export function HubStatus({ connected, card = false }: { connected: boolean; car
       .then((res) => (res.ok ? res.json() : null))
       .then((data) => {
         if (!mountedRef.current || seq !== piWsFetchSeqRef.current || !data) return;
+        onDaemonsRef.current?.(data);
         const sweep = data?.logs?.lastSweep;
         setLogsInfo(
           typeof sweep?.afterBytes === "number" && typeof sweep?.at === "number"

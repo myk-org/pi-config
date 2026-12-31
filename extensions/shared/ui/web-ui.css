@@ -1,0 +1,44 @@
+/* Looks of what web-ui.js draws in PiDash, PiDiff and the Status Page. */
+.pi-services {
+  display: flex; gap: 2px; padding: 3px; border-radius: 10px; min-width: 0;
+  background: var(--secondary); font: 500 12px/1.4 'Geist Variable', system-ui, sans-serif;
+}
+.pi-services a {
+  flex: 1 1 0; min-width: 0; padding: 4px 6px; border-radius: 7px; text-align: center;
+  color: var(--muted-foreground); text-decoration: none;
+}
+.pi-services a[href]:hover { color: var(--foreground); }
+.pi-services a[aria-current] { background: var(--card); color: var(--foreground); box-shadow: 0 0 0 1px var(--border); }
+.pi-services a[aria-disabled] { opacity: .45; cursor: not-allowed; }
+.pi-services a:focus-visible { outline: 2px solid var(--ring); outline-offset: 1px; }
+@media (max-width: 768px) { .pi-services a { padding: 9px 6px; } }
+
+.pi-dialog {
+  width: min(440px, calc(100vw - 24px)); max-height: 70vh; margin: 12vh auto auto; padding: 10px; overflow: hidden;
+  border: 1px solid var(--border); border-radius: 12px; background: var(--popover); color: var(--popover-foreground);
+  font: 13px/1.5 'Geist Variable', system-ui, sans-serif; box-shadow: 0 16px 48px rgb(0 0 0 / .35);
+}
+.pi-dialog::backdrop { background: rgb(0 0 0 / .5); }
+.pi-dialog h2 { margin: 2px 6px 8px; font-size: 14px; font-weight: 600; }
+.pi-dialog p { margin: 6px; color: var(--muted-foreground); }
+.pi-dialog input {
+  width: 100%; padding: 8px 10px; border: 1px solid var(--border); border-radius: 8px;
+  background: var(--background); color: var(--foreground); font: inherit;
+}
+.pi-dialog button {
+  padding: 6px 12px; border: 1px solid var(--border); border-radius: 8px; background: transparent;
+  color: var(--foreground); font: inherit; cursor: pointer;
+}
+.pi-dialog button:hover, .pi-dialog-list button[aria-current] { background: var(--accent); }
+.pi-dialog :is(input, button):focus-visible { outline: 2px solid var(--ring); outline-offset: -1px; }
+.pi-dialog .pi-danger { color: var(--destructive); }
+.pi-dialog-actions { display: flex; justify-content: flex-end; gap: 8px; margin-top: 12px; }
+.pi-dialog-list { display: grid; gap: 2px; max-height: calc(70vh - 64px); margin-top: 8px; overflow-y: auto; }
+.pi-dialog-list button { display: grid; min-width: 0; border-color: transparent; text-align: left; overflow-wrap: anywhere; }
+.pi-dialog-list small { color: var(--muted-foreground); }
+.pi-dialog-keys > div { display: flex; justify-content: space-between; gap: 12px; padding: 5px 6px; }
+.pi-dialog kbd { font: 12px ui-monospace, monospace; color: var(--muted-foreground); }
+
+@media (prefers-reduced-motion: reduce) {
+  *, ::before, ::after { animation-duration: .01ms !important; animation-iteration-count: 1 !important; transition-duration: .01ms !important; }
+}

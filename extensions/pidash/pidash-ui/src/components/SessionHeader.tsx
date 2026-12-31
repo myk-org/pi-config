@@ -92,8 +92,8 @@ export function SessionHeader({
             <PanelLeftOpen className="size-4" />
           </button>
         )}
-        <ProjectTile cwd={session.cwd} />
-        <span className="shrink-0 text-sm text-muted-foreground @max-2xl:hidden" title={session.cwd}>{projectName(session.cwd)} /</span>
+        <ProjectTile cwd={session.projectRoot || session.cwd} />
+        <span className="shrink-0 text-sm text-muted-foreground @max-2xl:hidden" title={session.cwd}>{projectName(session.projectRoot || session.cwd)} /</span>
         <h1 className="ml-1 min-w-0 flex-1 truncate text-sm font-semibold" title={`${sessionRowDisplayLabel(session)} (${session.cwd})`}>
           {sessionRowDisplayLabel(session)}
         </h1>

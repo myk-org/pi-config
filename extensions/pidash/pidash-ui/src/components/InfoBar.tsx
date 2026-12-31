@@ -615,8 +615,8 @@ export function InfoBar({ session, model, tokens, send, onMessage, activePanel, 
                   )}
                 </div>
                 {cronTasks.tasks.map((task) => {
-                  const lastRunStr = task.lastRun ? new Date(task.lastRun).toLocaleTimeString() : "never";
-                  const nextRunStr = task.nextRun ? new Date(task.nextRun).toLocaleTimeString() : "—";
+                  const lastRunStr = task.lastRun ? new Date(task.lastRun).toLocaleString() : "never";
+                  const nextRunStr = task.nextRun ? new Date(task.nextRun).toLocaleString() : "—";
                   return (
                     <div key={task.id} className="flex items-center justify-between gap-2 p-1.5 rounded bg-muted/50">
                       <div className="flex-1 min-w-0">

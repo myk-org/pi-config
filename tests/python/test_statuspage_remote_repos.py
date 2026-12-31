@@ -51,6 +51,7 @@ def hub(monkeypatch: pytest.MonkeyPatch) -> Any:
     monkeypatch.setattr(srv.ThreadingHTTPServer, "__init__", lambda *_a, **_k: None)
     monkeypatch.setattr(srv, "_load_hub_targets", lambda *_a, **_k: ([], set(), set()))
     monkeypatch.setattr(srv, "_unavailable_network_mount", lambda _p: None)
+    monkeypatch.setattr(srv, "_fetch_service_ports", lambda: {"pidash": 19190, "pidiff": 19290})
     server = srv.StatusPageHTTPServer(
         ("127.0.0.1", 0),
         srv.StatusPageHandler,
@@ -247,6 +248,28 @@ def test_repos_json_has_the_remote_repo(hub: Any, monkeypatch: pytest.MonkeyPatc
     monkeypatch.setattr(srv, "_fetch_live_ws_sessions", lambda: [_session()])
     _status, payload = _get(hub, "/repos.json")
     assert [r["slug"] for r in payload["repos"]] == ["example-repo-build-host"]
+
+
+@pytest.mark.parametrize(
+    ("session", "slug"),
+    [
+        # A peer works in its own clone, so its folder says nothing.
+        (_session("asked", "", ORIGIN, "/home/dev/.pi/sandboxes/peer/workspace"), "example-repo-build-host"),
+        # The same path on two computers.
+        (_session("asked", "", "", "/nonexistent/notes/docs"), "notes"),
+        (_session("asked", "", "", "/nonexistent/notes-old"), ""),
+        (_session("other"), ""),
+    ],
+)
+def test_repos_json_names_the_repo_of_the_session(
+    hub: Any, monkeypatch: pytest.MonkeyPatch, session: dict[str, Any], slug: str
+) -> None:
+    _add_local(hub, "", label="notes")
+    session["remote"] = False
+    monkeypatch.setattr(srv, "_fetch_live_ws_sessions", lambda: [_session(), session])
+    _status, payload = _get(hub, "/repos.json?ts=1&session=asked")
+    assert payload["session_repo"] == slug
+    assert payload["services"] == {"pidash": 19190, "pidiff": 19290}
 
 
 def test_unknown_repo_in_the_url_does_not_show_the_first_repo(hub: Any) -> None:
