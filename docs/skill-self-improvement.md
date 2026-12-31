@@ -79,7 +79,7 @@ Before an agent changes a file of an adopted skill, Pi compares the two:
   but only once for each skill and builder version.
 - **The version is written by code only:** `skill_adopt(action="improved")` first runs the builder's `skillstat.py --check`,
   which fails for a broken frontmatter, a wrong name, a missing description or a missing file of the skill. A version that an
-  agent writes itself is put back.
+  agent writes itself is put back, after a background command when that command ends.
 - **Unfinished work:** when an agent changed an opened skill and ends without the last step, it gets one message to finish.
 - **New skills** are open at once and finish with the same call. A skill that was deleted and written again is a new skill.
 - **Subagents,** and so the dream pass, cannot improve a skill. They are refused, carry on with
@@ -89,7 +89,8 @@ Before an agent changes a file of an adopted skill, Pi compares the two:
 
 > [!NOTE]
 > Shell commands are checked by their text: redirects, `tee`, `sed -i`, `cp`, `mv` and similar, and inline Python or Node
-> code. A script that builds the path itself, or that is already on disk, is not recognized.
+> code. A script that builds the path itself, or that is already on disk, is not recognized. Neither is a new skill that a
+> shell command creates, until Pi has loaded it.
 
 The version of the builder goes up only when its rules for skills change, not with each release. PiDash shows an `outdated`
 badge in the **Skills** details, and `GET /api/skills` has `builderVersion`, `outdated` and `outdatedCount`.

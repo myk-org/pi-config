@@ -2664,9 +2664,13 @@ export function collectSkills(deps: PidashApiDeps, cwd: string) {
 
   const roots: Array<{ dir: string; scope: "project" | "user" | "package"; origin: "top-level" | "package" }> = [
     { dir: path.join(cwd, ".pi", "skills"), scope: "project", origin: "top-level" },
+    { dir: path.join(cwd, ".agents", "skills"), scope: "project", origin: "top-level" },
   ];
   if (path.resolve(mainRoot) !== path.resolve(cwd)) {
-    roots.push({ dir: path.join(mainRoot, ".pi", "skills"), scope: "project", origin: "top-level" });
+    roots.push(
+      { dir: path.join(mainRoot, ".pi", "skills"), scope: "project", origin: "top-level" },
+      { dir: path.join(mainRoot, ".agents", "skills"), scope: "project", origin: "top-level" },
+    );
   }
   roots.push(
     { dir: path.join(homeDir, ".pi", "agent", "skills"), scope: "user", origin: "top-level" },

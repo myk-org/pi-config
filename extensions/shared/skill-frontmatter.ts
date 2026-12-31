@@ -120,10 +120,13 @@ export function parseRequireBeforeWorkMode(content: string): RequireBeforeWorkMo
   return mode;
 }
 
+/** The line of `key`: YAML allows quotes around it and blanks before the colon. */
+const keyLine = (key: string): RegExp => new RegExp(`^(["']?)${key}\\1[ \\t]*:(.*)$`);
+
 /** The whole number of `key` in the frontmatter, or null. */
 export function readFrontmatterNumber(content: string, key: string): number | null {
-  const line = FRONTMATTER_RE.exec(content)?.[1]?.split(/\r?\n/).filter((entry) => entry.startsWith(`${key}:`)).at(-1);
-  const value = line === undefined ? null : /^[ \t]*(\d{1,9})[ \t]*(?:#.*)?$/.exec(line.slice(key.length + 1));
+  const text = FRONTMATTER_RE.exec(content)?.[1]?.split(/\r?\n/).flatMap((entry) => keyLine(key).exec(entry)?.[2] ?? []).at(-1);
+  const value = /^[ \t]*(\d{1,9})[ \t]*(?:#.*)?$/.exec(text ?? "");
   return value ? Number(value[1]) : null;
 }
 
@@ -132,7 +135,7 @@ export function withFrontmatterNumber(content: string, key: string, value: numbe
   const match = FRONTMATTER_RE.exec(content);
   if (!match?.[1]) return content;
   const eol = match[0].includes("\r\n") ? "\r\n" : "\n";
-  const lines = match[1].split(/\r?\n/).filter((entry) => !entry.startsWith(`${key}:`));
+  const lines = match[1].split(/\r?\n/).filter((entry) => !keyLine(key).test(entry));
   if (value !== null) lines.push(`${key}: ${value}`);
   const start = match[0].indexOf(match[1]);
   return content.slice(0, start) + lines.join(eol) + content.slice(start + match[1].length);

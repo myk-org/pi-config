@@ -386,7 +386,6 @@ const MID_TURN_CUSTOM_TYPES = new Set([
   "malformed-response-recovery",
   "skill-maintenance-nudge",
   "skill-builder-guide",
-  "skill-builder-finish",
   "subagent-taskid-error",
   "subagent-chain-error",
 ]);

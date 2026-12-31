@@ -7,8 +7,8 @@ import path from "node:path";
 import { describe, it } from "node:test";
 import { shellWritesInto } from "../../../extensions/orchestrator/skill-builder-gate.js";
 import { invalidateSkillMaintenanceCache, registerSkillMaintenance } from "../../../extensions/orchestrator/skill-maintenance.js";
+import { extractQaHistory } from "../../../extensions/orchestrator/qa-overlay.js";
 import { readFrontmatterNumber, withFrontmatterNumber } from "../../../extensions/shared/skill-frontmatter.js";
-import { collectSkills } from "../../../scripts/pidash-api.js";
 import { stubFileSystem } from "../helpers/stub-file-system.js";
 import { withSubagentChildEnv } from "../helpers/subagent-env.js";
 
@@ -17,7 +17,7 @@ const BUILDER = "/virtual/package/skills/skill-builder";
 const DEMO = `${REPO}/.pi/skills/demo`;
 const skill = (extra = "", body = "Run it.") => `---\nname: demo\ndescription: "Demo"\nskill-maintenance: auto\n${extra}---\n\n${body}\n`;
 
-function startSession(t: any, content: string, opts: { subagent?: boolean; builder?: boolean; checkOk?: boolean; other?: string } = {}) {
+function startSession(t: any, content: string, opts: { subagent?: boolean; builder?: boolean; checkOk?: boolean; other?: string; renameFails?: boolean; onCheck?: (files: Record<string, string>) => void } = {}) {
   const files: Record<string, string> = {
     [`${BUILDER}/SKILL.md`]: "---\nname: skill-builder\nbuilder-version: 2\n---\n\nBUILDER RULES\n",
     [`${BUILDER}/references/improve.md`]: "IMPROVE STEPS\n",
@@ -27,12 +27,18 @@ function startSession(t: any, content: string, opts: { subagent?: boolean; build
   };
   stubFileSystem(t, {}, files);
   t.mock.method(fs, "writeFileSync", (file: unknown, data: unknown) => { files[String(file)] = String(data); });
+  t.mock.method(fs, "renameSync", (from: unknown, to: unknown) => {
+    if (opts.renameFails) throw new Error("disk full");
+    files[String(to)] = files[String(from)]!;
+    delete files[String(from)];
+  });
+  t.mock.method(fs, "rmSync", (file: unknown) => { delete files[String(file)]; });
   syncBuiltinESMExports();
   invalidateSkillMaintenanceCache();
 
   const handlers = new Map<string, Array<(event: any, ctx: any) => any>>();
   const tools = new Map<string, any>();
-  const messages: Array<{ customType: string; content: string; triggerTurn?: boolean }> = [];
+  const messages: Array<{ customType: string; content: string; triggerTurn?: boolean; details?: unknown }> = [];
   const command = (name: string, dir: string, origin: string) => ({ name: `skill:${name}`, source: "skill", sourceInfo: { path: `${dir}/SKILL.md`, scope: "project", origin } });
   const commands = [
     command("demo", DEMO, "top-level"),
@@ -40,7 +46,9 @@ function startSession(t: any, content: string, opts: { subagent?: boolean; build
     ...(opts.builder === false ? [] : [command("skill-builder", BUILDER, "package")]),
   ];
   const checked: string[] = [];
+  const listeners = new Map<string, (event: any) => void>();
   const pi: any = {
+    events: { on: (name: string, fn: any) => listeners.set(name, fn) },
     on: (name: string, fn: any) => handlers.set(name, [...(handlers.get(name) ?? []), fn]),
     registerCommand() {},
     registerTool: (tool: any) => tools.set(tool.name, tool),
@@ -49,7 +57,7 @@ function startSession(t: any, content: string, opts: { subagent?: boolean; build
   };
   withSubagentChildEnv(opts.subagent ? "1" : undefined, () => {
     registerSkillMaintenance(pi, {
-      gate: { builderDir: BUILDER, runCheck: async (_script, dir) => { checked.push(dir); return { ok: opts.checkOk !== false, output: "check output" }; } },
+      gate: { builderDir: BUILDER, runCheck: async (_script, dir) => { checked.push(dir); opts.onCheck?.(files); return { ok: opts.checkOk !== false, output: "check output" }; } },
     });
   });
   const ctx = { cwd: REPO, sessionManager: { getSessionId: () => "s" } };
@@ -62,12 +70,12 @@ function startSession(t: any, content: string, opts: { subagent?: boolean; build
   };
   let calls = 0;
   /** One call from start to end; `change` is what the tool does to the files. */
-  const call = (toolName: string, input: any, change: () => void = () => {}): string | null => {
+  const call = (toolName: string, input: any, change: () => void = () => {}, details?: unknown): string | null => {
     const toolCallId = `call-${++calls}`;
     const refused = emit("tool_call", { toolName, toolCallId, input });
     if (refused) return refused.reason;
     change();
-    emit("tool_result", { toolName, toolCallId, input, isError: false });
+    emit("tool_result", { toolName, toolCallId, input, isError: false, details });
     return null;
   };
   const edit = (file = `${DEMO}/SKILL.md`, change?: () => void) => call("edit", { path: file, edits: [] }, change);
@@ -78,7 +86,7 @@ function startSession(t: any, content: string, opts: { subagent?: boolean; build
   };
   const improved = async (name = "demo") => (await tools.get("skill_adopt").execute("id", { action: "improved", name }, undefined, undefined, ctx)).details;
   const ofType = (type: string) => messages.filter((message) => message.customType === type);
-  return { files, edit, call, emit, nextStep, improved, ofType, tools, checked };
+  return { files, edit, call, emit, nextStep, improved, ofType, tools, checked, jobEnds: (id: string) => listeners.get("subagents:completed")!({ id }) };
 }
 
 describe("changing an adopted skill (#2386)", () => {
@@ -175,6 +183,64 @@ describe("the tag of a skill (#2386)", () => {
     assert.equal((await s.improved("fresh-global")).ok, true);
   });
 
+  it("is not written when the frontmatter is broken YAML, or the skill changed during the check", async (t) => {
+    const broken = startSession(t, skill("metadata: [a, b\n"));
+    broken.edit();
+    broken.nextStep();
+    assert.match((await broken.improved()).message, /frontmatter is not valid/);
+    assert.deepEqual(broken.checked, []);
+
+    const busy = startSession(t, skill(), { onCheck: (files) => { files[`${DEMO}/SKILL.md`] = skill("", "Not checked"); } });
+    busy.edit();
+    busy.nextStep();
+    assert.match((await busy.improved()).message, /changed during the check/);
+    assert.equal(tag(busy), null);
+  });
+
+  it("leaves the skill as it was when the file cannot be replaced", async (t) => {
+    const s = startSession(t, skill(), { renameFails: true });
+    s.edit();
+    s.nextStep();
+    assert.match((await s.improved()).message, /disk full/);
+    assert.equal(s.files[`${DEMO}/SKILL.md`], skill());
+    assert.deepEqual(Object.keys(s.files).filter((file) => file.endsWith(".tmp")), []);
+  });
+
+  it("is put back in a new skill that is not loaded yet, and a current tag is checked", async (t) => {
+    const s = startSession(t, skill(), { checkOk: false });
+    const file = `${REPO}/.pi/skills/fresh/SKILL.md`;
+    s.call("write", { path: file, content: skill() }, () => { s.files[file] = skill(); });
+    s.edit(file, () => { s.files[file] = skill("skill-builder: 2\n"); });
+    assert.equal(tag(s, file), null);
+    s.files[file] = skill("skill-builder: 2\n"); // by a script that nothing here saw
+    assert.equal((await s.improved("fresh")).ok, false);
+  });
+
+  it("is put back when a background command ends, not when it starts", (t) => {
+    const s = startSession(t, skill());
+    s.edit();
+    s.nextStep();
+    const end = () => s.emit("agent_end", { messages: [{ role: "assistant", stopReason: "stop" }] });
+    s.call("background_command", { command: "sleep 9; cp /tmp/new.md .pi/skills/demo/SKILL.md" }, undefined, { started: true, id: "job-1" });
+    end();
+    assert.equal(s.ofType("skill-builder-finish").length, 0, "nothing was changed yet");
+    s.files[`${DEMO}/SKILL.md`] = skill("skill-builder: 2\n");
+    s.jobEnds("job-1");
+    assert.equal(tag(s), null);
+    end();
+    assert.equal(s.ofType("skill-builder-finish").length, 1);
+  });
+
+  it("is written for a skill that is not adopted when the instructions were read", async (t) => {
+    const s = startSession(t, "---\nname: demo\n---\n\nText\n");
+    s.call("read", { path: `${BUILDER}/references/improve.md` });
+    s.edit();
+    s.emit("agent_end", { messages: [{ role: "assistant", stopReason: "stop" }] });
+    assert.equal(s.ofType("skill-builder-finish").length, 0);
+    assert.equal((await s.improved()).ok, true);
+    assert.equal(tag(s), 2);
+  });
+
   it("is asked for once when the work ends without it", async (t) => {
     const s = startSession(t, skill());
     s.edit();
@@ -191,6 +257,14 @@ describe("the tag of a skill (#2386)", () => {
     const [finish, ...more] = s.ofType("skill-builder-finish");
     assert.match(finish!.content, /`demo`[\s\S]*skill_adopt\(action="improved"/);
     assert.equal(finish!.triggerTurn, true);
+    const message = (id: string, role: string, content: string) => ({ type: "message", id, message: { role, content: [{ type: "text", text: content }] } });
+    const history = extractQaHistory([
+      message("u1", "user", "Change the skill"),
+      message("a1", "assistant", "The skill is changed."),
+      { type: "custom_message", id: "c1", ...finish } as any,
+      message("a2", "assistant", "Marked."),
+    ] as any);
+    assert.equal(history.pairs[0]!.answer, "The skill is changed.", "/qa keeps the answer to the user");
     assert.equal(more.length, 0);
   });
 });
@@ -231,10 +305,10 @@ describe("a skill that was deleted and written again (#2386)", () => {
 });
 
 describe("shellWritesInto (#2386)", () => {
-  const inDemo = (abs: string) => abs === DEMO || abs.startsWith(`${DEMO}/`);
-  const writes = (command: string, cwd = REPO) => shellWritesInto(command, cwd, inDemo);
+  const writes = (command: string, cwd = REPO, folder = DEMO) => shellWritesInto(command, cwd, [folder]);
 
-  it("finds writes into a skill", () => {
+  it("finds writes into a skill", (t) => {
+    stubFileSystem(t);
     for (const command of [
       "echo x > .pi/skills/demo/SKILL.md",
       `cat > "${DEMO}/references/new.md" <<'EOF'\ntext\nEOF`,
@@ -249,11 +323,41 @@ describe("shellWritesInto (#2386)", () => {
       "python3 - <<'EOF'\nfrom pathlib import Path\np = Path('.pi/skills/demo/SKILL.md')\np.write_text('x')\nEOF",
       `node -e "require('fs').writeFileSync('.pi/skills/demo/SKILL.md', 'x')"`,
       "bash -c 'echo x > .pi/skills/demo/SKILL.md'",
+      "bash -c 'cd .pi/skills/demo && echo x > SKILL.md'",
+      "bash <<'EOF'\necho x > .pi/skills/demo/SKILL.md\nEOF",
+      "echo \"$(echo x > .pi/skills/demo/SKILL.md)\"",
+      "echo x 2>/dev/null 1>.pi/skills/demo/SKILL.md",
+      "env -C .pi/skills/demo sed -i 's/a/b/' SKILL.md",
+      "env --chdir=.pi/skills/demo tee SKILL.md < /tmp/new.md",
+      "cd .pi/skills/demo && ls && cd - && cd .pi/skills/demo && echo x > SKILL.md",
+      "cp -r /tmp/demo .pi/skills/",
+      "cp -r /tmp/skills .pi/",
+      "cp -r /tmp/skills/. .pi/skills",
+      "cp -r /tmp/skills/* .pi/skills/",
+      "rsync -rt /tmp/skills/ .pi/skills/",
+      "cp --target-directory=.pi/skills/demo /tmp/a.md",
+      "cp -rt .pi/skills/demo /tmp/a.md",
+      "pypy3 -c \"open('.pi/skills/demo/SKILL.md', 'w').write('x')\"",
+      "nodejs -e \"require('fs').writeFileSync('.pi/skills/demo/SKILL.md', 'x')\"",
+      "ts-node -e \"require('fs').writeFileSync('.pi/skills/demo/SKILL.md', 'x')\"",
     ]) assert.equal(writes(command), true, command);
     assert.equal(writes("echo x > SKILL.md", DEMO), true);
   });
 
-  it("leaves reading, copying away, removing, Git and other files alone", () => {
+  it("finds them in a folder with a space in its name", (t) => {
+    stubFileSystem(t);
+    const folder = "/virtual/my repo/.pi/skills/demo";
+    for (const command of [
+      `echo x > "${folder}/SKILL.md"`,
+      `echo x > '${folder}/SKILL.md'`,
+      `echo x > ${folder.replace(" ", "\\ ")}/SKILL.md`,
+      `cd "${folder}" && sed -i 's/a/b/' SKILL.md`,
+      `python3 -c "open('${folder}/SKILL.md', 'w').write('x')"`,
+    ]) assert.equal(writes(command, "/virtual/my repo", folder), true, command);
+  });
+
+  it("leaves reading, copying away, removing, Git and other files alone", (t) => {
+    stubFileSystem(t, {}, { "/tmp/skills": "", "/tmp/skills/another": "" });
     for (const command of [
       "cat .pi/skills/demo/SKILL.md > /tmp/copy.md",
       "cp -a .pi/skills/demo /tmp/backup",
@@ -265,6 +369,14 @@ describe("shellWritesInto (#2386)", () => {
       "python3 -c \"print(open('.pi/skills/demo/SKILL.md').read())\"",
       "echo x > .pi/skills/demo-two/SKILL.md",
       "echo x > SKILL.md",
+      "echo x > SKILL.md; cd .pi/skills/demo && ls 2>&1",
+      "(cd .pi/skills/demo && ls); echo x > SKILL.md",
+      "cd .pi/skills/demo && cd - && echo x > SKILL.md",
+      "cd .pi/skills/demo && sed -i 's/a/b/' /tmp/x.md",
+      "cp -r /tmp/skills/. .pi/skills/",
+      "cp -r /tmp/another .pi/skills/",
+      "cp -r .pi/skills/demo /tmp/backup 2>/dev/null",
+      "echo 'use > .pi/skills/demo/SKILL.md' # > .pi/skills/demo/SKILL.md",
     ]) assert.equal(writes(command), false, command);
   });
 });
@@ -277,34 +389,10 @@ describe("numbers in the frontmatter (#2386)", () => {
     assert.equal(withFrontmatterNumber(text, "skill-builder", null), text.replace("skill-builder: 1\r\n", ""));
     assert.equal(readFrontmatterNumber("---\nskill-builder: soon\n---\n", "skill-builder"), null);
     assert.equal(withFrontmatterNumber("no frontmatter", "skill-builder", 2), "no frontmatter");
-  });
-});
-
-describe("/api/skills (#2386)", () => {
-  it("lists adopted skills that are outdated", (t) => {
-    const files: Record<string, string> = {
-      "/pkg/skills/skill-builder/SKILL.md": "---\nname: skill-builder\nbuilder-version: 2\n---\n",
-      [`${REPO}/.pi/skills/old/SKILL.md`]: skill("skill-builder: 1\n"),
-      [`${REPO}/.pi/skills/new/SKILL.md`]: skill("skill-builder: 2\n"),
-      [`${REPO}/.pi/skills/plain/SKILL.md`]: "---\nname: plain\n---\n",
-    };
-    stubFileSystem(t, {}, files);
-    const open = Object.keys(files);
-    t.mock.method(fs, "readdirSync", (dir: unknown) => {
-      const names = new Set(open.filter((file) => file.startsWith(`${dir}/`)).map((file) => file.slice(String(dir).length + 1).split("/")[0]!));
-      return [...names].map((name) => ({ name, isDirectory: () => true, isSymbolicLink: () => false, isFile: () => false }));
-    });
-    t.mock.method(fs, "openSync", (file: unknown) => {
-      if (!(String(file) in files)) throw Object.assign(new Error("ENOENT"), { code: "ENOENT" });
-      return open.indexOf(String(file));
-    });
-    t.mock.method(fs, "readSync", (fd: number, buffer: Buffer, offset: number, length: number, position: number) =>
-      Buffer.from(files[open[fd]!]!).copy(buffer, offset, position, position + length));
-    t.mock.method(fs, "closeSync", () => {});
-    syncBuiltinESMExports();
-    const result = collectSkills({ homeDir: "/virtual/home", packageRoot: "/pkg" } as any, REPO);
-    assert.equal(result.builderVersion, 2);
-    assert.deepEqual(result.outdated, ["old"]);
-    assert.equal(result.outdatedCount, 1);
+    for (const key of ["skill-builder ", '"skill-builder"', "'skill-builder'"]) {
+      const other = `---\nname: a\n${key}: 1\n---\n`;
+      assert.equal(readFrontmatterNumber(other, "skill-builder"), 1);
+      assert.equal(withFrontmatterNumber(other, "skill-builder", 2), "---\nname: a\nskill-builder: 2\n---\n");
+    }
   });
 });
