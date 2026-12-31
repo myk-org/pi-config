@@ -417,7 +417,12 @@ export function settingsTargetJudge(command: string, cwd: string, isNested: bool
       for (const value of evaluate(word)) {
         if (value.length === 0) continue;
         if (value.length > 1 || typeof value[0] !== "string" || value[0].startsWith("~")) return null;
-        for (const from of [...found]) found.add(resolve(from, value[0]));
+        for (const from of [...found]) {
+          // `cd` goes up from the name of a link, `cd -P` and `env -C` from the real folder.
+          const real = follow(from, value[0]);
+          if (real === null) return null;
+          found.add(resolve(from, value[0])).add(real);
+        }
       }
       if (found.size > MAX_VALUES) return null;
     }
@@ -461,7 +466,8 @@ export function settingsTargetJudge(command: string, cwd: string, isNested: bool
     const makers = plain.match(/(?<![\w-])(?:mkdir|mktemp|install|tar|unzip|git|cp|mv|rsync|wget|cpio|bsdtar|7z|patch|clone|--create-dirs)\s[^;&|\n]*/g) ?? [];
     if (makers.some((maker) => maker.includes(prefix) || (/[$`*?{]/.test(maker) && plain.split(prefix).length > 2))) return value;
     for (const from of start.startsWith("/") ? [cwd] : (folders ?? [])) {
-      const parent = dirname(resolve(from, start));
+      const parent = follow(from, start.slice(0, start.length - prefix.length) || ".");
+      if (parent === null) return value;
       for (const name of namesIn(parent) ?? [prefix]) {
         if (!name.startsWith(prefix)) continue;
         try {
@@ -507,7 +513,9 @@ export function settingsTargetJudge(command: string, cwd: string, isNested: bool
       for (let i = level; i < levels.length; i++) {
         const parts = levels[i]!;
         if (parts.every((piece) => typeof piece === "string")) {
-          path = resolve(path, parts.join(""));
+          const next = follow(path, parts.join(""));
+          if (next === null) return true;
+          path = next;
           continue;
         }
         const fits = new RegExp(`^${parts.map((piece) => (typeof piece === "string" ? escapeRegExp(piece) : piece === NUMBER ? "-?\\d+" : ".*")).join("")}$`, "s");
@@ -515,7 +523,10 @@ export function settingsTargetJudge(command: string, cwd: string, isNested: bool
         if (i < levels.length - 1) {
           const from = path;
           if (fits.test("") && visit(i === 0 && !isAbsolute ? "/" : from, i + 1, folder)) return true;
-          if ([".", ".."].some((step) => fits.test(step) && visit(resolve(from, step), i + 1, folder))) return true;
+          if ([".", ".."].some((step) => {
+            const next = fits.test(step) ? follow(from, step) : undefined;
+            return next === null || (next !== undefined && visit(next, i + 1, folder));
+          })) return true;
         }
         const names = namesIn(path);
         if (names === null) return true;
@@ -595,6 +606,17 @@ function staysInBlock(between: string, inChain: boolean): boolean {
     else if (open.pop() === undefined) return false;
   }
   return true;
+}
+
+/** Where `path` leads from `from`, or null. The system goes `..` up from the real folder, not from the name of a link to it. */
+function follow(from: string, path: string): string | null {
+  let at = path.startsWith("/") ? "/" : from;
+  for (const step of path.split("/")) {
+    const base = step === ".." ? realpathNearestExisting(at) : at;
+    if (base === null) return null;
+    at = resolve(base, step);
+  }
+  return at;
 }
 
 /** The top folder of the Git repository around `folder`, or an empty text, as `git` prints it. */

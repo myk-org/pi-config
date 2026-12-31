@@ -539,8 +539,8 @@ describe("evaluateBashPolicy quoting, dangerous commands & workflow guards", () 
     };
 
     const stubProject = (t: any) => {
-      stubFileSystem(t, { "/virtual/project/a.log": `/virtual/project/.pi/${S}`, "/virtual/project/link-12": `/virtual/project/.pi/${S}`, "/virtual/project/sub/7.log": `/virtual/project/.pi/${S}` }, { "/virtual/project/.git": "" });
-      (fs.readdirSync as any).mock.mockImplementation((folder: string) => (folder === "/virtual/project" ? ["link-12"] : folder === cwd ? ["7.log"] : []));
+      stubFileSystem(t, { "/virtual/project/a.log": `/virtual/project/.pi/${S}`, "/virtual/project/link-12": `/virtual/project/.pi/${S}`, "/virtual/project/sub/7.log": `/virtual/project/.pi/${S}`, "/virtual/project/sub/far": "/virtual/other/place", "/virtual/other/b.log": `/virtual/project/.pi/${S}` }, { "/virtual/project/.git": "" });
+      (fs.readdirSync as any).mock.mockImplementation((folder: string) => ({ "/virtual/project": ["link-12"], [cwd]: ["7.log"], "/virtual/other": ["b.log"] })[folder] ?? []);
     };
 
     it("blocks a write that can reach the settings file", async (t) => {
@@ -582,6 +582,9 @@ describe("evaluateBashPolicy quoting, dangerous commands & workflow guards", () 
         `P=.pi; for f in "" ${Array.from({ length: 70 }, (_, i) => `n${i}`).join(" ")}; do echo x > ../$f/a.log; done`,
         'P=.pi; echo x > ../$(basename "$1")/a.log',
         'P=.pi; echo x > $(basename "$1")/a.log',
+        'P=.pi; echo x > far/$(basename "$1")/b.log',
+        "P=.pi; echo x > far/../b$!.log",
+        "P=.pi; cd -P far/..; echo x > $P/../b.log",
         "P=.pi; exec {fd}>&-; echo x >&$fd",
         "[[ a ]] > $(cat n)",
         "[[ a ]] && echo x > $(cat n)",
