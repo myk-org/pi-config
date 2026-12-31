@@ -1,4 +1,4 @@
-import { memo, useCallback, useEffect, useMemo, useRef, useState, type PointerEvent as ReactPointerEvent } from "react";
+import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { parseDiffFromFile, type FileDiffMetadata } from "@pierre/diffs";
 import { FileDiff, useWorkerPool, WorkerPoolContextProvider } from "@pierre/diffs/react";
 import type { FileContents, WorkerPoolOptions, WorkerInitializationRenderOptions } from "@pierre/diffs/react";
@@ -11,6 +11,7 @@ import { pierreFileCacheKey } from "./lib/file-cache-key";
 import { createLogger } from "./lib/create-logger";
 import { useDiffSessionController, type RefreshButtonState } from "./lib/diff-session-controller";
 import { Button } from "@ui/button";
+import { useSidebarWidth } from "@ui/useSidebarWidth.ts";
 import { CopyButton } from "@ui/copy-button";
 import { loadTheme, setTheme, type Theme } from "@ui/theme";
 import { PILL, SessionList, SessionPicker, sessionTitle } from "./components/SessionPicker";
@@ -316,7 +317,7 @@ export function App() {
   }, [sidebarOpen]);
 
   const scrollRef = useRef<HTMLDivElement>(null);
-  const explorer = useExplorerWidth(280, 180, 600);
+  const sidebar = useSidebarWidth();
 
   // ── File tree ─────────────────────────────────────────────────────
 
@@ -414,7 +415,7 @@ export function App() {
           "max-md:fixed max-md:inset-y-0 max-md:left-0 max-md:z-30 max-md:transition-transform",
           !sidebarOpen && "max-md:invisible max-md:-translate-x-full",
         )}
-        style={{ "--sidebar-width": `${explorer.width}px` } as React.CSSProperties}
+        style={{ "--sidebar-width": `${sidebar.width}px` } as React.CSSProperties}
       >
         <div className="flex items-center gap-2 px-3.5 pb-2 pt-3.5">
           <span className="text-[15px] font-semibold">PiDiff</span>
@@ -513,16 +514,9 @@ export function App() {
         </div>
       </aside>
 
-      {/* Resize handle (from @pierre/trees TreeApp pattern) */}
       <div
-        role="separator"
-        aria-orientation="vertical"
-        aria-label="Resize sidebar"
-        onPointerDown={explorer.onPointerDown}
-        onPointerMove={explorer.onPointerMove}
-        onPointerUp={explorer.onPointerUp}
-        onPointerCancel={explorer.onPointerUp}
-        className="relative z-10 block w-px shrink-0 cursor-col-resize after:absolute after:inset-y-0 after:-left-1 after:w-2 after:content-[''] max-md:hidden" />
+        ref={sidebar.handleRef}
+        className="relative z-10 block w-px shrink-0 cursor-col-resize touch-none after:absolute after:inset-y-0 after:-left-1 after:w-2 after:content-[''] hover:after:bg-primary/30 focus-visible:outline-none focus-visible:after:bg-ring max-md:hidden" />
 
       <div className="flex min-w-0 flex-1 flex-col">
         {/* ── Top bar ──────────────────────────────────────────── */}
@@ -891,48 +885,6 @@ export function CommitSelect({ label, value, onChange, commits }: {
       </select>
     </div>
   );
-}
-
-// ── useExplorerWidth (from @pierre/trees TreeApp) ───────────────────
-
-function useExplorerWidth(initial: number, min: number, max: number) {
-  const clamp = useCallback(
-    (value: number) => Math.max(min, Math.min(max, value)),
-    [max, min],
-  );
-  const [width, setWidth] = useState(() => clamp(initial));
-  const dragStateRef = useRef<{ startX: number; startWidth: number } | null>(null);
-
-  const onPointerDown = useCallback(
-    (event: ReactPointerEvent<HTMLDivElement>) => {
-      if (event.button !== 0) return;
-      event.preventDefault();
-      event.currentTarget.setPointerCapture(event.pointerId);
-      dragStateRef.current = { startWidth: width, startX: event.clientX };
-    },
-    [width],
-  );
-
-  const onPointerMove = useCallback(
-    (event: ReactPointerEvent<HTMLDivElement>) => {
-      const dragState = dragStateRef.current;
-      if (dragState == null) return;
-      const delta = event.clientX - dragState.startX;
-      setWidth(clamp(dragState.startWidth + delta));
-    },
-    [clamp],
-  );
-
-  const endDrag = useCallback((event: ReactPointerEvent<HTMLDivElement>) => {
-    if (dragStateRef.current == null) return;
-    dragStateRef.current = null;
-    const handle = event.currentTarget;
-    if (handle.hasPointerCapture(event.pointerId)) {
-      handle.releasePointerCapture(event.pointerId);
-    }
-  }, []);
-
-  return { onPointerDown, onPointerMove, onPointerUp: endDrag, width };
 }
 
 // ── FileBlock ───────────────────────────────────────────────────────

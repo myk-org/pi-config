@@ -33,11 +33,18 @@ __SHARED_THEME_CSS__
   body.has-sidebar { padding: 0; }
   .app-shell { display: flex; min-height: 100vh; }
   .repo-sidebar {
-    width: 276px; flex: 0 0 276px; background: var(--surface-1);
+    width: var(--sidebar-width, 280px); flex: 0 0 var(--sidebar-width, 280px); background: var(--surface-1);
     border-right: 1px solid var(--border); padding: 16px 10px;
     display: flex; flex-direction: column; gap: 10px;
     position: sticky; top: 0; height: 100vh; overflow-y: auto;
   }
+  .sb-resize {
+    flex: 0 0 5px; margin-left: -3px; margin-right: -2px; position: sticky; top: 0; height: 100vh; z-index: 5;
+    cursor: col-resize; touch-action: none;
+  }
+  .sb-resize:hover { background: var(--info-soft); }
+  .sb-resize:focus-visible { background: var(--info); outline: none; }
+  .repo-sidebar.collapsed + .sb-resize { display: none; }
   .repo-sidebar.collapsed { width: 52px; flex: 0 0 52px; padding: 14px 8px; }
   .repo-sidebar.collapsed .sb-title,
   .repo-sidebar.collapsed .repo-name,
@@ -200,6 +207,7 @@ __SHARED_THEME_CSS__
   @media (max-width: 900px) {
     .app-shell { flex-direction: column; }
     .repo-sidebar { width: 100%; flex: 0 0 auto; height: auto; position: static; border-right: none; border-bottom: 1px solid var(--border); }
+    .sb-resize { display: none; }
     .repo-tabs { flex-direction: row; flex-wrap: wrap; }
   }
 
@@ -547,6 +555,13 @@ __SHARED_THEME_CSS__
     <nav id="repo-tabs" class="repo-tabs" aria-label="Repositories"></nav>
   </div>
 </aside>
+<div id="sidebar-resize" class="sb-resize"></div>
+<script id="sidebar-resize-script">
+__SHARED_SIDEBAR_JS__
+attachSidebarResize(document.getElementById("sidebar-resize"), (width) => {
+  document.documentElement.style.setProperty("--sidebar-width", `${width}px`);
+});
+</script>
 <div class="wrap">
 
   <header>

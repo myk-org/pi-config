@@ -34,6 +34,7 @@ import {
   type PidashDeepLinkTarget,
 } from "@/lib/pidash-ux-helpers";
 import { cn } from "@/lib/utils";
+import { useSidebarWidth } from "@ui/useSidebarWidth.ts";
 import type { SessionInfo } from "@/types";
 
 const log = createLogger("App");
@@ -124,7 +125,8 @@ export function App() {
   const [sidebarCollapsed, setSidebarCollapsed] = useState(isMobileViewport ? true : saved.current.sidebarCollapsed);
   // The drawer of a narrow window is always closed at first: that must not hide the sidebar of a wide one.
   const wideCollapsedRef = useRef(saved.current.sidebarCollapsed);
-  const [sidebarWidth, setSidebarWidth] = useState(saved.current.sidebarWidth);
+  // Older versions kept the width in `pidash-state`.
+  const { width: sidebarWidth, handleRef: resizeHandleRef } = useSidebarWidth(saved.current.sidebarWidth);
   const {
     pinned: pinnedSessionIds,
     archived: archivedSessionIds,
@@ -163,20 +165,6 @@ export function App() {
     resetHandlerState,
     setLastUserText,
   } = useMessageHandler(onMessage, session, notifications, setSession);
-
-  const startResize = useCallback((e: React.MouseEvent) => {
-    e.preventDefault();
-    const onMove = (ev: MouseEvent) => {
-      const w = Math.max(200, Math.min(500, ev.clientX));
-      setSidebarWidth(w);
-    };
-    const onUp = () => {
-      document.removeEventListener("mousemove", onMove);
-      document.removeEventListener("mouseup", onUp);
-    };
-    document.addEventListener("mousemove", onMove);
-    document.addEventListener("mouseup", onUp);
-  }, []);
 
   const watchSession = useCallback((s: SessionInfo) => {
     if (s.sessionId === session?.sessionId) return;
@@ -586,8 +574,8 @@ export function App() {
             onToggleArchive={handleToggleArchive}
           />
           <div
-            className="absolute right-0 top-0 bottom-0 w-1 cursor-col-resize hover:bg-primary/30 z-10 max-md:hidden"
-            onMouseDown={startResize}
+            ref={resizeHandleRef}
+            className="absolute right-0 top-0 bottom-0 w-1 cursor-col-resize touch-none hover:bg-primary/30 focus-visible:bg-ring focus-visible:outline-none z-10 max-md:hidden"
           />
         </div>
         </>

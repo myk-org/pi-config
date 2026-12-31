@@ -103,6 +103,12 @@ def load_shared_theme_css() -> str:
     return css
 
 
+def load_shared_sidebar_js() -> str:
+    """The sidebar resize code of PiDash and PiDiff, as a classic script instead of a module."""
+    source = SHARED_THEME_TOKENS_PATH.with_name("sidebar-resize.js").read_text(encoding="utf-8")
+    return re.sub(r"^export ", "", source, flags=re.MULTILINE).strip()
+
+
 STATUSPAGE_TEMPLATE_PATH = Path(__file__).with_name("statuspage.html")
 _FAVICON_CONST_RE = re.compile(r"const\s+(STATUSPAGE_FAVICON_(?:BASE_SVG|READY_DOT))\s*=\s*'([^']+)';")
 
@@ -5504,6 +5510,7 @@ def _run_refresh(
         "__TITLE__": safe_title,
         "__FAVICON__": cards["favicon"] or statuspage_favicon_data_uri(has_ready),
         "__SHARED_THEME_CSS__": load_shared_theme_css(),
+        "__SHARED_SIDEBAR_JS__": load_shared_sidebar_js(),
         "__HEADING__": cards["page_title"] or f"{safe_heading} <span>— CI, reviews</span>",
         "__META__": cards["meta"],
         "__DATA__": safe_data,
