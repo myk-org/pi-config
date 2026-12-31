@@ -31,7 +31,7 @@ import { resolveTierModels } from "./model-tiers.js";
 import { type CodeLanguage, codeWritesTarget } from "./interpreter-writes.js";
 import { runsOwnSkillScript } from "./own-skill-script.js";
 import type { ReadDeletes } from "./project-deletes.js";
-import { type SettingsTargetJudge, settingsTargetJudge, writtenWords } from "./settings-target.js";
+import { evalsBefore, type SettingsTargetJudge, settingsTargetJudge, writtenWords } from "./settings-target.js";
 import {
   type AllowlistSettingKey,
   authorizeInteractiveConfirmAllowlistMutation,
@@ -15362,6 +15362,12 @@ export async function evaluateBashStageA(input: BashPolicyInput): Promise<BashSt
           enfLog.debug("protected_settings_command_target_blocked", "targets", words.length);
           return "settings";
         }
+        const fromVars = words.filter((word) => word.includes("$"));
+        const evals = fromVars.length > 0 ? evalsBefore(withoutQuotedHeredocs, seg.start, segEnd) : [];
+        if (fromVars.some((word) => getJudge().isSetByEval(word, evals) && getJudge().canBeSettings(word))) {
+          enfLog.debug("protected_settings_eval_target_blocked", "targets", words.length);
+          return "settings";
+        }
         if (
           writeTargets.some(
             (target) =>
@@ -15541,20 +15547,30 @@ export async function evaluateBashStageA(input: BashPolicyInput): Promise<BashSt
             }
           }
           if (priorFileWriteTexts.length > 0) {
-            // `bash other.sh` does not run the text that went to `notes.md`.
-            const scriptFile = expandedTokens[effectiveCmdIdx + 1] ?? "";
-            const runsOtherScript =
+            // Not a program, function or start file (`BASH_ENV`) that this command made itself.
+            const isKnownShell =
               SHELL_WORDS.has(cmdWord) &&
               cmdWord !== "eval" &&
+              !priorFileWriteNames.has("$") &&
+              !priorFileWriteNames.has(cmdWord) &&
+              !/(?<!\w)(?:BASH_)?ENV\+?=|(?<![\w.-])(?:cp|mv|install|dd|rsync|tar|cpio|unzip|patch|ln|link|hash|alias)(?![\w-])|(?<![\w.-])(?:ba|z|da|k)?sh\s*\(\s*\)|(?<!\w)function\s+(?:ba|z|da|k)?sh(?!\w)/.test(
+                plainText,
+              );
+            const scriptFile = expandedTokens[effectiveCmdIdx + 1] ?? "";
+            const checkedFile = expandedTokens[effectiveCmdIdx + 2] ?? "";
+            // `bash -n file` only checks the syntax, but `bash -n +n file` runs it.
+            const onlyChecksSyntax =
+              isKnownShell && scriptFile === "-n" && isCertain && /^[\w./]/.test(checkedFile) && isStaticPath(checkedFile);
+            // `bash other.sh` does not run the text that went to `notes.md`.
+            const runsOtherScript =
+              isKnownShell &&
               nested.length === 0 &&
               !pipedFromPrev &&
               !/</.test(maskedSeg) &&
               /^[\w./]/.test(scriptFile) &&
               isStaticPath(scriptFile) &&
-              !priorFileWriteNames.has("$") &&
               !priorFileWriteNames.has(basename(scriptFile)) &&
-              !getJudge().canBeSettings(scriptFile) &&
-              !/(?<![\w.-])(?:cp|mv|install|dd|rsync|tar|cpio|unzip|patch|ln|link)(?![\w-])/.test(plainText);
+              !getJudge().canBeSettings(scriptFile);
             for (const [writeIdx, written] of priorFileWriteTexts.entries()) {
               if (hasRawDynamicPiAgentAccess(written) || hasInlineRuntimeDynamicPiAgentAccess(written)) {
                 enfLog.debug("file_fed_shell_dynamic_pi_agent_blocked", "cmd", cmdWord);
@@ -15562,7 +15578,7 @@ export async function evaluateBashStageA(input: BashPolicyInput): Promise<BashSt
               }
               const fileHit = checkProtectedSecurityStorage(written, vars, depth + 1);
               // The file this shell writes its own output to is not what it runs.
-              const isNotRun = runsOtherScript || writeIdx >= earlierWriteCount;
+              const isNotRun = onlyChecksSyntax || runsOtherScript || writeIdx >= earlierWriteCount;
               if (fileHit && !(fileHit === "settings" && isNotRun)) return fileHit;
             }
           }

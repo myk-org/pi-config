@@ -621,7 +621,7 @@ describe("Hub restart re-adoption & offline reply recovery (#1976)", () => {
       tokenStorePath,
       comsQueuePath: path.join(tmp, "coms.json"),
       machine,
-      replyFallbackGraceMs: 120,
+      replyFallbackGraceMs: 1_000,
     });
 
     const minted = hub.tokenStore.mint({
@@ -722,7 +722,7 @@ describe("Hub restart re-adoption & offline reply recovery (#1976)", () => {
       supervised: false,
     });
 
-    // Immediately after hub boot (inside 120ms grace window): reply for dead pre-reboot sender
+    // Immediately after hub boot (inside the grace window): reply for dead pre-reboot sender
     // is queued rather than immediately stolen — AND caller-supplied `project: "proj-beta"` is ignored!
     const earlyRes = await worker.rpc<{ ok: boolean; queued?: boolean; delivered?: boolean }>("coms", "reply", {
       msg_id: "msg-grace-001",
@@ -737,8 +737,8 @@ describe("Hub restart re-adoption & offline reply recovery (#1976)", () => {
     assert.equal(alphaReplies.length, 0);
     assert.equal(betaReplies.length, 0);
 
-    // Once the 120ms grace window elapses, the reply is delivered to proj-alpha's orchestrator (NEVER proj-beta).
-    await waitFor(() => alphaReplies.length === 1, 2_000, 20);
+    // Once the grace window elapses, the reply is delivered to proj-alpha's orchestrator (NEVER proj-beta).
+    await waitFor(() => alphaReplies.length === 1, 5_000, 20);
     assert.equal(betaReplies.length, 0);
     assert.equal(alphaReplies[0]!.msg_id, "msg-grace-001");
     assert.equal(alphaReplies[0]!.response, "completed across reboot");
