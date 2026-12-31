@@ -40,6 +40,7 @@ async function statusText(): Promise<string> {
   const missing = variablesTheServiceLacks();
   return [
     `The service is on. The hub is ${state}${reason}.${state === "running" ? " /pidash status, /pidiff status and /statuspage status show its servers." : ""}`,
+    ...(hasOldServices() ? ["The services of an older pi-config are still installed. /pi-service on removes them."] : []),
     ...(missing.length > 0 ? [`Set in this shell, but missing or different for the service: ${missing.join(", ")}. /pi-service env gives them to the service.`] : []),
   ].join("\n");
 }

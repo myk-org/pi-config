@@ -1,4 +1,4 @@
-/* Light palette of PiDash and PiDiff. theme-tokens.css overrides it in dark mode. */
+/* Light palette of PiDash, PiDiff and the Status Page. theme-tokens.css overrides it in dark mode. */
 :root {
     --background: #fdfdfd;
     --foreground: #1a1d21;

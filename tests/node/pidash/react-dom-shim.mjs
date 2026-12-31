@@ -29,6 +29,7 @@ class FakeNode {
   }
   appendChild(child) { this.childNodes.push(child); child.parentNode = this; return child; }
   removeChild(child) { this.childNodes = this.childNodes.filter((item) => item !== child); child.parentNode = null; return child; }
+  replaceChildren(...children) { this.childNodes = []; for (const child of children) this.appendChild(child); }
   insertBefore(child, before) {
     const index = this.childNodes.indexOf(before);
     this.childNodes.splice(index < 0 ? 0 : index, 0, child);
@@ -178,6 +179,8 @@ export function installReactDomShim() {
   document.head = document.createElement("head");
   document.body = document.createElement("body");
   document.documentElement = document.createElement("html");
+  // For applyTheme().
+  Object.assign(document.documentElement, { classList: { toggle() {} }, dataset: {}, style: {} });
   document.head.parentNode = document.documentElement;
   document.body.parentNode = document;
   document.documentElement.parentNode = document;

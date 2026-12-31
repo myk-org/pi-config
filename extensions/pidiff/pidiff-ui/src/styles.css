@@ -5,6 +5,7 @@
 @import "@fontsource-variable/geist";
 @import "../../../shared/ui/light-tokens.css";
 @import "../../../shared/ui/theme-tokens.css";
+@import "../../../shared/ui/web-ui.css";
 
 @custom-variant dark (&:is(.dark *));
 

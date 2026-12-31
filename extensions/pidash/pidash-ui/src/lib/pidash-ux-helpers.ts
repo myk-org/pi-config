@@ -18,12 +18,13 @@ export interface PidashDeepLinkTarget {
   session?: string;
   peer?: string;
   project?: string;
+  worktree?: string;
 }
 
 /**
  * Parse `?session=<sessionId>` and/or `?peer=<comsName>&project=<comsProject>`
- * URL deep-link parameters. Returns `null` when neither `session` nor `peer`
- * is non-empty after trimming.
+ * URL deep-link parameters, or `?worktree=<folder>` from the other two pages. Returns `null` when none of
+ * `session`, `peer` and `worktree` is set.
  */
 export function parsePidashDeepLink(search?: string | null): PidashDeepLinkTarget | null {
   if (!search) return null;
@@ -32,11 +33,13 @@ export function parsePidashDeepLink(search?: string | null): PidashDeepLinkTarge
     const session = params.get("session")?.trim() || undefined;
     const peer = params.get("peer")?.trim() || undefined;
     const project = params.get("project")?.trim() || undefined;
-    if (!session && !peer) return null;
+    const worktree = params.get("worktree")?.trim() || undefined;
+    if (!session && !peer && !worktree) return null;
     const target: PidashDeepLinkTarget = {};
     if (session) target.session = session;
     if (peer) target.peer = peer;
     if (project) target.project = project;
+    if (worktree) target.worktree = worktree;
     return target;
   } catch (err) {
     log.warn("failed to parse pidash deep-link query params", { error: String(err) });
@@ -50,7 +53,8 @@ export function parsePidashDeepLink(search?: string | null): PidashDeepLinkTarge
  * 1. Exact `sessionId === target.session`
  * 2. `comsName === target.peer` (when `target.project` is provided, requires exact
  *    `comsProject === target.project`), preferring `active: true` over inactive
- * 3. `null` when no match exists
+ * 3. `cwd` equal to `target.worktree`, else inside it, preferring `active: true`
+ * 4. `null` when no match exists
  */
 export function matchDeepLinkSession(
   sessions: readonly SessionInfo[],
@@ -69,6 +73,12 @@ export function matchDeepLinkSession(
       : peerMatches;
     if (candidates.length === 0) return null;
     return candidates.find((s) => s.active) ?? candidates[0];
+  }
+  if (target.worktree) {
+    const folder = normalizeProjectPath(target.worktree);
+    const here = sessions.filter((s) => s.subagentChild !== true && `${normalizeProjectPath(s.cwd)}/`.startsWith(`${folder}/`));
+    const exact = here.filter((s) => normalizeProjectPath(s.cwd) === folder);
+    return exact.find((s) => s.active) ?? here.find((s) => s.active) ?? exact[0] ?? here[0] ?? null;
   }
   return null;
 }
@@ -1122,6 +1132,24 @@ export function resolveCrossDaemonHost(
   if (canonBrowser === "::1") return "[::1]";
   if (bareBrowser.includes(":")) return `[${bareBrowser}]`;
   return bareBrowser;
+}
+
+interface ServerInfo {
+  running?: boolean;
+  port?: number | null;
+  bind?: string | null;
+}
+
+/** Where PiDiff and the Status Page are for this browser, from the answer of `/api/daemons`. */
+export function serviceUrlsOf(
+  data: { pidiff?: ServerInfo; statuspage?: ServerInfo; lanHost?: string | null },
+  browserHostname?: string | null,
+): { pidiff: string | null; statuspage: string | null } {
+  const urlOf = (server?: ServerInfo) => {
+    const host = server?.running && server.port ? resolveCrossDaemonHost(browserHostname, "127.0.0.1", server.bind, data.lanHost) : null;
+    return host && `http://${host}:${server!.port}`;
+  };
+  return { pidiff: urlOf(data.pidiff), statuspage: urlOf(data.statuspage) };
 }
 
 /** Build the Status Page deep-link URL targeting the active session's repository. */

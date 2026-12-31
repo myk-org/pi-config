@@ -773,16 +773,21 @@ describe("A refresh returns to the last place (#2357)", () => {
     assert.equal(sidebarShown(view.container), false, "hidden by the user");
   });
 
-  it("opens a linked session, not the saved overview, and forgets the link once the user goes elsewhere", async () => {
+  it("opens a linked session, not the saved overview, and Back returns to it from the overview", async () => {
     const urls: string[] = [];
     const originalHistory = (window as any).history;
-    (window as any).history = { replaceState: (_s: unknown, _t: string, url: string) => urls.push(url) };
+    const keep = (_s: unknown, _t: string, url: string) => { urls.push(url); };
+    (window as any).history = { replaceState: keep, pushState: keep };
     try {
       const { container } = await mountApp({ search: "?session=one", initialSessions: [one], storage: saved({ overviewOpen: true }) });
       assert.equal(overviewShown(container), false);
       assert.equal(urls.length, 0);
       await click(overviewButton(container));
-      assert.equal(urls.length, 1);
+      assert.deepEqual(urls, ["?session=one", "?view=overview"]);
+      (globalThis as any).location.search = "?session=one";
+      await act(async () => { window.dispatchEvent(new Event("popstate")); });
+      assert.equal(overviewShown(container), false);
+      assert.equal(urls.length, 2, "going back adds no entry");
     } finally {
       (window as any).history = originalHistory;
     }
@@ -905,4 +910,13 @@ describe("New session dialog (#2357)", () => {
     const state = JSON.parse(globalThis.localStorage.getItem("pidash-state") ?? "{}");
     assert.equal(state.watchSessionId ?? null, null);
   });
+});
+
+it("opens the session of the folder that another page shows (#2382)", () => {
+  const target = parsePidashDeepLink("?worktree=%2Fhome%2Fdev%2Fapp");
+  const inFolder = (id: string, cwd: string, active = true) => makeSession(id, { cwd, active });
+  const find = (...sessions: any[]) => matchDeepLinkSession(sessions, target)?.sessionId;
+  assert.equal(find(inFolder("other", "/home/dev/app2"), inFolder("wt", "/home/dev/app/.worktrees/x"), inFolder("main", "/home/dev/app")), "main");
+  assert.equal(find(inFolder("old", "/home/dev/app", false), inFolder("wt", "/home/dev/app/.worktrees/x")), "wt");
+  assert.equal(find(inFolder("other", "/home/dev/app2")), undefined);
 });

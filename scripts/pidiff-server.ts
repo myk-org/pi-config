@@ -894,6 +894,9 @@ export async function startPidiffServer(opts: StartPidiffServerOptions = {}): Pr
           pid: process.pid,
           port: actualPort,
           bind: listenAddress,
+          // For the links to the other two pages.
+          pidashPort: Number(getSetting(process.cwd(), "pidash_port")),
+          statuspagePort: Number(getSetting(process.cwd(), "statuspage_port")),
           sessions: sessions.size,
           browsers: browserClients.size,
           wsHubConnected: wsClient.isConnected(),

@@ -67,6 +67,8 @@ _STATUSPAGE_MOD: Any | None = None
 _USAGE_DB_MOD: Any | None = None
 _NETWORK_MOUNTS_MOD: Any | None = None
 
+PIDASH_ASSETS_DIR = Path(__file__).resolve().parents[2] / "extensions" / "pidash" / "pidash-ui" / "dist" / "assets"
+
 
 def _read_running_version() -> str | None:
     try:
@@ -1811,7 +1813,7 @@ def _fallback_html(target: RepoTarget | None, *, has_ready: bool | None = None, 
         "__TITLE__": f"{safe_label} — PR status",
         "__FAVICON__": _statuspage_favicon_data_uri(effective_ready),
         "__SHARED_THEME_CSS__": _load_shared_theme_css(),
-        "__SHARED_SIDEBAR_JS__": str(_load_statuspage_mod().load_shared_sidebar_js()),
+        "__SHARED_WEB_UI_JS__": str(_load_statuspage_mod().load_shared_web_ui_js()),
         "__HEADING__": f"{safe_label} PR status <span>— CI, reviews</span>",
         "__META__": "",
         "__DATA__": json.dumps(empty_payload).replace("</", "<\\/"),
@@ -2539,6 +2541,14 @@ class StatusPageHandler(BaseHTTPRequestHandler):
             self._send_json(200, payload)
             return
 
+        if route == "/geist.woff2":
+            # The font of PiDash. Without its build the page keeps the system font.
+            fonts = sorted(PIDASH_ASSETS_DIR.glob("geist-latin-wght-normal-*.woff2"))
+            if fonts:
+                self._send_bytes(200, "font/woff2", fonts[0].read_bytes())
+            else:
+                self._send_json(404, {"error": "font not built"})
+            return
         if route == "/repos.json":
             self.server.prune_stale_targets()
             sessions = _fetch_live_ws_sessions()

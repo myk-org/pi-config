@@ -35,6 +35,7 @@ import {
 } from "@/lib/pidash-ux-helpers";
 import { cn } from "@/lib/utils";
 import { useSidebarWidth } from "@ui/useSidebarWidth.ts";
+import { goToPlace } from "@ui/web-ui.js";
 import type { SessionInfo } from "@/types";
 
 const log = createLogger("App");
@@ -79,6 +80,9 @@ function getBrowserLocationSearch(): string {
 function forgetDeepLink(): void {
   if (parsePidashDeepLink(getBrowserLocationSearch())) window.history?.replaceState(null, "", window.location.pathname);
 }
+
+const OVERVIEW_PLACE = "?view=overview";
+const placeOf = (s: SessionInfo) => `?session=${encodeURIComponent(s.sessionId)}`;
 
 export function App() {
   const { connected, send, onMessage } = useWebSocket("/ws/browser");
@@ -216,18 +220,38 @@ export function App() {
       pendingDeepLinkRef.current = null;
     }
     clearProvisionalDeepLinkTimer();
-    forgetDeepLink();
     followPiRef.current = null;
   }, [clearProvisionalDeepLinkTimer]);
 
+  const shownPlace = overviewOpen ? OVERVIEW_PLACE : session && placeOf(session);
   const selectSession = useCallback((s: SessionInfo) => {
     cancelDeepLink();
+    goToPlace(shownPlace, placeOf(s));
     restoredRef.current = true;
     setOverviewOpen(false);
     // Opening the session that is already watched returns from the overview: close the drawer here too.
     if (typeof window !== "undefined" && window.innerWidth <= 768) setSidebarCollapsed(true);
     watchSession(s);
-  }, [cancelDeepLink, watchSession]);
+  }, [cancelDeepLink, watchSession, shownPlace]);
+  const openOverview = () => {
+    cancelDeepLink();
+    goToPlace(shownPlace, OVERVIEW_PLACE);
+    setOverviewOpen(true);
+    if (isMobileViewport) setSidebarCollapsed(true);
+  };
+
+  // Back and Forward: the address already is the one of the place to show.
+  useEffect(() => {
+    const onBack = () => {
+      const search = getBrowserLocationSearch();
+      const target = matchDeepLinkSession(sessions, parsePidashDeepLink(search));
+      cancelDeepLink();
+      setOverviewOpen(search === OVERVIEW_PLACE);
+      if (target) watchSession(target);
+    };
+    window.addEventListener("popstate", onBack);
+    return () => window.removeEventListener("popstate", onBack);
+  }, [sessions, cancelDeepLink, watchSession]);
 
   const newSessionPis = useMemo(() => newSessionTargets(sessions), [sessions]);
   const beforeNewSessionRef = useRef<SessionInfo | null>(null);
@@ -239,6 +263,7 @@ export function App() {
       ?? newSessionPis[0];
     if (!pi) return;
     cancelDeepLink();
+    forgetDeepLink();
     restoredRef.current = true;
     beforeNewSessionRef.current = session;
     if (!session) setOverviewOpen(true);
@@ -561,7 +586,7 @@ export function App() {
             groupBy={groupBy}
             onGroupBy={setGroupBy}
             overviewOpen={showOverview}
-            onOverview={() => { cancelDeepLink(); setOverviewOpen(true); if (isMobileViewport) setSidebarCollapsed(true); }}
+            onOverview={openOverview}
             onFindSession={() => setShowSwitcher(true)}
             collapsed={false}
             onToggle={() => setSidebarCollapsed(true)}

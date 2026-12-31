@@ -9,11 +9,14 @@ import { cn } from "./lib/utils";
 import { countChangedLines, toPatch, type FileChange, type LineCounts } from "./lib/file-diff";
 import { pierreFileCacheKey } from "./lib/file-cache-key";
 import { createLogger } from "./lib/create-logger";
-import { useDiffSessionController, type RefreshButtonState } from "./lib/diff-session-controller";
+import { parseDeepLinkParams, resolveDeepLinkTarget, useDiffSessionController, type RefreshButtonState } from "./lib/diff-session-controller";
 import { Button } from "@ui/button";
 import { useSidebarWidth } from "@ui/useSidebarWidth.ts";
 import { CopyButton } from "@ui/copy-button";
-import { loadTheme, setTheme, type Theme } from "@ui/theme";
+import { ServiceNav } from "@ui/service-nav";
+import { useTheme } from "@ui/useTheme.ts";
+import { goToPlace, type Theme } from "@ui/web-ui.js";
+import { useServiceUrls } from "./hooks/useServiceUrls";
 import { PILL, SessionList, SessionPicker, sessionTitle } from "./components/SessionPicker";
 import { DEFAULT_VIEW, Segments, TOOL_BUTTON, ViewMenu, type ViewOptions } from "./components/ViewMenu";
 import type { FileDiffData, GitCommit, OpenCommentForm, PiSession, ReviewComment, Worktree } from "./types";
@@ -306,7 +309,8 @@ export function App() {
     diffStyle: typeof window !== "undefined" && window.innerWidth < 768 ? "unified" : "split",
   }));
   const changeView = useCallback((change: Partial<ViewOptions>) => setView((v) => ({ ...v, ...change })), []);
-  const [pageTheme, setPageTheme] = useState<Theme>(loadTheme);
+  const [pageTheme, toggleTheme] = useTheme();
+  const serviceUrls = useServiceUrls(connected);
   const [sidebarOpen, setSidebarOpen] = useState(false);
 
   useEffect(() => {
@@ -315,6 +319,15 @@ export function App() {
     document.addEventListener("keydown", onKey);
     return () => document.removeEventListener("keydown", onKey);
   }, [sidebarOpen]);
+
+  useEffect(() => {
+    const onBack = () => {
+      const target = resolveDeepLinkTarget(sessions, parseDeepLinkParams(window.location.search));
+      if (target) controller.switchSession(target.session);
+    };
+    window.addEventListener("popstate", onBack);
+    return () => window.removeEventListener("popstate", onBack);
+  }, [sessions, controller]);
 
   const scrollRef = useRef<HTMLDivElement>(null);
   const sidebar = useSidebarWidth();
@@ -397,8 +410,9 @@ export function App() {
   const selectSession = (next: PiSession) => {
     setSidebarOpen(false);
     controller.switchSession(next);
-    // A reload stays on the chosen session.
-    window.history?.replaceState(null, "", `?session=${encodeURIComponent(next.sessionId)}`);
+    // A reload stays on the chosen session, and Back returns to the one before.
+    const placeOf = (s: PiSession) => `?session=${encodeURIComponent(s.sessionId)}`;
+    goToPlace(activeSession && placeOf(activeSession), placeOf(next));
   };
   const publishText = `Publish ${comments.length} comment${comments.length === 1 ? "" : "s"}`;
 
@@ -417,7 +431,10 @@ export function App() {
         )}
         style={{ "--sidebar-width": `${sidebar.width}px` } as React.CSSProperties}
       >
-        <div className="flex items-center gap-2 px-3.5 pb-2 pt-3.5">
+        <div className="px-2.5 pt-2.5">
+          <ServiceNav current="pidiff" urls={serviceUrls} session={activeSession?.sessionId} worktree={activeWorktree?.path ?? activeSession?.cwd} />
+        </div>
+        <div className="flex items-center gap-2 px-3.5 pb-2 pt-2.5">
           <span className="text-[15px] font-semibold">PiDiff</span>
           <span className={cn("text-[11px] font-medium", connected ? "text-green-700 dark:text-green-400" : "text-red-700 dark:text-red-400")}>
             ● {connected ? "connected" : "disconnected"}
@@ -500,13 +517,9 @@ export function App() {
         <div className="flex justify-end border-t border-sidebar-border px-2.5 py-2">
           <button
             type="button"
-            title={pageTheme === "dark" ? "Switch to light" : "Switch to dark"}
-            aria-label={pageTheme === "dark" ? "Switch to light" : "Switch to dark"}
-            onClick={() => {
-              const next: Theme = pageTheme === "dark" ? "light" : "dark";
-              setTheme(next);
-              setPageTheme(next);
-            }}
+            title={pageTheme === "dark" ? "Switch to light theme" : "Switch to dark theme"}
+            aria-label={pageTheme === "dark" ? "Switch to light theme" : "Switch to dark theme"}
+            onClick={toggleTheme}
             className="grid size-8 cursor-pointer place-items-center rounded-lg text-muted-foreground hover:bg-accent hover:text-foreground"
           >
             {pageTheme === "dark" ? <Sun className="size-4" /> : <Moon className="size-4" />}

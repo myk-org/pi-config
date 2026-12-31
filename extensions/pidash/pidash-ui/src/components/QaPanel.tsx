@@ -405,6 +405,7 @@ export function QaPanel({ sendCmd, onMessage, notify }: Props) {
                       <div className="flex items-center gap-1 shrink-0">
                         <CopyButton
                           text={formatQuote(pair.answerTitle)}
+                          label="Copy quote"
                           title="Copy quote prefix"
                           onCopied={() => notify("Copied quote prefix")}
                         />
@@ -454,6 +455,7 @@ export function QaPanel({ sendCmd, onMessage, notify }: Props) {
                             </span>
                             <CopyButton
                               text={formatQuote(sec.label)}
+                              label="Copy quote"
                               title={`Copy quote for section ${sec.index}`}
                               onCopied={() => notify(`Copied section ${sec.index} quote`)}
                             />

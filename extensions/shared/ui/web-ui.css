@@ -1,0 +1,14 @@
+/* Looks of what web-ui.js draws in PiDash, PiDiff and the Status Page. */
+.pi-services {
+  display: flex; gap: 2px; padding: 3px; border-radius: 10px; min-width: 0;
+  background: var(--secondary); font: 500 12px/1.4 'Geist Variable', system-ui, sans-serif;
+}
+.pi-services a {
+  flex: 1 1 0; min-width: 0; padding: 4px 6px; border-radius: 7px; text-align: center;
+  color: var(--muted-foreground); text-decoration: none;
+}
+.pi-services a[href]:hover { color: var(--foreground); }
+.pi-services a[aria-current] { background: var(--card); color: var(--foreground); box-shadow: 0 0 0 1px var(--border); }
+.pi-services a[aria-disabled] { opacity: .45; cursor: not-allowed; }
+.pi-services a:focus-visible { outline: 2px solid var(--ring); outline-offset: 1px; }
+@media (max-width: 768px) { .pi-services a { padding: 9px 6px; } }

@@ -1,6 +1,6 @@
 import { createRoot } from "react-dom/client";
 import { App } from "./App";
-import { applyTheme, loadTheme } from "@ui/theme";
+import { applyTheme, loadTheme } from "@ui/web-ui.js";
 import { createLogger } from "./lib/create-logger";
 import "./styles.css";
 
