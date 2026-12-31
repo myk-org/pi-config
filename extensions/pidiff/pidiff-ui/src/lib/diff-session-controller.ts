@@ -193,7 +193,7 @@ export function parseDeepLinkParams(search?: string): DeepLinkParams | null {
   }
 }
 
-/** `?view=sessions` (from the PiDash overview) shows all sessions and opens none. */
+/** `?view=sessions` shows all sessions and opens none. */
 export function wantsSessionList(search?: string): boolean {
   return new URLSearchParams(search ?? "").get("view") === "sessions";
 }

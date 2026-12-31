@@ -1,13 +1,36 @@
 /** The download of the Claude Agent SDK. npm is a stand-in that writes tiny packages. */
 import assert from "node:assert/strict";
 import * as fs from "node:fs";
+import { registerHooks } from "node:module";
+import * as os from "node:os";
 import * as path from "node:path";
 import { describe, it } from "node:test";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import { hasStandalonePackage, loginMarker } from "../../../extensions/claude-sdk/environment.js";
 import { createLogger } from "../../../extensions/shared/logger.js";
 import { type ChatModelConfig, createModelCache } from "../../../extensions/shared/plan-provider.js";
 import { type RunNpm, SDK_PACKAGES, SdkRuntime } from "../../../extensions/claude-sdk/runtime.js";
-import { makeTempDir } from "../helpers/temp-dirs.js";
+import { useMemoryFileSystem } from "../helpers/memory-file-system.js";
+import manifest from "../../../package.json" with { type: "json" };
+
+useMemoryFileSystem();
+
+const makeTempDir = (prefix: string) => fs.mkdtempSync(path.join(os.tmpdir(), prefix));
+
+/** Node loads modules without `fs`, so the downloaded ones are handed to it. */
+const DOWNLOADED = pathToFileURL(path.join(os.tmpdir(), "claude-runtime-")).href;
+registerHooks({
+  resolve(specifier, context, next) {
+    if (specifier.startsWith(DOWNLOADED)) return { url: specifier, shortCircuit: true };
+    if (!context.parentURL?.startsWith(DOWNLOADED)) return next(specifier, context);
+    const found = path.join(path.dirname(fileURLToPath(context.parentURL)), "node_modules", specifier);
+    return { url: pathToFileURL(fs.statSync(found).isDirectory() ? path.join(found, "index.js") : found).href, shortCircuit: true };
+  },
+  load(url, context, next) {
+    if (!url.startsWith(DOWNLOADED)) return next(url, context);
+    return { format: "module", source: fs.readFileSync(fileURLToPath(url), "utf8"), shortCircuit: true };
+  },
+});
 
 const MODULES: Record<string, [string, string]> = {
   "@anthropic-ai/claude-agent-sdk": ["index.js", "export const query = 'query';"],
@@ -23,7 +46,6 @@ function fakeNpm() {
       const dir = path.join(cwd, "node_modules", name);
       fs.mkdirSync(dir, { recursive: true });
       fs.writeFileSync(path.join(dir, file), source);
-      if (!name.endsWith("server")) fs.writeFileSync(path.join(dir, "package.json"), JSON.stringify({ type: "module" }));
     }
   };
   return { calls, run };
@@ -38,7 +60,7 @@ describe("SDK download", () => {
   });
 
   it("pins the versions of the dev dependencies", () => {
-    const { devDependencies } = JSON.parse(fs.readFileSync("package.json", "utf8"));
+    const devDependencies: Record<string, string> = manifest.devDependencies;
     for (const [name, version] of Object.entries(SDK_PACKAGES)) assert.equal(devDependencies[name], version, name);
   });
 

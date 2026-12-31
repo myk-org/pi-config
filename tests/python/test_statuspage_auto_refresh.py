@@ -870,24 +870,23 @@ def test_verify_statuspage_passes_with_auto_refresh_chip(tmp_path: Path, monkeyp
 
 
 def test_statuspage_meta_actions_places_auto_refresh_chip_last() -> None:
-    """#status-meta-actions ends with the auto-refresh chip; runtime chips start hidden."""
+    """#status-meta-actions ends with the auto-refresh chip; the chip starts hidden."""
     html = (STATUSPAGE_DIR / "statuspage.html").read_text(encoding="utf-8")
 
     actions_at = html.index('id="status-meta-actions"') + len('id="status-meta-actions"')
     actions = html[actions_at : html.index("</div>", actions_at)]
-    assert re.findall(r'id="([^"]+)"', actions) == ["refresh", "pidash-link", "auto-refresh-status"]
+    assert re.findall(r'id="([^"]+)"', actions) == ["refresh", "auto-refresh-status"]
 
-    for el_id in ("pidash-link", "auto-refresh-status"):
-        tag_at = html.index(f'id="{el_id}"')
-        tag = html[html.rindex("<", 0, tag_at) : html.index(">", tag_at)]
-        assert "display:none" in tag, f"#{el_id} must start hidden, got: {tag}"
+    tag_at = html.index('id="auto-refresh-status"')
+    tag = html[html.rindex("<", 0, tag_at) : html.index(">", tag_at)]
+    assert "display:none" in tag, f"the chip must start hidden, got: {tag}"
 
 
 def test_statuspage_meta_actions_normalizes_shared_chip_css() -> None:
     """Header action chips share one normalized CSS rule and keep state classes."""
     html = (STATUSPAGE_DIR / "statuspage.html").read_text(encoding="utf-8")
 
-    shared = re.search(r"#refresh, #pidash-link, \.auto-refresh-chip \{([^}]*)\}", html)
+    shared = re.search(r"#refresh, \.auto-refresh-chip \{([^}]*)\}", html)
     assert shared is not None
     body = re.sub(r"\s+", " ", shared.group(1)).strip()
     for decl in (

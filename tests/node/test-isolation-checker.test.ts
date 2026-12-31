@@ -905,3 +905,23 @@ describe("test-isolation static checker (scripts/check-test-isolation.mjs, #1627
     assert.match(failCapture.getStderr(), /tests\/node\/b\.test\.ts:1: \[hardcoded-home-path\]/);
   });
 });
+
+describe("folders whose tests run in memory (#2387)", () => {
+  const rules = (source: string, file = "tests/node/statuspage/a.test.ts") => checkSource(file, source).map((v) => `${v.line} ${v.rule}`);
+  const RULE = RULES.REAL_RESOURCE_IN_MEMORY_AREA;
+
+  it("refuses real files, programs and ports there", () => {
+    for (const load of [
+      'import fs from "node:fs";', 'import * as fs from "fs";', 'import { writeFileSync } from "node:fs";', 'import { mkdtemp } from "node:fs/promises";',
+      'import {\n  readFileSync,\n  rmSync,\n} from "node:fs";', 'import { spawn } from "node:child_process";', 'const fs = await import("node:fs");', 'const fs = require("fs");',
+    ]) assert.deepEqual(rules(load), [`1 ${RULE}`], load);
+    assert.deepEqual(rules("useMemoryFileSystem();\nserver.listen(0);"), [`2 ${RULE}`]);
+  });
+
+  it("allows the fake file system, reading sources, types, and other folders", () => {
+    assert.deepEqual(rules('import fs from "node:fs";\nuseMemoryFileSystem();'), []);
+    assert.deepEqual(rules('import { readFileSync, readdirSync } from "node:fs";'), []);
+    assert.deepEqual(rules('import type { Stats } from "node:fs";'), []);
+    assert.deepEqual(rules('import fs from "node:fs";', "tests/node/coms/a.test.ts"), []);
+  });
+});
