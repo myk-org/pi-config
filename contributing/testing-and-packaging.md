@@ -5,11 +5,14 @@ invariants, and local docs preview.
 
 ## Workspace Test Suites & Sidecar Checks
 
-- **Core suites:** `tox`, `uv run --group tests pytest`, `npx tsx --test tests/node/**/*.test.ts`, and
+- **Core suites:** `tox`, `uv run --group tests pytest`,
+  `node scripts/run-guarded-tests.mjs node --import tsx --test --test-concurrency=4 "tests/node/**/*.test.ts"`, and
   `npm run typecheck` (strict across all 8 TypeScript projects including `tests/node/**/*.ts` via
   `tsconfig.tests.json`; test-only: `npm run typecheck:tests`).
 - **pi-sidecar (`packages/pi-sidecar/`):** Required whenever changing `extensions/{providers,shared}/`:
-  run `npx tsx --test packages/pi-sidecar/tests/test_ts/*.test.ts`, preserve shared types and re-exports
+  run
+  `node scripts/run-guarded-tests.mjs node --import tsx --test --test-concurrency=4 "packages/pi-sidecar/tests/test_ts/*.test.ts"`,
+  preserve shared types and re-exports
   consumed by `packages/pi-sidecar/src/sessions.ts`, and run `.pi/skills/sidecar-test/` before release.
   Full HTTP and Python API contracts live in `packages/pi-sidecar/README.md`,
   `packages/pi-sidecar/CONSUMER-GUIDE.md`, and `docs/pi-sidecar.md`.
@@ -25,6 +28,13 @@ No test suite may depend on ambient environment variables for asserted behavior:
 - Assert `assert.ok(tool)` immediately after registration.
 - Never wrap async test bodies in `withSubagentChildEnv`.
 - Cover `PI_SUBAGENT_CHILD=1` behavior in its own dedicated test.
+
+### Test files must end on their own
+
+Never run the tests with `--test-force-exit`: a test process then exits before all its results are sent, and the run passes without them.
+`scripts/run-guarded-tests.mjs` refuses the option, and a test file that exits with unsent results for another reason (such as `process.exit()`) fails.
+When a test file does not end, close what keeps it open (a timer, a server, a child process).
+The guarded run stops after 20 minutes and names the test files that still run.
 
 ### Mechanical Test Isolation
 
