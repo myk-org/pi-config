@@ -720,14 +720,14 @@ describe("pidash loopback /api/* surface", () => {
     fs.writeFileSync(
       path.join(projDir, ".pi", "pi-config-settings.json"),
       JSON.stringify({
-        outside_cwd_allowlist: ["/srv/shared", "/srv/project-x"],
+        dangerous_command_allowlist: ["/srv/shared", "/srv/project-x"],
         restricted_folders: ["/rf/project-x"],
       }),
       "utf8",
     );
     fs.writeFileSync(
       globalSettingsFile,
-      JSON.stringify({ outside_cwd_allowlist: ["/srv/shared", "/srv/global-a"], restricted_folders: ["/rf/global-a"] }),
+      JSON.stringify({ dangerous_command_allowlist: ["/srv/shared", "/srv/global-a"], restricted_folders: ["/rf/global-a"] }),
       "utf8",
     );
     clearSettingsCache();
@@ -736,7 +736,7 @@ describe("pidash loopback /api/* surface", () => {
     try {
       // Untracked project: unioned effective + P+G source for both keys
       const res = (await invokeRouter(router, { urlPath: settingsUrl() })).response.json();
-      const oca = res.settings.find((s: any) => s.key === "outside_cwd_allowlist");
+      const oca = res.settings.find((s: any) => s.key === "dangerous_command_allowlist");
       assert.equal(oca.source, "P+G");
       assert.deepEqual(oca.effective, ["/srv/shared", "/srv/global-a", "/srv/project-x"]);
       const rf = res.settings.find((s: any) => s.key === "restricted_folders");
@@ -745,13 +745,13 @@ describe("pidash loopback /api/* surface", () => {
 
       // only_overrides=true keeps P+G entries
       const ov = (await invokeRouter(router, { urlPath: settingsUrl("&only_overrides=true") })).response.json();
-      assert.ok(ov.settings.some((s: any) => s.key === "outside_cwd_allowlist" && s.source === "P+G"));
+      assert.ok(ov.settings.some((s: any) => s.key === "dangerous_command_allowlist" && s.source === "P+G"));
 
       // Tracked project file: trust-gated allowlist excluded from effective; restricted_folders stays unioned
       execFileSync("git", ["add", ".pi/pi-config-settings.json"], { cwd: projDir, env: isolatedGitEnv(), stdio: "ignore" });
       clearTrackedSettingsCache();
       const tracked = (await invokeRouter(router, { urlPath: settingsUrl() })).response.json();
-      const toca = tracked.settings.find((s: any) => s.key === "outside_cwd_allowlist");
+      const toca = tracked.settings.find((s: any) => s.key === "dangerous_command_allowlist");
       assert.equal(toca.source, "G");
       assert.deepEqual(toca.effective, ["/srv/shared", "/srv/global-a"]);
       const trf = tracked.settings.find((s: any) => s.key === "restricted_folders");
@@ -763,10 +763,10 @@ describe("pidash loopback /api/* surface", () => {
       clearSettingsCache();
       clearTrackedSettingsCache();
       const ovTracked = (await invokeRouter(router, { urlPath: settingsUrl("&only_overrides=true") })).response.json();
-      assert.equal(ovTracked.settings.some((s: any) => s.key === "outside_cwd_allowlist"), false);
+      assert.equal(ovTracked.settings.some((s: any) => s.key === "dangerous_command_allowlist"), false);
       assert.equal(ovTracked.settings.find((s: any) => s.key === "restricted_folders")?.source, "P+G");
       const dSource = (await invokeRouter(router, { urlPath: settingsUrl() })).response.json();
-      assert.equal(dSource.settings.find((s: any) => s.key === "outside_cwd_allowlist")?.source, "D");
+      assert.equal(dSource.settings.find((s: any) => s.key === "dangerous_command_allowlist")?.source, "D");
     } finally {
       clearTrackedSettingsCache();
       clearSettingsCache();

@@ -152,7 +152,7 @@ export function hasRequireBeforeWork(content: string): boolean {
 /**
  * Compute the 1-indexed instruction line range for a skill file.
  *
- * Splits on `"\n"` to match Pi's `read` tool and `cwd-boundary.ts`. Returns
+ * Splits on `"\n"` to match Pi's `read` tool. Returns
  * `{ totalLines, bodyStartLine }` where `bodyStartLine` is the first non-empty
  * 1-indexed line after the closing frontmatter `---` delimiter (or `1` when
  * there is no frontmatter or all lines after `---` are blank), or `null` on

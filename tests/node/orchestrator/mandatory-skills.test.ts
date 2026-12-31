@@ -30,6 +30,7 @@ import {
 import { getPiLogPath, setLogLevelPin } from "../../../extensions/shared/file-logger.js";
 import { checkDelegatedTaskGuard, setDelegatedTaskGuard } from "../../../extensions/shared/delegated-task-guard.js";
 import { isolatedGitEnv } from "../helpers/isolated-env.js";
+import { stubFileSystem } from "../helpers/stub-file-system.js";
 import { makeTempDir } from "../helpers/temp-dirs.js";
 import { withSubagentChildEnv, withSupervisedComsPeerEnv } from "../helpers/subagent-env.js";
 
@@ -448,6 +449,24 @@ describe("registerMandatorySkills", () => {
     emit("tool_result", { toolName: "read", toolCallId: "rc-fallback", isError: false }, { cwd });
 
     assert.equal(emit("tool_call", { toolName: "edit", toolCallId: "tc-after", input: { path: "src/c.ts" } }, { cwd }), undefined);
+  });
+
+  it("keeps the gate locked when the skill is replaced while it is read", (t) => {
+    const cwd = "/home/dev/project";
+    const skillPath = `${cwd}/.pi/skills/team-workflow/SKILL.md`;
+    const files: Record<string, string> = { [skillPath]: requiredSkillContent("team-workflow") };
+    stubFileSystem(t, {}, files);
+    const { pi, emit } = createMockPi(() => [makeSkillCommand("team-workflow", skillPath)]);
+    registerParent(pi);
+    const read = (id: string, meanwhile = () => {}) => {
+      emit("tool_call", { toolName: "read", toolCallId: id, input: { path: skillPath } }, { cwd });
+      meanwhile();
+      emit("tool_result", { toolName: "read", toolCallId: id, input: { path: skillPath }, isError: false }, { cwd });
+      return emit("tool_call", { toolName: "edit", toolCallId: `edit-${id}`, input: { path: "src/a.ts" } }, { cwd });
+    };
+
+    assert.equal(read("old", () => { files[skillPath] += "New rule.\n"; })?.block, true);
+    assert.equal(read("new"), undefined);
   });
 
   it("keeps gate locked when read tool_result reports an error", () => {

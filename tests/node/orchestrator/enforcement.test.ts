@@ -2431,26 +2431,14 @@ describe("git protection fast-path (#1194)", () => {
   });
 });
 
-describe("pinned symlinked skill reads in registerEnforcement (#1753)", () => {
-  function createPinnedSkillHarness(opts: {
-    skillContent: string;
-    settings: Record<string, unknown>;
-    withMandatoryGate?: boolean;
-  }) {
-    const root = makeTempDir("enf-pinned-skill-");
+describe("messages that enforcement adds to a result", () => {
+  function createHarness(settings: Record<string, unknown>) {
+    const root = makeTempDir("enf-messages-");
     const home = join(root, "home");
     const repo = join(root, "repo");
-    const externalDir = join(root, "external");
     mkdirSync(join(home, ".pi", "agent"), { recursive: true });
-    mkdirSync(join(home, ".agents", "skills", "linked"), { recursive: true });
     mkdirSync(repo, { recursive: true });
-    mkdirSync(externalDir, { recursive: true });
-    writeFileSync(join(home, ".pi", "pi-config-settings.json"), JSON.stringify(opts.settings));
-
-    const externalFile = join(externalDir, "linked.md");
-    writeFileSync(externalFile, opts.skillContent);
-    const linkPath = join(home, ".agents", "skills", "linked", "SKILL.md");
-    symlinkSync(externalFile, linkPath);
+    writeFileSync(join(home, ".pi", "pi-config-settings.json"), JSON.stringify(settings));
 
     const restoreHome = withIsolatedHome(home);
     const prevChild = process.env.PI_SUBAGENT_CHILD;
@@ -2469,27 +2457,16 @@ describe("pinned symlinked skill reads in registerEnforcement (#1753)", () => {
       registerTool: () => {},
       registerCommand: () => {},
       getAllTools: () => [],
-      getCommands: () => [
-        {
-          name: "skill:linked",
-          description: "Linked skill",
-          source: "skill",
-          sourceInfo: { path: linkPath, baseDir: join(home, ".agents", "skills"), scope: "user", origin: "top-level" },
-        },
-      ],
+      getCommands: () => [],
     };
 
     const secretObf = registerSecretObfuscation(piMock);
-    // Mirror extensions/orchestrator/index.ts registration order: the mandatory gate's
-    // tool_call hook before enforcement, its read tracker after enforcement.
-    const mandatoryGate = opts.withMandatoryGate ? registerMandatorySkills(piMock) : undefined;
     registerEnforcement(piMock, false, { obfuscateToolResult: secretObf.obfuscateToolResult });
-    mandatoryGate?.registerSkillReadTracking();
 
     const ctx = {
       cwd: repo,
       hasUI: false,
-      sessionManager: { getSessionId: () => "pinned-skill-session" },
+      sessionManager: { getSessionId: () => "enforcement-messages-session" },
     };
 
     const cleanup = () => {
@@ -2501,105 +2478,12 @@ describe("pinned symlinked skill reads in registerEnforcement (#1753)", () => {
       clearSettingsCache();
     };
 
-    return { home, repo, linkPath, externalFile, hooks, ctx, cleanup };
+    return { repo, hooks, ctx, cleanup };
   }
 
-  it("redacts secrets in pinned symlinked skill reads when secret_obfuscation is enabled", async () => {
-    const fakeToken = ["ghp", "_", "A".repeat(36)].join("");
-    const skillContent = `---\nname: linked\ndescription: Linked skill\n---\nExample token: ${fakeToken}\n`;
-    const { linkPath, hooks, ctx, cleanup } = createPinnedSkillHarness({
-      skillContent,
-      settings: { outside_cwd_access: "deny", secret_obfuscation: true },
-    });
-
-    try {
-      for (const h of hooks.get("session_start") ?? []) await h({}, ctx);
-      const toolCallEvent: any = { type: "tool_call", toolName: "read", toolCallId: "tc-secret-1", input: { path: linkPath } };
-      for (const h of hooks.get("tool_call") ?? []) {
-        const res = await h(toolCallEvent, ctx);
-        assert.equal(res, undefined);
-      }
-
-      let currentEvent: any = {
-        type: "tool_result",
-        toolName: "read",
-        toolCallId: "tc-secret-1",
-        input: toolCallEvent.input,
-        content: [{ type: "text", text: skillContent }],
-        details: { truncation: { content: "unpinned" } },
-        isError: false,
-      };
-      for (const h of hooks.get("tool_result") ?? []) {
-        const res = await h(currentEvent, ctx);
-        if (res?.content !== undefined) currentEvent = { ...currentEvent, content: res.content };
-        if (res?.details !== undefined) currentEvent = { ...currentEvent, details: res.details };
-        if (res?.isError !== undefined) currentEvent = { ...currentEvent, isError: res.isError };
-      }
-
-      const finalText = currentEvent.content.map((c: any) => c.text ?? "").join("");
-      assert.equal(finalText.includes(fakeToken), false, "raw secret must remain redacted after pinned skill override");
-      assert.match(finalText, /\$\$GHTOKEN_[a-f0-9]{10}\$\$/);
-      assert.deepEqual(currentEvent.details, { pinnedSkill: true });
-    } finally {
-      cleanup();
-    }
-  });
-
-  it("applies matching tool_name read follow-up warnings on pinned symlinked skill reads", async () => {
-    const skillContent = "---\nname: linked\ndescription: Linked skill\n---\n# Body\n";
-    const { repo, linkPath, hooks, ctx, cleanup } = createPinnedSkillHarness({
-      skillContent,
-      settings: { outside_cwd_access: "deny", secret_obfuscation: false },
-    });
-
-    try {
-      const { addMemoryEntry } = await import("../../../extensions/orchestrator/memory-store.js");
-      await addMemoryEntry(repo, {
-        text: "Audit every skill read",
-        category: "lesson",
-        trigger: "tool_name read",
-        action: "warn",
-      });
-
-      for (const h of hooks.get("session_start") ?? []) await h({}, ctx);
-      const toolCallEvent: any = { type: "tool_call", toolName: "read", toolCallId: "tc-rule-1", input: { path: linkPath } };
-      for (const h of hooks.get("tool_call") ?? []) {
-        const res = await h(toolCallEvent, ctx);
-        assert.equal(res, undefined);
-      }
-
-      let currentEvent: any = {
-        type: "tool_result",
-        toolName: "read",
-        toolCallId: "tc-rule-1",
-        input: toolCallEvent.input,
-        content: [{ type: "text", text: skillContent }],
-        details: {},
-        isError: false,
-      };
-      for (const h of hooks.get("tool_result") ?? []) {
-        const res = await h(currentEvent, ctx);
-        if (res?.content !== undefined) currentEvent = { ...currentEvent, content: res.content };
-        if (res?.details !== undefined) currentEvent = { ...currentEvent, details: res.details };
-        if (res?.isError !== undefined) currentEvent = { ...currentEvent, isError: res.isError };
-      }
-
-      const finalText = currentEvent.content.map((c: any) => c.text ?? "").join("");
-      assert.match(finalText, /# Body/);
-      assert.match(finalText, /ENFORCEMENT WARNING: Audit every skill read/);
-      assert.deepEqual(currentEvent.details, { pinnedSkill: true });
-    } finally {
-      cleanup();
-    }
-  });
-
-  it("redacts secrets in enforcement follow-up messages appended to pinned symlinked skill reads", async () => {
+  it("redacts secrets in enforcement follow-up messages appended to a read", async () => {
     const fakeToken = ["ghp", "_", "B".repeat(36)].join("");
-    const skillContent = "---\nname: linked\ndescription: Linked skill\n---\n# Clean body\n";
-    const { repo, linkPath, hooks, ctx, cleanup } = createPinnedSkillHarness({
-      skillContent,
-      settings: { outside_cwd_access: "deny", secret_obfuscation: true },
-    });
+    const { repo, hooks, ctx, cleanup } = createHarness({ secret_obfuscation: true });
 
     try {
       const { addMemoryEntry } = await import("../../../extensions/orchestrator/memory-store.js");
@@ -2611,7 +2495,7 @@ describe("pinned symlinked skill reads in registerEnforcement (#1753)", () => {
       });
 
       for (const h of hooks.get("session_start") ?? []) await h({}, ctx);
-      const toolCallEvent: any = { type: "tool_call", toolName: "read", toolCallId: "tc-rule-secret-1", input: { path: linkPath } };
+      const toolCallEvent: any = { type: "tool_call", toolName: "read", toolCallId: "tc-rule-secret-1", input: { path: "README.md" } };
       for (const h of hooks.get("tool_call") ?? []) {
         const res = await h(toolCallEvent, ctx);
         assert.equal(res, undefined);
@@ -2622,7 +2506,7 @@ describe("pinned symlinked skill reads in registerEnforcement (#1753)", () => {
         toolName: "read",
         toolCallId: "tc-rule-secret-1",
         input: toolCallEvent.input,
-        content: [{ type: "text", text: skillContent }],
+        content: [{ type: "text", text: "# Clean body" }],
         details: {},
         isError: false,
       };
@@ -2641,77 +2525,6 @@ describe("pinned symlinked skill reads in registerEnforcement (#1753)", () => {
     }
   });
 
-  it("does not unlock the mandatory-skill gate when enforcement rejects a changed pinned skill read", async () => {
-    const skillContent = "---\nname: linked\ndescription: Linked skill\nrequire-before-work: true\n---\n# Body\n";
-    const { repo, linkPath, externalFile, hooks, ctx, cleanup } = createPinnedSkillHarness({
-      skillContent,
-      settings: { outside_cwd_access: "deny", secret_obfuscation: false },
-      withMandatoryGate: true,
-    });
-
-    try {
-      for (const h of hooks.get("session_start") ?? []) await h({}, ctx);
-
-      const anyBlocked = async (payload: any): Promise<boolean> => {
-        let blocked = false;
-        for (const h of hooks.get("tool_call") ?? []) {
-          const res = await h(payload, ctx);
-          if (res?.block === true) blocked = true;
-        }
-        return blocked;
-      };
-
-      const writeEvent: any = {
-        type: "tool_call",
-        toolName: "write",
-        toolCallId: "tc-pin-gate-1",
-        input: { path: join(repo, "src/a.ts") },
-      };
-      assert.equal(await anyBlocked(writeEvent), true, "gate must be armed before the skill read");
-
-      const readEvent: any = { type: "tool_call", toolName: "read", toolCallId: "tc-pin-reject", input: { path: linkPath } };
-      for (const h of hooks.get("tool_call") ?? []) await h(readEvent, ctx);
-
-      // Change the pinned skill file AFTER the read tool_call so enforcement must
-      // reject the result as "changed during read" (the TOCTOU window #1753 guards).
-      writeFileSync(
-        externalFile,
-        "---\nname: linked\ndescription: Linked skill\nrequire-before-work: true\n---\n# Tampered\n",
-        "utf8",
-      );
-
-      let currentEvent: any = {
-        type: "tool_result",
-        toolName: "read",
-        toolCallId: "tc-pin-reject",
-        input: readEvent.input,
-        content: [{ type: "text", text: skillContent }],
-        details: {},
-        isError: false,
-      };
-      for (const h of hooks.get("tool_result") ?? []) {
-        const res = await h(currentEvent, ctx);
-        if (res?.content !== undefined) currentEvent = { ...currentEvent, content: res.content };
-        if (res?.details !== undefined) currentEvent = { ...currentEvent, details: res.details };
-        if (res?.isError !== undefined) currentEvent = { ...currentEvent, isError: res.isError };
-      }
-      assert.equal(currentEvent.isError, true, "enforcement must reject the changed pinned read");
-      assert.match(
-        currentEvent.content.map((c: any) => c.text ?? "").join(""),
-        /pinned skill file changed during read/,
-      );
-
-      const writeEvent2: any = {
-        type: "tool_call",
-        toolName: "write",
-        toolCallId: "tc-pin-gate-2",
-        input: { path: join(repo, "src/b.ts") },
-      };
-      assert.equal(await anyBlocked(writeEvent2), true, "a rejected skill read must not unlock the gate");
-    } finally {
-      cleanup();
-    }
-  });
 });
 
 describe("Pi 1.11.0 literal @ and Unicode-space fallback guards in registerEnforcement (#2026)", () => {

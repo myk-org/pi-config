@@ -16,7 +16,6 @@
  */
 
 import * as crypto from "node:crypto";
-import * as path from "node:path";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { hasInteractiveTui } from "../shared/live-ctx.js";
 import { createLogger } from "../shared/logger.js";
@@ -43,12 +42,6 @@ import {
   type SelectPersistAllowlist,
   type SelectPersistResult,
 } from "./bash-policy.js";
-import {
-  addOutsideCwdAllowlistEntry,
-  CWD_CHOICE_ALWAYS_ALLOW_DIR,
-  CWD_CHOICE_ALWAYS_ALLOW_PATH,
-  CWD_CHOICE_ALWAYS_ALLOW_SYMLINK,
-} from "./cwd-boundary.js";
 import { ALLOWLIST_SETTING_KEYS, type AllowlistSettingKey } from "./settings-authority.js";
 import { CONFIRM_BRIDGE_URL_ENV, CONFIRM_BRIDGE_TOKEN_ENV } from "./subagent-child-spec.js";
 
@@ -176,62 +169,36 @@ interface ParsedPermanentOptionLabel {
   batchOnly: boolean;
   /** Displayed statement label suffix (when option is `Always allow (...): <label>`). */
   displayedCommandLabel?: string;
-  /** For `outside_cwd_allowlist`, whether `path.dirname(target)` is permitted (Directory option only). */
-  allowParentDir: boolean;
 }
 
 /**
  * Validate that a mapped option label explicitly promises permanent allowlist
- * persistence for `key` and return its required scope and matching rules.
+ * persistence and return its required scope and matching rules.
  * Rejects run-once, session-only, deny, and unrecognized labels fail-closed.
  */
-function parsePermanentApprovalOptionLabel(
-  key: AllowlistSettingKey,
-  optLabel: string,
-): ParsedPermanentOptionLabel | null {
-  if (key === "dangerous_command_allowlist") {
-    if (optLabel === DANGEROUS_PROJECT_SINGLE_EXACT) {
-      return { expectedScope: "project", batchOnly: false, allowParentDir: false };
-    }
-    if (optLabel === DANGEROUS_GLOBAL_SINGLE_EXACT) {
-      return { expectedScope: "global", batchOnly: false, allowParentDir: false };
-    }
-    if (optLabel.startsWith(DANGEROUS_PROJECT_SINGLE_PREFIX)) {
-      const suffix = optLabel.slice(DANGEROUS_PROJECT_SINGLE_PREFIX.length);
-      if (!suffix.trim()) return null;
-      return { expectedScope: "project", batchOnly: false, displayedCommandLabel: suffix, allowParentDir: false };
-    }
-    if (optLabel.startsWith(DANGEROUS_GLOBAL_SINGLE_PREFIX)) {
-      const suffix = optLabel.slice(DANGEROUS_GLOBAL_SINGLE_PREFIX.length);
-      if (!suffix.trim()) return null;
-      return { expectedScope: "global", batchOnly: false, displayedCommandLabel: suffix, allowParentDir: false };
-    }
-    if (optLabel === DANGEROUS_PROJECT_BATCH_EXACT) {
-      return { expectedScope: "project", batchOnly: true, allowParentDir: false };
-    }
-    if (optLabel === DANGEROUS_GLOBAL_BATCH_EXACT) {
-      return { expectedScope: "global", batchOnly: true, allowParentDir: false };
-    }
-    return null;
+function parsePermanentApprovalOptionLabel(optLabel: string): ParsedPermanentOptionLabel | null {
+  if (optLabel === DANGEROUS_PROJECT_SINGLE_EXACT) {
+    return { expectedScope: "project", batchOnly: false };
   }
-
-  if (key === "outside_cwd_allowlist") {
-    if (optLabel === CWD_CHOICE_ALWAYS_ALLOW_PATH) {
-      return { batchOnly: false, allowParentDir: false };
-    }
-    if (optLabel === CWD_CHOICE_ALWAYS_ALLOW_DIR) {
-      return { batchOnly: false, allowParentDir: true };
-    }
-    return null;
+  if (optLabel === DANGEROUS_GLOBAL_SINGLE_EXACT) {
+    return { expectedScope: "global", batchOnly: false };
   }
-
-  if (key === "outside_symlinks_cwd_allowlist") {
-    if (optLabel === CWD_CHOICE_ALWAYS_ALLOW_SYMLINK) {
-      return { batchOnly: false, allowParentDir: false };
-    }
-    return null;
+  if (optLabel.startsWith(DANGEROUS_PROJECT_SINGLE_PREFIX)) {
+    const suffix = optLabel.slice(DANGEROUS_PROJECT_SINGLE_PREFIX.length);
+    if (!suffix.trim()) return null;
+    return { expectedScope: "project", batchOnly: false, displayedCommandLabel: suffix };
   }
-
+  if (optLabel.startsWith(DANGEROUS_GLOBAL_SINGLE_PREFIX)) {
+    const suffix = optLabel.slice(DANGEROUS_GLOBAL_SINGLE_PREFIX.length);
+    if (!suffix.trim()) return null;
+    return { expectedScope: "global", batchOnly: false, displayedCommandLabel: suffix };
+  }
+  if (optLabel === DANGEROUS_PROJECT_BATCH_EXACT) {
+    return { expectedScope: "project", batchOnly: true };
+  }
+  if (optLabel === DANGEROUS_GLOBAL_BATCH_EXACT) {
+    return { expectedScope: "global", batchOnly: true };
+  }
   return null;
 }
 
@@ -272,36 +239,16 @@ function commandEntryMatchesOptionLabel(entry: string, displayedLabel: string): 
 /**
  * Verify that an allowlist entry the child asks the parent to persist matches the
  * exact displayed grant shown to the human in the prompt title and option label
- * (prevents command-prefix, parent-directory, and title/entry mismatch spoofing).
+ * (prevents command-prefix and title/entry mismatch spoofing).
  */
 function isAllowlistEntryBoundToPrompt(
-  key: AllowlistSettingKey,
   entry: string,
   rawTitle: string,
   parsedLabel: ParsedPermanentOptionLabel,
 ): boolean {
-  const clean = stripBridgeControlChars(entry, key === "dangerous_command_allowlist");
+  const clean = stripBridgeControlChars(entry, true);
   if (clean !== entry || !clean.trim()) return false;
 
-  if (key === "outside_cwd_allowlist") {
-    const targets: string[] = [];
-    for (const match of rawTitle.matchAll(/^Target:\s+(.+)$/gm)) {
-      if (match[1]) targets.push(match[1].trim());
-    }
-    if (targets.length === 0) return false;
-    return targets.some((t) => entry === t || (parsedLabel.allowParentDir && entry === path.dirname(t)));
-  }
-
-  if (key === "outside_symlinks_cwd_allowlist") {
-    const symlinks: string[] = [];
-    for (const match of rawTitle.matchAll(/^Symlink:\s+(.+)$/gm)) {
-      if (match[1]) symlinks.push(match[1].trim());
-    }
-    if (symlinks.length === 0) return false;
-    return symlinks.includes(entry);
-  }
-
-  // dangerous_command_allowlist
   if (
     parsedLabel.displayedCommandLabel !== undefined &&
     !commandEntryMatchesOptionLabel(entry, parsedLabel.displayedCommandLabel)
@@ -353,7 +300,7 @@ function validatePersistAllowlist(
     if (stripBridgeControlChars(optLabel, false) !== optLabel || !displayedOptionSet.has(optLabel)) {
       return { ok: false, reason: "persistAllowlist option label not present in displayed options" };
     }
-    const parsedLabel = parsePermanentApprovalOptionLabel(allowlistKey, optLabel);
+    const parsedLabel = parsePermanentApprovalOptionLabel(optLabel);
     if (!parsedLabel) {
       return { ok: false, reason: "persistAllowlist option label does not denote permanent approval" };
     }
@@ -388,14 +335,11 @@ function validatePersistAllowlist(
       ) {
         return { ok: false, reason: "invalid persistAllowlist entry" };
       }
-      if (!isAllowlistEntryBoundToPrompt(allowlistKey, rawTarget.entry, rawTitle, parsedLabel)) {
+      if (!isAllowlistEntryBoundToPrompt(rawTarget.entry, rawTitle, parsedLabel)) {
         return { ok: false, reason: "persistAllowlist entry is not bound to displayed prompt grant" };
       }
       validatedOptions[optLabel] = { scope, entry: rawTarget.entry };
     } else {
-      if (allowlistKey !== "dangerous_command_allowlist") {
-        return { ok: false, reason: "batch persistAllowlist entries only permitted for dangerous_command_allowlist" };
-      }
       if (
         !Array.isArray(rawTarget.entries) ||
         rawTarget.entries.length === 0 ||
@@ -410,7 +354,7 @@ function validatePersistAllowlist(
           item.trim().length === 0 ||
           item.length > MAX_TITLE_CHARS ||
           item.includes("\0") ||
-          !isAllowlistEntryBoundToPrompt(allowlistKey, item, rawTitle, parsedLabel)
+          !isAllowlistEntryBoundToPrompt(item, rawTitle, parsedLabel)
         ) {
           return { ok: false, reason: "invalid or unbound batch persistAllowlist entry" };
         }
@@ -436,43 +380,35 @@ function executeParentAllowlistPersistence(
   }
 
   const authOpts = { ctx: liveCtx, env: parentEnv };
-  if (key === "dangerous_command_allowlist") {
-    if (target.entries && target.entries.length > 0) {
-      let savedCount = 0;
-      let failedCount = 0;
-      let firstFailReason: SelectPersistResult["reason"];
-      let savedScope: "project" | "global" | undefined;
-      for (const stmt of target.entries) {
-        const res = addDangerousAllowlistEntry(targetCwd, stmt, target.scope, authOpts);
-        if (res.ok) {
-          savedCount++;
-          savedScope = res.scope;
-        } else {
-          failedCount++;
-          if (!firstFailReason) firstFailReason = res.reason;
-        }
+  if (target.entries && target.entries.length > 0) {
+    let savedCount = 0;
+    let failedCount = 0;
+    let firstFailReason: SelectPersistResult["reason"];
+    let savedScope: "project" | "global" | undefined;
+    for (const stmt of target.entries) {
+      const res = addDangerousAllowlistEntry(targetCwd, stmt, target.scope, authOpts);
+      if (res.ok) {
+        savedCount++;
+        savedScope = res.scope;
+      } else {
+        failedCount++;
+        if (!firstFailReason) firstFailReason = res.reason;
       }
-      return {
-        attempted: true,
-        ok: failedCount === 0,
-        ...(savedScope ? { scope: savedScope } : {}),
-        ...(firstFailReason ? { reason: firstFailReason } : {}),
-        savedCount,
-        failedCount,
-      };
     }
-    const res = addDangerousAllowlistEntry(targetCwd, target.entry!, target.scope, authOpts);
-    if (res.ok) {
-      return { attempted: true, ok: true, scope: res.scope };
-    }
-    return { attempted: true, ok: false, reason: res.reason };
+    return {
+      attempted: true,
+      ok: failedCount === 0,
+      ...(savedScope ? { scope: savedScope } : {}),
+      ...(firstFailReason ? { reason: firstFailReason } : {}),
+      savedCount,
+      failedCount,
+    };
   }
-
-  const res = addOutsideCwdAllowlistEntry(targetCwd, key, target.entry!, log, authOpts);
+  const res = addDangerousAllowlistEntry(targetCwd, target.entry!, target.scope, authOpts);
   if (res.ok) {
     return { attempted: true, ok: true, scope: res.scope };
   }
-  return { attempted: true, ok: false, error: res.error };
+  return { attempted: true, ok: false, reason: res.reason };
 }
 
 function createConfirmPromptHandler(

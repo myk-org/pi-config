@@ -36,6 +36,8 @@
  *      scoped isolated `PI_WS_LOCKFILE` env isolation.
  *   9. `real-reload-flag-write`: mutating a real-repo or relative
  *      `.pi/(run|tmp)/reload.flag` path instead of staging inside a temp dir.
+ *  10. `real-resource-in-memory-area`: in a folder of `IN_MEMORY_AREAS`, loading `fs` or `child_process` without
+ *      `useMemoryFileSystem()` (reading sources with `readFileSync`/`readdirSync` alone is fine), or opening a port.
  *
  * Escape hatch (audited, non-empty reason required):
  *   JS/TS:  // test-isolation-ok: <reason>
@@ -62,8 +64,14 @@ export const RULES = Object.freeze({
   UNGUARDED_PROCESS_KILL: "unguarded-process-kill",
   UNGUARDED_WS_HUB_REGISTER: "unguarded-ws-hub-register",
   REAL_RELOAD_FLAG_WRITE: "real-reload-flag-write",
+  REAL_RESOURCE_IN_MEMORY_AREA: "real-resource-in-memory-area",
   INVALID_ESCAPE_HATCH: "invalid-escape-hatch",
 });
+
+/** Test folders that already run without real files, ports and programs (#2387). Add a folder once it does. */
+const IN_MEMORY_AREAS = ["claude-sdk", "codex-acp", "extensions", "packaging", "statuspage"].map((dir) => `tests/node/${dir}/`);
+const JS_REAL_MODULE_RE = /(?:\bimport\s+(?!type\b)([^;"']*?)\bfrom\s*|\b(?:import|require)\s*\(\s*|\bimport\s*)["'](?:node:)?(?:fs|fs\/promises|child_process)["']/g;
+const JS_READ_ONLY_IMPORT_RE = /^\{\s*(?:(?:readFileSync|readdirSync)\s*,?\s*)+\}\s*$/;
 
 const SKIP_DIRS = new Set([
   "node_modules",
@@ -1055,6 +1063,20 @@ function checkJsSource(relPath, codeLines, validEscapeLines, commentOnlyLines, t
     seenKeys.add(key);
     violations.push({ rule, file: relPath, line: lineNum, message });
   };
+
+  if (IN_MEMORY_AREAS.some((dir) => relPath.startsWith(dir))) {
+    if (!/\buseMemoryFileSystem\s*\(\s*\)/.test(joined)) {
+      for (const m of joined.matchAll(JS_REAL_MODULE_RE)) {
+        if (JS_READ_ONLY_IMPORT_RE.test(m[1] ?? "")) continue;
+        addViolation(RULES.REAL_RESOURCE_IN_MEMORY_AREA, lineForOffset(lineStarts, m.index),
+          "the tests of this folder run in memory; call `useMemoryFileSystem()` before using files or programs");
+      }
+    }
+    for (const m of joined.matchAll(/\.listen\s*\(/g)) {
+      addViolation(RULES.REAL_RESOURCE_IN_MEMORY_AREA, lineForOffset(lineStarts, m.index),
+        "the tests of this folder run in memory; use `startHubWithoutPort()` or `stubHttpRequests()` instead of a port");
+    }
+  }
 
   const comsHelperFns = collectJsComsHelperFns(joined);
   const comsHelperCallRe =

@@ -3093,15 +3093,15 @@ describe("discord messageCreate routing (dedicated server mode)", () => {
     fs.mkdirSync(piDir, { recursive: true });
     fs.writeFileSync(
       path.join(piDir, "pi-config-settings.json"),
-      JSON.stringify({ dco: false, outside_cwd_access: "deny" }),
+      JSON.stringify({ dco: false, enforce_agent_routing: "off" }),
       "utf8",
     );
 
     const bot = guildSessionBot(repoDir);
-    const { interaction, replies } = makeSlash("settings", { key: "outside_cwd_access" });
+    const { interaction, replies } = makeSlash("settings", { key: "enforce_agent_routing" });
     await bot.interaction(interaction);
     assert.equal(replies.length, 1);
-    assert.match(replies[0]!, /outside_cwd_access/);
+    assert.match(replies[0]!, /enforce_agent_routing/);
     assert.doesNotMatch(replies[0]!, /terminal-only|🔒/);
     assert.match(replies[0]!, /Read-only/);
     assert.deepEqual(bot.sends, [], "read-only /settings must never dispatch a settings-set command");

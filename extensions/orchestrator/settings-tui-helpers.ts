@@ -174,12 +174,8 @@ export interface SettingBreakdown {
   set_in: Array<"project" | "global" | "env">;
 }
 
-const OUTSIDE_CWD_RANK: Record<string, number> = { allow: 0, ask: 1, deny: 2 };
-
-/** Security allowlists where global always applies and project applies only when untracked. */
+/** Security allowlist where global always applies and project applies only when untracked. */
 const TRUST_GATED_UNION_LIST_KEYS: ReadonlySet<string> = new Set([
-  "outside_cwd_allowlist",
-  "outside_symlinks_cwd_allowlist",
   "dangerous_command_allowlist",
 ]);
 
@@ -214,7 +210,7 @@ export interface UnionedSecurityListResolution {
 
 /**
  * Compute the exact runtime-effective union for a merged security `string_list` key:
- * - `outside_cwd_allowlist`, `outside_symlinks_cwd_allowlist`, `dangerous_command_allowlist`:
+ * - `dangerous_command_allowlist`:
  *   global + project (only when `projectSettingsTrust(cwd) === "untracked"`), deduplicated preserving order.
  * - `restricted_folders`: global + project unconditionally, deduplicated preserving order.
  */
@@ -307,44 +303,7 @@ export function buildSettingBreakdown(
 
   let source: SettingSource;
   let effectiveRaw: unknown;
-  if (key === "outside_cwd_access") {
-    const parseMode = (v: unknown): string | null => {
-      if (typeof v !== "string") return null;
-      const norm = v.trim().toLowerCase();
-      return norm === "allow" || norm === "ask" || norm === "deny" ? norm : null;
-    };
-    const envMode = parseMode(process.env.PI_OUTSIDE_CWD_ACCESS);
-    const isInheritedChild =
-      process.env.PI_SUBAGENT_CHILD === "1" || process.env.PI_COMS_SUPERVISED_PEER === "1";
-    const inheritedMode = isInheritedChild ? parseMode(process.env.PI_CWD_BOUNDARY_MODE) : null;
-    if (envMode) {
-      envRaw = envMode;
-      hasEnv = true;
-      source = "E";
-      effectiveRaw = envMode;
-    } else {
-      const projectMode = hasProject ? parseMode(resolvedLayers.project[key]) : null;
-      const globalMode = hasGlobal ? parseMode(resolvedLayers.global[key]) : null;
-      const pEff = projectMode ?? "allow";
-      const gEff = globalMode ?? "allow";
-      if (OUTSIDE_CWD_RANK[gEff]! >= OUTSIDE_CWD_RANK[pEff]! && globalMode && globalMode !== "allow") {
-        source = "G";
-        effectiveRaw = gEff;
-      } else if (projectMode !== null) {
-        source = "P";
-        effectiveRaw = pEff;
-      } else {
-        source = "D";
-        effectiveRaw = "allow";
-      }
-    }
-    if (inheritedMode && OUTSIDE_CWD_RANK[inheritedMode]! > OUTSIDE_CWD_RANK[String(effectiveRaw)]!) {
-      envRaw = inheritedMode;
-      hasEnv = true;
-      source = "E";
-      effectiveRaw = inheritedMode;
-    }
-  } else if (isUnionedSecurityListKey(key)) {
+  if (isUnionedSecurityListKey(key)) {
     const unioned = resolveUnionedSecurityList(cwd, key, resolvedLayers);
     source = unioned.source;
     effectiveRaw = unioned.value;

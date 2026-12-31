@@ -88,7 +88,7 @@ export function renderServiceNav(nav, current, urls, place = {}) {
     const link = document.createElement("a");
     link.textContent = label;
     if (id === current) link.setAttribute("aria-current", "page");
-    else if (urls[id]) link.href = `${urls[id].replace(/\/+$/, "")}/${query}`;
+    else if (urls[id]) link.href = `${urls[id].replace(/\/+$/, "")}/${query || (id === "pidiff" ? "?view=sessions" : "")}`; // Without a place PiDiff shows its list of sessions.
     else {
       link.setAttribute("aria-disabled", "true");
       link.title = `${label} is not running or not reachable from here`;

@@ -69,16 +69,14 @@ pi-config/
 │   │   ├── skill-builder-gate.ts    # Refuses changes to an adopted skill until it was improved with the current `skill-builder` version, and writes that version into it (#2386)
 │   │   ├── mandatory-skills.ts      # Opt-in mandatory skill gate (`require-before-work` frontmatter modes `true`/`work` broad gate and `pr` PR/issue-publishing gate, positive work-starting tools + issue/PR/branch/commit/push bash triggers, `PI_SUBAGENT_CHILD`/`PI_COMS_SUPERVISED_PEER` skip, full instruction line coverage via canonical `realpath`, deploy-reload read-state preservation, exemptions, cached discovery, and session/compaction resets; #2058, #2068)
 │   │   ├── bash-policy.ts           # Deep bash enforcement policy — unified shell lexing/scanning, DANGEROUS_RULES, Stage-A deterministic mechanics (`evaluateBashStageA`) and Stage-B static checks (`evaluateBashStageBStatic`, `handleDecisionFlaggedDangerousBash`)
-│   │   ├── parent-paths.ts          # Clears a flagged bash command with `..` when every path surely stays inside the project (#2368)
 │   │   ├── settings-target.ts       # Decides whether a file that a bash command writes to can be the settings file (#2375)
 │   │   ├── interpreter-writes.ts    # Finds writes to the settings file in Python and Node code that a bash command runs (#2365)
-│   │   ├── bash-decision-stage.ts   # 2-stage bash security coordinator (Stage A deterministic context + escaping-symlink map; Stage B 1-call bundled 5-question decision model with automatic static fallback & attribution) (#1856, #1927)
+│   │   ├── bash-decision-stage.ts   # 2-stage bash security coordinator (Stage A deterministic context; Stage B 1-call bundled 4-question decision model with automatic static fallback & attribution) (#1856, #1927)
 │   │   ├── plain-read-command.ts    # Literal reads inside the project, which need no decision model
-│   │   ├── enforcement.ts           # Thin enforcement hook adapter over bash-decision-stage.ts, bash-policy.ts, restricted-folders.ts, cwd-boundary.ts, tool-permissions.ts, enforcement-rules.ts, and pi-config-review-state.ts
+│   │   ├── enforcement.ts           # Thin enforcement hook adapter over bash-decision-stage.ts, bash-policy.ts, restricted-folders.ts, tool-permissions.ts, enforcement-rules.ts, and pi-config-review-state.ts
 │   │   ├── enforcement-rules.ts     # Enforcement rules engine — trigger matching + action execution for memory-based enforcement
 │   │   ├── restricted-folders.ts    # Symlink-safe, boundary-safe restricted_folders gate, Stage-A HMAC-SHA256 grant checks, Stage-B decision handler, and /forget-approvals (#1416, #1856)
-│   │   ├── cwd-boundary.ts          # Working-directory boundary guard (`outside_cwd_access`: allow/ask/deny), escaping-symlink map builder (`buildEscapingSymlinkMap`), Stage-A file-tool `realpathSync`, and Stage-B decision handler (#1732, #1856)
-│   │   ├── pi-own-paths.ts          # Pi's own folders that `outside_cwd_access` keeps usable (#2290)
+│   │   ├── pi-own-paths.ts          # Global skill folders and the folder with this project's sessions
 │   │   ├── own-skill-script.ts      # Which `bash <script>` calls are the user's own skills and run without a question
 │   │   ├── tool-permissions.ts      # Declarative last-match-wins glob tool_permissions, Pi 1.6 annotations selectors, per-host fetch_content approvals, and HMAC SQLite grants (#1450)
 │   │   ├── secret-obfuscation.ts    # Opt-in reversible secret obfuscation for context/tool_result (via redaction-spans.ts) and tool_call placeholder restoration (#1413, #1582; 100% local/static)

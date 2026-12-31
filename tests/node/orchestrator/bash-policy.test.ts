@@ -32,7 +32,6 @@ import {
   type BashPolicyUi,
 } from "../../../extensions/orchestrator/bash-policy.js";
 import { settingsTargetJudge } from "../../../extensions/orchestrator/settings-target.js";
-import { scanBashOutsideCwdTargets } from "../../../extensions/orchestrator/cwd-boundary.js";
 import { clearSettingsCache, setGlobalSettingsPath } from "../../../extensions/orchestrator/project-settings.js";
 import { clearLogLevelCache, getPiLogPath, setGlobalSessionId } from "../../../extensions/shared/file-logger.js";
 import { isolatedGitEnv } from "../helpers/isolated-env.js";
@@ -2606,16 +2605,13 @@ describe("headless child allowlist authority & bridged parent persistence (#1991
   });
 });
 
-/** What the guards may conclude from the text of a command: a `mktemp` path and a plain `rm` target. */
+/** What the guard may conclude from the text of a command: a `mktemp` path and a plain `rm` target. */
 const DEMO = "/work/demo";
 const TEMP = "T=$(mktemp -d .pi/tmp/r-XXXXXX)";
 const SETTINGS = ".pi/pi-config-settings.json";
 
 async function isBlocked(command: string): Promise<boolean> {
-  const policy = await evaluateBashPolicy({ command, cwd: DEMO });
-  if (policy.action === "block") return true;
-  const scan = scanBashOutsideCwdTargets(command, DEMO, DEMO, "/home/dev", {});
-  return scan.unresolved.length > 0 || scan.targets.some((t) => !t.path.startsWith(`${DEMO}/`));
+  return (await evaluateBashPolicy({ command, cwd: DEMO })).action === "block";
 }
 
 describe("a path made by mktemp", () => {
@@ -2633,18 +2629,17 @@ describe("a path made by mktemp", () => {
       `${TEMP}\necho a > "$T/../../pi-config-settings.json"`,
       `${TEMP}\nT=${SETTINGS}\necho a > "$T"`,
       `${TEMP}\nread T <<< ${SETTINGS}\necho a > "$T"`,
-      `${TEMP}\nprintf -v T /etc/x\necho a > "$T"`,
-      `${TEMP}\nfor T in /etc/x; do :; done\necho a > "$T"`,
+      `${TEMP}\nprintf -v T ${SETTINGS}\necho a > "$T"`,
+      `${TEMP}\nfor T in ${SETTINGS}; do :; done\necho a > "$T"`,
       `mktemp() { echo ${SETTINGS}; }\n${TEMP}\necho a > "$T"`,
-      `alias mktemp='echo /etc/x'\n${TEMP}\necho a > "$T"`,
+      `alias mktemp='echo ${SETTINGS}'\n${TEMP}\necho a > "$T"`,
       `PATH=./bin:$PATH\n${TEMP}\necho a > "$T"`,
       `T=${SETTINGS}; false && ${TEMP}; echo a > "$T"`,
       `false && HOME=$(mktemp .pi/tmp/r-XXXXXX)\necho a > "$HOME"`, // keeps the value from the environment
-      `${TEMP}\nc""d sub\necho a > "$T"`,
       // Empty when mktemp fails, so what follows it would start at the root.
-      `X=/etc/x\n${TEMP}\necho a > "$T$X"`,
-      `${TEMP}\necho a > "$T"'/etc/x'`,
-      `${TEMP}\necho a > "\${T:-/etc/x}"`,
+      `X=${SETTINGS}\n${TEMP}\necho a > "$T$X"`,
+      `${TEMP}\necho a > "$T"'${SETTINGS}'`,
+      `${TEMP}\necho a > "\${T:-${SETTINGS}}"`,
       `${TEMP}\n. /dev/stdin <<'EOF'\nT=${SETTINGS}\nEOF\necho a > "$T"`,
       `${TEMP}\nrm -rf "$T"/*`, // a failed mktemp makes this `rm -rf /*`
     ]) assert.equal(await isBlocked(command), true, command);
