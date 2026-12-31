@@ -184,11 +184,19 @@ describe("the tag of a skill (#2386)", () => {
   });
 
   it("is not written when the frontmatter is broken YAML, or the skill changed during the check", async (t) => {
-    const broken = startSession(t, skill("metadata: [a, b\n"));
-    broken.edit();
-    broken.nextStep();
-    assert.match((await broken.improved()).message, /frontmatter is not valid/);
-    assert.deepEqual(broken.checked, []);
+    for (const content of [
+      skill("metadata: [a, b\n"),
+      skill().replace('"Demo"', '""'),
+      skill().replace('"Demo"', "[a, b]"),
+      skill().replace("name: demo", "name: 5"),
+    ]) {
+      const broken = startSession(t, content);
+      broken.edit();
+      broken.nextStep();
+      assert.match((await broken.improved()).message, /frontmatter is not valid/, content);
+      assert.deepEqual(broken.checked, []);
+      assert.equal(broken.files[`${DEMO}/SKILL.md`], content);
+    }
 
     const busy = startSession(t, skill(), { onCheck: (files) => { files[`${DEMO}/SKILL.md`] = skill("", "Not checked"); } });
     busy.edit();
@@ -232,7 +240,7 @@ describe("the tag of a skill (#2386)", () => {
   });
 
   it("is written for a skill that is not adopted when the instructions were read", async (t) => {
-    const s = startSession(t, "---\nname: demo\n---\n\nText\n");
+    const s = startSession(t, skill().replace("skill-maintenance: auto\n", ""));
     s.call("read", { path: `${BUILDER}/references/improve.md` });
     s.edit();
     s.emit("agent_end", { messages: [{ role: "assistant", stopReason: "stop" }] });

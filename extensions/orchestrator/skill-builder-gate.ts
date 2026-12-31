@@ -246,11 +246,12 @@ function replaceFile(file: string, content: string): void {
   }
 }
 
-/** Why Pi cannot read the frontmatter, or null. */
+/** Why Pi cannot use the frontmatter, or null. `skillstat.py` has no YAML parser: it only looks at the lines. */
 function frontmatterError(content: string): string | null {
   try {
-    parseFrontmatter(content);
-    return null;
+    const { frontmatter } = parseFrontmatter<Record<string, unknown>>(content);
+    const empty = ["name", "description"].filter((key) => typeof frontmatter?.[key] !== "string" || !(frontmatter[key] as string).trim());
+    return empty.length > 0 ? `${empty.join(" and ")} must be text` : null;
   } catch (err) {
     return errMsg(err);
   }
