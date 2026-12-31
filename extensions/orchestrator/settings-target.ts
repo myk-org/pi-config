@@ -23,6 +23,7 @@ import {
   unquotedSegments,
   withoutArgumentWords,
   withCommandVarValues,
+  withoutHeredocOpeners,
   withoutQuoteMarks,
 } from "./bash-policy.js";
 import { LEGACY_SETTINGS_FILENAME, SETTINGS_FILENAMES } from "./project-settings.js";
@@ -170,7 +171,9 @@ export interface SettingsTargetJudge {
 
 /** `isNested` is for a script that another shell runs: its variables can come from the outside. */
 export function settingsTargetJudge(command: string, cwd: string, isNested: boolean): SettingsTargetJudge {
-  const script = stripUnquotedShellComments(stripHeredocBodiesPreservingOpeners(preprocessAnsiCQuotes(command)).stripped);
+  const script = withCommandVarValues(
+    withoutHeredocOpeners(stripUnquotedShellComments(stripHeredocBodiesPreservingOpeners(preprocessAnsiCQuotes(command)).stripped)),
+  );
   /** What each variable is set to, as it is written. */
   const assigned = new Map<string, string[]>();
   const assignmentCount = new Map<string, number>();
@@ -235,17 +238,6 @@ export function settingsTargetJudge(command: string, cwd: string, isNested: bool
   readCommands(script, false);
 
   const plain = withoutQuoteMarks(visible);
-  // `Q=/bin/tool; $Q read x` runs the tool, or `read x` where the assignment did not run.
-  visible = visible.replace(
-    /(^|[;&|({\n]|(?<![\w-])(?:do|then|else)\s)([ \t]*)\$(?:(\w+)|\{(\w+)\})([ \t][^;&|\n]*)/g,
-    (all, before: string, space: string, bare: string | undefined, braced: string | undefined, rest: string) => {
-      const name = (bare ?? braced)!;
-      const values = (assigned.get(name) ?? []).map((value) => /^(["']?)([\w./:@%+,=~ -]+)\1$/.exec(value)?.[2]);
-      const isSure = values.length > 0 && !values.includes(undefined) && countAssignments(name) === values.length;
-      return isSure ? before + [...values, ""].map((value) => `${space}${value}${rest}`).join("\n") : all;
-    },
-  );
-  const hidesAssignments = HIDES_ASSIGNMENTS.test(withoutArgumentWords(withoutQuoteMarks(withCommandVarValues(visible))));
   const setByName = [...withoutArgumentWords(plain).matchAll(SETS_NAMED)].map((match) => ` ${match[1]} `).join("");
   const isSetByName = (name: string): boolean => new RegExp(`(?<![\\w$/.-]|\\$\\{)${name}(?!\\w)`).test(setByName);
   const isRedefined = (program: string): boolean =>
@@ -266,6 +258,18 @@ export function settingsTargetJudge(command: string, cwd: string, isNested: bool
     if (!mayBeSkipped) return [];
     return process.env[name] === undefined ? [[""]] : UNKNOWN;
   };
+
+  // `Q=/bin/tool; $Q read x` runs the tool, or `read x` where the assignment did not run.
+  visible = visible.replace(
+    /(^|[;&|({\n]|(?<![\w-])(?:do|then|else)\s)([ \t]*)\$(?:(\w+)|\{(\w+)\})([ \t][^;&|\n]*)/g,
+    (all, before: string, space: string, bare: string | undefined, braced: string | undefined, rest: string) => {
+      const name = (bare ?? braced)!;
+      const values = (assigned.get(name) ?? []).map((value) => /^(["']?)([\w./:@%+,=~ -]+)\1$/.exec(value)?.[2]);
+      const isSure = values.length > 0 && !isSetByName(name) && !values.includes(undefined) && countAssignments(name) === values.length;
+      return isSure ? before + [...values, ...(valueWithoutAssignment(name).length > 0 ? [""] : [])].map((value) => `${space}${value}${rest}`).join("\n") : all;
+    },
+  );
+  const hidesAssignments = HIDES_ASSIGNMENTS.test(withoutArgumentWords(withoutQuoteMarks(withCommandVarValues(visible))));
 
   /** The folders the command can be in, or null when one of them is not known. A `cd` can fail. */
   let folders: string[] | null = null;

@@ -1972,6 +1972,11 @@ function isAfterClosedBlocks(prefix: string): boolean {
   return opened === closed;
 }
 
+/** Removes the `<<EOF` of heredocs whose texts are gone already, so that they do not look unclosed. */
+export function withoutHeredocOpeners(stripped: string): string {
+  return stripped.replace(/(?<!<)<<-?[ \t]*(["']?)[\w.-]+\1/g, "");
+}
+
 /** Writes out `$B/tool` and `$S open` after a plain `B=/usr/bin` or `S="browser --quiet"`, so that the command is visible. */
 export function withCommandVarValues(script: string): string {
   if (!/\$/.test(script)) return script;
@@ -2007,7 +2012,7 @@ function mayCreateLink(command: string): boolean {
 export function runsShellCode(command: string): boolean {
   const { stripped, unclosed } = stripHeredocBodiesPreservingOpeners(command);
   if (unclosed) return true;
-  const visible = withCommandVarValues(stripped).replace(
+  const visible = withCommandVarValues(withoutHeredocOpeners(stripped)).replace(
     /(?<![\w./-])(?:bash|sh|zsh|dash|ksh)[ \t]+-c[ \t]+'[^'$`\\]*'(?=[\s;|&)]|$)/g,
     " ",
   );

@@ -494,6 +494,9 @@ describe("evaluateBashPolicy quoting, dangerous commands & workflow guards", () 
         "cd sub && P=.pi/tmp/x.txt && : > $P\ncat >> $P <<EOF\na; b | source > $P\nEOF",
         "P=.pi; x+=(\"$a\"); T=$(mktemp .pi/tmp/x-XXXX); trap 'rm -f \"$T\"' EXIT; make > $T",
         'P=.pi; T=.pi/tmp/log; printf symlink > "$T"',
+        `S=.pi/tmp/a.mjs\ncat > $S <<'EOF'\nconst d = "/home/dev/.pi/agent/sessions/";\nconst n = list(d).filter((x) => x.size > min);\nEOF\nA="timeout 20 tool --x"; $A eval 'const a = b; (a)($c)' | head -5\nnode $S`,
+        `A="timeout 20 tool --x"; $A eval 'x'\nS=.pi/tmp/a.mjs; echo x > $S\nnode $S`,
+        "gh issue comment 1 --body-file - <<'EOF'\nText with `code` in ~/.pi/agent, a > b\nEOF\nfor n in 1 2; do gh issue view $n --jq .body | sed 's/- \\[ \\]/- [x]/' > .pi/tmp/dir/issue-$n.md && gh issue edit $n --body-file .pi/tmp/dir/issue-$n.md; done\ngit log --oneline -3; gh pr list | head",
         'cd a && Q=/srv/tool; for i in 1 2; do $Q read x > .pi/tmp/q-$i.json; done',
       ]) {
         assert.equal(await isRefused(command), false, command);
@@ -521,6 +524,11 @@ describe("evaluateBashPolicy quoting, dangerous commands & workflow guards", () 
         `P=.pi; echo x > .pi/\${X:-${S}}`,
         "T=.pi/tmp/a; $R T < n; echo x > $T",
         "for i in a b; do P=.pi; echo x > .pi/tmp/log-$i; done",
+        "cat <<'EOF' > n\nA=tool\nEOF\nT=.pi/tmp/a; $A eval \"$X\"; echo x > $T",
+        'A=tool; unset A; T=.pi/tmp/a; $A eval "$X"; echo x > $T',
+        'false && A=tool; T=.pi/tmp/a; $A eval "$X"; echo x > $T',
+        'T=.pi/tmp/a; $A eval "$X"; A=tool; echo x > $T',
+        'A="command eval"; T=.pi/tmp/a; $A "$X"; echo x > $T',
         "echo 'T=.pi/$A; echo x > $T' > s; bash s",
         "echo 'T=.pi/$A; echo x > $T' | bash",
         "cat <<EOF > s\nT=.pi/$A; echo x > .pi/$A\nEOF\nbash s",
