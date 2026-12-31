@@ -30,7 +30,8 @@ import { escapeRegExp, realpathNearestExisting } from "./utils.js";
 
 /**
  * Text that is not known. `PART` has no `/`. `NEW` is a `PART` that `mktemp` made up, so nothing had that name before. `NUMBER` is a whole number.
- * `LOST` stands for more values than can be checked. */
+ * `LOST` stands for more values than can be checked.
+ */
 const ANY = Symbol("any");
 const PART = Symbol("part");
 const NEW = Symbol("new");
@@ -333,7 +334,7 @@ export function settingsTargetJudge(command: string, cwd: string, isNested: bool
     if (/^(?:[#%]|:[\s\d(-])/.test(rest) && values.every((value) => value.every((p) => (typeof p === "string" ? !p.includes("/") : p !== ANY && p !== LOST)))) {
       return [[PART]];
     }
-    return UNKNOWN;
+    return unknownAfter(values);
   };
 
   /** Every value that a word, written as `raw`, can have. */
@@ -357,7 +358,7 @@ export function settingsTargetJudge(command: string, cwd: string, isNested: bool
       } else if (ch === "`") {
         const end = raw.indexOf("`", i + 1);
         const inner = raw.slice(i + 1, end);
-        if (end === -1 || inner.includes("\\")) return UNKNOWN;
+        if (end === -1 || inner.includes("\\")) return unknownAfter(values);
         const output = outputOf(inner);
         append(isStart || output.every((value) => value[0] !== ".") ? output : UNKNOWN);
         i = end;
@@ -365,7 +366,7 @@ export function settingsTargetJudge(command: string, cwd: string, isNested: bool
         const next = raw[i + 1] ?? "";
         if (next === "(") {
           const end = findBalancedCommandSubstEnd(raw, i);
-          if (end === -1) return UNKNOWN;
+          if (end === -1) return unknownAfter(values);
           const isNumber = raw[i + 2] === "(" && findBalancedCommandSubstEnd(raw, i + 2) === end - 1;
           const output: readonly Value[] = isNumber ? [[NUMBER]] : outputOf(raw.slice(i + 2, end));
           append(isStart || output.every((value) => value[0] !== ".") ? output : UNKNOWN);
@@ -388,20 +389,20 @@ export function settingsTargetJudge(command: string, cwd: string, isNested: bool
         } else append([["$"]]);
       } else if (inDouble) append([[ch]]);
       else if (ch === "~" && i === 0) {
-        if (!/^~(?:\/|$)/.test(raw)) return UNKNOWN;
+        if (!/^~(?:\/|$)/.test(raw)) return unknownAfter(values);
         append([[homedir()]]);
       } else if (/[*?]/.test(ch)) append([[PART]]);
       else if (ch === "[") {
         const end = raw.indexOf("]", i + 2);
-        if (end === -1) return UNKNOWN;
+        if (end === -1) return unknownAfter(values);
         append([[PART]]);
         i = end;
       } else if (ch === "{") {
         const end = raw.lastIndexOf("}");
-        if (end < i || /[/$`"'\\]/.test(raw.slice(i, end))) return UNKNOWN;
+        if (end < i || /[/$`"'\\]/.test(raw.slice(i, end))) return unknownAfter(values);
         append([[PART]]);
         i = end;
-      } else if (/\s/.test(ch)) return UNKNOWN;
+      } else if (/\s/.test(ch)) return unknownAfter(values);
       else append([[ch]]);
     }
     return values.map(joined);
@@ -498,7 +499,11 @@ export function settingsTargetJudge(command: string, cwd: string, isNested: bool
     const isAbsolute = typeof value[0] === "string" && value[0].startsWith("/");
     if (!isAbsolute && folders === null) return true;
     const levels = splitLevels(value);
+    const seen = new Set<string>();
     const visit = (path: string, level: number, folder: string): boolean => {
+      const key = `${level} ${folder}\0${path}`;
+      if (seen.has(key)) return false;
+      seen.add(key);
       for (let i = level; i < levels.length; i++) {
         const parts = levels[i]!;
         if (parts.every((piece) => typeof piece === "string")) {
@@ -506,6 +511,12 @@ export function settingsTargetJudge(command: string, cwd: string, isNested: bool
           continue;
         }
         const fits = new RegExp(`^${parts.map((piece) => (typeof piece === "string" ? escapeRegExp(piece) : piece === NUMBER ? "-?\\d+" : ".*")).join("")}$`, "s");
+        // An unknown folder can also be empty, `.` or `..`. An empty one at the start leaves a path from `/`.
+        if (i < levels.length - 1) {
+          const from = path;
+          if (fits.test("") && visit(i === 0 && !isAbsolute ? "/" : from, i + 1, folder)) return true;
+          if ([".", ".."].some((step) => fits.test(step) && visit(resolve(from, step), i + 1, folder))) return true;
+        }
         const names = namesIn(path);
         if (names === null) return true;
         return names.filter((name) => fits.test(name)).some((name) => {
@@ -593,6 +604,9 @@ function repositoryOf(folder: string): string {
     if (at === dirname(at)) return "";
   }
 }
+
+/** Unknown text in place of `values`. */
+const unknownAfter = (values: readonly Value[]): readonly Value[] => (values.some((value) => value.includes(LOST)) ? [[LOST]] : UNKNOWN);
 
 const limited = (values: Value[]): Value[] => {
   const unique = new Map(values.map((value) => {
