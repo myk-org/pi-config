@@ -6,7 +6,7 @@ const TEST_FILE = /\.test\.[cm]?[jt]sx?$/;
 
 /** Makes the process fail when it exits with unsent results. */
 export function failOnUnsentResults(proc) {
-  proc.on("exit", () => {
+  proc.on("exit", function failOnUnsent() {
     const unsent = proc.stdout.writableLength;
     if (unsent === 0) return;
     proc.exitCode = 1;

@@ -438,6 +438,13 @@ export function usesNodeImportTsx(cmd, args) {
 /** Node passes `--import` on to the process of each test file. */
 const UNSENT_RESULTS_CHECK = new URL("./fail-on-unsent-results.mjs", import.meta.url).href;
 
+/** The arguments of a Node test run (`node`, `tsx` or `npx tsx`) with the check loaded; other commands stay as they are. */
+export function withUnsentResultsCheck(cmd, args) {
+  if (!args.includes("--test")) return args;
+  if (cmd === "npx" && args[0] === "tsx") return ["tsx", "--import", UNSENT_RESULTS_CHECK, ...args.slice(1)];
+  return ["node", "tsx"].includes(path.basename(cmd)) ? ["--import", UNSENT_RESULTS_CHECK, ...args] : args;
+}
+
 /** pidiff-ui is an npm workspace: the root install covers it, and its own would add a second React. */
 const PIDASH_UI_DIR = "extensions/pidash/pidash-ui";
 
@@ -620,7 +627,7 @@ export function runGuardedTests(argv, options = {}) {
     autoAfkFile = !env.PI_AFK_FILE?.trim() ? childEnv.PI_AFK_FILE : null;
     const privateNetwork = options.privateNetwork ?? (spawn === spawnSync && supportsPrivateNetwork());
     if (!privateNetwork && spawn === spawnSync && options.privateNetwork === undefined) reportReducedIsolation(stderr);
-    const testArgs = path.basename(cmd) === "node" && args.includes("--test") ? ["--import", UNSENT_RESULTS_CHECK, ...args] : args;
+    const testArgs = withUnsentResultsCheck(cmd, args);
     const [runCmd, runArgs] = privateNetwork ? ["unshare", [...PRIVATE_NETWORK_PREFIX, cmd, ...testArgs]] : [cmd, testArgs];
     result = spawn(runCmd, runArgs, { cwd, env: childEnv, stdio: options.stdio ?? "inherit", ...RUN_LIMIT });
     leftovers = stopLeftoverProcesses(isolation.isoRoot, options.leftovers);
