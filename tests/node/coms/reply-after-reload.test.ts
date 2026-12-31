@@ -1,4 +1,4 @@
-/** An answer that arrives after the asking session reloaded (#2398). In memory only: no hub, no files. */
+/** An answer whose question is not in memory any more (#2398). In memory only: no hub, no files. */
 import assert from "node:assert/strict";
 import fs from "node:fs";
 import { syncBuiltinESMExports } from "node:module";
@@ -27,6 +27,7 @@ function setup(t: any) {
 	syncBuiltinESMExports();
 
 	const shown: any[] = [];
+	const state = { piTakesMessages: true, onRpc: (_method: string, _params: any): void => {}, answer: (async () => {}) as (msgId: string) => Promise<unknown> };
 	/** A new runtime knows nothing of the one before, like after `/reload`. */
 	async function boot(peers = [{ name: "worker", session: WORKER, project: "p" }]) {
 		const rpcs = new Map<string, (params: unknown) => Promise<unknown>>();
@@ -42,17 +43,25 @@ function setup(t: any) {
 			onEvent: () => off, onWelcome: () => off, onClose: () => off, onDisconnect: () => off,
 			handleRpc: (domain: string, method: string, fn: any) => { rpcs.set(`${domain}.${method}`, fn); return off; },
 			rpc: async (_domain: string, method: string, params: any) => {
-				if (method === "deliver" || method === "send") sent.push(params);
+				if (method === "send") sent.push(params);
+				state.onRpc(method, params);
 				return { ok: true, delivered: true, queue_depth: 0, peers: cards, tasks: [], created: [{ id: "1", subject: "s" }] };
 			},
 		};
 		publishWsHubClient(() => client, ME);
+		const answer = (msgId: string, params: object = {}) =>
+			rpcs.get("coms.reply")!({ msg_id: msgId, sender_session: WORKER, sender_name: "worker", response: "the full report", ...params });
+		state.answer = answer;
 		const tools = new Map<string, any>();
 		const runtime = createComsPeerRuntime({
 			registerFlag: off, getFlag: (name: string) => ({ cname: "asker", project: "p" })[name], registerTool: (tool: any) => tools.set(tool.name, tool),
 			registerCommand: off, registerShortcut: off, registerMessageRenderer: off, getAllTools: () => [], getActiveTools: () => [], setActiveTools: off,
 			appendEntry: off, on: off, events: { emit: off, on: () => off },
-			sendMessage: (msg: any, options: any) => { if (msg.customType === "coms-response") shown.push({ ...msg, options }); },
+			sendMessage: (msg: any, options: any) => {
+				if (msg.customType !== "coms-response") return;
+				if (!state.piTakesMessages) throw new Error("stale context");
+				shown.push({ ...msg, options });
+			},
 		} as any, { deferred: true, comsDir: "/coms", sessionId: ME, allowSubagentChild: true, registerSignalHandlers: false });
 		runtimes.push(runtime);
 		const ctx: any = {
@@ -62,21 +71,19 @@ function setup(t: any) {
 		};
 		assert.ok(await runtime.start(ctx, { origin: "tool" }));
 		return {
-			sent, runtime,
+			sent, runtime, answer,
 			call: (name: string, params: object) => tools.get(name).execute("call", params, undefined, undefined, ctx),
-			answer: (msgId: string, params: object = {}) =>
-				rpcs.get("coms.reply")!({ msg_id: msgId, sender_session: WORKER, sender_name: "worker", response: "the full report", ...params }),
 		};
 	}
-	return { boot, shown };
+	return { boot, shown, state, files };
 }
 
 async function askAndReload(t: any) {
-	const { boot, shown } = setup(t);
+	const { boot, shown, state, files } = setup(t);
 	const before = await boot();
 	const { details } = await before.call("coms_send", { target: "worker", prompt: "How is it going?" });
 	await before.runtime.stop({ reason: "reload" });
-	return { msgId: details.msg_id as string, boot, shown };
+	return { msgId: details.msg_id as string, boot, shown, state, files };
 }
 
 it("shows the answer to a question that was asked before the reload, once", async (t) => {
@@ -116,6 +123,45 @@ it("shows nothing that was not asked, comes from another peer, or is an internal
 	assert.equal(shown.length, 0);
 
 	// None of them blocks the real answer.
+	await (await boot()).answer(msgId);
+	assert.equal(shown.length, 1);
+});
+
+it("shows an answer that the hub delivers while the session still starts", async (t) => {
+	const { msgId, boot, shown, state } = await askAndReload(t);
+	let early: Promise<unknown> | undefined;
+	state.onRpc = (method) => { if (method === "register") early ??= state.answer(msgId); };
+	await boot();
+	await early;
+	assert.equal(shown.length, 1);
+});
+
+it("lets the hub keep an answer that Pi did not take", async (t) => {
+	const { msgId, boot, shown, state } = await askAndReload(t);
+	const after = await boot();
+	state.piTakesMessages = false;
+	await assert.rejects(after.answer(msgId), { code: "peer_offline" });
+	state.piTakesMessages = true;
+	await after.answer(msgId, { buffered_offline: true });
+	assert.equal(shown.length, 1);
+});
+
+it("knows the question when the session reloads before the send returns", async (t) => {
+	const { boot, state, files } = setup(t);
+	const { call } = await boot();
+	let recorded = "";
+	state.onRpc = (method, params) => { if (method === "send") recorded = files[HISTORY]?.includes(params.msg_id) ? "before the send" : "too late"; };
+	await call("coms_send", { target: "worker", prompt: "How is it going?" });
+	assert.equal(recorded, "before the send");
+	recorded = "";
+	await call("coms_tasks_create", { target: "worker", tasks: [{ subject: "s", description: "d" }] });
+	assert.equal(recorded, "before the send");
+});
+
+it("does not take the record of an answer without its sender for a shown one", async (t) => {
+	const { msgId, boot, shown, files } = await askAndReload(t);
+	const old = { ts: new Date().toISOString(), owner: ME, direction: "response_in", msg_id: msgId, peer: "worker", preview: "x", status: "error: x" };
+	files[HISTORY] += `${JSON.stringify(old)}\n`;
 	await (await boot()).answer(msgId);
 	assert.equal(shown.length, 1);
 });

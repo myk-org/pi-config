@@ -209,9 +209,9 @@ export function queryHistoryRecords(filePath: string, filter: HistoryFilter = {}
 	return matched.reverse();
 }
 
-/** What the trail knows about a prompt of session `owner`: the sent record, and whether its answer was shown already. */
-export function findSentPrompt(filePath: string, owner: string, msgId: string): { sent?: HistoryRecord; answered: boolean } {
-	const records = queryHistoryRecords(filePath, { owner, msg_id: msgId });
+/** What the trail of session `owner` knows about a prompt to session `peer`: the sent record, and whether the answer was shown. */
+export function findSentPrompt(filePath: string, owner: string, msgId: string, peer: string): { sent?: HistoryRecord; answered: boolean } {
+	const records = queryHistoryRecords(filePath, { owner, msg_id: msgId }).filter((record) => peer && record.session === peer);
 	return {
 		sent: records.find((record) => record.direction === "out"),
 		answered: records.some((record) => record.direction === "response_in" && record.status !== "replied_orphan"),
