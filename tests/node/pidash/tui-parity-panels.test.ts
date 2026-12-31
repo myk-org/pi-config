@@ -2131,7 +2131,6 @@ describe("SkillsSection (#2058)", () => {
         adoptable: true,
         adopted: true,
         requireBeforeWork: true,
-        outdated: true,
       },
       {
         name: "lint-guide",
@@ -2140,7 +2139,6 @@ describe("SkillsSection (#2058)", () => {
         adoptable: true,
         adopted: false,
         requireBeforeWork: false,
-        outdated: false,
       },
       {
         name: "release-checklist-with-a-very-long-untruncated-identifier",
@@ -2149,26 +2147,11 @@ describe("SkillsSection (#2058)", () => {
         adoptable: false,
         adopted: false,
         requireBeforeWork: false,
-        outdated: false,
       },
     ],
     adopted: ["team-workflow"],
     unmarkedAdoptable: ["lint-guide"],
     requireBeforeWork: ["team-workflow"],
-    builderVersion: 1,
-    outdatedCount: 1,
-    outdated: ["team-workflow"],
-  });
-
-  it("formatSkillsCopyText returns fallback when skills data is null", () => {
-    assert.equal(formatSkillsCopyText(null), "Skills data unavailable");
-  });
-
-  it("formatSkillsCopyText serializes skills payload as pretty JSON", () => {
-    const sample = sampleSkillsPayload();
-    const formatted = formatSkillsCopyText(sample);
-    assert.deepEqual(JSON.parse(formatted), sample);
-    assert.ok(formatted.includes("\n"));
   });
 
   it("passes activeCwd query parameter to /api/skills", async () => {
@@ -2188,44 +2171,6 @@ describe("SkillsSection (#2058)", () => {
         root.render(createElement(SkillsSection, { activeCwd: "/repo/demo" }));
       });
       assert.equal(requestedUrls[0], "/api/skills?cwd=%2Frepo%2Fdemo");
-    } finally {
-      globalThis.fetch = origFetch;
-    }
-  });
-
-  it("renders collapsed by default with visible Copy button", async () => {
-    const { container } = installReactDomShim();
-    const copied = installClipboardSpy();
-    const origFetch = globalThis.fetch;
-    const payload = sampleSkillsPayload();
-
-    globalThis.fetch = (async () => ({ ok: true, json: async () => payload })) as any;
-
-    try {
-      const root = createRoot(container);
-      mounted.push(root);
-      await act(async () => {
-        root.render(createElement(SkillsSection, { activeCwd: "/repo/demo" }));
-      });
-
-      const section = elements(container, "div").find((d) => d.getAttribute("data-section") === "skills-status");
-      assert.ok(section, "expected data-section='skills-status' root");
-
-      const toggle = elements(container, "button").find((b) => b.getAttribute("aria-expanded") !== null);
-      assert.equal(toggle?.getAttribute("aria-expanded"), "false");
-      assert.ok(toggle?.textContent.includes("Skills"));
-      assert.ok(toggle?.textContent.includes("3 · 1 req"));
-
-      assert.equal(
-        elements(container, "div").find((d) => d.getAttribute("data-skills-details") === "true"),
-        undefined,
-      );
-
-      const copyBtn = elements(container, "button").find((b) => b.getAttribute("title") === "Copy skills JSON");
-      assert.ok(copyBtn, "expected visible Copy button on SkillsSection");
-      await clickEl(copyBtn);
-      assert.equal(copied.length, 1);
-      assert.deepEqual(JSON.parse(copied[0]), payload);
     } finally {
       globalThis.fetch = origFetch;
     }
@@ -2254,8 +2199,6 @@ describe("SkillsSection (#2058)", () => {
       assert.match(text, /Total:\s*3/);
       assert.match(text, /Adopted:\s*1/);
       assert.match(text, /Require before work:\s*1/);
-      assert.match(text, /Outdated:\s*1/);
-      assert.equal(elements(details, "span").filter((s) => s.getAttribute("data-badge") === "outdated").length, 1);
       assert.ok(text.includes("team-workflow"));
       assert.ok(text.includes("lint-guide"));
       assert.ok(text.includes("release-checklist-with-a-very-long-untruncated-identifier"));

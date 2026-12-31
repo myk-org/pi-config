@@ -2893,7 +2893,7 @@ export function extractCommandSubstitutionsPreservingQuotes(
  * shell keywords, env assignments, leading redirections, and transparent
  * wrappers (`command`, `env`, `sudo`, `nice`, `stdbuf`, `timeout`, `rtk`, etc.).
  */
-function resolveWriteSegmentCommand(
+export function resolveWriteSegmentCommand(
   initialTokens: string[],
 ): { tokens: string[]; idx: number; word: string } | null {
   let tokens = initialTokens;

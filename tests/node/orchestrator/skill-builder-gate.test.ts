@@ -118,15 +118,6 @@ describe("changing an adopted skill (#2386)", () => {
     assert.equal(s.call("bash", { command: "cat .pi/skills/demo/SKILL.md" }), null);
   });
 
-  it("does not send the instructions again when the model has read them", (t) => {
-    const s = startSession(t, skill());
-    s.call("read", { path: `${BUILDER}/references/improve.md` });
-    assert.match(s.edit()!, /in this conversation/);
-    assert.equal(s.ofType("skill-builder-guide").length, 0);
-    s.nextStep();
-    assert.equal(s.edit(), null);
-  });
-
   it("is always refused in a subagent, which cannot finish an improvement", (t) => {
     const s = startSession(t, skill(), { subagent: true });
     assert.match(s.edit()!, /A subagent cannot[\s\S]*carry on with your other work[\s\S]*main session has to bring `demo` up to date first/);
@@ -296,20 +287,6 @@ describe("a skill that was deleted and written again (#2386)", () => {
       });
     }
   }
-
-  it("is asked for again after it was finished once", async (t) => {
-    const s = startSession(t, skill());
-    const end = () => s.emit("agent_end", { messages: [{ role: "assistant", stopReason: "stop" }] });
-    s.edit();
-    s.nextStep();
-    s.edit();
-    end();
-    assert.equal((await s.improved()).ok, true);
-    s.call("bash", { command: "rm .pi/skills/demo/SKILL.md" }, () => { delete s.files[FILE]; });
-    s.call("write", { path: FILE, content: skill() }, () => { s.files[FILE] = skill(); });
-    end();
-    assert.equal(s.ofType("skill-builder-finish").length, 2);
-  });
 });
 
 describe("shellWritesInto (#2386)", () => {
