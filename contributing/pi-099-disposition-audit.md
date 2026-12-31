@@ -160,8 +160,8 @@ recovery previews. They solve different problems.
 
 Two things were added:
 
-1. `tests/node/shared/prompt-disposition.test.ts` — five tests that fail if the audit's
-   premises stop holding:
+1. Five tests that failed if the audit's premises stopped holding (removed in #2387, because they
+   only read source text). The premises were:
    - `AgentSession.prompt()` is still `Promise<void>`, mid-run input without
      `streamingBehavior` still throws, `sendCustomMessage` still bypasses `prompt()`;
    - no repo file reads `.disposition` or imports `rpc-client` (adopting either forces a

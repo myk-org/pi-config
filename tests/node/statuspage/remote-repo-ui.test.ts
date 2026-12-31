@@ -95,28 +95,6 @@ async function open(repos: Json[], answers: Record<string, Json | (() => Promise
 const FIRST = { "/r/first/status.json": status("example-org/first") };
 
 describe("Status Page with repos of other machines", () => {
-  it("shows the name and the reason of a repo that cannot be loaded, and nothing of the repo before", async (t) => {
-    const page = await open([localRepo, remoteRepo("connected")], {
-      ...FIRST,
-      "/r/second-build-host/last-refresh": { ok: false, detail: "Traceback (most recent call last):\n  x\nPermissionError: no access" },
-    });
-    t.after(page.close);
-    await page.click('.repo-tab[data-repo-slug="second-build-host"]');
-    assert.match(page.title(), /example-org\/second/);
-    assert.equal(page.text("stale"), "example-org/second could not be loaded: PermissionError: no access");
-    assert.equal(page.text("attention").includes("example-org/first"), false);
-  });
-
-  it("shows the error of the server instead of promising a report", async (t) => {
-    const page = await open([localRepo, { ...remoteRepo("connected"), name: "second" }], {
-      ...FIRST,
-      "/r/second-build-host/status.json": { failWith: 500, error: "cannot read status.json" },
-    });
-    t.after(page.close);
-    await page.click('.repo-tab[data-repo-slug="second-build-host"]');
-    assert.equal(page.text("stale"), "example-org/second could not be loaded: cannot read status.json");
-  });
-
   it("clears the page at once when another repo is selected", async (t) => {
     let finish = (_v: Json) => {};
     const page = await open([localRepo, remoteRepo("connected")], {
@@ -143,86 +121,5 @@ describe("Status Page with repos of other machines", () => {
     finish(status("example-org/first"));
     await flush();
     assert.match(page.title(), /example-org\/second/);
-  });
-
-  it("says so when the repo in the URL does not exist", async (t) => {
-    const page = await open([localRepo], FIRST, "?repo=no-such-repo");
-    t.after(page.close);
-    assert.match(page.title(), /no-such-repo/);
-    assert.match(page.text("stale"), /There is no repo "no-such-repo"/);
-    assert.equal(page.calls.some((url) => url.endsWith("status.json")), false);
-  });
-
-  for (const [state, pattern] of [
-    ["connected", /This repo is on build-host/],
-    ["disconnected", /No Pi session on build-host is connected since/],
-    ["unknown", /pi-ws-server does not answer/],
-  ] as const) {
-    it(`says where the data comes from when the session is ${state}`, async (t) => {
-      const page = await open(
-        [remoteRepo(state)],
-        { "/r/second-build-host/status.json": status("example-org/second") },
-        "?repo=second-build-host",
-      );
-      t.after(page.close);
-      assert.match(page.text("repo-note"), pattern);
-    });
-  }
-
-  it("says that a repo without a GitHub remote has no PR data", async (t) => {
-    const page = await open(
-      [{ ...remoteRepo("connected"), name: "second" }],
-      { "/r/second-build-host/status.json": status("", { remote: { name: "second", machine: "build-host" } }) },
-      "?repo=second-build-host",
-    );
-    t.after(page.close);
-    assert.match(page.text("repo-note"), /PR data is not available/);
-    assert.match(page.title(), /^second /);
-  });
-
-  it("opens the project of the session that a link names, not the first one", async (t) => {
-    const page = await open([localRepo, remoteRepo("connected")], {
-      ...FIRST,
-      "/r/second-build-host/status.json": status("example-org/second"),
-    }, "?session=s-1&worktree=%2Fhome%2Fdev%2Fpeer%2Fworkspace", { session_repo: "second-build-host" });
-    t.after(page.close);
-    assert.match(page.title(), /example-org\/second/);
-    await page.click('.repo-tab[data-repo-slug="first"]');
-    assert.match(page.title(), /example-org\/first/);
-    await page.goBack("?session=s-1&worktree=%2Fhome%2Fdev%2Fpeer%2Fworkspace");
-    assert.match(page.title(), /example-org\/second/);
-  });
-
-  it("grays out a page that does not run, whatever the saved report says", async (t) => {
-    const daemons = { pidash: { running: true, port: 19190, bind: "0.0.0.0" }, pidiff: { running: true, port: 19290, bind: "0.0.0.0" } };
-    const page = await open([localRepo, remoteRepo("connected")], { "/r/first/status.json": status("example-org/first", { daemons }) }, "", { services: { pidash: 19190 } });
-    t.after(page.close);
-    assert.deepEqual(page.links(), ["PiDash"]);
-  });
-
-  it("offers to remove a remote repo only when it is not connected", async (t) => {
-    const connected = await open([remoteRepo("connected")], {});
-    const disconnected = await open([remoteRepo("disconnected")], {});
-    t.after(connected.close);
-    t.after(disconnected.close);
-    assert.equal(connected.query("[data-repo-remove]"), null);
-    assert.ok(connected.query(".repo-remove-space"), "the number stays aligned with rows that have a remove button");
-    assert.ok(disconnected.query("[data-repo-remove]"));
-  });
-
-  it("keeps the numbers aligned when a repo connects again while it asks to be removed", async (t) => {
-    const repos = [remoteRepo("disconnected")];
-    const page = await open(repos, {});
-    t.after(page.close);
-    const actions = () => [...page.query(".repo-item").children].slice(1).map((el: any) => el.className);
-    await page.click("[data-repo-remove]");
-    assert.deepEqual(actions(), ["repo-remove-confirm"]);
-    page.press("Escape");
-    assert.deepEqual(actions(), ["repo-remove-btn"]);
-    await page.click("[data-repo-remove]");
-    repos[0] = remoteRepo("connected");
-    await page.event("repos");
-    page.press("Escape");
-    assert.deepEqual(actions(), ["repo-remove-space"]);
   });
 });

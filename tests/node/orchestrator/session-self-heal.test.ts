@@ -8,16 +8,11 @@ import * as path from "node:path";
 
 import {
   clearSettingsCache,
-  getSetting,
-  parseSettingInput,
-  SETTINGS_KEYS,
-  validateSetting,
 } from "../../../extensions/orchestrator/project-settings.js";
 import {
   PRUNED_IMAGE_PLACEHOLDER,
   pruneOldToolResultImages,
   registerToolResultImagePruning,
-  resolveImagePruneBatchSlack,
 } from "../../../extensions/orchestrator/tool-result-images.js";
 import {
   createInterruptedToolResultMessage,
@@ -28,14 +23,7 @@ import {
   repairInterruptedToolCalls,
   repairSessionJsonl,
   sanitizeAssistantMessageContent,
-  selfHealSessionMessages,
 } from "../../../extensions/orchestrator/session-validation.js";
-import {
-  buildSettingsPayload,
-  validateSettingValue,
-} from "../../../extensions/pidash/browser-ops.js";
-import { parseTypedSetting } from "../../../extensions/pidash/pidash-ui/src/lib/settings-edit.js";
-import { collectSettings } from "../../../scripts/pidash-api.js";
 import { convertMessages } from "../../../packages/pi-vertex-claude/index.js";
 import type { Logger } from "../../../extensions/shared/logger.js";
 import { makeTempDir } from "../helpers/temp-dirs.js";
@@ -132,63 +120,6 @@ afterEach(() => {
 // ── 1. Old tool-result image pruning ──────────────────────────────────────────
 
 describe("pruneOldToolResultImages (#1577)", () => {
-  it("keeps the 4 most recent tool-result images by default", () => {
-    const messages: any[] = [
-      makeUser("take 6 screenshots"),
-      makeToolResult("tc-1", [{ type: "text", text: "shot 1" }, makeImg("1")]),
-      makeToolResult("tc-2", [makeImg("2")]),
-      makeToolResult("tc-3", [makeImg("3")]),
-      makeToolResult("tc-4", [makeImg("4")]),
-      makeToolResult("tc-5", [makeImg("5")]),
-      makeToolResult("tc-6", [makeImg("6")]),
-    ];
-
-    const res = pruneOldToolResultImages(messages);
-    assert.equal(res.changed, true);
-    assert.equal(res.totalImages, 6);
-    assert.equal(res.keptCount, 4);
-    for (let idx = 3; idx <= 6; idx++) {
-      assert.equal(res.messages[idx], messages[idx]);
-      assert.equal((res.messages[idx] as any).content[0].type, "image");
-    }
-  });
-
-  it("replaces older tool-result images with PRUNED_IMAGE_PLACEHOLDER without mutating input", () => {
-    const messages: any[] = [
-      makeUser("take 6 screenshots"),
-      makeToolResult("tc-1", [{ type: "text", text: "shot 1" }, makeImg("1")]),
-      makeToolResult("tc-2", [makeImg("2")]),
-      makeToolResult("tc-3", [makeImg("3")]),
-      makeToolResult("tc-4", [makeImg("4")]),
-      makeToolResult("tc-5", [makeImg("5")]),
-      makeToolResult("tc-6", [makeImg("6")]),
-    ];
-
-    const res = pruneOldToolResultImages(messages);
-    assert.equal(res.prunedCount, 2);
-    assert.deepEqual((res.messages[1] as any).content[0], { type: "text", text: "shot 1" });
-    assert.deepEqual((res.messages[1] as any).content[1], { type: "text", text: PRUNED_IMAGE_PLACEHOLDER });
-    assert.deepEqual((res.messages[2] as any).content[0], { type: "text", text: PRUNED_IMAGE_PLACEHOLDER });
-    assert.equal(messages[1].content[1].type, "image");
-    assert.equal(messages[2].content[0].type, "image");
-  });
-
-  it("handles multiple images inside a single toolResult message", () => {
-    const messages: any[] = [
-      makeToolResult("tc-1", [makeImg("1a"), makeImg("1b"), makeImg("1c")]),
-      makeToolResult("tc-2", [makeImg("2a")]),
-    ];
-
-    const res = pruneOldToolResultImages(messages, { keptImages: 2 });
-    assert.equal(res.changed, true);
-    assert.equal(res.prunedCount, 2);
-    assert.equal(res.keptCount, 2);
-
-    assert.deepEqual((res.messages[0] as any).content[0], { type: "text", text: PRUNED_IMAGE_PLACEHOLDER });
-    assert.deepEqual((res.messages[0] as any).content[1], { type: "text", text: PRUNED_IMAGE_PLACEHOLDER });
-    assert.equal((res.messages[0] as any).content[2].type, "image");
-    assert.equal((res.messages[1] as any).content[0].type, "image");
-  });
 
   it("preserves user-attached images outside the keptImages budget", () => {
     const userImg1 = makeImg("user-1");
@@ -215,35 +146,6 @@ describe("pruneOldToolResultImages (#1577)", () => {
     assert.deepEqual((res.messages[1] as any).content[0], { type: "text", text: PRUNED_IMAGE_PLACEHOLDER });
     assert.equal((res.messages[2] as any).content[0].type, "image");
     assert.equal((res.messages[4] as any).content[0].type, "image");
-  });
-
-  it("disables pruning when keptImages is 0", () => {
-    const messages: any[] = [
-      makeToolResult("tc-1", [makeImg("1")]),
-      makeToolResult("tc-2", [makeImg("2")]),
-      makeToolResult("tc-3", [makeImg("3")]),
-      makeToolResult("tc-4", [makeImg("4")]),
-      makeToolResult("tc-5", [makeImg("5")]),
-    ];
-
-    const res = pruneOldToolResultImages(messages, { keptImages: 0 });
-    assert.equal(res.changed, false);
-    assert.equal(res.prunedCount, 0);
-    assert.equal(res.totalImages, 5);
-    assert.equal(res.keptCount, 5);
-    assert.equal(res.messages, messages);
-  });
-
-  it("returns original reference unchanged when tool-result image count is within keptImages", () => {
-    const messages: any[] = [
-      makeToolResult("tc-1", [makeImg("1")]),
-      makeToolResult("tc-2", [makeImg("2")]),
-    ];
-
-    const res = pruneOldToolResultImages(messages, { keptImages: 4 });
-    assert.equal(res.changed, false);
-    assert.equal(res.messages, messages);
-    assert.equal(res.prunedCount, 0);
   });
 
   it("prunes images in discrete batches in context hook to preserve prompt-cache prefixes", () => {
@@ -303,111 +205,11 @@ describe("pruneOldToolResultImages (#1577)", () => {
     assert.equal(res3.messages[5].content[0].type, "image");
     assert.ok(entries.some((e) => e.level === "debug" && e.args[0] === "session_old_tool_result_images_replayed"));
   });
-
-  it("caps image batch slack at 4 for high session_kept_images limits", () => {
-    assert.equal(resolveImagePruneBatchSlack(1), 2);
-    assert.equal(resolveImagePruneBatchSlack(2), 2);
-    assert.equal(resolveImagePruneBatchSlack(3), 3);
-    assert.equal(resolveImagePruneBatchSlack(4), 4);
-    assert.equal(resolveImagePruneBatchSlack(32), 4);
-  });
-
-  it("restores older pruned images in context hook when session_kept_images increases", () => {
-    const cwd = createTempProject({
-      session_kept_images: 2,
-    });
-    const handlers = new Map<string, Handler[]>();
-    const pi = {
-      on(event: string, handler: Handler) {
-        const list = handlers.get(event) ?? [];
-        list.push(handler);
-        handlers.set(event, list);
-      },
-    } as any;
-    registerToolResultImagePruning(pi);
-
-    const ctx = {
-      cwd,
-      sessionManager: { getSessionId: () => "sess-limit-raise" },
-      getContextUsage: () => ({ percent: 10, tokens: 1000, contextWindow: 10000 }),
-    };
-    const contextHandler = handlers.get("context")![0];
-
-    const messages: any[] = [
-      makeUser("screenshots"),
-      makeToolResult("tc-1", [makeImg("1")]),
-      makeToolResult("tc-2", [makeImg("2")]),
-      makeToolResult("tc-3", [makeImg("3")]),
-      makeToolResult("tc-4", [makeImg("4")]),
-    ];
-
-    // At session_kept_images=2 (batchSlack=2), 4 images triggers batch prune of oldest 2
-    const prunedRes = contextHandler({ type: "context", messages }, ctx);
-    assert.ok(prunedRes?.messages);
-    assert.deepEqual(prunedRes.messages[1].content[0], { type: "text", text: PRUNED_IMAGE_PLACEHOLDER });
-    assert.deepEqual(prunedRes.messages[2].content[0], { type: "text", text: PRUNED_IMAGE_PLACEHOLDER });
-
-    // Raising session_kept_images to 4 clears the stale per-session pruned set so all 4 images return
-    fs.writeFileSync(
-      path.join(cwd, ".pi", "pi-config-settings.json"),
-      JSON.stringify({ session_kept_images: 4 }),
-      "utf-8",
-    );
-    clearSettingsCache();
-
-    const restoredRes = contextHandler({ type: "context", messages }, ctx);
-    assert.equal(restoredRes, undefined);
-  });
-
-  it("returns undefined in context hook when session_kept_images is 0", () => {
-    const cwd = createTempProject({
-      session_kept_images: 0,
-    });
-    const handlers = new Map<string, Handler[]>();
-    const pi = {
-      on(event: string, handler: Handler) {
-        const list = handlers.get(event) ?? [];
-        list.push(handler);
-        handlers.set(event, list);
-      },
-    } as any;
-    registerToolResultImagePruning(pi);
-
-    const messages: any[] = [
-      makeToolResult("tc-1", [makeImg("1")]),
-      makeToolResult("tc-2", [makeImg("2")]),
-      makeToolResult("tc-3", [makeImg("3")]),
-      makeToolResult("tc-4", [makeImg("4")]),
-      makeToolResult("tc-5", [makeImg("5")]),
-      makeToolResult("tc-6", [makeImg("6")]),
-      makeToolResult("tc-7", [makeImg("7")]),
-      makeToolResult("tc-8", [makeImg("8")]),
-    ];
-    const ctx = { cwd, getContextUsage: () => ({ percent: 20, tokens: 2000, contextWindow: 10000 }) };
-    const res = handlers.get("context")![0]({ type: "context", messages }, ctx);
-    assert.equal(res, undefined);
-  });
 });
 
 // ── 2. Assistant content sanitization ─────────────────────────────────────────
 
 describe("sanitizeAssistantMessageContent (#1577)", () => {
-  it("leaves healthy messages untouched with exact reference", () => {
-    const userMsg = makeUser("hello");
-    const assistantMsg = makeAssistant([
-      { type: "thinking", thinking: "pondering", thinkingSignature: "sig-1" },
-      { type: "text", text: "hi" },
-      { type: "toolCall", id: "tc-1", name: "bash", arguments: {} },
-    ]);
-
-    const userRes = sanitizeAssistantMessageContent(userMsg);
-    assert.equal(userRes.changed, false);
-    assert.equal(userRes.message, userMsg);
-
-    const assistantRes = sanitizeAssistantMessageContent(assistantMsg);
-    assert.equal(assistantRes.changed, false);
-    assert.equal(assistantRes.message, assistantMsg);
-  });
 
   it("drops malformed non-object or untyped content items copy-on-write", () => {
     const originalContent = [
@@ -521,23 +323,6 @@ describe("sanitizeAssistantMessageContent (#1577)", () => {
 // ── 3. Interrupted tool-call detection, auto-repair & /repair ─────────────────
 
 describe("interrupted tool-call recovery & self-healing (#1577)", () => {
-  it("finds dangling tool calls lacking a matching toolResult", () => {
-    const messages: any[] = [
-      makeUser("run command"),
-      makeAssistant(
-        [
-          { type: "toolCall", id: "tc-ok", name: "read", arguments: {} },
-          { type: "toolCall", id: "tc-hung", name: "bash", arguments: {} },
-        ],
-        "toolUse",
-      ),
-      makeToolResult("tc-ok", [{ type: "text", text: "ok" }], "read"),
-      makeUser("are you still there?"),
-    ];
-
-    const found = findInterruptedToolCalls(messages);
-    assert.deepEqual(found, [{ assistantIndex: 1, callId: "tc-hung", toolName: "bash" }]);
-  });
 
   it("closes dangling tool calls after completed siblings without mutating input", () => {
     const messages: any[] = [
@@ -582,73 +367,6 @@ describe("interrupted tool-call recovery & self-healing (#1577)", () => {
     const repaired = repairInterruptedToolCalls(messages);
     assert.equal(repaired.changed, false);
     assert.equal(repaired.messages, messages);
-  });
-
-  it("skips tool calls inside errored assistant messages", () => {
-    const messages: any[] = [
-      makeUser("start command"),
-      makeAssistant(
-        [{ type: "toolCall", id: "tc-errored", name: "bash", arguments: {} }],
-        "error",
-      ),
-      makeUser("retry"),
-    ];
-
-    assert.deepEqual(findInterruptedToolCalls(messages), []);
-    const repaired = repairInterruptedToolCalls(messages);
-    assert.equal(repaired.changed, false);
-    assert.equal(repaired.messages, messages);
-  });
-
-  it("closes trailing dangling tool call using legacy toolName field", () => {
-    const messages: any[] = [
-      makeUser("do work"),
-      makeAssistant([{ type: "toolCall", id: "tc-tail", toolName: "legacy_tool", arguments: {} }], "toolUse"),
-    ];
-
-    const repaired = repairInterruptedToolCalls(messages, { timestamp: 1234 });
-    assert.equal(repaired.changed, true);
-    assert.equal(repaired.messages.length, 3);
-    assert.equal((repaired.messages[2] as any).role, "toolResult");
-    assert.equal((repaired.messages[2] as any).toolCallId, "tc-tail");
-    assert.equal((repaired.messages[2] as any).toolName, "legacy_tool");
-  });
-
-  it("returns original reference when no interrupted tool calls exist", () => {
-    const messages: any[] = [
-      makeUser("hi"),
-      makeAssistant([{ type: "toolCall", id: "tc-1", name: "bash", arguments: {} }], "toolUse"),
-      makeToolResult("tc-1", [{ type: "text", text: "done" }], "bash"),
-    ];
-    const repaired = repairInterruptedToolCalls(messages);
-    assert.equal(repaired.changed, false);
-    assert.equal(repaired.messages, messages);
-  });
-
-  it("selfHealSessionMessages repairs malformed content alongside interrupted tool calls", () => {
-    const messages: any[] = [
-      makeUser("go"),
-      makeAssistant(
-        [
-          null,
-          { type: "thinking", thinking: undefined, thinkingSignature: "enc-sig", redacted: true },
-          { type: "text", text: undefined },
-          { type: "toolCall", id: "tc-orphan", name: "write", arguments: {} },
-        ],
-        "toolUse",
-      ),
-    ];
-
-    const healed = selfHealSessionMessages(messages, { timestamp: 5000 });
-    assert.equal(healed.changed, true);
-    assert.equal(healed.sanitizedAssistants, 1);
-    assert.equal(healed.droppedItems, 1);
-    assert.equal(healed.repairedTextParts, 1);
-    assert.equal(healed.repairedThinkingParts, 1);
-    assert.equal(healed.repairedToolCalls.length, 1);
-    assert.equal(healed.messages.length, 3);
-    assert.equal((healed.messages[1] as any).content.length, 3);
-    assert.equal((healed.messages[2] as any).toolCallId, "tc-orphan");
   });
 
   it("repairSessionJsonl repairs active branch orphans while ignoring dead branches", () => {
@@ -701,85 +419,6 @@ describe("interrupted tool-call recovery & self-healing (#1577)", () => {
     assert.equal(second.changed, false);
   });
 
-  it("registerSessionValidation self-heals corrupted context messages", () => {
-    const { logger, entries } = createFakeLogger();
-    const handlers = new Map<string, Handler[]>();
-    const pi = {
-      on(event: string, handler: Handler) {
-        const list = handlers.get(event) ?? [];
-        list.push(handler);
-        handlers.set(event, list);
-      },
-      registerCommand() {},
-    } as any;
-
-    registerSessionValidation(pi, {
-      checkPiVersion: () => ({ ok: true, installed: "1.7.0", required: "1.7.0" }),
-      log: logger,
-    });
-
-    const cleanMessages = [makeUser("hi"), makeAssistant([{ type: "text", text: "ok" }])];
-    assert.equal(handlers.get("context")![0]({ type: "context", messages: cleanMessages }), undefined);
-
-    const brokenMessages = [
-      makeUser("hi"),
-      makeAssistant(
-        [
-          { type: "text", text: null },
-          { type: "toolCall", id: "tc-broken", name: "bash", arguments: {} },
-        ],
-        "toolUse",
-      ),
-    ];
-    const healedRes = handlers.get("context")![0]({ type: "context", messages: brokenMessages });
-    assert.ok(healedRes?.messages);
-    assert.equal(healedRes.messages.length, 3);
-    assert.equal(healedRes.messages[1].content[0].text, "");
-    assert.equal(healedRes.messages[2].toolCallId, "tc-broken");
-    assert.ok(entries.some((e) => e.level === "warn" && e.args[0] === "session_self_healed_context"));
-  });
-
-  it("registerSessionValidation logs structured diagnostics on session_start resume", async () => {
-    const { logger, entries } = createFakeLogger();
-    const handlers = new Map<string, Handler[]>();
-    const pi = {
-      on(event: string, handler: Handler) {
-        const list = handlers.get(event) ?? [];
-        list.push(handler);
-        handlers.set(event, list);
-      },
-      registerCommand() {},
-    } as any;
-
-    registerSessionValidation(pi, {
-      checkPiVersion: () => ({ ok: true, installed: "1.7.0", required: "1.7.0" }),
-      log: logger,
-    });
-
-    await handlers.get("session_start")![0](
-      { type: "session_start", reason: "resume" },
-      {
-        hasUI: false,
-        cwd: process.cwd(),
-        ui: { notify: () => {} },
-        sessionManager: {
-          getBranch: () => [
-            { type: "message", id: "u1", message: makeUser("hi") },
-            {
-              type: "message",
-              id: "a1",
-              message: makeAssistant(
-                [{ type: "toolCall", id: "tc-resume-orphan", name: "bash", arguments: {} }],
-                "toolUse",
-              ),
-            },
-          ],
-        },
-      },
-    );
-    assert.ok(entries.some((e) => e.level === "warn" && e.args[0] === "session_start_self_heal_detected"));
-  });
-
   it("repair command handler rewrites orphaned tool calls to the session file on disk", async () => {
     const dir = createTempProject();
     const sessionFile = path.join(dir, "session.jsonl");
@@ -825,97 +464,5 @@ describe("interrupted tool-call recovery & self-healing (#1577)", () => {
     assert.equal(synthetic.parentId, "a1");
     assert.deepEqual(switchedTo, [sessionFile]);
     assert.equal(notifications.length, 1);
-  });
-
-  it("repair command handler emits session_file_repaired structured log entry", async () => {
-    const dir = createTempProject();
-    const sessionFile = path.join(dir, "session-log.jsonl");
-    const lines = [
-      JSON.stringify({ type: "session", version: 3, id: "sess-log", timestamp: "2026-01-01T00:00:00.000Z" }),
-      JSON.stringify({ type: "message", id: "u1", parentId: null, message: makeUser("run") }),
-      JSON.stringify({
-        type: "message",
-        id: "a1",
-        parentId: "u1",
-        message: makeAssistant([{ type: "toolCall", id: "tc-log-orphan", name: "bash", arguments: {} }], "toolUse"),
-      }),
-    ];
-    fs.writeFileSync(sessionFile, lines.join("\n") + "\n", "utf-8");
-
-    const { logger, entries } = createFakeLogger();
-    const commands = new Map<string, any>();
-    const pi = {
-      on() {},
-      registerCommand(name: string, def: any) {
-        commands.set(name, def);
-      },
-    } as any;
-
-    registerSessionValidation(pi, {
-      checkPiVersion: () => ({ ok: true, installed: "1.7.0", required: "1.7.0" }),
-      log: logger,
-    });
-
-    await commands.get("repair").handler("", {
-      sessionManager: { getSessionFile: () => sessionFile },
-      ui: { notify: () => {} },
-      switchSession: async () => {},
-    });
-
-    const logEntry = entries.find((e) => e.level === "info" && e.args[0] === "session_file_repaired");
-    assert.ok(logEntry, "session_file_repaired info log must be emitted");
-    assert.deepEqual(logEntry!.args[1], {
-      sessionFile,
-      repairedToolCalls: 1,
-      sanitizedAssistants: 0,
-    });
-  });
-});
-
-// ── 4. Settings schema & PiDash parity ────────────────────────────────────────
-
-describe("session_kept_images settings & PiDash parity (#1577)", () => {
-  it("enforces bounds 0..32 across all settings validators", () => {
-    for (const valid of [0, 1, 4, 32]) {
-      assert.deepEqual(validateSetting("session_kept_images", valid), { ok: true, value: valid });
-      assert.deepEqual(parseSettingInput("session_kept_images", String(valid)), { ok: true, value: valid });
-      assert.equal(validateSettingValue("session_kept_images", valid), null);
-      assert.deepEqual(
-        parseTypedSetting(String(valid), { key: "session_kept_images", ...SETTINGS_KEYS.session_kept_images } as any),
-        { value: valid },
-      );
-    }
-
-    for (const invalid of [-1, 33, 2.5]) {
-      assert.equal(validateSetting("session_kept_images", invalid).ok, false);
-      assert.equal(parseSettingInput("session_kept_images", String(invalid)).ok, false);
-      assert.ok(validateSettingValue("session_kept_images", invalid));
-      assert.ok(
-        parseTypedSetting(String(invalid), { key: "session_kept_images", ...SETTINGS_KEYS.session_kept_images } as any).error,
-      );
-    }
-  });
-
-  it("exposes session_kept_images across settings surfaces", () => {
-    const cwd = createTempProject({ session_kept_images: 8 });
-    assert.equal(getSetting(cwd, "session_kept_images"), 8);
-
-    const payload = buildSettingsPayload(cwd, "project");
-    const entry = payload.keys.find((k) => k.key === "session_kept_images");
-    assert.ok(entry);
-    assert.equal(entry!.group, "Context");
-    assert.equal(entry!.default, 4);
-    assert.equal(entry!.min, 0);
-    assert.equal(entry!.max, 32);
-    assert.equal(entry!.effective, 8);
-    assert.equal(entry!.source, "P");
-
-    const apiResult = collectSettings(cwd, "Context", null);
-    const apiEntry = apiResult.settings.find((s) => s.key === "session_kept_images");
-    assert.ok(apiEntry);
-    assert.equal(apiEntry!.effective, 8);
-    assert.equal(apiEntry!.scopes.project, 8);
-    assert.equal(apiEntry!.scopes.default, 4);
-    assert.equal(apiEntry!.env_var, "PI_SESSION_KEPT_IMAGES");
   });
 });

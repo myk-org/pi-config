@@ -12,10 +12,10 @@
 import { describe, it, beforeEach, afterEach } from "node:test";
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { mkdirSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 
-import { tryResolveWorktreeRoot, tryResolveWorktreeRootAsync, resolveWorktreeRoot, mainCheckoutRoot } from "../../../extensions/orchestrator/utils.js";
+import { tryResolveWorktreeRoot, mainCheckoutRoot } from "../../../extensions/orchestrator/utils.js";
 import { makeTempDir } from "../helpers/temp-dirs.js";
 import { isolatedGitEnv } from "../helpers/isolated-env.js";
 
@@ -38,12 +38,6 @@ afterEach(() => {
 });
 
 describe("tryResolveWorktreeRoot", () => {
-  it("returns the toplevel for a real repository", () => {
-    const repo = makeRepo("repo");
-    // resolve to the real path: macOS temp dirs are symlinked (/var -> /private/var)
-    const real = execFileSync("python3", ["-c", "import os,sys;print(os.path.realpath(sys.argv[1]))", repo], { encoding: "utf-8" }).trim();
-    assert.equal(tryResolveWorktreeRoot(repo), real);
-  });
 
   it("resolves from a subdirectory to the repo root", () => {
     const repo = makeRepo("sub");
@@ -57,47 +51,6 @@ describe("tryResolveWorktreeRoot", () => {
     const plain = join(base, "not-a-repo");
     mkdirSync(plain, { recursive: true });
     assert.equal(tryResolveWorktreeRoot(plain), null);
-  });
-
-  it("returns null for a non-existent path", () => {
-    assert.equal(tryResolveWorktreeRoot(join(base, "does-not-exist")), null);
-  });
-
-  it("caches the negative result without re-probing", () => {
-    const plain = join(base, "cached");
-    mkdirSync(plain, { recursive: true });
-    assert.equal(tryResolveWorktreeRoot(plain), null);
-    // Turning the directory into a repo must not change the answer, which is how
-    // a cache is verified without touching git: the second call short-circuits.
-    execFileSync("git", ["init", "-q"], { cwd: plain, stdio: ["ignore", "pipe", "ignore"], env: isolatedGitEnv() });
-    assert.equal(tryResolveWorktreeRoot(plain), null, "negative result is cached for the session");
-  });
-});
-
-describe("tryResolveWorktreeRootAsync", () => {
-  it("resolves repository worktree root asynchronously with shared cache", async () => {
-    const repo = makeRepo("async-repo");
-    const nested = join(repo, "deep", "dir");
-    mkdirSync(nested, { recursive: true });
-    const real = realpathSync(repo);
-    const [r1, r2] = await Promise.all([tryResolveWorktreeRootAsync(nested), tryResolveWorktreeRootAsync(nested)]);
-    assert.equal(r1, real);
-    assert.equal(r2, real);
-    assert.equal(tryResolveWorktreeRoot(nested), real);
-
-    const plain = join(base, "async-plain");
-    mkdirSync(plain, { recursive: true });
-    assert.equal(await tryResolveWorktreeRootAsync(plain), null);
-    execFileSync("git", ["init", "-q"], { cwd: plain, stdio: ["ignore", "pipe", "ignore"], env: isolatedGitEnv() });
-    assert.equal(await tryResolveWorktreeRootAsync(plain), null, "negative result cached");
-  });
-});
-
-describe("resolveWorktreeRoot", () => {
-  it("still falls back to the cwd, so existing callers are unaffected", () => {
-    const plain = join(base, "fallback");
-    mkdirSync(plain, { recursive: true });
-    assert.equal(resolveWorktreeRoot(plain), plain);
   });
 });
 

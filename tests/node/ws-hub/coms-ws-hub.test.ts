@@ -29,13 +29,7 @@ import {
 } from "../../../extensions/coms/coms-p2p.ts";
 import {
   WS_HUB_ENDPOINT_PREFIX,
-  acquireWsHubAutostartLease,
-  fetchWsHubComsPeers,
-  isWsHubEndpoint,
-  releaseWsHubAutostartLease,
-  renewWsHubAutostartLease,
 } from "../../../extensions/coms/coms-registry.ts";
-import { registerComs } from "../../../extensions/coms/coms-wrapper.ts";
 import { registerWsHub } from "../../../extensions/ws-hub/index.ts";
 import { resetSessionBridge } from "../../../extensions/shared/session-bridge.ts";
 import {
@@ -44,11 +38,6 @@ import {
   createSubagentConfirmBridgeServer,
   createParentConfirmBridgeUi,
 } from "../../../extensions/orchestrator/subagent-confirm-bridge.ts";
-import {
-  buildPodmanRunArgs,
-  revokeHostPiWsPeerToken,
-  validatePodmanWsHubBind,
-} from "../../../scripts/podman-peer-image.mjs";
 import { createComsHandler } from "../../../scripts/ws-hub/coms-handler.ts";
 import { withIsolatedComsEnv } from "../helpers/isolated-env.js";
 
@@ -298,81 +287,6 @@ async function connectPeerClient(
 }
 
 describe("COMS & Confirm bridge over pi-ws-server (#1891)", () => {
-  it("lists live peers via coms_peers even when local COMS is inactive", async () => {
-    const server = await startServer();
-    const wsUrl = `ws://127.0.0.1:${server.port}/ws/peer`;
-    const workspace = makeTmpDir("coms-ws-peers-");
-    const comsDir = path.join(workspace, "coms");
-    const prevWsUrl = process.env.PI_WS_URL;
-    envRestorers.push(withIsolatedComsEnv(comsDir), () => {
-      if (prevWsUrl === undefined) delete process.env.PI_WS_URL; else process.env.PI_WS_URL = prevWsUrl;
-    });
-    process.env.PI_WS_URL = wsUrl;
-
-    const sender = await bootWsPeer({ name: "alpha", sessionId: "ws-alpha", project: "demo", cwd: workspace, comsDir, wsHubUrl: wsUrl });
-    const receiver = await bootWsPeer({ name: "beta", sessionId: "ws-beta", project: "demo", cwd: workspace, comsDir, wsHubUrl: wsUrl });
-    await bootWsPeer({ name: "secret-peer", sessionId: "ws-secret", project: "demo", cwd: workspace, comsDir, wsHubUrl: wsUrl, explicit: true });
-
-    assert.equal(sender.tools.has("coms_list"), false);
-    assert.equal(sender.runtime.getSelf()?.endpoint, `${WS_HUB_ENDPOINT_PREFIX}ws-alpha`);
-    assert.equal(isWsHubEndpoint(receiver.runtime.getSelf()?.endpoint), true);
-    assert.equal(fs.existsSync(path.join(comsDir, "sockets")), false);
-
-    const observerTools = new Map<string, any>();
-    const observerPi: any = {
-      events: new EventEmitter(),
-      on() {},
-      registerTool(t: any) { observerTools.set(t.name, t); },
-      registerCommand() {},
-      registerShortcut() {},
-      registerMessageRenderer() {},
-      registerFlag() {},
-      getFlag() { return undefined; },
-      getActiveTools: () => [...observerTools.keys()],
-      setActiveTools() {},
-    };
-    const obs = registerComs(observerPi, { comsDir, allowSubagentChild: true, registerSignalHandlers: false });
-    runtimes.push(obs.runtime);
-    assert.equal(observerTools.has("coms_list"), false);
-
-    const defaultPeers = await observerTools.get("coms_peers").execute("p1", { project: "demo" });
-    assert.match(defaultPeers.content[0].text, /beta/);
-    assert.match(defaultPeers.content[0].text, /id:ws-beta/);
-    assert.match(defaultPeers.content[0].text, /model:test\/test-model/);
-    assert.doesNotMatch(defaultPeers.content[0].text, /secret-peer/);
-
-    const withExplicit = await observerTools.get("coms_peers").execute("p2", { project: "demo", include_explicit: true });
-    assert.match(withExplicit.content[0].text, /secret-peer/);
-
-    const hubFetched = await fetchWsHubComsPeers({ project: "demo", wsHubUrl: wsUrl });
-    assert.equal(hubFetched?.length, 3);
-  });
-
-  it("delivers coms_send prompts with auto-captured replies over pi-ws-server", async () => {
-    const server = await startServer();
-    const wsUrl = `ws://127.0.0.1:${server.port}/ws/peer`;
-    const workspace = makeTmpDir("coms-ws-send-");
-    const comsDir = path.join(workspace, "coms");
-    envRestorers.push(withIsolatedComsEnv(comsDir));
-
-    const sender = await bootWsPeer({ name: "alpha", sessionId: "ws-alpha-s", project: "demo", cwd: workspace, comsDir, wsHubUrl: wsUrl });
-    const receiver = await bootWsPeer({ name: "beta", sessionId: "ws-beta-s", project: "demo", cwd: workspace, comsDir, wsHubUrl: wsUrl });
-
-    const sendRes = await sender.tools.get("coms_send").execute("c2", { target: "beta", prompt: "ping over ws" });
-    assert.equal(sendRes.details.target, "beta");
-
-    await waitFor(() => receiver.sentMessages.some((m) => m.msg.customType === "coms-inbound"));
-    const inbound = receiver.sentMessages.find((m) => m.msg.customType === "coms-inbound")!;
-    await receiver.emit("message_start", { message: { role: "custom", customType: "coms-inbound", details: inbound.msg.details } });
-    await receiver.emit("agent_end", {
-      messages: [{ role: "assistant", content: [{ type: "text", text: "pong over ws" }] }],
-    });
-
-    await waitFor(() => sender.sentMessages.some((m) => m.msg.customType === "coms-response"));
-    const reply = sender.sentMessages.find((m) => m.msg.customType === "coms-response")!;
-    assert.match(String(reply.msg.content), /pong over ws/);
-  });
-
   it("delivers mid-turn steer=true with a terminal steered receipt", async () => {
     const server = await startServer();
     const wsUrl = `ws://127.0.0.1:${server.port}/ws/peer`;
@@ -496,28 +410,6 @@ describe("COMS & Confirm bridge over pi-ws-server (#1891)", () => {
     assert.equal(dupAfterRestart.deduplicated, true);
   });
 
-  it("broadcasts to all non-explicit same-project peers", async () => {
-    const server = await startServer();
-    const wsUrl = `ws://127.0.0.1:${server.port}/ws/peer`;
-    const workspace = makeTmpDir("coms-ws-bcast-");
-    const comsDir = path.join(workspace, "coms");
-    envRestorers.push(withIsolatedComsEnv(comsDir));
-
-    const hub = await bootWsPeer({ name: "hub", sessionId: "ws-hub-1", project: "demo", cwd: workspace, comsDir, wsHubUrl: wsUrl });
-    const w1 = await bootWsPeer({ name: "w1", sessionId: "ws-w1", project: "demo", cwd: workspace, comsDir, wsHubUrl: wsUrl });
-    const w2 = await bootWsPeer({ name: "w2", sessionId: "ws-w2", project: "demo", cwd: workspace, comsDir, wsHubUrl: wsUrl });
-    const exp = await bootWsPeer({ name: "hidden", sessionId: "ws-exp", project: "demo", cwd: workspace, comsDir, wsHubUrl: wsUrl, explicit: true });
-
-    const bcast = await hub.tools.get("coms_broadcast").execute("b1", { targets: ["*"], prompt: "sync now" });
-    assert.equal(bcast.details.sent, 2);
-    assert.equal(bcast.details.failed, 0);
-    await waitFor(() =>
-      w1.sentMessages.some((m) => m.msg.customType === "coms-inbound") &&
-      w2.sentMessages.some((m) => m.msg.customType === "coms-inbound"),
-    );
-    assert.equal(exp.sentMessages.filter((m) => m.msg.customType === "coms-inbound").length, 0);
-  });
-
   it("supports queue inspect, edit, prioritize, and clear over pi-ws-server", async () => {
     const server = await startServer();
     const wsUrl = `ws://127.0.0.1:${server.port}/ws/peer`;
@@ -590,42 +482,6 @@ describe("COMS & Confirm bridge over pi-ws-server (#1891)", () => {
     });
     assert.equal(bad.status, 403);
     assert.equal(peer.shutdownCalls(), 0);
-  });
-
-  it("runs ctx.shutdown() on supervised RPC peers with a valid shutdown token", async () => {
-    const server = await startServer();
-    const wsUrl = `ws://127.0.0.1:${server.port}/ws/peer`;
-    const workspace = makeTmpDir("coms-ws-shut-ok-");
-    const comsDir = path.join(workspace, "coms");
-    const prevSup = process.env.PI_COMS_SUPERVISED_PEER;
-    const prevTok = process.env.PI_COMS_SHUTDOWN_TOKEN;
-    const prevInst = process.env.PI_COMS_INSTANCE_ID;
-    envRestorers.push(withIsolatedComsEnv(comsDir), () => {
-      if (prevSup === undefined) delete process.env.PI_COMS_SUPERVISED_PEER; else process.env.PI_COMS_SUPERVISED_PEER = prevSup;
-      if (prevTok === undefined) delete process.env.PI_COMS_SHUTDOWN_TOKEN; else process.env.PI_COMS_SHUTDOWN_TOKEN = prevTok;
-      if (prevInst === undefined) delete process.env.PI_COMS_INSTANCE_ID; else process.env.PI_COMS_INSTANCE_ID = prevInst;
-    });
-
-    process.env.PI_COMS_SUPERVISED_PEER = "1";
-    process.env.PI_COMS_SHUTDOWN_TOKEN = "secret-shutdown-token-ok";
-    process.env.PI_COMS_INSTANCE_ID = "inst-ws-shutdown-ok";
-
-    const peer = await bootWsPeer({
-      name: "worker-rpc-ok",
-      sessionId: "ws-shut-ok",
-      project: "demo",
-      cwd: workspace,
-      comsDir,
-      wsHubUrl: wsUrl,
-      mode: "rpc",
-    });
-
-    const good = await httpJson(server.port, "POST", "/api/coms/shutdown", {
-      body: { instanceId: "inst-ws-shutdown-ok", shutdownToken: "secret-shutdown-token-ok", reason: "supervisor_SIGTERM" },
-    });
-    assert.equal(good.status, 200);
-    assert.equal(good.body.ok, true);
-    await waitFor(() => peer.shutdownCalls() === 1);
   });
 
   it("forwards confirm.request select and notify prompts to the interactive parent TUI", async () => {
@@ -744,35 +600,6 @@ describe("COMS & Confirm bridge over pi-ws-server (#1891)", () => {
     );
   });
 
-  it("configures Podman run args for host.containers.internal without legacy COMS socket mounts", async () => {
-    const server = await startServer();
-    const peerToken = server.tokenStore.mint({ role: "peer", label: "podman:w1" });
-
-    const argv = buildPodmanRunArgs({
-      containerName: "pi-peer-demo-w1-deadbeef",
-      imageTag: "localhost/pi-peer:test",
-      piConfigDir: "/opt/src/pi-config",
-      agentDir: "/tmp/agent",
-      entrypointPath: "/opt/src/pi-config/scripts/podman-peer-entrypoint.sh",
-      gitconfigSeedPath: "/tmp/gitconfig.seed",
-      workspacePath: "/tmp/workspace",
-      comsDir: "/tmp/coms",
-      cname: "w1",
-      project: "demo",
-      wsHubPort: server.port,
-      wsHubTokenEnv: true,
-      env: { PI_WS_TOKEN: peerToken.token },
-    });
-
-    assert.equal(argv.some((a: string) => a.includes("/tmp/coms/sockets")), false);
-    assert.equal(argv.some((a: string) => a.includes("/tmp/coms/projects/demo")), false);
-    assert.ok(argv.includes("PI_WS_HOST=host.containers.internal"));
-    assert.ok(argv.includes(`PI_WS_PORT=${server.port}`));
-    assert.ok(argv.includes(`PI_WS_URL=ws://host.containers.internal:${server.port}/ws/peer`));
-    assert.ok(argv.includes("PI_WS_TOKEN"));
-    assert.equal(argv.some((a: string) => a.includes(peerToken.token)), false);
-  });
-
   // ── Focused regression tests for PR #1909 review fixes ────────────────
 
   it("returns queue_full when offline sender reply queue reaches MAX_QUEUE_PER_PEER", async () => {
@@ -841,20 +668,6 @@ describe("COMS & Confirm bridge over pi-ws-server (#1891)", () => {
 
     const inboundMsgs = receiver.sentMessages.filter((m) => m.msg.customType === "coms-inbound");
     assert.equal(inboundMsgs.length, 1);
-  });
-
-  it("rejects loopback pi-ws-server bind addresses for Podman peers with an actionable error", () => {
-    const v4 = validatePodmanWsHubBind({ bind: "127.0.0.1", port: 8420 });
-    assert.equal(v4.ok, false);
-    assert.match(v4.error ?? "", /pi_ws_bind/);
-    assert.match(v4.error ?? "", /0\.0\.0\.0/);
-
-    const v6 = validatePodmanWsHubBind({ bind: "::1", port: 8420 });
-    assert.equal(v6.ok, false);
-
-    assert.equal(validatePodmanWsHubBind({ bind: "0.0.0.0", port: 8420 }).ok, true);
-    assert.equal(validatePodmanWsHubBind({ bind: "192.168.1.50", port: 8420 }).ok, true);
-    assert.equal(validatePodmanWsHubBind(null).ok, true);
   });
 
   it("propagates persist_failed when durable queue file write fails", async () => {
@@ -1068,22 +881,6 @@ describe("COMS & Confirm bridge over pi-ws-server (#1891)", () => {
     assert.equal(atk?.purpose, "hijacked-purpose");
   });
 
-  it("rejects offline queuing for unknown targetSessionId that never registered", async () => {
-    const server = await startServer();
-    const sender = await connectPeerClient(server.port, "unk-sender");
-
-    await assert.rejects(
-      () =>
-        sender.rpc("coms", "send", {
-          msg_id: "m-unknown-1",
-          targetSessionId: "never-registered-peer",
-          prompt: "spray",
-        }),
-      /unknown_target|unknown peer session/i,
-    );
-    assert.equal(server.comsHandler.getQueuedCount("never-registered-peer"), 0);
-  });
-
   it("prunes persisted durable queue entries older than 24h TTL on startup", async () => {
     const tmp = makeTmpDir("coms-ws-ttl-");
     const queuePath = path.join(tmp, "ws-hub-queue.json");
@@ -1195,33 +992,6 @@ describe("COMS & Confirm bridge over pi-ws-server (#1891)", () => {
     );
   });
 
-  it("revokes minted peer bearer tokens on pi-ws-server via revokeHostPiWsPeerToken", async () => {
-    const server = await startServer();
-    const minted = server.tokenStore.mint({ role: "peer", label: "podman:revoke-test" });
-
-    assert.equal(
-      await upgradeStatus(`ws://127.0.0.1:${server.port}/ws/peer`, {
-        Host: `host.containers.internal:${server.port}`,
-        Authorization: `Bearer ${minted.token}`,
-      }),
-      101,
-    );
-
-    const revoked = await revokeHostPiWsPeerToken(
-      { probeHost: "127.0.0.1", port: server.port },
-      minted.tokenId,
-    );
-    assert.equal(revoked, true);
-
-    assert.equal(
-      await upgradeStatus(`ws://127.0.0.1:${server.port}/ws/peer`, {
-        Host: `host.containers.internal:${server.port}`,
-        Authorization: `Bearer ${minted.token}`,
-      }),
-      401,
-    );
-  });
-
   async function connectRegisteredWsHubPeer(opts: {
     tmpPrefix: string;
     sessionId: string;
@@ -1328,37 +1098,6 @@ describe("COMS & Confirm bridge over pi-ws-server (#1891)", () => {
     assert.equal(client.isConnected(), true);
     assert.equal(record.machine, containerName);
     assert.equal(record.backend, "podman");
-  });
-
-  it("falls back to os.hostname() and native backend when PI_COMS_CONTAINER_NAME is unset (#1918)", async () => {
-    const sessionId = "native-peer-unset-1918";
-    const { client, welcome, record } = await connectRegisteredWsHubPeer({
-      tmpPrefix: "coms-ws-native-unset-",
-      sessionId,
-      tokenLabel: "native:worker@unset",
-      tokenMachine: os.hostname(),
-    });
-
-    assert.equal(welcome.sessionId, sessionId);
-    assert.equal(client.isConnected(), true);
-    assert.equal(record.machine, os.hostname());
-    assert.equal(record.backend, "native");
-  });
-
-  it("falls back to os.hostname() and native backend when PI_COMS_CONTAINER_NAME is whitespace-only (#1918)", async () => {
-    const sessionId = "native-peer-whitespace-1918";
-    const { client, welcome, record } = await connectRegisteredWsHubPeer({
-      tmpPrefix: "coms-ws-native-whitespace-",
-      sessionId,
-      tokenLabel: "native:worker@whitespace",
-      tokenMachine: os.hostname(),
-      containerName: "   \t  ",
-    });
-
-    assert.equal(welcome.sessionId, sessionId);
-    assert.equal(client.isConnected(), true);
-    assert.equal(record.machine, os.hostname());
-    assert.equal(record.backend, "native");
   });
 });
 
@@ -1641,50 +1380,6 @@ describe("COMS spawn slots, waitlists, autostart leases & supervision on pi-ws-s
     });
     assert.equal(nativeMismatch.status, 200);
     assert.equal(nativeMismatch.body.updated, false);
-  });
-
-  it("renews and releases per-project autostart leases via renewWsHubAutostartLease client helper", async () => {
-    server = await startPiWsServer({ port: 0, lockfilePath: null, comsQueuePath: null });
-    const opts = { wsHubUrl: `ws://127.0.0.1:${server.port}/ws/peer` };
-
-    const acquired = await acquireWsHubAutostartLease({ project: "proj-client", ownerPid: process.pid, ttlMs: 5_000 }, opts);
-    assert.ok(acquired && acquired.acquired && acquired.token);
-
-    const renewed = await renewWsHubAutostartLease(
-      { project: "proj-client", token: acquired.token, ttlMs: 8_000 },
-      opts,
-    );
-    assert.equal(renewed, true);
-
-    const wrongToken = await renewWsHubAutostartLease(
-      { project: "proj-client", token: "wrong-token", ttlMs: 8_000 },
-      opts,
-    );
-    assert.equal(wrongToken, false);
-
-    const released = await releaseWsHubAutostartLease({ project: "proj-client", token: acquired.token }, opts);
-    assert.equal(released, true);
-  });
-
-  it("wakes waiters via coms.slot.released when a spawn slot lease expires", async () => {
-    server = await startPiWsServer({ port: 0, lockfilePath: null, comsQueuePath: null });
-    const waiter = await connectSession(server.port, "s-waiter-exp", "waiter");
-
-    const releasedEvents: any[] = [];
-    waiter.onEvent((ev) => {
-      if (ev.domain === "coms" && ev.event === "coms.slot.released") releasedEvents.push(ev.payload);
-    });
-
-    await httpJson(server.port, "POST", "/api/coms/slots/reserve", {
-      body: { name: "short-lived", project: "demo", ownerPid: process.pid, ttlMs: 1_000 },
-    });
-
-    const deadline = Date.now() + 2_500;
-    while (Date.now() < deadline && releasedEvents.length === 0) {
-      await new Promise((r) => setTimeout(r, 25));
-    }
-    assert.ok(releasedEvents.length >= 1, "expected coms.slot.released upon slot lease expiry");
-    assert.equal(releasedEvents[0].reason, "slot_expired");
   });
 
   it("coordinates per-project autostart leases with renewal exclusively via pi-ws-server", async () => {

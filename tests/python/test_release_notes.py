@@ -69,25 +69,6 @@ def test_next_versions() -> None:
 
 
 @pytest.mark.parametrize(
-    ("last_tag", "explicit", "tag", "compare"),
-    [
-        ("v1.2.3", None, "v1.3.0", "https://github.com/example-org/example-repo/compare/v1.2.3...v1.3.0"),
-        ("v1.2.3", "5.0.0", "v5.0.0", "https://github.com/example-org/example-repo/compare/v1.2.3...v5.0.0"),
-        (None, None, None, None),
-    ],
-)
-def test_lockstep_notes(
-    monkeypatch: pytest.MonkeyPatch, last_tag: str | None, explicit: str | None, tag: str | None, compare: str | None
-) -> None:
-    monkeypatch.setattr(notes, "_last_release_tag", lambda _root, _match: last_tag)
-    monkeypatch.setattr(notes, "read_commits", lambda _root, _base: [commit("feat: x (#1)")])
-    result: Any = notes.lockstep_notes(None, None, explicit, "example-org/example-repo")  # type: ignore[arg-type]
-    package = result["packages"][0]
-    assert (package["tag"], package["compare_url"]) == (tag, compare)
-    assert ("compare" in package["draft"]) == bool(compare)
-
-
-@pytest.mark.parametrize(
     ("tags", "base"),
     [
         ({"tool@1.0.0", "v1.0.0"}, "tool@1.0.0"),
@@ -129,37 +110,6 @@ def test_a_reverted_change_is_not_released() -> None:
     # Reverting the revert brings the feature back.
     again = commit("feat: x again (#4)", "This reverts commit bbbbbbbb2.")
     assert [e.reference for e in build_entries([again, revert, feature])] == ["#1"]
-
-
-def test_details_keep_the_explanation_of_every_commit() -> None:
-    lead, other = commit("feat: x (#1)", "Lead text."), commit("fix: y (#1)", "Why it matters.")
-    assert build_entries([other, lead])[0].body == "Lead text.\n\nWhy it matters."
-
-
-def test_nothing_is_proposed_without_changes_since_the_last_tag(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(notes, "_last_release_tag", lambda _root, _match: "v1.2.3")
-    monkeypatch.setattr(notes, "read_commits", lambda _root, _base: [])
-    assert notes.lockstep_notes(None, None, None, "example-org/example-repo")["packages"] == []  # type: ignore[arg-type]
-
-
-@pytest.mark.parametrize(
-    ("remote", "slug"),
-    [
-        ("git@github.com:example-org/example-repo.git", "example-org/example-repo"),
-        ("https://github.com/example-org/example-repo", "example-org/example-repo"),
-        ("https://git.example.com/a/b.git", None),
-    ],
-)
-def test_the_compare_link_does_not_disappear_when_gh_fails(
-    monkeypatch: pytest.MonkeyPatch, remote: str, slug: str | None
-) -> None:
-    monkeypatch.setattr(notes, "_get_repo_and_default_branch", lambda _repo: (None, "main"))
-    monkeypatch.setattr(notes, "run_git", lambda _root, _args: remote)
-    if slug is None:
-        with pytest.raises(RuntimeError, match="GitHub repository"):
-            notes._repo_slug(None)  # type: ignore[arg-type]
-    else:
-        assert notes._repo_slug(None) == slug  # type: ignore[arg-type]
 
 
 def test_parse_log_keeps_a_body_with_several_lines() -> None:

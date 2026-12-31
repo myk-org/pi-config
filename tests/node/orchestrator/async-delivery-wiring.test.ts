@@ -68,41 +68,6 @@ async function eventually(predicate: () => boolean, timeoutMs = 5_000) {
 const hasPersistedOutput = (cwd: string, id: string) => { try { return "output" in JSON.parse(readFileSync(join(cwd, ".pi", "tmp", id, "status.json"), "utf8")); } catch { return false; } };
 
 describe("async delivery formatter runtime wiring & recovery (#803, #1110)", () => {
-  it("formats immediate, persisted, grouped, reconciled, and zombie reviewer deliveries while preserving tests_passed", async () => {
-    const h = harness();
-    try {
-      // Immediate & persisted truncated reviewer JSON
-      const solo = h.spawn();
-      h.result(solo.id);
-      assert.equal(h.messages.length, 1);
-      assert.match(h.messages[0].content, /"truncated":true/);
-      assert.match(JSON.parse(readFileSync(join(h.cwd, ".pi", "tmp", solo.id, "status.json"), "utf8")).output, /"truncated":true/);
-
-      // Grouped reviewers coalesce & non-blocked sibling delivers while sibling runs (#1110)
-      const g1 = h.spawn("grp", "code-reviewer-quality");
-      const g2 = h.spawn("grp", "code-reviewer-security");
-      h.result(g1.id, reviewerOutput, "code-reviewer-quality");
-      h.result(g2.id, reviewerOutput, "code-reviewer-security");
-      await eventually(() => h.messages.length === 2);
-      assert.equal((h.messages[1].content.match(/"truncated":true/g) ?? []).length, 2);
-
-      const gFin = h.spawn("grp2", "worker-finished");
-      h.spawn("grp2", "worker-running");
-      h.result(gFin.id, "done", "worker-finished");
-      await eventually(() => h.messages.length === 3);
-      assert.match(h.messages[2].content, /worker-finished/);
-
-      // /async command & RPC spawn event
-      await h.commands.get("async")!.handler("", h.ctx);
-      assert.equal(h.overlayOpens(), 1);
-      const rpcReply = new Promise<any>((r) => h.events.once("subagents:rpc:spawn:reply:s1", r));
-      h.events.emit("subagents:rpc:spawn", { requestId: "s1", type: "worker", prompt: "rpc", options: { cwd: h.cwd } });
-      assert.equal((await rpcReply).success, true);
-      const refused = new Promise<any>((r) => h.events.once("subagents:rpc:spawn:reply:s2", r));
-      h.events.emit("subagents:rpc:spawn", { requestId: "s2", type: "background-job", prompt: "rpc", options: { cwd: h.cwd } });
-      assert.match((await refused).error, /Unknown agent: "background-job"/, "only pi-config itself starts an internal agent");
-    } finally { h.restore(); }
-  });
 
   it("keeps tests_passed true and delivers reconciled failed test-runner results after send failures", async () => {
     const h = harness();

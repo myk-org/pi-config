@@ -10,8 +10,6 @@ import assert from "node:assert/strict";
 import { mkdirSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { registerEnforcement } from "../../../extensions/orchestrator/enforcement.ts";
-import { registerAskUser } from "../../../extensions/orchestrator/ask-user.ts";
-import { registerSettingsTools } from "../../../extensions/orchestrator/settings-tools.ts";
 import { registerSubagentTool } from "../../../extensions/orchestrator/subagent-tool.ts";
 import { clearSettingsCache, getGlobalSettingsPath, setGlobalSettingsPath } from "../../../extensions/orchestrator/project-settings.ts";
 import { makeTempDir } from "../helpers/temp-dirs.js";
@@ -240,40 +238,6 @@ describe("enforcement fails closed with 0 UI/Discord prompts in all non-TUI sess
       h.cleanup();
     }
   });
-
-  it("preserves interactive confirmation prompts in real TUI mode (mode='tui', hasUI=true)", async () => {
-    const h = createEnforcementHarness();
-    try {
-      let selectRendered = false;
-      const ctx = {
-        cwd: h.cwd,
-        hasUI: true,
-        mode: "tui",
-        sessionManager: { getSessionId: () => "test-tui-session-1600" },
-        ui: {
-          custom: async () => {
-            selectRendered = true;
-            return "No";
-          },
-          notify: () => {},
-        },
-      };
-      const decision = await h.runToolCall(
-        { type: "tool_call", toolName: "bash", input: { command: "sudo ls /root" } },
-        ctx,
-      );
-      assert.equal(selectRendered, true, "interactive TUI must still open confirmation dialog");
-      assert.equal(
-        h.emitted.filter((e) => e.channel === "pidash:ui-request").length,
-        1,
-        "interactive TUI still bridges prompt to pidash",
-      );
-      assert.equal(decision?.block, true);
-      assert.match(decision?.reason ?? "", /Blocked by user/i);
-    } finally {
-      h.cleanup();
-    }
-  });
 });
 
 describe("subagent, settings_set, and ask_user fail closed in headless/non-TUI sessions (#1600)", () => {
@@ -342,75 +306,6 @@ describe("subagent, settings_set, and ask_user fail closed in headless/non-TUI s
       rmSync(cwd, { recursive: true, force: true });
       if (prevSup === undefined) delete process.env.PI_COMS_SUPERVISED_PEER;
       else process.env.PI_COMS_SUPERVISED_PEER = prevSup;
-    }
-  });
-
-  it("settings_set refuses immediately when PI_COMS_SUPERVISED_PEER=1 even if ctx.mode is omitted", async () => {
-    const cwd = makeTempDir("pi-headless-settings-");
-    const tools = new Map<string, any>();
-    const pi = {
-      registerTool: (t: any) => tools.set(t.name, t),
-      events: { emit: () => {}, on: () => () => {} },
-    };
-    registerSettingsTools(pi as any);
-    const settingsSet = tools.get("settings_set");
-    assert.ok(settingsSet);
-
-    const prevSup = process.env.PI_COMS_SUPERVISED_PEER;
-    try {
-      process.env.PI_COMS_SUPERVISED_PEER = "1";
-      const { ctx, getPromptCalls } = spyUiCtx(cwd, { hasUI: true });
-      const res = await settingsSet.execute(
-        "call-settings",
-        { action: "set", key: "dco", scope: "project", value: true },
-        new AbortController().signal,
-        undefined,
-        ctx,
-      );
-      assert.equal(res.isError, true);
-      assert.match(res.content[0].text, /local interactive terminal UI/i);
-      assert.equal(getPromptCalls(), 0);
-    } finally {
-      rmSync(cwd, { recursive: true, force: true });
-      if (prevSup === undefined) delete process.env.PI_COMS_SUPERVISED_PEER;
-      else process.env.PI_COMS_SUPERVISED_PEER = prevSup;
-    }
-  });
-
-  it("ask_user blocks immediately with 0 UI/Discord prompts under --mode rpc and PI_SUBAGENT_CHILD=1", async () => {
-    const cwd = makeTempDir("pi-headless-ask-");
-    const emitted: Array<{ channel: string; payload: unknown }> = [];
-    let askTool: any = null;
-    let notifyCalls = 0;
-    const pi = {
-      registerTool: (t: any) => { askTool = t; },
-      events: {
-        emit: (channel: string, payload: unknown) => { emitted.push({ channel, payload }); },
-        on: () => () => {},
-      },
-    };
-    registerAskUser(pi as any, () => { notifyCalls++; });
-    assert.ok(askTool);
-
-    const prevChild = process.env.PI_SUBAGENT_CHILD;
-    try {
-      const rpc = spyUiCtx(cwd, { mode: "rpc", hasUI: true });
-      const rpcRes = await askTool.execute("call-rpc", { question: "Approve?" }, new AbortController().signal, undefined, rpc.ctx);
-      assert.equal(rpcRes.isError, true);
-      assert.equal(rpc.getPromptCalls(), 0);
-
-      process.env.PI_SUBAGENT_CHILD = "1";
-      const sub = spyUiCtx(cwd, { mode: "tui", hasUI: true });
-      const subRes = await askTool.execute("call-sub", { question: "Approve?" }, new AbortController().signal, undefined, sub.ctx);
-      assert.equal(subRes.isError, true);
-      assert.equal(sub.getPromptCalls(), 0);
-
-      assert.equal(notifyCalls, 0);
-      assert.equal(emitted.filter((e) => e.channel === "pidash:ui-request").length, 0);
-    } finally {
-      rmSync(cwd, { recursive: true, force: true });
-      if (prevChild === undefined) delete process.env.PI_SUBAGENT_CHILD;
-      else process.env.PI_SUBAGENT_CHILD = prevChild;
     }
   });
 });

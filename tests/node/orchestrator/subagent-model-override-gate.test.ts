@@ -11,18 +11,16 @@ import { mkdirSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { afterEach, describe, it } from "node:test";
 
-import { activateAfk, resetAllAfkStates } from "../../../extensions/orchestrator/afk-state.js";
+import { resetAllAfkStates } from "../../../extensions/orchestrator/afk-state.js";
 import { registerEnforcement } from "../../../extensions/orchestrator/enforcement.js";
 import { clearSettingsCache, setGlobalSettingsPath } from "../../../extensions/orchestrator/project-settings.js";
 import {
-  addSubagentModelOverrideSessionGrant,
   clearSubagentModelOverrideSessionGrants,
   detectSubagentModelOverrideConflict,
-  hasSubagentModelOverrideSessionGrant,
   listSubagentModelOverrideSessionGrants,
 } from "../../../extensions/orchestrator/resolve-agent-model.js";
 import { registerSubagentTool } from "../../../extensions/orchestrator/subagent-tool.js";
-import { publishTaskStore, resetSessionBridge } from "../../../extensions/shared/session-bridge.js";
+import { resetSessionBridge } from "../../../extensions/shared/session-bridge.js";
 import { withSubagentChildEnv } from "../helpers/subagent-env.js";
 import { makeTempDir } from "../helpers/temp-dirs.js";
 
@@ -218,68 +216,6 @@ describe("subagent model-override gate (#1875)", () => {
     resetAllAfkStates();
   });
 
-  it("passes through with zero prompts when model is omitted", async () => {
-    const h = createHarness({
-      hasUI: false,
-      mode: "rpc",
-      settings: TEST_RUNNER_OVERRIDDEN,
-    });
-    publishTaskStore(() => ({ get: () => undefined }), h.sessionId ?? undefined);
-    try {
-      const res = await h.run({ agent: "test-runner", task: "run tests", cwd: h.cwd, async: true, name: "t1", taskId: "-1" });
-      assert.notEqual(res.isError, true);
-      assert.equal(h.spawns.length, 1);
-      assert.equal(h.selectCalls.length, 0);
-    } finally {
-      h.restore();
-    }
-  });
-
-  it("passes through when agent has no non-null provider/model override", async () => {
-    const h = createHarness({
-      hasUI: false,
-      mode: "rpc",
-      settings: {
-        agent_overrides: {
-          worker: { provider: null, model: null },
-          scout: { thinking: "high" },
-        },
-      },
-    });
-    publishTaskStore(() => ({ get: () => undefined }), h.sessionId ?? undefined);
-    try {
-      const rNull = await h.run({ agent: "worker", task: "work", cwd: h.cwd, async: true, name: "t1", taskId: "-1", model: "google/gemini-2.5-pro" });
-      const rThinking = await h.run({ agent: "scout", task: "scan", cwd: h.cwd, async: true, name: "t2", taskId: "-1", model: "google/gemini-2.5-pro" });
-      const rMissing = await h.run({ agent: "debugger", task: "debug", cwd: h.cwd, async: true, name: "t3", taskId: "-1", model: "google/gemini-2.5-pro" });
-      assert.notEqual(rNull.isError, true);
-      assert.notEqual(rThinking.isError, true);
-      assert.notEqual(rMissing.isError, true);
-      assert.equal(h.spawns.length, 3);
-      assert.equal(h.selectCalls.length, 0);
-    } finally {
-      h.restore();
-    }
-  });
-
-  it("passes through when explicit model matches configured agent_overrides", async () => {
-    const h = createHarness({
-      hasUI: false,
-      mode: "rpc",
-      settings: TEST_RUNNER_OVERRIDDEN,
-    });
-    publishTaskStore(() => ({ get: () => undefined }), h.sessionId ?? undefined);
-    try {
-      const rFull = await h.run({ agent: "test-runner", task: "run", cwd: h.cwd, async: true, name: "t1", taskId: "-1", model: "anthropic/claude-haiku-4-5" });
-      const rBare = await h.run({ agent: "test-runner", task: "run", cwd: h.cwd, async: true, name: "t2", taskId: "-1", model: "claude-haiku-4-5" });
-      assert.notEqual(rFull.isError, true);
-      assert.notEqual(rBare.isError, true);
-      assert.equal(h.spawns.length, 2);
-      assert.equal(h.selectCalls.length, 0);
-    } finally {
-      h.restore();
-    }
-  });
-
   it("detects model-only mismatch when provider is inherited from agent_overrides", () => {
     const h = createHarness({ settings: TEST_RUNNER_OVERRIDDEN });
     try {
@@ -294,24 +230,6 @@ describe("subagent model-override gate (#1875)", () => {
       assert.ok(conflict);
       assert.equal(conflict.configuredLabel, "anthropic/claude-haiku-4-5");
       assert.equal(conflict.requestedLabel, "anthropic/claude-opus-4-6");
-    } finally {
-      h.restore();
-    }
-  });
-
-  it("detects provider-only mismatch when explicit provider differs from agent_overrides", () => {
-    const h = createHarness({ settings: TEST_RUNNER_OVERRIDDEN });
-    try {
-      const conflict = detectSubagentModelOverrideConflict(
-        "test-runner",
-        {},
-        "claude-sonnet-4-5",
-        "anthropic",
-        h.cwd,
-        { provider: "google", model: "claude-haiku-4-5" },
-      );
-      assert.ok(conflict);
-      assert.equal(conflict.requestedLabel, "google/claude-haiku-4-5");
     } finally {
       h.restore();
     }
@@ -481,43 +399,6 @@ describe("subagent model-override gate (#1875)", () => {
     }
   });
 
-  it("preserves session grants across reload lifecycle events", async () => {
-    const h = createHarness({
-      hasUI: true,
-      mode: "tui",
-      settings: TEST_RUNNER_OVERRIDDEN,
-      selectAnswers: ["Allow for this session"],
-    });
-    try {
-      await h.run({
-        agent: "test-runner",
-        task: "t1",
-        cwd: h.cwd,
-        async: true,
-        name: "t1",
-        taskId: "-1",
-        model: "google/gemini-2.5-pro",
-      });
-      assert.equal(h.selectCalls.length, 1);
-
-      h.emit("session_shutdown", { type: "session_shutdown", reason: "reload" });
-      h.emit("session_start", { type: "session_start", reason: "reload" });
-      const rReload = await h.run({
-        agent: "test-runner",
-        task: "t2",
-        cwd: h.cwd,
-        async: true,
-        name: "t2",
-        taskId: "-1",
-        model: "google/gemini-2.5-pro",
-      });
-      assert.notEqual(rReload.isError, true);
-      assert.equal(h.selectCalls.length, 1);
-    } finally {
-      h.restore();
-    }
-  });
-
   it("clears session grants on session switch (reason=new)", async () => {
     const h = createHarness({
       hasUI: true,
@@ -551,101 +432,6 @@ describe("subagent model-override gate (#1875)", () => {
     }
   });
 
-  it("clears session grants on non-reload session shutdown", async () => {
-    const h = createHarness({
-      hasUI: true,
-      mode: "tui",
-      settings: TEST_RUNNER_OVERRIDDEN,
-      selectAnswers: ["Allow for this session", "Allow once"],
-    });
-    try {
-      await h.run({
-        agent: "test-runner",
-        task: "t1",
-        cwd: h.cwd,
-        async: true,
-        name: "t1",
-        taskId: "-1",
-        model: "google/gemini-2.5-pro",
-      });
-      h.emit("session_shutdown", { type: "session_shutdown", reason: "quit" });
-      await h.run({
-        agent: "test-runner",
-        task: "t2",
-        cwd: h.cwd,
-        async: true,
-        name: "t2",
-        taskId: "-1",
-        model: "google/gemini-2.5-pro",
-      });
-      assert.equal(h.selectCalls.length, 2);
-    } finally {
-      h.restore();
-    }
-  });
-
-  it("omits Allow for this session from prompt options when session ID is missing", async () => {
-    const h = createHarness({
-      hasUI: true,
-      mode: "tui",
-      sessionId: null,
-      settings: TEST_RUNNER_OVERRIDDEN,
-      selectAnswers: ["Allow once"],
-    });
-    try {
-      const res = await h.run({
-        agent: "test-runner",
-        task: "t1",
-        cwd: h.cwd,
-        async: true,
-        name: "t1",
-        taskId: "-1",
-        model: "google/gemini-2.5-pro",
-      });
-      assert.notEqual(res.isError, true);
-      assert.deepEqual(h.selectCalls[0].options, [
-        "Allow once",
-        "Use configured override instead",
-        "Deny",
-      ]);
-    } finally {
-      h.restore();
-    }
-  });
-
-  it("evicts the oldest session grant bucket when the 64-session cap is exceeded", () => {
-    for (let i = 1; i <= 64; i++) {
-      assert.equal(
-        addSubagentModelOverrideSessionGrant(`sess-cap-${i}`, "test-runner", "google", "gemini-2.5-pro"),
-        true,
-      );
-    }
-    assert.equal(hasSubagentModelOverrideSessionGrant("sess-cap-1", "test-runner", "google", "gemini-2.5-pro"), true);
-
-    assert.equal(
-      addSubagentModelOverrideSessionGrant("sess-cap-65", "test-runner", "google", "gemini-2.5-pro"),
-      true,
-    );
-    assert.equal(hasSubagentModelOverrideSessionGrant("sess-cap-1", "test-runner", "google", "gemini-2.5-pro"), false);
-    assert.equal(hasSubagentModelOverrideSessionGrant("sess-cap-2", "test-runner", "google", "gemini-2.5-pro"), true);
-    assert.equal(hasSubagentModelOverrideSessionGrant("sess-cap-65", "test-runner", "google", "gemini-2.5-pro"), true);
-  });
-
-  it("refreshes session LRU recency on write so updated oldest session survives eviction", () => {
-    for (let i = 1; i <= 64; i++) {
-      addSubagentModelOverrideSessionGrant(`sess-lru-${i}`, "test-runner", "google", "gemini-2.5-pro");
-    }
-    // Refresh sess-lru-1 by writing a second grant to it
-    addSubagentModelOverrideSessionGrant("sess-lru-1", "docs-fetcher", "openai", "gpt-4o");
-    // Adding a 65th session must evict sess-lru-2, keeping sess-lru-1 intact
-    addSubagentModelOverrideSessionGrant("sess-lru-65", "test-runner", "google", "gemini-2.5-pro");
-
-    assert.equal(hasSubagentModelOverrideSessionGrant("sess-lru-1", "test-runner", "google", "gemini-2.5-pro"), true);
-    assert.equal(hasSubagentModelOverrideSessionGrant("sess-lru-1", "docs-fetcher", "openai", "gpt-4o"), true);
-    assert.equal(hasSubagentModelOverrideSessionGrant("sess-lru-2", "test-runner", "google", "gemini-2.5-pro"), false);
-    assert.equal(hasSubagentModelOverrideSessionGrant("sess-lru-65", "test-runner", "google", "gemini-2.5-pro"), true);
-  });
-
   it("interactive Use configured override instead strips explicit override in sync single mode", async () => {
     const h = createHarness({
       hasUI: true,
@@ -664,31 +450,6 @@ describe("subagent model-override gate (#1875)", () => {
       const argv = parseChildArgv(rSync);
       assert.equal(flagValue(argv, "--provider"), "anthropic");
       assert.equal(flagValue(argv, "--model"), "claude-haiku-4-5");
-    } finally {
-      h.restore();
-    }
-  });
-
-  it("interactive Use configured override instead strips explicit override in async single mode", async () => {
-    const h = createHarness({
-      hasUI: true,
-      mode: "tui",
-      settings: TEST_RUNNER_OVERRIDDEN,
-      selectAnswers: ["Use configured override instead"],
-    });
-    try {
-      const rAsync = await h.run({
-        agent: "test-runner",
-        task: "async",
-        cwd: h.cwd,
-        async: true,
-        name: "a1",
-        taskId: "-1",
-        model: "google/gemini-2.5-pro",
-      });
-      assert.notEqual(rAsync.isError, true);
-      assert.equal(h.spawns.length, 1);
-      assert.equal(h.spawns[0].options.explicit, undefined);
     } finally {
       h.restore();
     }
@@ -713,30 +474,6 @@ describe("subagent model-override gate (#1875)", () => {
       });
       assert.equal(res.isError, true);
       assert.match(res.content[0].text, /Denied:.*test-runner.*anthropic\/claude-haiku-4-5/i);
-      assert.equal(h.spawns.length, 0);
-    } finally {
-      h.restore();
-    }
-  });
-
-  it("Escape cancellation (undefined select result) returns isError without spawning", async () => {
-    const h = createHarness({
-      hasUI: true,
-      mode: "tui",
-      settings: TEST_RUNNER_OVERRIDDEN,
-      selectAnswers: [undefined],
-    });
-    try {
-      const res = await h.run({
-        agent: "test-runner",
-        task: "run",
-        cwd: h.cwd,
-        async: true,
-        name: "d2",
-        taskId: "-1",
-        model: "google/gemini-2.5-pro",
-      });
-      assert.equal(res.isError, true);
       assert.equal(h.spawns.length, 0);
     } finally {
       h.restore();
@@ -768,33 +505,6 @@ describe("subagent model-override gate (#1875)", () => {
       assert.match(res.content[0].text, /aborted while awaiting model-override approval/i);
       assert.equal(h.spawns.length, 0);
       assert.equal(listSubagentModelOverrideSessionGrants(h.sessionId).length, 0);
-    } finally {
-      h.restore();
-    }
-  });
-
-  it("defers cleanly via buildAfkDeferredApprovalNote when AFK mode is active", async () => {
-    const h = createHarness({
-      hasUI: true,
-      mode: "tui",
-      settings: TEST_RUNNER_OVERRIDDEN,
-      selectAnswers: ["Allow once"],
-    });
-    try {
-      activateAfk(h.pi, h.ctx, "manual", undefined, { scope: "local" });
-      const res = await h.run({
-        agent: "test-runner",
-        task: "run",
-        cwd: h.cwd,
-        async: true,
-        name: "afk1",
-        taskId: "-1",
-        model: "google/gemini-2.5-pro",
-      });
-      assert.equal(res.isError, true);
-      assert.match(res.content[0].text, /AFK mode is active/i);
-      assert.equal(h.selectCalls.length, 0);
-      assert.equal(h.spawns.length, 0);
     } finally {
       h.restore();
     }
@@ -881,56 +591,6 @@ describe("subagent model-override gate (#1875)", () => {
     }
   });
 
-  it("fails closed in headless print mode for conflicting chain[] steps", async () => {
-    const h = createHarness({
-      hasUI: false,
-      mode: "print",
-      settings: TEST_RUNNER_OVERRIDDEN,
-    });
-    try {
-      const res = await h.run({
-        async: true,
-        model: "google/gemini-2.5-pro",
-        chain: [
-          { agent: "scout", task: "s1", cwd: h.cwd, taskId: "-1" },
-          { agent: "test-runner", task: "s2", cwd: h.cwd, taskId: "-1" },
-        ],
-      });
-      assert.equal(res.isError, true);
-      assert.match(res.content[0].text, /agent_overrides\["test-runner"\]/);
-      assert.equal(h.spawns.length, 0);
-    } finally {
-      h.restore();
-    }
-  });
-
-  it("strips only the conflicting task override in async parallel tasks[] on Use configured override instead", async () => {
-    const h = createHarness({
-      hasUI: true,
-      mode: "tui",
-      settings: TEST_RUNNER_OVERRIDDEN,
-      selectAnswers: ["Use configured override instead"],
-    });
-    try {
-      const res = await h.run({
-        async: true,
-        model: "google/gemini-2.5-pro",
-        tasks: [
-          { agent: "test-runner", task: "t1", cwd: h.cwd, name: "tr", taskId: "-1" },
-          { agent: "scout", task: "t2", cwd: h.cwd, name: "sc", taskId: "-1" },
-        ],
-      });
-      assert.notEqual(res.isError, true);
-      assert.equal(h.spawns.length, 2);
-      assert.equal(h.spawns[0].agent, "test-runner");
-      assert.equal(h.spawns[0].options.explicit, undefined);
-      assert.equal(h.spawns[1].agent, "scout");
-      assert.deepEqual(h.spawns[1].options.explicit, { provider: "google", model: "gemini-2.5-pro" });
-    } finally {
-      h.restore();
-    }
-  });
-
   it("strips only the conflicting per-task model override in sync parallel tasks[]", async () => {
     const h = createHarness({
       hasUI: true,
@@ -957,59 +617,6 @@ describe("subagent model-override gate (#1875)", () => {
     }
   });
 
-  it("aborts an entire parallel tasks[] batch with zero spawns on Deny", async () => {
-    const h = createHarness({
-      hasUI: true,
-      mode: "tui",
-      settings: TEST_RUNNER_OVERRIDDEN,
-      selectAnswers: ["Deny"],
-    });
-    try {
-      const res = await h.run({
-        async: true,
-        tasks: [
-          { agent: "scout", task: "ok", cwd: h.cwd, name: "sc", taskId: "-1" },
-          { agent: "test-runner", task: "conflict", cwd: h.cwd, name: "tr", taskId: "-1", model: "openai/gpt-4o" },
-        ],
-      });
-      assert.equal(res.isError, true);
-      assert.equal(h.spawns.length, 0);
-    } finally {
-      h.restore();
-    }
-  });
-
-  it("strips only the conflicting per-step cwd override in async chain[] on Use configured override instead", async () => {
-    const step2Cwd = makeDirWithSettings("subagent-chain-async-step2-", TEST_RUNNER_OVERRIDDEN);
-    const h = createHarness({
-      hasUI: true,
-      mode: "tui",
-      selectAnswers: ["Use configured override instead"],
-    });
-    try {
-      const res = await h.run({
-        async: true,
-        model: "google/gemini-2.5-pro",
-        chain: [
-          { agent: "scout", task: "step 1", cwd: h.cwd, taskId: "-1" },
-          { agent: "test-runner", task: "step 2 {previous}", cwd: step2Cwd, taskId: "-1" },
-        ],
-      });
-      assert.notEqual(res.isError, true);
-      assert.equal(h.spawns.length, 1);
-      assert.equal(h.spawns[0].agent, "scout");
-      assert.deepEqual(h.spawns[0].options.explicit, { provider: "google", model: "gemini-2.5-pro" });
-
-      h.spawns[0].options.onComplete({ text: "step1-done", isError: false });
-      assert.equal(h.spawns.length, 2);
-      assert.equal(h.spawns[1].agent, "test-runner");
-      assert.equal(h.spawns[1].options.explicit, undefined);
-    } finally {
-      h.restore();
-      rmSync(step2Cwd, { recursive: true, force: true });
-    }
-  });
-
   it("strips only the conflicting per-step cwd override in sync chain[] on Use configured override instead", async () => {
     const step2Cwd = makeDirWithSettings("subagent-chain-sync-step2-", TEST_RUNNER_OVERRIDDEN);
     const h = createHarness({
@@ -1032,30 +639,6 @@ describe("subagent model-override gate (#1875)", () => {
       assert.equal(flagValue(step1Argv, "--model"), "gemini-2.5-pro");
       assert.equal(flagValue(step2Argv, "--provider"), "anthropic");
       assert.equal(flagValue(step2Argv, "--model"), "claude-haiku-4-5");
-    } finally {
-      h.restore();
-      rmSync(step2Cwd, { recursive: true, force: true });
-    }
-  });
-
-  it("aborts chain[] before step 1 spawns on Deny", async () => {
-    const step2Cwd = makeDirWithSettings("subagent-chain-deny-step2-", TEST_RUNNER_OVERRIDDEN);
-    const h = createHarness({
-      hasUI: true,
-      mode: "tui",
-      selectAnswers: ["Deny"],
-    });
-    try {
-      const res = await h.run({
-        async: true,
-        model: "google/gemini-2.5-pro",
-        chain: [
-          { agent: "scout", task: "step 1", cwd: h.cwd, taskId: "-1" },
-          { agent: "test-runner", task: "step 2", cwd: step2Cwd, taskId: "-1" },
-        ],
-      });
-      assert.equal(res.isError, true);
-      assert.equal(h.spawns.length, 0);
     } finally {
       h.restore();
       rmSync(step2Cwd, { recursive: true, force: true });

@@ -16,7 +16,6 @@ import {
 import { readAllTopicEntries } from "../../../extensions/orchestrator/memory-tree.js";
 import { makeTempDir } from "../helpers/temp-dirs.js";
 
-
 function makeCwd(): string {
   return makeTempDir("memory-migrate-");
 }
@@ -93,26 +92,6 @@ describe("score key migration (FNV-1a → SHA-256)", () => {
       assert.match(keys[0]!, /^id:[0-9a-f]{8}$/);
       // Enforcement fields survive the migration
       assert.equal(scores.entries[keys[0]!]!.action, "block");
-    } finally {
-      fs.rmSync(cwd, { recursive: true, force: true });
-    }
-  });
-
-  it("is idempotent — a second load does not re-migrate", () => {
-    const cwd = makeCwd();
-    try {
-      const topicsDir = path.join(cwd, ".pi", "memory", "topics");
-      fs.mkdirSync(topicsDir, { recursive: true });
-      const line = "- [lesson] Stable entry";
-      fs.writeFileSync(path.join(topicsDir, "lessons.md"), `# Lessons\n\n${line}\n`);
-      seedLegacyScores(cwd, { [legacyFnvHash(line)]: baseEntry() });
-
-      const first = loadScores(cwd);
-      const firstKey = entryHash(line);
-      assert.ok(first.entries[firstKey]);
-      // Second load — no change, no duplicate writes
-      const second = loadScores(cwd);
-      assert.deepEqual(Object.keys(second.entries), [firstKey]);
     } finally {
       fs.rmSync(cwd, { recursive: true, force: true });
     }

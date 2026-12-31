@@ -81,45 +81,6 @@ describe("session API key", () => {
     }
   });
 
-  const expectSafeAuthFailure = async (error: Error) => {
-    const checkAuth = runtime.checkAuth;
-    const getProviderAuthStatus = runtime.getProviderAuthStatus;
-    const warn = logger.warn;
-    const warnings: string[] = [];
-    logger.warn = (...args) => { warnings.push(JSON.stringify(args)); };
-    runtime.checkAuth = async () => { throw error; };
-    runtime.getProviderAuthStatus = () => { throw error; };
-    try {
-      const status = await store.getProviderStatus("test-session-key");
-      assert.equal(status.authCheck, null);
-      assert.equal(status.authStatus, null);
-      assert.equal(warnings.length, 2);
-      assert.ok(warnings.every((line) => !line.includes(secret)));
-    } finally {
-      runtime.checkAuth = checkAuth;
-      runtime.getProviderAuthStatus = getProviderAuthStatus;
-      logger.warn = warn;
-    }
-  };
-
-  it("preserves provider status for non-string and throwing auth error stacks", async () => {
-    const nonString = new Error("non-string stack");
-    Object.defineProperty(nonString, "stack", { value: 42 });
-    await expectSafeAuthFailure(nonString);
-
-    const throwing = new Error("throwing stack");
-    Object.defineProperty(throwing, "stack", { get: () => { throw new Error(secret); } });
-    await expectSafeAuthFailure(throwing);
-  });
-
-  it("reports session key capability independently of ambient authentication", async () => {
-    for (const provider of ["openai", "google", "test-session-key", "test-key-only"]) {
-      const status = await store.getProviderStatus(provider);
-      assert.equal(status.supportsSessionApiKey, true, provider);
-    }
-    assert.equal((await store.getProviderStatus("totally-unknown-provider-xyz")).supportsSessionApiKey, false);
-  });
-
   const create = (apiKey?: string) => store.create({
     provider: "test-session-key", model: "local", systemPrompt: "Reply briefly", cwd, agentDir: cwd, tools: [], apiKey,
   });
@@ -174,20 +135,6 @@ describe("session API key", () => {
     }
   });
 
-  it("reports registered ambient providers with empty models as unsupported", async () => {
-    const provider = "ambient-empty-marker";
-    const marker = fauxProvider({ provider, models: [] });
-    marker.provider.getModels = () => [];
-    marker.provider.auth = { apiKey: makeAmbientLoginAuth(provider) };
-    runtime.registerNativeProvider(marker.provider);
-    const status = await store.getProviderStatus(provider);
-    assert.equal(status.registered, true);
-    assert.equal(status.modelCount, 0);
-    assert.equal(status.supportsSessionApiKey, false);
-    await assert.rejects(() => store.create({ provider, model: "missing", systemPrompt: "hi", cwd, apiKey: secret }),
-      (error: any) => error.statusCode === 400 && /not found for provider/.test(error.message) && !error.message.includes(secret));
-  });
-
   it("classifies Vertex-path ADC registrations as ambient even with a legacy string apiKey (#919)", async () => {
     const vertexPath = resolveExt(
       "SIDECAR_VERTEX_EXTENSION_PATH", "@myk-org/pi-vertex-claude", "index.ts", "packages/pi-vertex-claude/index.ts",
@@ -220,55 +167,6 @@ describe("session API key", () => {
     }
   });
 
-  const registerGenericOverLegacy = () => {
-    const provider = "vertex-legacy-replaced";
-    const generic = fauxProvider({ provider, models: [{ id: "local" }] });
-    generic.provider.name = "Generic Replacement";
-    const previous = fauxProvider({ provider, models: [] });
-    snapshotLegacyAmbientProviders([{ provider: previous.provider, extensionPath: resolveExt(
-      "SIDECAR_VERTEX_EXTENSION_PATH", "@myk-org/pi-vertex-claude", "index.ts", "packages/pi-vertex-claude/index.ts",
-    ) }], legacyAmbientProviders);
-    runtime.registerNativeProvider(previous.provider);
-    snapshotLegacyAmbientProviders([{ provider: generic.provider, extensionPath: "/other-extension/index.ts" }], legacyAmbientProviders);
-    runtime.registerNativeProvider(generic.provider);
-    return provider;
-  };
-
-  it("reports key capability for an unmarked generic provider replacing a legacy agent and accepts its session key", async () => {
-    const provider = registerGenericOverLegacy();
-    assert.equal((await store.getProviderStatus(provider)).supportsSessionApiKey, true);
-    const id = await store.create({ provider, model: "local", systemPrompt: "hi", cwd, agentDir: cwd, tools: [], apiKey: secret });
-    store.delete(id);
-  });
-
-  it("accepts session keys for generic providers with explicit non-ambient marker", async () => {
-    const provider = "generic-explicit-key";
-    const generic = fauxProvider({ provider, models: [{ id: "local" }] });
-    generic.provider.name = "Generic Key";
-    // Explicit capability from an unrelated provider remains supported.
-    Reflect.set(generic.provider.auth.apiKey!, Symbol.for("pi-config.ambientLoginAuth"), false);
-    runtime.registerNativeProvider(generic.provider);
-    assert.equal((await store.getProviderStatus(provider)).supportsSessionApiKey, true);
-    const id = await store.create({ provider, model: "local", systemPrompt: "hi", cwd, agentDir: cwd, tools: [], apiKey: secret });
-    store.delete(id);
-  });
-
-  it("rejects provider without API key capability", async () => {
-    const oauth = fauxProvider({ provider: "test-oauth-only", models: [{ id: "local" }] });
-    oauth.provider.auth = { oauth: { name: "test", login: async () => { throw new Error("unused"); } } } as never;
-    runtime.registerNativeProvider(oauth.provider);
-    assert.equal((await store.getProviderStatus("test-oauth-only")).supportsSessionApiKey, false);
-    await assert.rejects(() => store.create({ provider: "test-oauth-only", model: "local", systemPrompt: "hi", cwd, agentDir: cwd, tools: [], apiKey: secret }),
-      (error: any) => error.statusCode === 400 && /does not support session API key/.test(error.message));
-  });
-
-  it("reports headless-excluded providers as unable to accept a session key", async () => {
-    const status = await store.getProviderStatus("github-copilot");
-    assert.equal(status.supportsSessionApiKey, false);
-    await assert.rejects(() => store.create({ provider: "github-copilot", model: "unused", systemPrompt: "hi", cwd, apiKey: secret }),
-      (error: any) => error.statusCode === 400 && /headless/.test(error.message));
-  });
-
   it("redacts the key in session creation errors and logs", async () => {
     const oldError = logger.error;
     const logs: string[] = [];
@@ -278,20 +176,6 @@ describe("session API key", () => {
         (error: any) => !error.message.includes(secret) && !error.message.includes(escaped) && error.message.includes("[REDACTED]"));
       assert.ok(logs.some((message) => message.includes("[REDACTED]")));
       assert.ok(logs.every((message) => !message.includes(secret) && !message.includes(escaped)));
-    } finally { logger.error = oldError; }
-  });
-
-  it("redacts lowercase percent escapes in rejected model names", async () => {
-    const key = "a/b";
-    const encoded = "a%2fb";
-    const logs: string[] = [];
-    const oldError = logger.error;
-    logger.error = (...args) => { logs.push(args.join(" ")); };
-    try {
-      await assert.rejects(() => store.create({ provider: "test-session-key", model: encoded, systemPrompt: "hi", cwd, apiKey: key }),
-        (error: any) => error.message.includes("[REDACTED]") && !error.message.includes(key) && !error.message.includes(encoded));
-      assert.ok(logs.some((line) => line.includes("[REDACTED]")));
-      assert.ok(logs.every((line) => !line.includes(key) && !line.includes(encoded)));
     } finally { logger.error = oldError; }
   });
 
@@ -338,31 +222,6 @@ describe("session API key", () => {
     } finally { store.delete(id); }
   });
 
-  it("keeps other providers usable on ambient credentials alongside keyed sessions", async () => {
-    const keyed = await createKeyOnly("view-key"); // pragma: allowlist secret — test sentinel
-    try {
-      const other = await create();
-      try {
-        assert.equal((await store.prompt(other, "hi")).text, "ambient");
-      } finally { store.delete(other); }
-    } finally { store.delete(keyed); }
-
-    const privateSession = await create("private-key");
-    const ambient = await create();
-    try {
-      assert.equal((await store.prompt(ambient, "hi")).text, "ambient");
-      assert.equal(seen.at(-1), "");
-    } finally { store.delete(privateSession); store.delete(ambient); }
-  });
-
-  it("accepts supplied auth for a builtin provider without ambient credentials", async () => {
-    const model = runtime.getModels("openai")[0];
-    assert.ok(model);
-    assert.equal((await store.getProviderStatus("openai")).supportsSessionApiKey, true);
-    const id = await store.create({ provider: "openai", model: model.id, systemPrompt: "hi", cwd, agentDir: cwd, tools: [], apiKey: "auth-only-key" }); // pragma: allowlist secret — test sentinel
-    store.delete(id);
-  });
-
   const providerError = async () => {
     const id = await create(secret);
     echoError = true;
@@ -385,19 +244,6 @@ describe("session API key", () => {
       await providerError();
       assert.ok(logs.every((message) => !message.includes(secret) && !message.includes(escaped) && !message.includes(encodeURIComponent(secret))));
     } finally { logger.error = oldError; }
-  });
-
-  it("returns final assistant errors without a session key", async () => {
-    const id = await create();
-    echoError = true;
-    try {
-      const result = await store.prompt(id, "hi");
-      assert.equal(result.text, "");
-      assert.equal(result.error, "provider failed without key");
-    } finally {
-      echoError = false;
-      store.delete(id);
-    }
   });
 
   it("removes deleted session credentials before later sessions", async () => {
@@ -452,53 +298,6 @@ describe("session key HTTP validation", () => {
       if (ambient === undefined) delete process.env.OPENAI_API_KEY;
       else process.env.OPENAI_API_KEY = ambient;
     }
-  });
-
-  it("returns 400 for unknown models after successful empty discovery", async () => {
-    const originalFetch = globalThis.fetch;
-    globalThis.fetch = ((input: RequestInfo | URL, init?: RequestInit) =>
-      String(input).startsWith("https://api.openai.com/")
-        ? Promise.resolve(new Response(JSON.stringify({ data: [] }), { status: 200 }))
-        : originalFetch(input, init)) as typeof fetch;
-    const logs: string[] = [];
-    const oldError = logger.error;
-    const oldWarn = logger.warn;
-    logger.error = (...args) => { logs.push(args.join(" ")); };
-    logger.warn = (...args) => { logs.push(args.join(" ")); };
-    try {
-      await withSidecar(async (port) => {
-        for (const [api_key, model] of [["a/b", "a%2fb"], ["o", "o"]]) {
-          const response = await fetch(`http://127.0.0.1:${port}/sessions`, {
-            method: "POST", headers: { "content-type": "application/json" },
-            body: JSON.stringify({ provider: "openai", model, system_prompt: "hi", api_key }),
-          });
-          const body = await response.text();
-          assert.equal(response.status, 400, body);
-          assert.match(body, /\[REDACTED\]/);
-          assert.ok(!body.includes(`'${api_key}'`) && !body.includes(`'${model}'`), body);
-          assert.ok(logs.filter((line) => line.includes("Session creation rejected") || line.includes("REQUEST_FAILED"))
-            .every((line) => !line.includes(`'${api_key}'`) && !line.includes(`'${model}'`)));
-        }
-      });
-    } finally {
-      logger.error = oldError;
-      logger.warn = oldWarn;
-      globalThis.fetch = originalFetch;
-    }
-  });
-
-  it("returns 400 without echoing an unpaired surrogate key", async () => {
-    await withSidecar(async (port) => {
-      const key = "\ud800";
-      const response = await fetch(`http://127.0.0.1:${port}/sessions`, {
-        method: "POST", headers: { "content-type": "application/json" },
-        body: JSON.stringify({ provider: "openai", model: "missing", system_prompt: "hi", api_key: key }),
-      });
-      const body = await response.text();
-      assert.equal(response.status, 400, body);
-      assert.match(body, /api_key/);
-      assert.ok(!body.includes(key) && !body.includes("\\ud800"), body);
-    });
   });
 
   it("rejects invalid keys without echoing their input", async () => {

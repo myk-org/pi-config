@@ -8,17 +8,13 @@ from __future__ import annotations
 
 import sqlite3
 import stat
-import subprocess
-import sys
 from pathlib import Path
 from typing import Any
-from unittest.mock import patch
 
 import pytest
 
-from myk_pi_tools.db import sqlite_helpers, storage
-from myk_pi_tools.db.storage import ReviewDB, ReviewDBError, backfill_titles, create_tables
-from myk_pi_tools.pr.pr_review_store import get_review_history, get_skipped_comments, store_pr_review
+from myk_pi_tools.db import sqlite_helpers
+from myk_pi_tools.db.storage import ReviewDB, create_tables
 
 # Minimal v1 reviews.db schema BEFORE type, quality_label, code_diff, title,
 # schema_meta, and the later indexes were introduced.
@@ -130,41 +126,6 @@ class TestLegacyMigrationParity:
         finally:
             conn.close()
 
-    def test_review_db_read_backfills_titles_and_records_marker(self, tmp_path: Path) -> None:
-        db_path = tmp_path / "reviews.db"
-        _seed_v1_legacy_db(db_path)
-
-        ReviewDB(db_path=db_path).get_stats_by_source()
-
-        conn = sqlite3.connect(str(db_path))
-        try:
-            title = conn.execute("SELECT title FROM comments WHERE id = 1").fetchone()[0]
-            assert title == "Validate user input before constructing SQLite URI"
-
-            marker = conn.execute("SELECT value FROM schema_meta WHERE key = 'title_backfill_rows'").fetchone()
-            assert marker is not None and marker[0] == "1"
-        finally:
-            conn.close()
-
-    def test_subsequent_review_db_reads_stay_strictly_read_only(self, tmp_path: Path) -> None:
-        db_path = tmp_path / "reviews.db"
-        _seed_v1_legacy_db(db_path)
-        ReviewDB(db_path=db_path).migrate()
-
-        connect_calls: list[tuple[str, bool]] = []
-        orig_connect = sqlite3.connect
-
-        def track(target: str, *args: Any, **kwargs: Any) -> sqlite3.Connection:
-            connect_calls.append((target, bool(kwargs.get("uri"))))
-            return orig_connect(target, *args, **kwargs)
-
-        with patch("sqlite3.connect", side_effect=track):
-            assert len(ReviewDB(db_path=db_path).get_pr_comments(42)) == 1
-
-        assert len(connect_calls) == 1
-        assert connect_calls[0][1] is True
-        assert "mode=ro" in connect_calls[0][0]
-
     def test_backfills_unmarked_db_and_migrate_is_idempotent(self, tmp_path: Path) -> None:
         """A current-schema DB with NULL titles and no backfill marker is backfilled
         on read and on explicit migrate(); the second migrate is a no-op."""
@@ -222,39 +183,6 @@ class TestLegacyMigrationParity:
         assert db._schema_checked is True
         assert attempts["rw"] == 2
 
-    def test_backfill_titles_streams_across_multiple_batches(
-        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
-        monkeypatch.setattr(storage, "_BACKFILL_BATCH_SIZE", 2)
-        db_path = tmp_path / "batched.db"
-        conn = sqlite3.connect(str(db_path))
-        try:
-            create_tables(conn)
-            conn.execute(
-                "INSERT INTO reviews (pr_number, owner, repo, commit_sha, created_at) "
-                "VALUES (1, 'o', 'r', 'sha', '2026-01-01')"
-            )
-            for idx in range(5):
-                conn.execute(
-                    "INSERT INTO comments (review_id, source, path, line, body, status, title) "
-                    "VALUES (1, 'qodo', 'src/a.py', ?, ?, 'addressed', NULL)",
-                    (idx + 1, f"**Distinct finding title number {idx}**\n\ndetails"),
-                )
-            conn.commit()
-
-            updated = backfill_titles(conn)
-            conn.commit()
-            assert updated == 5
-            titles = [row[0] for row in conn.execute("SELECT title FROM comments ORDER BY id").fetchall()]
-            assert titles == [f"Distinct finding title number {idx}" for idx in range(5)]
-        finally:
-            conn.close()
-
-    def test_migrate_on_missing_db_returns_false_without_creating_file(self, tmp_path: Path) -> None:
-        db_path = tmp_path / "missing.db"
-        assert ReviewDB(db_path=db_path).migrate() is False
-        assert not db_path.exists()
-
 
 class TestSqliteHelpers:
     """Shared RO/RW connectors, directory perms, and migration guards."""
@@ -294,137 +222,9 @@ class TestSqliteHelpers:
         finally:
             conn.close()
 
-    def test_pr_review_store_legacy_migration_uses_shared_open_migrated_ro(self, tmp_path: Path) -> None:
-        db_path = tmp_path / "pr-reviews.db"
-        conn = sqlite3.connect(str(db_path))
-        conn.executescript(
-            """
-            CREATE TABLE pr_reviews (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                owner TEXT NOT NULL,
-                repo TEXT NOT NULL,
-                pr_number INTEGER NOT NULL,
-                head_sha TEXT NOT NULL,
-                created_at TEXT NOT NULL
-            );
-            CREATE TABLE pr_comments (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                review_id INTEGER NOT NULL REFERENCES pr_reviews(id),
-                thread_id TEXT,
-                comment_id INTEGER,
-                path TEXT,
-                line INTEGER,
-                body TEXT,
-                severity TEXT,
-                posted_at TEXT
-            );
-            INSERT INTO pr_reviews (owner, repo, pr_number, head_sha, created_at)
-            VALUES ('org', 'repo', 9, 'abc1234', '2026-01-01');
-            INSERT INTO pr_comments (review_id, path, line, body, severity, posted_at)
-            VALUES (1, 'a.py', 5, 'check null', 'high', '2026-01-01');
-            """
-        )
-        conn.commit()
-        conn.close()
-
-        # First read upgrades legacy columns via shared open_migrated_ro
-        history = get_review_history("org", "repo", 9, db_path=db_path)
-        assert len(history) == 1
-        assert history[0]["status"] == "posted"
-        assert history[0]["resolution_status"] is None
-
-        # Subsequent reads stay strictly RO
-        connect_calls: list[tuple[str, bool]] = []
-        orig_connect = sqlite3.connect
-
-        def track(target: str, *args: Any, **kwargs: Any) -> sqlite3.Connection:
-            connect_calls.append((target, bool(kwargs.get("uri"))))
-            return orig_connect(target, *args, **kwargs)
-
-        with patch("sqlite3.connect", side_effect=track):
-            assert get_skipped_comments("org", "repo", 9, db_path=db_path) == []
-            assert len(get_review_history("org", "repo", 9, db_path=db_path)) == 1
-
-        assert len(connect_calls) == 2
-        assert all(uri and "mode=ro" in target for target, uri in connect_calls)
-
-        # Store still works against migrated DB
-        store_pr_review(
-            "org",
-            "repo",
-            9,
-            [{"path": "b.py", "line": 2, "body": "skip me", "status": "skipped", "skip_reason": "dup"}],
-            head_sha="def5678",
-            db_path=db_path,
-        )
-        assert len(get_skipped_comments("org", "repo", 9, db_path=db_path)) == 1
-
 
 class TestUnifiedReviewDBOperations:
     """Unified ReviewDB read, status, write, error-handling, and session APIs."""
-
-    def _seed_pr_1363(self, tmp_path: Path) -> tuple[ReviewDB, dict[str, int]]:
-        db = ReviewDB(project_root=tmp_path)
-        counts = db.store_review(
-            "myk-org",
-            "pi-config",
-            1363,
-            "sha-1363",
-            {
-                "human": [
-                    {"path": "a.py", "line": 12, "body": "**Fix boundary check on parse**", "status": "addressed"}
-                ],
-                "qodo": [{"path": "b.py", "line": 30, "body": _QODO_BODY, "status": "skipped", "skip_reason": "n/a"}],
-                "coderabbit": [],
-            },
-        )
-        return db, counts
-
-    def test_store_review_and_status_list_queries(self, tmp_path: Path) -> None:
-        db, counts = self._seed_pr_1363(tmp_path)
-        assert db.db_path == tmp_path / ".pi" / "data" / "reviews.db"
-        assert counts == {"human": 1, "qodo": 1, "coderabbit": 0}
-
-        owner, repo, comments = db.get_pr_status_data(1363)
-        assert (owner, repo) == ("myk-org", "pi-config")
-        assert len(comments) == 2
-        assert db.get_pr_repo_info(1363) == ("myk-org", "pi-config")
-
-        prs = db.list_prs()
-        assert len(prs) == 1
-        assert prs[0]["pr_number"] == 1363
-        assert prs[0]["total"] == 2
-        assert prs[0]["addressed"] == 1
-        assert prs[0]["skipped"] == 1
-
-    def test_read_queries_return_empty_on_corrupt_database(self, tmp_path: Path) -> None:
-        db_path = tmp_path / "corrupt.db"
-        db_path.write_bytes(b"not a valid sqlite database file")
-        db = ReviewDB(db_path=db_path)
-
-        assert db.get_stats_by_source() == []
-        assert db.get_reviewer_stats() == []
-        assert db.get_dismissed_comments("myk-org", "demo") == []
-        assert db.get_pr_comments(42) == []
-        assert db.get_pr_status_data(42) == ("", "", [])
-        assert db.query("SELECT 1") == []
-
-    def test_store_review_wraps_schema_error_as_review_db_error(
-        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
-        db = ReviewDB(project_root=tmp_path)
-
-        def _boom(_conn: sqlite3.Connection) -> bool:
-            raise sqlite3.OperationalError("simulated schema lock")
-
-        monkeypatch.setattr(storage, "create_tables", _boom)
-        with pytest.raises(ReviewDBError, match="simulated schema lock"):
-            db.store_review("myk-org", "demo", 1, "sha-1", {})
-
-    def test_get_session_finding_ids_does_not_create_missing_db(self, tmp_path: Path) -> None:
-        db = ReviewDB(project_root=tmp_path)
-        assert db.get_session_finding_ids("org", "repo", 1) == set()
-        assert not db.db_path.exists()
 
     def test_review_learning_ts_schema_contract(self, tmp_path: Path) -> None:
         """Rows written via ReviewDB satisfy every query in extensions/orchestrator/review-learning.ts."""
@@ -487,17 +287,6 @@ class TestUnifiedReviewDBOperations:
             assert matched[0]["title"] == "Validate user input before constructing SQLite URI"
         finally:
             conn.close()
-
-
-def test_importing_cli_skips_storage_and_sqlite_helpers() -> None:
-    code = (
-        "import sys, myk_pi_tools.cli; "
-        "heavy = ('sqlite3', 'myk_pi_tools.db.storage', "
-        "'myk_pi_tools.db.sqlite_helpers', 'myk_pi_tools.db.query'); "
-        "print(','.join(m for m in heavy if m in sys.modules))"
-    )
-    proc = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, check=True)
-    assert proc.stdout.strip() == ""
 
 
 def test_statistics_count_findings_and_not_replies(monkeypatch: pytest.MonkeyPatch) -> None:

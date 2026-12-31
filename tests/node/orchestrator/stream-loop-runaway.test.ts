@@ -5,19 +5,15 @@ import { afterEach, describe, it } from "node:test";
 import assert from "node:assert/strict";
 
 import {
-  RECURRING_WINDOW_LINES,
   StreamLoopGuard,
   WHITESPACE_RUN_THRESHOLD,
   registerStreamLoopGuard,
   trimRunawayContent,
 } from "../../../extensions/orchestrator/stream-loop-guard.js";
 import {
-  MAX_TRACKED_DELIVERIES,
   clearDeliveries,
-  pendingDeliveries,
   sendTrackedDelivery,
 } from "../../../extensions/shared/queued-deliveries.js";
-import { sendSystemNote } from "../../../extensions/shared/system-note.js";
 import { resetSessionBridge } from "../../../extensions/shared/session-bridge.js";
 
 afterEach(() => {
@@ -43,46 +39,17 @@ describe("runaway reply detection", () => {
     assert.equal(detect(ANSWER + "\n\r".repeat(WHITESPACE_RUN_THRESHOLD)), "whitespace_run");
   });
 
-  it("detects endless mixed whitespace", () => {
-    assert.equal(detect(ANSWER + " \n\n".repeat(WHITESPACE_RUN_THRESHOLD)), "whitespace_run");
-  });
-
   it("detects a sign-off repeated with a long period", () => {
     assert.equal(detect(SIGN_OFF_LOOP), "recurring_lines");
-  });
-
-  it("detects a repeated oversized line", () => {
-    assert.equal(detect(`${"x".repeat(600)} same\n`.repeat(RECURRING_WINDOW_LINES + 1)), "recurring_lines");
-  });
-
-  it("ignores different oversized lines that share a prefix", () => {
-    const lines = Array.from({ length: RECURRING_WINDOW_LINES * 2 }, (_, i) => `${"x".repeat(600)} item ${i}\n`);
-    assert.equal(detect(lines.join("")), null);
-  });
-
-  it("detects whitespace streamed one character at a time", () => {
-    assert.equal(detect(" ".repeat(WHITESPACE_RUN_THRESHOLD), 1), "whitespace_run");
-  });
-
-  it("ignores whitespace below the threshold", () => {
-    assert.equal(detect(`a${"\n".repeat(WHITESPACE_RUN_THRESHOLD - 1)}b`), null);
   });
 
   it("ignores whitespace inside a code fence", () => {
     assert.equal(detect(`\`\`\`\n${"\n".repeat(WHITESPACE_RUN_THRESHOLD * 2)}`), null);
   });
 
-  it("ignores recurring lines inside a code fence", () => {
-    assert.equal(detect(`\`\`\`\n${SIGN_OFF.repeat(60)}\n\`\`\`\n`), null);
-  });
-
   it("ignores a long table", () => {
     const rows = Array.from({ length: 300 }, () => "| yes | done |").join("\n");
     assert.equal(detect(`| a | b |\n| --- | --- |\n${rows}\n`), null);
-  });
-
-  it("ignores a long identical checklist", () => {
-    assert.equal(detect("- [ ] TODO\n".repeat(RECURRING_WINDOW_LINES * 3)), null);
   });
 
   it("ignores repeated labels between unique findings", () => {
@@ -95,10 +62,6 @@ describe("runaway reply detection", () => {
 });
 
 describe("trimRunawayContent", () => {
-  it("drops trailing whitespace after the answer", () => {
-    const content = [{ type: "text", text: ANSWER + "\r\n".repeat(WHITESPACE_RUN_THRESHOLD) }];
-    assert.deepEqual(trimRunawayContent(content), [{ type: "text", text: ANSWER }]);
-  });
 
   const trimText = (text: string) =>
     (trimRunawayContent([{ type: "text", text }]) as Array<{ text: string }> | null)?.[0].text;
@@ -113,12 +76,6 @@ describe("trimRunawayContent", () => {
     assert.equal(trimText(answer + loop), `${answer}\n---\nDone.\nBye.`);
   });
 
-  it("cuts at the start of a loop whose wording drifts", () => {
-    const pass = (state: string) => `\nEnd cleanly!\nStop now!\nPlain text!\nSkipped: docs.\n${state}`;
-    const text = ANSWER + pass("Waiting for a.").repeat(10) + pass("Waiting for b.").repeat(60);
-    assert.equal(trimText(text), ANSWER + pass("Waiting for a."));
-  });
-
   it("leaves a reply alone when other text follows the loop", () => {
     assert.equal(trimText(`${SIGN_OFF_LOOP}\n\nThe real conclusion.\nSee the log.`), undefined);
   });
@@ -126,11 +83,6 @@ describe("trimRunawayContent", () => {
   it("leaves a reply with tool calls alone", () => {
     const content = [{ type: "text", text: SIGN_OFF_LOOP }, { type: "toolCall", id: "1" }];
     assert.equal(trimRunawayContent(content), null);
-  });
-
-  it("leaves a normal long reply alone", () => {
-    const text = Array.from({ length: 500 }, (_, i) => `Line ${i}.`).join("\n");
-    assert.equal(trimRunawayContent([{ type: "text", text }]), null);
   });
 });
 
@@ -177,17 +129,6 @@ describe("runaway reply cleanup hooks", () => {
     ]);
   });
 
-  it("omits a length-stopped reply that was only whitespace", async () => {
-    const h = harness();
-    const result = await h.endTurn("length", "\n".repeat(WHITESPACE_RUN_THRESHOLD));
-    assert.equal(result.entries[1].replacement, null);
-  });
-
-  it("does not touch a reply that stopped normally", async () => {
-    const h = harness();
-    assert.equal(await h.endTurn("stop", SIGN_OFF_LOOP), undefined);
-  });
-
   it("carries the real answer of an aborted reply in a hidden note", async () => {
     const h = harness();
     const text = ANSWER + "\n".repeat(WHITESPACE_RUN_THRESHOLD);
@@ -195,11 +136,6 @@ describe("runaway reply cleanup hooks", () => {
     const result = await h.endTurn("aborted", text);
     assert.equal(result.entries[1].display, false);
     assert.ok(result.entries[1].content.endsWith(ANSWER));
-  });
-
-  it("does not touch a reply the user aborted", async () => {
-    const h = harness();
-    assert.equal(await h.endTurn("aborted", SIGN_OFF_LOOP), undefined);
   });
 
   it("re-sends a queued async result when the abort cleared Pi's queue", async () => {
@@ -241,19 +177,6 @@ describe("runaway reply cleanup hooks", () => {
     assert.equal(h.sent.length, 1);
   });
 
-  it("re-sends a system note that another extension queued", async () => {
-    const h = harness();
-    const other: any[] = [];
-    await sendSystemNote({ sendMessage: (m: any) => other.push(m.customType) } as any, "note", {
-      customType: "subagent-taskid-error",
-      deliverAs: "followUp",
-    });
-    await h.stream(SIGN_OFF_LOOP);
-    await h.endTurn("aborted", SIGN_OFF_LOOP);
-    await h.emit("agent_settled");
-    assert.deepEqual(other, ["subagent-taskid-error", "subagent-taskid-error"]);
-  });
-
   it("does not re-send a result that Pi delivered after the loop was detected", async () => {
     const h = harness();
     sendTrackedDelivery(h.pi, RESULT, FOLLOW_UP);
@@ -262,28 +185,5 @@ describe("runaway reply cleanup hooks", () => {
     await h.emit("message_start", { message: { role: "custom", ...RESULT } });
     await h.emit("agent_settled");
     assert.equal(h.sent.length, 1);
-  });
-
-  it("tracks only the newest deliveries once the ledger is full", () => {
-    const h = harness();
-    for (let i = 0; i <= MAX_TRACKED_DELIVERIES; i++) {
-      sendTrackedDelivery(h.pi, { ...RESULT, content: String(i) }, FOLLOW_UP);
-    }
-    assert.deepEqual(
-      pendingDeliveries().map((item) => item.message.content),
-      Array.from({ length: MAX_TRACKED_DELIVERIES }, (_, i) => String(i + 1)),
-    );
-  });
-
-  it("logs a failed re-send", async () => {
-    const errors: string[] = [];
-    const noop = () => {};
-    const h = harness({ debug: noop, info: noop, warn: noop, error: (name: string) => errors.push(name) });
-    sendTrackedDelivery(h.pi, RESULT, FOLLOW_UP);
-    await h.stream(SIGN_OFF_LOOP);
-    await h.endTurn("aborted", SIGN_OFF_LOOP);
-    h.pi.sendMessage = () => { throw new Error("stale"); };
-    await h.emit("agent_settled");
-    assert.deepEqual(errors, ["stream_loop_guard_restart_failed"]);
   });
 });

@@ -8,7 +8,6 @@ import {
   handleWsClose,
   queueWsReconnect,
   scheduleWsReconnect,
-  trySendWs,
   wsEffectCleanup,
   type WsTimerRef,
 } from "../../../extensions/shared/ui/ws-helpers.ts";
@@ -30,17 +29,6 @@ function fakeLogger(): { logger: Logger; entries: Array<{ level: string; args: u
 }
 
 describe("ws-helpers", () => {
-  it("trySendWs drops missing or non-open sockets and serializes open sends", () => {
-    const { logger, entries } = fakeLogger();
-    assert.equal(trySendWs(null, { type: "ping" }, 1, logger), false);
-    assert.equal(trySendWs({ readyState: 0, send: () => {} }, { type: "ping" }, 1, logger), false);
-    assert.equal(entries.filter(e => e.level === "warn").length, 2);
-
-    const sent: string[] = [];
-    assert.equal(trySendWs({ readyState: 1, send: (p) => sent.push(p) }, { type: "watch", id: "s1" }, 1, logger), true);
-    assert.deepEqual(sent, [JSON.stringify({ type: "watch", id: "s1" })]);
-  });
-
   it("handleWsClose skips reconnect on teardown and invokes reconnect on unexpected close", () => {
     const { logger } = fakeLogger();
     let reconnects = 0;

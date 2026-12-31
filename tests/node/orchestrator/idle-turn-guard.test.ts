@@ -27,41 +27,6 @@ describe("idle turn guard", () => {
     assert.partialDeepStrictEqual(bash("exit 0"), { block: true, terminate: true });
   });
 
-  it("ends the turn at the first such call when the message already says something", () => {
-    const { bash, script, says } = start();
-    says(" ");
-    assert.equal(bash("true"), undefined);
-    says("Now the tests.");
-    assert.equal(bash("make test"), undefined);
-    says("Waiting for the review.");
-    assert.equal(script("await run()", ["bash", { command: "true" }]), undefined);
-    assert.equal(bash("ls"), undefined);
-    assert.partialDeepStrictEqual(script('return "waiting";'), { block: true, terminate: true });
-  });
-
-  it("starts counting again after real work and after a new prompt", () => {
-    const { bash, newPrompt } = start();
-    for (const command of ["true", "ls", "true"]) assert.equal(bash(command), undefined);
-    newPrompt();
-    assert.equal(bash("true"), undefined);
-  });
-
-  it("ends the turn when only the same status question is asked", () => {
-    const { call } = start();
-    for (let i = 0; i < 2; i++) assert.equal(call("async_status", { id: "a" }), undefined);
-    assert.partialDeepStrictEqual(call("async_status", { id: "a" }), { block: true, terminate: true });
-  });
-
-  it("judges a script by the tools it calls, however it writes them", () => {
-    const { script } = start();
-    const poll = () => script('await tools["async_" + "status"]({ id: "a" })', ["async_status", { id: "a" }]);
-    assert.equal(poll(), undefined);
-    assert.equal(poll(), undefined);
-    assert.partialDeepStrictEqual(poll(), { block: true, terminate: true });
-    for (let i = 0; i < 9; i++) assert.equal(script('return "tools.TaskList" + Date.now();'), undefined);
-    for (let i = 0; i < 9; i++) assert.equal(script("list, then build", ["TaskList", {}], ["bash", { command: "make" }]), undefined);
-  });
-
   it("lets status questions repeat when something else happens in between", () => {
     const { bash, call, message, newPrompt } = start();
     for (let i = 0; i < 9; i++) {

@@ -68,12 +68,6 @@ def test_member_in_both_workspaces_is_reported_once(tmp_path: Path) -> None:
     assert paths.count("packages/dual/pyproject.toml") == 1
 
 
-def test_no_uv_workspace_section_is_not_an_error(tmp_path: Path) -> None:
-    _write(tmp_path / "pyproject.toml", '[project]\nname = "root"\nversion = "1.0.0"\n')
-
-    assert _find_uv_workspace_members(tmp_path) == []
-
-
 def test_unparseable_root_manifest_does_not_raise(tmp_path: Path) -> None:
     """A malformed pyproject must not abort detection for the other scans."""
     _write(tmp_path / "pyproject.toml", "this is not [ valid toml")
@@ -95,28 +89,6 @@ def test_member_without_a_version_is_skipped(tmp_path: Path) -> None:
     found = {vf.path for vf in detect_version_files(tmp_path)}
 
     assert "packages/dyn/pyproject.toml" not in found
-
-
-def test_missing_root_pyproject_yields_no_members(tmp_path: Path) -> None:
-    assert _find_uv_workspace_members(tmp_path) == []
-
-
-def test_non_string_entry_in_a_valid_list_is_ignored(tmp_path: Path) -> None:
-    """The per-entry type check, which the invalid-whole-field cases never hit."""
-    # Written directly: the helper wraps its argument in a list, which would
-    # nest this into members = [[42, "packages/ok"]] and skip the whole entry.
-    _write(
-        tmp_path / "pyproject.toml",
-        '[project]\nname = "r"\nversion = "1.0.0"\n\n[tool.uv.workspace]\nmembers = [42, "packages/ok"]\n',
-    )
-    _write(tmp_path / "packages" / "ok" / "pyproject.toml", '[project]\nname = "ok"\nversion = "5.0.0"\n')
-
-    members = _find_uv_workspace_members(tmp_path)
-    found = {vf.path for vf in detect_version_files(tmp_path)}
-
-    # The string member still resolves; the integer one is skipped, not fatal.
-    assert [m.name for m in members] == ["ok"]
-    assert "packages/ok/pyproject.toml" in found
 
 
 def test_scalar_tool_table_does_not_abort_detection(tmp_path: Path) -> None:

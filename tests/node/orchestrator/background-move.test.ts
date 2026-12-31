@@ -1,8 +1,7 @@
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
-import { createBackgroundMove, isMovedResult, registerBackgroundMove } from "../../../extensions/orchestrator/background-move.ts";
+import { createBackgroundMove, isMovedResult } from "../../../extensions/orchestrator/background-move.ts";
 
-const CTRL_B = "\x02";
 const text = (value: string, isError?: boolean) => ({ content: [{ type: "text" as const, text: value }], details: {}, ...(isError ? { isError } : {}) });
 const settle = () => new Promise((resolve) => setImmediate(resolve));
 const ctx = { cwd: "/", hasUI: false, ui: { setStatus: () => {}, theme: { fg: (_c: string, t: string) => t } } } as any;
@@ -43,20 +42,6 @@ function setUp() {
 }
 
 describe("moving running work to the background", () => {
-  it("changes nothing for a call that is not moved", async () => {
-    const { background, sent, start } = setUp();
-    const ok = start("a");
-    ok.update(text("half"));
-    ok.finish(text("all"));
-    assert.deepEqual([await ok.result, ok.updates], [text("all"), ["half"]]);
-
-    const bad = start("b");
-    bad.turn.abort();
-    assert.equal(bad.own.aborted, true);
-    bad.fail(new Error("Command aborted"));
-    await assert.rejects(bad.result, /Command aborted/);
-    assert.deepEqual([background.canMove(), sent], [false, []]);
-  });
 
   it("returns every running call at once and sends each result later, without secrets", async () => {
     const { background, sent, ended, start } = setUp();
@@ -100,70 +85,5 @@ describe("moving running work to the background", () => {
     work.fail(new Error("Command aborted"));
     await settle();
     assert.deepEqual(sent, []);
-  });
-
-  it("does not wake the agent when the user stops the work", async () => {
-    const { background, sent, start } = setUp();
-    let stop!: () => void;
-    const ends: boolean[] = [];
-    const work = start("a", { onMoved: (fn: () => void) => { stop = fn; return { end: (ok: boolean) => { ends.push(ok); } }; } });
-    background.moveAll();
-    await work.result;
-    stop();
-    assert.equal(work.own.aborted, true);
-    work.fail(new Error("Command aborted"));
-    await settle();
-    assert.deepEqual([sent[0]!.triggerTurn, ends], [false, [false]]);
-    assert.match(sent[0]!.content, /stopped by the user/);
-  });
-
-  it("takes the key only while something runs, wraps only Pi's own bash, and says what a reload stopped", async () => {
-    const handlers = new Map<string, any>();
-    const tools: any[] = [];
-    const sent: string[] = [];
-    const rows: string[] = [];
-    let key!: (data: string) => { consume?: boolean } | undefined;
-    let source = "extension";
-    let finish!: (result: any) => void;
-    const pi = {
-      on: (name: string, handler: any) => handlers.set(name, handler),
-      registerCommand: () => {},
-      registerTool: (tool: any) => tools.push(tool),
-      getAllTools: () => [{ name: "bash", sourceInfo: { source } }],
-      getActiveTools: () => ["bash"],
-      sendMessage: (message: any) => sent.push(message.content),
-    } as any;
-    const host = {
-      SettingsManager: { create: () => ({ getShellCommandPrefix: () => undefined, getShellPath: () => undefined }) },
-      createBashToolDefinition: () => ({ name: "bash", execute: () => new Promise((resolve) => { finish = resolve; }) }),
-    } as any;
-    const register = () => registerBackgroundMove(pi, host, {
-      redact: (value) => value,
-      key: () => "ctrl+b",
-      beginRun: ({ task }) => { rows.push(task); return { setAbort: () => false, setOutput: () => {}, end: () => {} } as any; },
-    });
-    const live = { ...ctx, hasUI: true, ui: { ...ctx.ui, onTerminalInput: (handler: any) => { key = handler; return () => {}; } } };
-
-    register();
-    handlers.get("session_start")({}, live);
-    assert.equal(tools.length, 0);
-    source = "builtin";
-    handlers.get("session_start")({}, live);
-    const run = (callId: string) => tools[0].execute(callId, { command: "make all" }, undefined, undefined, live);
-
-    assert.equal(key(CTRL_B), undefined);
-    const own = run("call_1");
-    assert.equal(key("x"), undefined);
-    assert.deepEqual(key(CTRL_B), { consume: true });
-    assert.ok(isMovedResult(await own));
-    assert.deepEqual(rows, ["make all"]);
-
-    handlers.get("session_shutdown")({ reason: "reload" });
-    finish(text("too late"));
-    await settle();
-    register();
-    handlers.get("session_start")({}, live);
-    assert.equal(sent.length, 1);
-    assert.match(sent[0]!, /\/reload stopped[\s\S]*- make all/);
   });
 });

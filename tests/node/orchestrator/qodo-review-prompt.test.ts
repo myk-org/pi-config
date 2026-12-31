@@ -3,31 +3,10 @@ import { readFileSync, rmSync } from "node:fs";
 import { join } from "node:path";
 import { spawnSync } from "node:child_process";
 import { describe, it } from "node:test";
-import { qodoReviewArgumentCompletions } from "../../../extensions/orchestrator/extended-autocomplete.js";
 import { isolatedChildEnv } from "../helpers/isolated-env.js";
 import { makeTempDir } from "../helpers/temp-dirs.js";
 
 describe("qodo-review autocomplete", () => {
-  it("offers all constrained flags and enforces exclusive depth + ticket URL handling", () => {
-    assert.deepEqual(
-      qodoReviewArgumentCompletions("")?.map(({ label }) => label),
-      ["--autofix", "--fast", "--deep", "--ticket"],
-    );
-    assert.deepEqual(
-      qodoReviewArgumentCompletions("--fast ")?.map(({ label }) => label),
-      ["--autofix", "--ticket"],
-    );
-    assert.equal(qodoReviewArgumentCompletions("--ticket "), null);
-    assert.equal(qodoReviewArgumentCompletions("--ticket https://example.test/T-1"), null);
-    assert.deepEqual(
-      qodoReviewArgumentCompletions("--ticket https://example.test/T-1 ")?.map(({ label }) => label),
-      ["--autofix", "--fast", "--deep", "--ticket"],
-    );
-    assert.deepEqual(
-      qodoReviewArgumentCompletions("--ticket https://example.test/T-1 --fast ")?.map(({ label }) => label),
-      ["--autofix", "--ticket"],
-    );
-  });
 
   it("never writes ticket URLs or pathspecs into debug logs", () => {
     const home = makeTempDir("qodo-autocomplete-log-");

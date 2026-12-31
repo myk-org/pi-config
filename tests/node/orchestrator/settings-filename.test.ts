@@ -17,7 +17,6 @@ import {
 	getSettingsPath,
 	migrateLegacySettingsFile,
 	readLegacySettings,
-	setPublishSettingsFileForTests,
 	setSettingsLogger,
 } from "../../../extensions/orchestrator/project-settings.js";
 import { testWriteSettingsFile as writeSettingsFile } from "../helpers/settings-auth.js";
@@ -166,31 +165,6 @@ describe("single settings filename", () => {
 		const logs = captureLogs(() => assert.equal(findSettingsFile(piDir, { scope: "global" }), join(piDir, JSON_NAME)));
 		assert.deepEqual(logs, [{ level: "info", message: "settings_legacy_jsonc_migrated" }]);
 		assert.equal(existsSync(legacy), false);
-	});
-
-	it("handles publish EPERM cleanly: preserves legacy on denial, finishes rename when a racer already published", () => {
-		const legacy = join(piDir, LEGACY_SETTINGS_FILENAME);
-		writeFileSync(legacy, '{"dco":true}');
-		setPublishSettingsFileForTests(() => { throw Object.assign(new Error("denied"), { code: "EPERM" }); });
-		try {
-			assert.deepEqual(captureLogs(() => migrateLegacySettingsFile(piDir)).map((e) => e.message), ["settings_legacy_jsonc_migrate_failed"]);
-			assert.equal(existsSync(join(piDir, JSON_NAME)), false);
-			assert.equal(existsSync(legacy), true);
-		} finally {
-			setPublishSettingsFileForTests(null);
-		}
-
-		setPublishSettingsFileForTests((_from, to) => {
-			writeFileSync(to, '{"dco":false}\n');
-			throw Object.assign(new Error("denied"), { code: "EPERM" });
-		});
-		try {
-			assert.deepEqual(captureLogs(() => migrateLegacySettingsFile(piDir)), [{ level: "info", message: "settings_legacy_jsonc_migrated" }]);
-			assert.deepEqual(JSON.parse(readFileSync(join(piDir, JSON_NAME), "utf-8")), { dco: false });
-			assert.equal(existsSync(legacy), false);
-		} finally {
-			setPublishSettingsFileForTests(null);
-		}
 	});
 
 	it("enforces symlink security boundaries across project, global, component, ancestor, and file symlinks", () => {

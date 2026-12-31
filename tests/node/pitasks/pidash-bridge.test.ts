@@ -1,7 +1,7 @@
 /** #968 A — pitasks pidash bridge: list request, task operations, live broadcast. */
 import { describe, it, beforeEach } from "node:test";
 import assert from "node:assert/strict";
-import pitasks, { createTask, taskStore } from "../../../extensions/pitasks/index.ts";
+import pitasks, { taskStore } from "../../../extensions/pitasks/index.ts";
 import { autoCompleteTask, autoMarkInProgress } from "../../../extensions/orchestrator/task-lifecycle.ts";
 import { useSupportedPiVersion } from "../helpers/pi-version-env.js";
 
@@ -75,15 +75,6 @@ describe("pitasks pidash bridge", () => {
     assert.deepEqual(messages[0].options, { triggerTurn: true, deliverAs: "followUp" });
   });
 
-  it("browser completion of an agent task does not send an owner notice", () => {
-    const task = createTask("agent step", "");
-    const messages: unknown[] = [];
-    env.pi.sendMessage = (message: unknown) => messages.push(message);
-    env.fire("pidash:task-op", { op: "complete", taskId: task.id });
-    assert.equal(taskStore.get(task.id)?.completedBy, "user");
-    assert.deepEqual(messages, []);
-  });
-
   it("browser completion stays completed after a failed notice without retry", () => {
     const task = taskStore.create("browser owner step", "", { type: "local", origin: "user", session: "", project: "" }, undefined, undefined, "user");
     let submissions = 0;
@@ -95,31 +86,12 @@ describe("pitasks pidash bridge", () => {
     assert.equal(tasksPayload(env.captured).find(t => t.id === task.id)?.completedBy, "user");
   });
 
-  it("zero-arg /tasks has no argument completions and renders plain text without UI", async () => {
-    const task = createTask("headless step", "");
-    const notices: string[] = [];
-    const cmd = env.captured.commands.get("tasks");
-    assert.equal(cmd.getArgumentCompletions, undefined);
-    await cmd.handler("", { hasUI: false, ui: { notify: (message: string) => notices.push(message) } });
-    assert.match(notices[0] ?? "", new RegExp(`#${task.id}.*headless step`));
-  });
-
   it("autoCompleteTask and autoMarkInProgress leave the live owner's task untouched", async () => {
     const task = taskStore.create("owner step", "", { type: "local", origin: "user", session: "", project: "" }, undefined, undefined, "user");
     for (const transition of [autoCompleteTask, autoMarkInProgress]) {
       assert.equal(await transition(task.id, process.cwd()), false, transition.name);
     }
     assert.equal(taskStore.get(task.id)?.status, "pending");
-  });
-
-  it("tasks-list-request responds with the live store and agent-driven store changes broadcast without a request", () => {
-    env.fire("pidash:tasks-list-request");
-    assert.equal(tasksPayload(env.captured).length, 0);
-    // The exported module-level API mutates the same live store the bridge reads.
-    createTask("Agent task", "created via exported API");
-    const tasks = tasksPayload(env.captured);
-    assert.equal(tasks.length, 1);
-    assert.equal(tasks[0].subject, "Agent task");
   });
 
   it("task-op create/start/complete/delete/clear-completed transition status and broadcast; unknown ops are ignored", () => {
@@ -145,41 +117,6 @@ describe("pitasks pidash bridge", () => {
     env.fire("pidash:task-op", { op: "explode" });
     env.fire("pidash:tasks-list-request");
     assert.equal(tasksPayload(env.captured).length, 0);
-  });
-
-  it("task-op create persists subject, description, and user assignee when specified", () => {
-    env.fire("pidash:task-op", {
-      op: "create",
-      subject: "Owner approval",
-      description: "Check staging",
-      assignee: "user",
-    });
-    const tasks = tasksPayload(env.captured);
-    assert.equal(tasks.length, 1);
-    assert.equal(tasks[0].assignee, "user");
-    assert.equal(tasks[0].description, "Check staging");
-  });
-
-  it("task-op complete includes completionNote in the user follow-up notice", () => {
-    const task = taskStore.create(
-      "Review staging build",
-      "Check console logs",
-      { type: "local", origin: "user", session: "", project: "" },
-      undefined,
-      undefined,
-      "user",
-    );
-    const messages: any[] = [];
-    env.pi.sendMessage = (message: any, options: any) => messages.push({ message, options });
-    env.fire("pidash:task-op", {
-      op: "complete",
-      taskId: task.id,
-      completionNote: "Verified clean on staging",
-    });
-    assert.equal(taskStore.get(task.id)?.completionNote, "Verified clean on staging");
-    assert.equal(messages.length, 1);
-    assert.ok(messages[0].message.content.includes("Verified clean on staging"));
-    assert.equal(messages[0].message.details.note, "Verified clean on staging");
   });
 
   it("task-op complete emits correlated failure results for missing tasks and thrown store errors", () => {

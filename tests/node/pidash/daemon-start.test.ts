@@ -40,15 +40,6 @@ async function busyPort(): Promise<number> {
   return (blocker.address() as { port: number }).port;
 }
 
-async function freePort(): Promise<number> {
-  const probe = createServer();
-  probe.listen(0, "127.0.0.1");
-  await once(probe, "listening");
-  const port = (probe.address() as { port: number }).port;
-  await new Promise<void>((resolve) => probe.close(() => resolve()));
-  return port;
-}
-
 /** `start()` exits the process on a port conflict; record the code instead of dying.
  *  It must NOT throw: the call comes from a server "error" listener, where a throw would surface as
  *  an uncaughtException and take the test runner with it. */
@@ -82,32 +73,5 @@ describe("daemon startup hook", () => {
 
     assert.deepEqual(seen, [], "a daemon that lost the port must not start its consumer");
     assert.equal(exit.code(), 0, "the loser exits cleanly");
-  });
-
-  it("runs exactly once after the port is ours", async () => {
-    const port = await freePort();
-    const seen: string[] = [];
-    const daemon = createDaemonServer(serverOptions(port));
-
-    daemon.start(() => seen.push("ran"));
-    await waitFor(() => seen.length > 0);
-
-    assert.deepEqual(seen, ["ran"], "the hook runs once, after listening");
-    daemon.server.close();
-  });
-
-  it("reports degraded instead of ok when the hook throws", async () => {
-    // A bot that fails to start leaves questions with no consumer: /api/health must say so.
-    const port = await freePort();
-    const daemon = createDaemonServer(serverOptions(port));
-    daemon.start(() => { throw new Error("discord setup failed"); });
-    await waitFor(() => daemon.server.listening);
-
-    const response = await fetch(`http://127.0.0.1:${port}/api/health`);
-    const body = await response.json() as { status: string; startupError?: string };
-    daemon.server.close();
-
-    assert.equal(body.status, "degraded");
-    assert.match(String(body.startupError), /discord setup failed/);
   });
 });

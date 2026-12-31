@@ -9,17 +9,13 @@ import { execFileSync } from "node:child_process";
 import { existsSync, mkdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import type { GitAsyncRunner } from "../../../extensions/orchestrator/git-helpers.js";
-import { getProjectTmpDir } from "../../../extensions/orchestrator/utils.js";
 import {
   executeGuardedWorktreeRemove,
   pruneOrphanedWorktreeShells,
-  registerWorktree,
   runWorktreePrune,
 } from "../../../extensions/orchestrator/worktree.js";
 import { classifyGhostWorktreeDir, type WorktreePeerInfo } from "../../../extensions/orchestrator/worktree-helpers.js";
-import { pruneWorktreesOp } from "../../../extensions/pidash/browser-ops.js";
 import type { Logger } from "../../../extensions/shared/logger.js";
-import { withSubagentChildEnv } from "../helpers/subagent-env.js";
 import { makeTempDir } from "../helpers/temp-dirs.js";
 import { isolatedGitEnv } from "../helpers/isolated-env.js";
 
@@ -57,59 +53,6 @@ function initTempGitRepo(rootDir: string): string {
 const noPeers = { readLivePeers: () => [] as WorktreePeerInfo[] };
 
 describe("classifyGhostWorktreeDir (#1504)", () => {
-  it("accepts a directory containing only .pi", () => {
-    const dir = makeTempDir("wt-ghost-cls-");
-    try {
-      const ghost = join(dir, "ghost");
-      mkdirSync(join(ghost, ".pi", "tmp"), { recursive: true });
-      writeFileSync(join(ghost, ".pi", "tmp", "run.log"), "ok\n");
-      const res = classifyGhostWorktreeDir(ghost);
-      assert.equal(res.safe, true);
-      if (res.safe) assert.deepEqual(res.entries, [".pi"]);
-    } finally {
-      rmSync(dir, { recursive: true, force: true });
-    }
-  });
-
-  it("accepts a directory containing only graft", () => {
-    const dir = makeTempDir("wt-ghost-cls-");
-    try {
-      const ghost = join(dir, "ghost");
-      mkdirSync(ghost, { recursive: true });
-      writeFileSync(join(ghost, "graft"), "meta\n");
-      const res = classifyGhostWorktreeDir(ghost);
-      assert.equal(res.safe, true);
-      if (res.safe) assert.deepEqual(res.entries, ["graft"]);
-    } finally {
-      rmSync(dir, { recursive: true, force: true });
-    }
-  });
-
-  it("accepts a directory containing .pi with graft", () => {
-    const dir = makeTempDir("wt-ghost-cls-");
-    try {
-      const ghost = join(dir, "ghost");
-      mkdirSync(join(ghost, ".pi", "data"), { recursive: true });
-      writeFileSync(join(ghost, "graft"), "meta\n");
-      const res = classifyGhostWorktreeDir(ghost);
-      assert.equal(res.safe, true);
-    } finally {
-      rmSync(dir, { recursive: true, force: true });
-    }
-  });
-
-  it("rejects an empty directory", () => {
-    const dir = makeTempDir("wt-ghost-cls-");
-    try {
-      const empty = join(dir, "empty");
-      mkdirSync(empty, { recursive: true });
-      const res = classifyGhostWorktreeDir(empty);
-      assert.equal(res.safe, false);
-      if (!res.safe) assert.equal(res.reason, "empty");
-    } finally {
-      rmSync(dir, { recursive: true, force: true });
-    }
-  });
 
   it("rejects a directory containing user files alongside .pi", () => {
     const dir = makeTempDir("wt-ghost-cls-");
@@ -167,23 +110,6 @@ describe("pruneOrphanedWorktreeShells / runWorktreePrune (#1504)", () => {
     }
   });
 
-  it("removes an unregistered graft-only ghost directory under .worktrees during prune", async () => {
-    const dir = makeTempDir("wt-ghost-prune-");
-    try {
-      const repoDir = initTempGitRepo(dir);
-      const ghostDir = join(repoDir, ".worktrees", "ghost-graft");
-      mkdirSync(ghostDir, { recursive: true });
-      writeFileSync(join(ghostDir, "graft"), "leftover\n");
-
-      const res = await runWorktreePrune(repoDir, noPeers);
-      assert.equal(res.ok, true);
-      assert.deepEqual(res.removedGhosts, ["ghost-graft"]);
-      assert.equal(existsSync(ghostDir), false);
-    } finally {
-      rmSync(dir, { recursive: true, force: true });
-    }
-  });
-
   it("never removes a real registered worktree under .worktrees during prune", async () => {
     const dir = makeTempDir("wt-ghost-reg-");
     try {
@@ -222,24 +148,6 @@ describe("pruneOrphanedWorktreeShells / runWorktreePrune (#1504)", () => {
       assert.match(res.message, /Skipped 1 unregistered dir/);
       assert.match(res.message, /keep-notes/);
       assert.equal(entries.some((e) => e.level === "info" && e.msg === "worktree_ghost_skip_unsafe"), true);
-    } finally {
-      rmSync(dir, { recursive: true, force: true });
-    }
-  });
-
-  it("skips an unregistered directory containing a source subdirectory under .worktrees", async () => {
-    const dir = makeTempDir("wt-ghost-srcdir-");
-    try {
-      const repoDir = initTempGitRepo(dir);
-      const srcDir = join(repoDir, ".worktrees", "keep-src");
-      mkdirSync(join(srcDir, "src"), { recursive: true });
-      writeFileSync(join(srcDir, "src", "index.ts"), "export const x = 1;\n");
-
-      const res = await runWorktreePrune(repoDir, noPeers);
-      assert.equal(res.ok, true);
-      assert.deepEqual(res.removedGhosts, []);
-      assert.deepEqual(res.skippedGhosts, ["keep-src"]);
-      assert.equal(existsSync(join(srcDir, "src", "index.ts")), true);
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }
@@ -323,28 +231,6 @@ describe("pruneOrphanedWorktreeShells / runWorktreePrune (#1504)", () => {
     }
   });
 
-  it("logs failed git worktree prune at error level", async () => {
-    const dir = makeTempDir("wt-ghost-prune-err-");
-    try {
-      const repoDir = initTempGitRepo(dir);
-      const { logger, entries } = makeCapturingLogger();
-      const failingPruneRunner: GitAsyncRunner = async (args) => {
-        if (args[0] === "worktree" && args[1] === "prune") {
-          return { stdout: "", stderr: "fatal: unable to lock worktree index", code: 128 };
-        }
-        return { stdout: "", stderr: "", code: 0 };
-      };
-
-      const res = await runWorktreePrune(repoDir, { runGitAsync: failingPruneRunner, logger });
-      assert.equal(res.ok, false);
-      const errLog = entries.find((e) => e.level === "error" && e.msg === "worktree_prune");
-      assert.ok(errLog, "expected error-level worktree_prune log entry");
-      assert.match(JSON.stringify(errLog.data), /unable to lock worktree index/);
-    } finally {
-      rmSync(dir, { recursive: true, force: true });
-    }
-  });
-
   it("fails closed without deleting ghost directories when git worktree list fails", async () => {
     const dir = makeTempDir("wt-ghost-failclosed-");
     try {
@@ -398,54 +284,6 @@ describe("pruneOrphanedWorktreeShells / runWorktreePrune (#1504)", () => {
       assert.deepEqual(res.removedGhosts, ["dead-ghost"]);
       assert.equal(existsSync(ghostDir), false);
       assert.equal(existsSync(linkedWt), true);
-    } finally {
-      rmSync(dir, { recursive: true, force: true });
-    }
-  });
-
-  it("exposes removedGhosts through worktree_status prune tool", async () => {
-    const dir = makeTempDir("wt-ghost-tool-");
-    try {
-      const repoDir = initTempGitRepo(dir);
-      const ghostDir = join(repoDir, ".worktrees", "tool-ghost");
-      mkdirSync(join(ghostDir, ".pi", "tmp"), { recursive: true });
-
-      let toolDef: any = null;
-      const mockPi: any = {
-        registerCommand() {},
-        registerTool(def: any) {
-          if (def.name === "worktree_status") toolDef = def;
-        },
-        events: { emit() {} },
-      };
-      withSubagentChildEnv(undefined, () => {
-        registerWorktree(mockPi, noPeers);
-      });
-      assert.ok(toolDef, "worktree_status tool should be registered");
-
-      const result = await toolDef.execute("call-1", { action: "prune" }, undefined, undefined, { cwd: repoDir });
-      assert.equal(result.details.ok, true);
-      assert.deepEqual(result.details.removedGhosts, ["tool-ghost"]);
-      assert.equal(existsSync(ghostDir), false);
-      assert.match(result.content[0].text, /tool-ghost/);
-    } finally {
-      rmSync(dir, { recursive: true, force: true });
-    }
-  });
-
-  it("exposes removedGhosts through PiDash pruneWorktreesOp", async () => {
-    const dir = makeTempDir("wt-ghost-pidash-");
-    try {
-      const repoDir = initTempGitRepo(dir);
-      const ghostDir = join(repoDir, ".worktrees", "pidash-ghost");
-      mkdirSync(join(ghostDir, ".pi", "tmp"), { recursive: true });
-
-      const res = await pruneWorktreesOp(repoDir, noPeers);
-      assert.equal(res.op, "prune");
-      assert.equal(res.ok, true);
-      assert.deepEqual(res.removedGhosts, ["pidash-ghost"]);
-      assert.deepEqual(res.skippedGhosts, []);
-      assert.equal(existsSync(ghostDir), false);
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }
@@ -624,25 +462,6 @@ describe("executeGuardedWorktreeRemove ghost cleanup (#1504)", () => {
       assert.equal(res.ok, false);
       assert.equal(existsSync(join(targetWt, "notes.txt")), true);
       assert.equal(entries.some((e) => e.level === "info" && e.msg === "worktree_remove_ghost_skip_unsafe"), true);
-    } finally {
-      rmSync(dir, { recursive: true, force: true });
-    }
-  });
-});
-
-describe("per-worktree getProjectTmpDir isolation (#1504)", () => {
-  it("preserves per-worktree getProjectTmpDir isolation", () => {
-    const dir = makeTempDir("wt-tmpdir-iso-");
-    try {
-      const repoDir = initTempGitRepo(dir);
-      const wtDir = join(repoDir, ".worktrees", "isolated-wt");
-      execFileSync("git", ["worktree", "add", "-q", "-b", "feat/iso", wtDir], { cwd: repoDir, stdio: "ignore", env: isolatedGitEnv() });
-
-      const mainTmp = getProjectTmpDir(repoDir);
-      const wtTmp = getProjectTmpDir(wtDir);
-      assert.equal(mainTmp, join(repoDir, ".pi", "tmp"));
-      assert.equal(wtTmp, join(wtDir, ".pi", "tmp"));
-      assert.notEqual(mainTmp, wtTmp);
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }

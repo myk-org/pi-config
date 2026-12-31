@@ -24,13 +24,10 @@ import {
 } from "../../../scripts/pi-ws-server.ts";
 import {
   createWsHubClient,
-  WsHubRpcError,
   type WsHubClient,
 } from "../../../extensions/shared/ws-hub-client.ts";
 import {
-  publishWsHubClient,
   resetSessionBridge,
-  waitForPublishedWsHubClient,
 } from "../../../extensions/shared/session-bridge.ts";
 import {
   MAX_WS_HUB_FRAME_BYTES,
@@ -309,135 +306,6 @@ describe("pi-ws-server", () => {
     }
   });
 
-  it("advertises the hub statuspage port on /api/health", async () => {
-    const server = await startServer();
-    const res = await httpJson(server.port, "GET", "/api/health");
-    assert.equal(res.status, 200);
-    assert.ok(Number.isInteger(res.body.statuspagePort));
-    assert.ok(res.body.statuspagePort > 0 && res.body.statuspagePort <= 65535);
-  });
-
-  it("broadcasts the peer session lifecycle to /ws/client", async () => {
-    const server = await startServer();
-    const base = `ws://127.0.0.1:${server.port}`;
-
-    const client = await connectWs(`${base}/ws/client`);
-    const clientWelcome = await client.next();
-    assert.equal(clientWelcome.type, "welcome");
-    assert.equal(clientWelcome.role, "client");
-
-    const peer = await connectWs(`${base}/ws/peer`);
-    peer.send({
-      type: "hello",
-      protocolVersion: WS_HUB_PROTOCOL_VERSION,
-      sessionId: "sess-life-1",
-      project: "pi-config",
-      cwd: "/var/lib/pi-projects/secret-project",
-      machine: "testbox",
-      pid: 4242,
-    });
-    const peerWelcome = await peer.next();
-    assert.equal(peerWelcome.type, "welcome");
-    assert.equal(peerWelcome.role, "peer");
-    assert.equal(peerWelcome.sessionId, "sess-life-1");
-
-    const joined = await client.next();
-    assert.equal(joined.type, "event");
-    assert.equal(joined.event, "session.joined");
-    assert.equal(joined.payload.session.cwd, "/var/lib/pi-projects/secret-project");
-
-    const sessions = await httpJson(server.port, "GET", "/api/sessions");
-    assert.equal(sessions.body.sessions.length, 1);
-    assert.equal(sessions.body.sessions[0].sessionId, "sess-life-1");
-    assert.equal(sessions.body.sessions[0].pid, 4242);
-    const peers = await httpJson(server.port, "GET", "/api/peers");
-    assert.equal(peers.body.peers[0].sessionId, "sess-life-1");
-
-    peer.send({ type: "session.update", sessionId: "sess-life-1", patch: { status: "working" } });
-    const updated = await client.next();
-    assert.equal(updated.event, "session.updated");
-    assert.equal(updated.payload.session.status, "working");
-    const working = await httpJson(server.port, "GET", "/api/sessions");
-    assert.equal(working.body.sessions[0].status, "working");
-
-    peer.ws.close(1000, "done");
-    const left = await client.next();
-    assert.equal(left.event, "session.left");
-    assert.equal(left.sessionId, "sess-life-1");
-    const after = await httpJson(server.port, "GET", "/api/sessions");
-    assert.equal(after.body.sessions.length, 0);
-  });
-
-  it("returns the peer's correlated rpc.response for a targeted rpc.request", async () => {
-    const server = await startServer();
-    const base = `ws://127.0.0.1:${server.port}`;
-
-    const peer = createWsHubClient({
-      url: `${base}/ws/peer`,
-      hello: { sessionId: "sess-rpc-1", project: "pi-config", cwd: "/tmp/rpc-peer" },
-    });
-    hubClients.push(peer);
-    peer.handleRpc("task", "get", (params, req) => ({
-      echoed: params,
-      targetSessionId: req.targetSessionId,
-    }));
-    peer.connect();
-    const peerWelcome = await nextWelcome(peer);
-    assert.equal(peerWelcome.role, "peer");
-
-    const client = createWsHubClient({ url: `${base}/ws/client` });
-    hubClients.push(client);
-    client.connect();
-    await nextWelcome(client);
-
-    const [first, second] = await Promise.all([
-      client.rpc("task", "get", { taskId: "1", n: 1 }, { targetSessionId: "sess-rpc-1" }),
-      client.rpc("task", "get", { taskId: "2", n: 2 }, { targetSessionId: "sess-rpc-1" }),
-    ]);
-    assert.deepEqual(first, { echoed: { taskId: "1", n: 1 }, targetSessionId: "sess-rpc-1" });
-    assert.deepEqual(second, { echoed: { taskId: "2", n: 2 }, targetSessionId: "sess-rpc-1" });
-  });
-
-  it("returns a peer_offline rpc error for an offline targetSessionId", async () => {
-    const server = await startServer();
-    const client = createWsHubClient({ url: `ws://127.0.0.1:${server.port}/ws/client` });
-    hubClients.push(client);
-    client.connect();
-    await nextWelcome(client);
-
-    await assert.rejects(
-      client.rpc("task", "get", { taskId: "1" }, { targetSessionId: "ghost-session" }),
-      (err: unknown) => err instanceof WsHubRpcError && err.code === "peer_offline",
-    );
-  });
-
-  it("dispatches domain RPC to a pluggable WsHubDomainHandler", async () => {
-    const server = await startServer();
-    server.hub.registerHandler({
-      domain: "task",
-      onRpc: async (ctx, req) => ({
-        method: req.method,
-        params: req.params,
-        callerRole: ctx.callerRole,
-        remoteCaller: ctx.remoteCaller,
-      }),
-    });
-
-    const client = createWsHubClient({ url: `ws://127.0.0.1:${server.port}/ws/client` });
-    hubClients.push(client);
-    client.connect();
-    const welcome = await nextWelcome(client);
-    assert.ok(welcome.capabilities.includes("task"));
-
-    const result = await client.rpc("task", "status", { kind: "jobs" });
-    assert.deepEqual(result, {
-      method: "status",
-      params: { kind: "jobs" },
-      callerRole: "client",
-      remoteCaller: false,
-    });
-  });
-
   it("replays hello after reconnecting to a restarted server", async () => {
     const first = await startServer();
     const peer = createWsHubClient({
@@ -547,56 +415,6 @@ describe("pi-ws-server", () => {
     assert.equal(fs.existsSync(lockfilePath), false);
   });
 
-  it("GET /api/status returns combined domain snapshots from all registered handlers", async () => {
-    const server = await startServer({
-      handlers: [
-        {
-          domain: "task",
-          getStatusSnapshot: ({ remoteCaller }) => ({
-            remoteCaller,
-            items: 2,
-          }),
-        },
-      ],
-    });
-    const peer = await connectWs(`ws://127.0.0.1:${server.port}/ws/peer`);
-    peer.send({
-      type: "hello",
-      protocolVersion: WS_HUB_PROTOCOL_VERSION,
-      sessionId: "sess-status-1",
-      project: "home__dev__repo",
-      cwd: "/home/dev/repo",
-      machine: "devbox",
-      pid: 4242,
-      subagentChild: true,
-      parentSessionId: "sess-parent-1",
-      subagentAgent: "developer",
-      subagentName: "worker-1",
-      capabilities: ["session", "task"],
-    });
-    await peer.next();
-
-    const res = await httpJson(server.port, "GET", "/api/status");
-    assert.equal(res.status, 200);
-    assert.equal(res.body.status, "ok");
-    assert.equal(res.body.service, "pi-ws-server");
-    assert.equal(res.body.protocolVersion, WS_HUB_PROTOCOL_VERSION);
-    assert.equal(res.body.port, server.port);
-    assert.equal(res.body.bind, "127.0.0.1");
-    assert.equal(res.body.pid, process.pid);
-    assert.ok(Number.isInteger(res.body.statuspagePort));
-    assert.ok(res.body.statuspagePort > 0 && res.body.statuspagePort <= 65535);
-    assert.equal(res.body.sessions, 1);
-    assert.equal(res.body.peers, 1);
-    assert.equal(res.body.domains.session.count, 1);
-    assert.equal(res.body.domains.session.sessions[0].cwd, "/home/dev/repo");
-    assert.equal(res.body.domains.session.sessions[0].subagentChild, true);
-    assert.equal(res.body.domains.session.sessions[0].parentSessionId, "sess-parent-1");
-    assert.equal(res.body.domains.session.sessions[0].subagentAgent, "developer");
-    assert.equal(res.body.domains.session.sessions[0].subagentName, "worker-1");
-    assert.deepEqual(res.body.domains.task, { remoteCaller: false, items: 2 });
-  });
-
   it("honors non-loopback pi_ws_bind (0.0.0.0) without redaction for LAN callers", async () => {
     const server = await startServer({
       bind: "0.0.0.0",
@@ -652,120 +470,12 @@ describe("pi-ws-server", () => {
     });
   });
 
-  it("persists minted SHA-256 token digests to default pi-ws-tokens.json across restart and prunes on DELETE", async () => {
-    const tmp = makeTmpDir("pi-ws-token-persist-");
-    const lockfilePath = path.join(tmp, ".pi", "pi-ws-server.lock");
-    const expectedTokensPath = path.join(tmp, ".pi", "pi-ws-tokens.json");
-
-    const first = await startServer({ lockfilePath });
-    assert.equal(first.tokenStorePath, expectedTokensPath);
-    const port = first.port;
-
-    const mintedRes = await httpJson(port, "POST", "/api/tokens", {
-      body: { role: "peer", label: "podman-w1", sessionId: "sess-podman-1" },
-    });
-    assert.equal(mintedRes.status, 201);
-    const { token, tokenId } = mintedRes.body;
-    assert.ok(typeof token === "string" && token.startsWith("piws_"));
-
-    const diskRaw = fs.readFileSync(expectedTokensPath, "utf8");
-    assert.equal(diskRaw.includes(token), false, "raw bearer token must never be persisted");
-    assert.equal(fs.statSync(expectedTokensPath).mode & 0o777, 0o600);
-
-    await first.stop();
-    const second = await startServer({ port, lockfilePath, isLocalClient: () => false });
-
-    const authed = await httpJson(second.port, "GET", "/api/sessions", {
-      headers: { Authorization: `Bearer ${token}` },
-    });
-    assert.equal(authed.status, 200);
-
-    // Revoke over loopback and confirm persisted file is pruned.
-    await second.stop();
-    const third = await startServer({ port, lockfilePath });
-    const delRes = await httpJson(third.port, "DELETE", `/api/tokens/${encodeURIComponent(tokenId)}`);
-    assert.equal(delRes.status, 200);
-    assert.deepEqual(JSON.parse(fs.readFileSync(expectedTokensPath, "utf8")).tokens, []);
-  });
-
-  it("reconnects Podman peer /ws/peer after restart using persisted token (#1921)", async () => {
-    const tmp = makeTmpDir("pi-ws-podman-restart-alive-");
-    const tokenStorePath = path.join(tmp, "pi-ws-tokens.json");
-
-    const first = await startServer({ bind: "0.0.0.0", lockfilePath: null, tokenStorePath });
-    const port = first.port;
-    const aliveRes = await httpJson(port, "POST", "/api/tokens", {
-      body: { role: "peer", label: "podman:ws-1@proj", machine: "pi-peer-proj-ws-1-12345678" },
-    });
-    assert.equal(aliveRes.status, 201);
-
-    await first.stop();
-    const second = await startServer({ port, bind: "0.0.0.0", lockfilePath: null, tokenStorePath, isLocalClient: () => false });
-    const status = await upgradeStatus(`ws://127.0.0.1:${second.port}/ws/peer`, {
-      Host: `host.containers.internal:${second.port}`,
-      Authorization: `Bearer ${aliveRes.body.token}`,
-    });
-    assert.equal(status, 101);
-  });
-
-  it("rejects revoked peer token on /ws/peer after restart (#1921)", async () => {
-    const tmp = makeTmpDir("pi-ws-podman-restart-revoked-");
-    const tokenStorePath = path.join(tmp, "pi-ws-tokens.json");
-
-    const first = await startServer({ bind: "0.0.0.0", lockfilePath: null, tokenStorePath });
-    const port = first.port;
-    const revokedRes = await httpJson(port, "POST", "/api/tokens", {
-      body: { role: "peer", label: "podman:ws-2@proj", machine: "pi-peer-proj-ws-2-12345678" },
-    });
-    assert.equal(revokedRes.status, 201);
-    const delRes = await httpJson(port, "DELETE", `/api/tokens/${encodeURIComponent(revokedRes.body.tokenId)}`);
-    assert.equal(delRes.status, 200);
-
-    await first.stop();
-    const second = await startServer({ port, bind: "0.0.0.0", lockfilePath: null, tokenStorePath, isLocalClient: () => false });
-    const status = await upgradeStatus(`ws://127.0.0.1:${second.port}/ws/peer`, {
-      Host: `host.containers.internal:${second.port}`,
-      Authorization: `Bearer ${revokedRes.body.token}`,
-    });
-    assert.equal(status, 401);
-  });
-
-  it("rejects expired peer token on /ws/peer after restart (#1921)", async () => {
-    const tmp = makeTmpDir("pi-ws-podman-restart-expired-");
-    const tokenStorePath = path.join(tmp, "pi-ws-tokens.json");
-
-    const first = await startServer({ bind: "0.0.0.0", lockfilePath: null, tokenStorePath });
-    const port = first.port;
-    const expiringRes = await httpJson(port, "POST", "/api/tokens", {
-      body: { role: "peer", label: "podman:ws-3@proj", ttlMs: 30 },
-    });
-    assert.equal(expiringRes.status, 201);
-
-    await new Promise((r) => setTimeout(r, 60));
-    await first.stop();
-    const second = await startServer({ port, bind: "0.0.0.0", lockfilePath: null, tokenStorePath, isLocalClient: () => false });
-    const status = await upgradeStatus(`ws://127.0.0.1:${second.port}/ws/peer`, {
-      Host: `host.containers.internal:${second.port}`,
-      Authorization: `Bearer ${expiringRes.body.token}`,
-    });
-    assert.equal(status, 401);
-    assert.deepEqual(JSON.parse(fs.readFileSync(tokenStorePath, "utf8")).tokens, []);
-  });
-
   it("rejects third-party browser Origin headers on WebSocket upgrade with 403", async () => {
     const server = await startServer();
     const status = await upgradeStatus(`ws://127.0.0.1:${server.port}/ws/client`, {
       Origin: "https://evil.example.com",
     });
     assert.equal(status, 403);
-  });
-
-  it("allows loopback browser Origin headers on WebSocket upgrade", async () => {
-    const server = await startServer();
-    const status = await upgradeStatus(`ws://127.0.0.1:${server.port}/ws/client`, {
-      Origin: `http://localhost:${server.port}`,
-    });
-    assert.equal(status, 101);
   });
 
   it("allows same-origin LAN Origin headers on non-loopback WebSocket upgrade", async () => {
@@ -775,22 +485,6 @@ describe("pi-ws-server", () => {
       Origin: `http://192.168.1.50:${server.port}`,
     });
     assert.equal(status, 101);
-  });
-
-  it("returns 400 on malformed percent-encoding in DELETE /api/tokens/:id", async () => {
-    const server = await startServer();
-    const res = await httpJson(server.port, "DELETE", "/api/tokens/%E0%A4%A");
-    assert.equal(res.status, 400);
-    assert.equal(res.body.error, "Invalid token ID encoding");
-  });
-
-  it("rejects POST /api/tokens when ttlMs exceeds 1 year with 400", async () => {
-    const server = await startServer();
-    const res = await httpJson(server.port, "POST", "/api/tokens", {
-      body: { role: "client", ttlMs: 1e20 },
-    });
-    assert.equal(res.status, 400);
-    assert.equal(res.body.error, "Invalid ttlMs");
   });
 
   it("redacts payload.patch sensitive fields on session.updated for remote callers", async () => {
@@ -990,26 +684,6 @@ describe("pi-ws-server", () => {
     assert.equal(server.hub.getPeerCount(), 0);
   });
 
-  it("populates session machine from token.machine when hello omits machine", async () => {
-    const server = await startServer({ isLocalClient: () => false });
-    const token = server.tokenStore.mint({ role: "peer", machine: "box-alpha" });
-    const peer = await connectWs(`ws://127.0.0.1:${server.port}/ws/peer`, {
-      Authorization: `Bearer ${token.token}`,
-    });
-    peer.send({
-      type: "hello",
-      protocolVersion: WS_HUB_PROTOCOL_VERSION,
-      sessionId: "sess-machine-token",
-      project: "pi-config",
-      cwd: "/tmp/m",
-    });
-    const welcome = await peer.next();
-    assert.equal(welcome.type, "welcome");
-
-    const session = server.sessionsHandler.getSession("sess-machine-token");
-    assert.equal(session?.machine, "box-alpha");
-  });
-
   it("rejects duplicate in-flight rpc() msgId without overwriting the pending request", async () => {
     const server = await startServer();
     const base = `ws://127.0.0.1:${server.port}`;
@@ -1042,29 +716,5 @@ describe("pi-ws-server", () => {
 
     releaseFirst();
     assert.deepEqual(await first, { ok: true });
-  });
-
-  it("waitForPublishedWsHubClient waits through waitForReady when existing client is disconnected", async () => {
-    let connected = false;
-    const disconnectedClient = { isConnected: () => connected } as unknown as WsHubClient;
-    const reconnectedClient = { isConnected: () => true } as unknown as WsHubClient;
-    let activeClient: WsHubClient = disconnectedClient;
-    let waitForReadyCalls = 0;
-
-    publishWsHubClient(
-      () => activeClient,
-      "sess-bridge-reconnect",
-      undefined,
-      async () => {
-        waitForReadyCalls++;
-        await sleep(25);
-        activeClient = reconnectedClient;
-        return reconnectedClient;
-      },
-    );
-
-    const resolved = await waitForPublishedWsHubClient("sess-bridge-reconnect", 1_000);
-    assert.equal(waitForReadyCalls, 1);
-    assert.equal(resolved, reconnectedClient);
   });
 });

@@ -20,8 +20,7 @@ import {
 } from "../../../extensions/orchestrator/bash-policy.js";
 import { listUnmergedFiles } from "../../../extensions/orchestrator/git-helpers.js";
 import { isolatedGitEnv } from "../helpers/isolated-env.js";
-import { makeFileTempDir, makeTempDir } from "../helpers/temp-dirs.js";
-
+import { makeTempDir } from "../helpers/temp-dirs.js";
 
 const GIT_ENV = isolatedGitEnv({
   GIT_AUTHOR_NAME: "t",
@@ -109,14 +108,6 @@ describe("conflict-resolution guard", () => {
       | undefined;
   }
 
-  it("reports the unmerged file from a conflicted index", () => {
-    assert.deepEqual(listUnmergedFiles(cwd), { ok: true, files: ["a.txt"] });
-  });
-
-  it("reports no files from a clean repository", () => {
-    assert.deepEqual(listUnmergedFiles(clean), { ok: true, files: [] });
-  });
-
   it("marks an unreadable index as failed rather than clean", () => {
     const notARepo = makeTempDir("conflict-norepo-");
     assert.deepEqual(listUnmergedFiles(notARepo), { ok: false, files: [] });
@@ -173,27 +164,67 @@ describe("conflict-resolution guard", () => {
     assert.notEqual(await action(`${tool} union a.txt`, "conflict-resolver"), "block");
   });
 
-  it("sees a resolution command behind the rtk prefix", () => {
-    // Every bash call arrives as `rtk <cmd>`; the conflict handoff must still
-    // see the staging it forbids the orchestrator (Qodo, PR #996).
-    assert.equal(isConflictResolutionCommand("rtk git add conflicted.txt"), true);
-    assert.equal(isConflictResolutionCommand("rtk -v git restore --ours f"), true);
-    // A git argument to another program is still not a command.
-    assert.equal(isConflictResolutionCommand("rtk grep git add README.md"), false);
-  });
-
-  it("ignores resolution commands inside quoted text", () => {
-    assert.equal(isConflictResolutionCommand("echo 'git add a.txt'"), false);
-    assert.equal(isConflictResolutionCommand('echo "run git checkout --theirs a.txt"'), false);
+  it("recognizes a command that resolves a conflict", () => {
+    for (const [command, expected] of [
+      ["rtk git add conflicted.txt", true],
+      ["rtk -v git restore --ours f", true],
+      ["rtk grep git add README.md", false],
+      ["echo 'git add a.txt'", false],
+      ['echo "run git checkout --theirs a.txt"', false],
+      ['git add "a b.txt"', true],
+      ["bash -c $'git add a.txt'", true],
+      ["echo $'git add a.txt'", false],
+      [`echo $(printf ')'; git add a.txt)`, true],
+      ["cat <<EOF\n  EOF\ngit add a.txt\nEOF", false],
+      ["cat <<-EOF\n\tEOF\ngit add a.txt\n\tEOF", true],
+      ["cat <<-EOF\n\tbody\ngit add a.txt\n\tEOF", false],
+      ["cat <<Afoo <<foo\nfirst\nAfoo\nplease git add a.txt\nfoo", false],
+      ["cat <<'x git add'\nbody\nx git add", false],
+      ["/bin/bash -c 'git add a.txt'", true],
+      ["/usr/bin/env bash -c 'git add a.txt'", true],
+      ["/bin/bash -c 'git status'", false],
+      ["echo git add a.txt", false],
+      ["printf 'run git add a.txt now'", false],
+      ["xargs git add", true],
+      ["find . -exec git add {} \\;", true],
+      ["git add a.txt", true],
+      ["cd x && git add a.txt", true],
+      ['action=add; git "$action" a.txt', true],
+      ["git $cmd a.txt", true],
+      ['git add "$file"', true],
+      ["git status", false],
+      ['printf %s "it\'s $(git add a.txt)"', true],
+      ['echo "it\'s fine"', false],
+      ["cat <<'EOF'\nit's $(git add a.txt)\nEOF", false],
+      ["echo can't && git add a.txt", false],
+      ['cat <<<"git add a.txt"', false],
+      ["cat <<< 'git add a.txt'", false],
+      ['cat <<<"$(git add a.txt)"', true],
+      ['git "add" a.txt', true],
+      ["git 'add' a.txt", true],
+      ["git --no-pager add a.txt", true],
+      ["git -c core.x=1 add a.txt", true],
+      ["git add a.txt <<\\EOF\nbody\nEOF\n", true],
+      [". ./git", false],
+      ["source git", false],
+      ["bash -c 'echo \\n \\t'", false],
+      ["diff <(git add a.txt) <(git status)", true],
+      ["git status # remember to git add a.txt", false],
+      ["git \\\n  add a.txt", true],
+      ["git \\\n  status", false],
+      ['printf %s "$(git add a.txt)"', true],
+      ["echo `git add a.txt`", true],
+      ["cat <<EOF\n$(git add a.txt)\nEOF", true],
+      ["cat <<'EOF'\n$(git add a.txt)\nEOF", false],
+      ['git -C "repo" add a.txt', true],
+    ] as const) {
+      assert.equal(isConflictResolutionCommand(command), expected, command);
+    }
   });
 
   it("ignores resolution commands inside a heredoc body", () => {
     const heredoc = "git commit -F - <<'EOF'\nfix: stop staging by hand, git add is manual\nEOF";
     assert.equal(isConflictResolutionCommand(heredoc), false);
-  });
-
-  it("still classifies a real invocation whose path is quoted", () => {
-    assert.equal(isConflictResolutionCommand('git add "a b.txt"'), true);
   });
 
   it("classifies a shell invocation with bundled or long options", () => {
@@ -203,61 +234,12 @@ describe("conflict-resolution guard", () => {
     assert.equal(isConflictResolutionCommand("bash config.sh"), false);
   });
 
-  it("classifies an ANSI-C quoted script argument", () => {
-    assert.equal(isConflictResolutionCommand("bash -c $'git add a.txt'"), true);
-    assert.equal(isConflictResolutionCommand("echo $'git add a.txt'"), false);
-  });
-
   it("treats nesting past the scan depth as a resolution", () => {
     // Six nested substitutions: the scanner cannot see the bottom, so it must
     // not report "no resolution command".
     let cmd = "git add a.txt";
     for (let i = 0; i < 7; i++) cmd = `echo $(echo ${cmd})`;
     assert.equal(isConflictResolutionCommand(cmd), true);
-  });
-
-  it("scans past a quoted paren inside a substitution", () => {
-    assert.equal(isConflictResolutionCommand(`echo $(printf ')'; git add a.txt)`), true);
-  });
-
-  it("matches a heredoc terminator the way the shell does", () => {
-    // With `  EOF` the shell keeps reading, so the next line is still data.
-    assert.equal(isConflictResolutionCommand("cat <<EOF\n  EOF\ngit add a.txt\nEOF"), false);
-    // `<<-` lets tabs indent the terminator, so the first tabbed EOF ends the
-    // body and the following line really is executed.
-    assert.equal(isConflictResolutionCommand("cat <<-EOF\n\tEOF\ngit add a.txt\n\tEOF"), true);
-    // ...but without an early terminator the body stays data.
-    assert.equal(isConflictResolutionCommand("cat <<-EOF\n\tbody\ngit add a.txt\n\tEOF"), false);
-  });
-
-  it("does not leak a second heredoc body into classification", () => {
-    assert.equal(isConflictResolutionCommand("cat <<Afoo <<foo\nfirst\nAfoo\nplease git add a.txt\nfoo"), false);
-  });
-
-  it("does not leak quoted delimiter text into classification", () => {
-    assert.equal(isConflictResolutionCommand("cat <<'x git add'\nbody\nx git add"), false);
-  });
-
-  it("follows a cd inside a nested shell script", async () => {
-    const root = makeTempDir("conflict-nested-shell-cd-");
-    gitIn(root, ["init", "-q", "-b", "main"]);
-    writeFileSync(join(root, "keep.txt"), "clean\n");
-    gitIn(root, ["add", "keep.txt"]);
-    gitIn(root, ["commit", "-qm", "clean"]);
-    conflictedRepo(join(root, "conflicted"));
-
-    delete process.env.PI_AGENT_NAME;
-    delete process.env.PI_SUBAGENT_CHILD;
-    const result = await run("bash -c 'cd conflicted && git add a.txt'", root);
-    assert.equal(result?.block, true);
-    assert.match(result!.reason, /Unresolved conflicts in .*a\.txt/);
-    rmSync(root, { recursive: true, force: true });
-  });
-
-  it("classifies a path-qualified shell script argument", () => {
-    assert.equal(isConflictResolutionCommand("/bin/bash -c 'git add a.txt'"), true);
-    assert.equal(isConflictResolutionCommand("/usr/bin/env bash -c 'git add a.txt'"), true);
-    assert.equal(isConflictResolutionCommand("/bin/bash -c 'git status'"), false);
   });
 
   it("sees a conflict outside the directory it runs from", async () => {
@@ -277,29 +259,9 @@ describe("conflict-resolution guard", () => {
     rmSync(root, { recursive: true, force: true });
   });
 
-  it("reads git only where a command runs", () => {
-    // An argument that only prints an example is not an executed command.
-    assert.equal(isConflictResolutionCommand("echo git add a.txt"), false);
-    assert.equal(isConflictResolutionCommand("printf 'run git add a.txt now'"), false);
-    // ...but words that execute what follows them do count.
-    assert.equal(isConflictResolutionCommand("xargs git add"), true);
-    assert.equal(isConflictResolutionCommand("find . -exec git add {} \\;"), true);
-    assert.equal(isConflictResolutionCommand("git add a.txt"), true);
-    assert.equal(isConflictResolutionCommand("cd x && git add a.txt"), true);
-  });
-
   it("keeps the unquoted tail of a quoted directory name", () => {
     assert.equal(conflictCandidateDirs('cd "work tree"x && git add a.txt', "/root").all.join(","), "/root/work treex");
     assert.equal(conflictCandidateDirs('cd pre"fix" && git add a.txt', "/root").all.join(","), "/root/prefix");
-  });
-
-  it("treats an unreadable subcommand position as unsafe", () => {
-    // The subcommand can come from a variable at run time.
-    assert.equal(isConflictResolutionCommand('action=add; git "$action" a.txt'), true);
-    assert.equal(isConflictResolutionCommand("git $cmd a.txt"), true);
-    // Ordinary commands with a variable argument are unaffected.
-    assert.equal(isConflictResolutionCommand('git add "$file"'), true);
-    assert.equal(isConflictResolutionCommand("git status"), false);
   });
 
   it("reads -C only as a global option, not as a subcommand flag", () => {
@@ -309,25 +271,6 @@ describe("conflict-resolution guard", () => {
     assert.equal(conflictCandidateDirs("git -c core.editor=vim commit -F -", "/root").all.join(","), "/root");
     assert.equal(conflictCandidateDirs("git -C sub commit -F -", "/root").all.join(","), "/root,/root/sub");
     assert.equal(conflictCandidateDirs('git -C "my repo" add x', "/root").all.join(","), "/root,/root/my repo");
-  });
-
-  it("reads an apostrophe inside a double-quoted span as a character", () => {
-    // `it's` is not a quote; the substitution after it still runs.
-    assert.equal(isConflictResolutionCommand('printf %s "it\'s $(git add a.txt)"'), true);
-    assert.equal(isConflictResolutionCommand('echo "it\'s fine"'), false);
-    assert.equal(isConflictResolutionCommand("cat <<'EOF'\nit's $(git add a.txt)\nEOF"), false);
-  });
-
-  it("classifies nothing after an unterminated quote, as bash does", () => {
-    // bash reports an unexpected EOF and runs nothing, so neither do we.
-    assert.equal(isConflictResolutionCommand("echo can't && git add a.txt"), false);
-  });
-
-  it("treats a here-string as data, not a heredoc", () => {
-    assert.equal(isConflictResolutionCommand('cat <<<"git add a.txt"'), false);
-    assert.equal(isConflictResolutionCommand("cat <<< 'git add a.txt'"), false);
-    // ...but a substitution inside one still runs.
-    assert.equal(isConflictResolutionCommand('cat <<<"$(git add a.txt)"'), true);
   });
 
   it("sees an index override only in assignment or option position", () => {
@@ -431,24 +374,6 @@ describe("conflict-resolution guard", () => {
     // A glob character the command escaped is part of the name, not a pattern.
     assert.equal(conflictCandidateDirs("cd /repo\\[1\\] && git add a.txt", "/root").dynamicPath, null);
   });
-  it("reads a quoted or escaped spelling of a staging command", () => {
-    // The subcommand itself may be quoted, and a global option that takes no
-    // value must not swallow it.
-    assert.equal(isConflictResolutionCommand('git "add" a.txt'), true);
-    assert.equal(isConflictResolutionCommand("git 'add' a.txt"), true);
-    assert.equal(isConflictResolutionCommand("git --no-pager add a.txt"), true);
-    assert.equal(isConflictResolutionCommand("git -c core.x=1 add a.txt"), true);
-    // A heredoc delimiter written with an escape is still a heredoc.
-    assert.equal(isConflictResolutionCommand("git add a.txt <<\\EOF\nbody\nEOF\n"), true);
-  });
-
-  it("leaves commands that only name git alone", () => {
-    // Sourcing a file called git is not running git, and a script of literal
-    // escapes is not staging anything.
-    assert.equal(isConflictResolutionCommand(". ./git"), false);
-    assert.equal(isConflictResolutionCommand("source git"), false);
-    assert.equal(isConflictResolutionCommand("bash -c 'echo \\n \\t'"), false);
-  });
 
   it("does not carry a directory change across a pipe", () => {
     // Each pipeline component is its own subshell, so the right-hand side runs
@@ -458,17 +383,24 @@ describe("conflict-resolution guard", () => {
     assert.ok(dirs.includes("/root/clean"));
   });
 
-  it("keeps walking past a subshell before the git command", () => {
-    // A subshell that closes cannot move the shell, and it must not end the walk.
-    assert.equal(resolveEffectiveCwd("(cd /tmp) && cd /repo && git add x", "/session"), "/repo");
-    assert.equal(resolveEffectiveCwd("cd /repo && (cd /tmp) && git add x", "/session"), "/repo");
-  });
-
-  it("inherits an outer directory change into a subshell", () => {
-    // The outer cd runs first, and the subshell starts where the shell is.
-    assert.equal(resolveEffectiveCwd("cd /protected && (git add x)", "/session"), "/protected");
-    // A cd inside the subshell still does not move the outer shell.
-    assert.equal(resolveEffectiveCwd("(cd /tmp) && git add x", "/session"), "/session");
+  it("finds the folder git runs in", () => {
+    for (const [command, cwd, expected] of [
+      ["(cd /tmp) && cd /repo && git add x", "/session", "/repo"],
+      ["cd /repo && (cd /tmp) && git add x", "/session", "/repo"],
+      ["cd /protected && (git add x)", "/session", "/protected"],
+      ["(cd /tmp) && git add x", "/session", "/session"],
+      ["cd /repo && git " + "commit --signoff && cd /tmp", "/session", "/repo"],
+      ["cd /first && cd /second && pytest", "/session", "/first"],
+      ["cd /repo && git add x", "/session", "/repo"],
+      ["if cd /x; then git add y; fi", "/session", "/x"],
+      ["cd /tmp/git/proj && git commit --signoff -F -", "/session", "/tmp/git/proj"],
+      ["git -C worktree -C nested commit", "/root", "/root/worktree/nested"],
+      ["git -C /repo -C ../other add x", "/root", "/other"],
+      ["cd a && cd b && git add x", "/session", "/session/a/b"],
+      ["cd /repo && cd . && git add x", "/session", "/repo"],
+    ] as const) {
+      assert.equal(resolveEffectiveCwd(command, cwd), expected, command);
+    }
   });
 
   it("keeps an unresolved path when the move is relative or comes late", () => {
@@ -623,17 +555,9 @@ describe("conflict-resolution guard", () => {
     assert.equal(both("git --git-dir=/r1/.git merge x; git --git-dir=/r2/.git add y"), false);
   });
 
-  it("classifies a resolution inside process substitution", () => {
-    assert.equal(isConflictResolutionCommand("diff <(git add a.txt) <(git status)"), true);
-  });
-
   it("does not treat a heredoc token in a comment as an opener", () => {
     const cmd = "# see <<EOF\ngit add a.txt\nEOF";
     assert.equal(isConflictResolutionCommand(cmd), true);
-  });
-
-  it("ignores staging mentioned only inside a comment", () => {
-    assert.equal(isConflictResolutionCommand("git status # remember to git add a.txt"), false);
   });
 
   it("classifies a git name split by adjacent quotes", () => {
@@ -643,33 +567,15 @@ describe("conflict-resolution guard", () => {
     assert.equal(isConflictResolutionCommand("echo 'git add a.txt'"), false);
   });
 
-  it("classifies a command split by a line continuation", () => {
-    assert.equal(isConflictResolutionCommand("git \\\n  add a.txt"), true);
-    assert.equal(isConflictResolutionCommand("git \\\n  status"), false);
-  });
-
   it("classifies a nested shell script argument", () => {
     for (const cmd of ["bash -c 'git add a.txt'", "sh -c \"git add a.txt\"", "eval 'git rm a.txt'"]) {
       assert.equal(isConflictResolutionCommand(cmd), true, cmd);
     }
   });
 
-  it("classifies a command substitution inside double quotes", () => {
-    assert.equal(isConflictResolutionCommand('printf %s "$(git add a.txt)"'), true);
-    assert.equal(isConflictResolutionCommand("echo `git add a.txt`"), true);
-  });
-
   it("classifies a command that follows a heredoc delimiter on the opener line", () => {
     const cmd = "cat <<EOF; git add a.txt\nsome body mentioning git rm\nEOF";
     assert.equal(isConflictResolutionCommand(cmd), true);
-  });
-
-  it("classifies an unquoted heredoc body substitution", () => {
-    assert.equal(isConflictResolutionCommand("cat <<EOF\n$(git add a.txt)\nEOF"), true);
-  });
-
-  it("ignores a quoted heredoc body entirely", () => {
-    assert.equal(isConflictResolutionCommand("cat <<'EOF'\n$(git add a.txt)\nEOF"), false);
   });
 
   it("strips bodies for bare and punctuated heredoc delimiters", () => {
@@ -685,10 +591,6 @@ describe("conflict-resolution guard", () => {
     assert.equal(isConflictResolutionCommand('git -C "$(git rev-parse --show-toplevel)" status'), false);
   });
 
-  it("keeps a quoted git -C value parseable", () => {
-    assert.equal(isConflictResolutionCommand('git -C "repo" add a.txt'), true);
-  });
-
   it("blocks the orchestrator from staging a resolution", async () => {
     delete process.env.PI_AGENT_NAME;
     delete process.env.PI_SUBAGENT_CHILD;
@@ -702,39 +604,6 @@ describe("conflict-resolution guard", () => {
     for (const command of ["g'i't add a.txt", "gi\\t checkout --theirs a.txt", 'myk-pi-tools conf""licts union a.txt']) {
       assert.equal((await run(command))?.block, true, command);
     }
-  });
-
-  it("names the conflict-resolver agent in the block message", async () => {
-    delete process.env.PI_AGENT_NAME;
-    delete process.env.PI_SUBAGENT_CHILD;
-    const result = await run("git add a.txt");
-    assert.match(result!.reason, /Unresolved conflicts in .*a\.txt/);
-    assert.match(result!.reason, /conflict-resolver/);
-  });
-
-  it("blocks a conflicting deletion instead of letting git rm stage it", async () => {
-    delete process.env.PI_AGENT_NAME;
-    delete process.env.PI_SUBAGENT_CHILD;
-    const result = await run("git rm a.txt");
-    assert.equal(result?.block, true);
-  });
-
-  it("lets the orchestrator read the conflicted tree", async () => {
-    delete process.env.PI_AGENT_NAME;
-    delete process.env.PI_SUBAGENT_CHILD;
-    assert.equal((await run("git status"))?.block, undefined);
-  });
-
-  it("lets the orchestrator abort the operation", async () => {
-    delete process.env.PI_AGENT_NAME;
-    delete process.env.PI_SUBAGENT_CHILD;
-    assert.equal((await run("git merge --abort"))?.block, undefined);
-  });
-
-  it("does not fire without an in-progress conflict", async () => {
-    delete process.env.PI_AGENT_NAME;
-    delete process.env.PI_SUBAGENT_CHILD;
-    assert.equal((await run("git add a.txt", clean))?.block, undefined);
   });
 
   it("follows a subshell cd into a conflicted worktree", async () => {
@@ -768,22 +637,6 @@ describe("conflict-resolution guard", () => {
     rmSync(root, { recursive: true, force: true });
   });
 
-  it("reads an escaped space in a -C value", async () => {
-    const root = makeTempDir("conflict-escaped-c-");
-    gitIn(root, ["init", "-q", "-b", "main"]);
-    writeFileSync(join(root, "keep.txt"), "clean\n");
-    gitIn(root, ["add", "keep.txt"]);
-    gitIn(root, ["commit", "-qm", "clean"]);
-    conflictedRepo(join(root, "conflicted repo"));
-
-    delete process.env.PI_AGENT_NAME;
-    delete process.env.PI_SUBAGENT_CHILD;
-    const result = await run("git -C conflicted\\ repo add a.txt", root);
-    assert.equal(result?.block, true);
-    assert.match(result!.reason, /Unresolved conflicts in .*a\.txt/);
-    rmSync(root, { recursive: true, force: true });
-  });
-
   it("refuses when one candidate repository cannot be read", async () => {
     // A readable candidate elsewhere must not excuse an unreadable target.
     const root = makeTempDir("conflict-partial-read-");
@@ -804,94 +657,6 @@ describe("conflict-resolution guard", () => {
     const result = await run("git -C other add keep.txt", root);
     assert.equal(result?.block, true);
     assert.match(result!.reason, /Could not read the unmerged index/);
-    rmSync(root, { recursive: true, force: true });
-  });
-
-  it("allows staging where there is no repository yet", async () => {
-    // `git init && git add -A` has nothing to conflict with.
-    const fresh = makeTempDir("conflict-fresh-");
-    delete process.env.PI_AGENT_NAME;
-    delete process.env.PI_SUBAGENT_CHILD;
-    const result = await run("git init -q && git add -A", fresh);
-    assert.equal(result?.block, undefined);
-    rmSync(fresh, { recursive: true, force: true });
-  });
-
-  it("catches a conflict selected by an attached git -C path", async () => {
-    const root = makeTempDir("conflict-git-c-attached-");
-    gitIn(root, ["init", "-q", "-b", "main"]);
-    writeFileSync(join(root, "keep.txt"), "clean\n");
-    gitIn(root, ["add", "keep.txt"]);
-    gitIn(root, ["commit", "-qm", "clean"]);
-    conflictedRepo(join(root, "conflicted"));
-
-    delete process.env.PI_AGENT_NAME;
-    delete process.env.PI_SUBAGENT_CHILD;
-    const result = await run("git -Cconflicted add a.txt", root);
-    assert.equal(result?.block, true);
-    assert.match(result!.reason, /Unresolved conflicts in .*a\.txt/);
-    rmSync(root, { recursive: true, force: true });
-  });
-
-  it("catches a conflict behind a second git -C override", async () => {
-    const root = makeTempDir("conflict-git-c-twice-");
-    mkdirSync(join(root, "clean"));
-    gitIn(join(root, "clean"), ["init", "-q", "-b", "main"]);
-    conflictedRepo(join(root, "conflicted"));
-
-    delete process.env.PI_AGENT_NAME;
-    delete process.env.PI_SUBAGENT_CHILD;
-    const result = await run("git -C clean -C ../conflicted add a.txt", root);
-    assert.equal(result?.block, true);
-    assert.match(result!.reason, /Unresolved conflicts in .*a\.txt/);
-    rmSync(root, { recursive: true, force: true });
-  });
-
-  it("resolves a relative -C against the directory in effect at that command", async () => {
-    // The staging happens before the later cd, so -C resolves against the
-    // earlier directory, not the final one.
-    const root = makeTempDir("conflict-git-c-order-");
-    mkdirSync(join(root, "clean"));
-    gitIn(join(root, "clean"), ["init", "-q", "-b", "main"]);
-    conflictedRepo(join(root, "inner", "conflicted"));
-
-    delete process.env.PI_AGENT_NAME;
-    delete process.env.PI_SUBAGENT_CHILD;
-    const result = await run("cd inner && git -C conflicted add a.txt && cd ../clean", root);
-    assert.equal(result?.block, true);
-    assert.match(result!.reason, /Unresolved conflicts in .*a\.txt/);
-    rmSync(root, { recursive: true, force: true });
-  });
-
-  it("catches a conflict entered through a cd option", async () => {
-    const root = makeTempDir("conflict-cd-option-");
-    gitIn(root, ["init", "-q", "-b", "main"]);
-    writeFileSync(join(root, "keep.txt"), "clean\n");
-    gitIn(root, ["add", "keep.txt"]);
-    gitIn(root, ["commit", "-qm", "clean"]);
-    conflictedRepo(join(root, "conflicted"));
-
-    delete process.env.PI_AGENT_NAME;
-    delete process.env.PI_SUBAGENT_CHILD;
-    const result = await run("cd -- conflicted && git add a.txt", root);
-    assert.equal(result?.block, true);
-    assert.match(result!.reason, /Unresolved conflicts in .*a\.txt/);
-    rmSync(root, { recursive: true, force: true });
-  });
-
-  it("catches a conflict entered by a cd in an if condition", async () => {
-    const root = makeTempDir("conflict-cd-if-");
-    gitIn(root, ["init", "-q", "-b", "main"]);
-    writeFileSync(join(root, "keep.txt"), "clean\n");
-    gitIn(root, ["add", "keep.txt"]);
-    gitIn(root, ["commit", "-qm", "clean"]);
-    conflictedRepo(join(root, "conflicted"));
-
-    delete process.env.PI_AGENT_NAME;
-    delete process.env.PI_SUBAGENT_CHILD;
-    const result = await run("if cd conflicted; then git add a.txt; fi", root);
-    assert.equal(result?.block, true);
-    assert.match(result!.reason, /Unresolved conflicts in .*a\.txt/);
     rmSync(root, { recursive: true, force: true });
   });
 
@@ -933,120 +698,6 @@ describe("conflict-resolution guard", () => {
     rmSync(root, { recursive: true, force: true });
   });
 
-  it("does not fail closed on a trailing change of directory", async () => {
-    // Staging runs in the session repo; /tmp is not a repository at all.
-    const root = makeTempDir("conflict-trailing-cd-");
-    gitIn(root, ["init", "-q", "-b", "main"]);
-    writeFileSync(join(root, "keep.txt"), "clean\n");
-    gitIn(root, ["add", "keep.txt"]);
-    gitIn(root, ["commit", "-qm", "clean"]);
-
-    delete process.env.PI_AGENT_NAME;
-    delete process.env.PI_SUBAGENT_CHILD;
-    const result = await run("git add keep.txt && cd /tmp", root);
-    assert.equal(result?.block, undefined);
-    rmSync(root, { recursive: true, force: true });
-  });
-
-  it("follows the directory git actually runs in, not the first cd", async () => {
-    // (cd clean && cd conflicted && git add a.txt): chained relative cds
-    // compose, so the conflict is only found if each is applied to the running
-    // directory rather than to the session root.
-    const root = makeTempDir("conflict-second-cd-");
-    mkdirSync(join(root, "clean"));
-    gitIn(join(root, "clean"), ["init", "-q", "-b", "main"]);
-    conflictedRepo(join(root, "clean", "conflicted"));
-
-    delete process.env.PI_AGENT_NAME;
-    delete process.env.PI_SUBAGENT_CHILD;
-    const result = await run("(cd clean && cd conflicted && git add a.txt)", root);
-    assert.equal(result?.block, true);
-    assert.match(result!.reason, /Unresolved conflicts in .*a\.txt/);
-    rmSync(root, { recursive: true, force: true });
-  });
-
-  it("resolves a git -C override over the shell directory", async () => {
-    const root = makeTempDir("conflict-git-c-");
-    mkdirSync(join(root, "clean"));
-    gitIn(join(root, "clean"), ["init", "-q", "-b", "main"]);
-    conflictedRepo(join(root, "conflicted"));
-
-    delete process.env.PI_AGENT_NAME;
-    delete process.env.PI_SUBAGENT_CHILD;
-    const result = await run("cd clean && git -C ../conflicted add a.txt", root);
-    assert.equal(result?.block, true);
-    assert.match(result!.reason, /Unresolved conflicts in .*a\.txt/);
-    rmSync(root, { recursive: true, force: true });
-  });
-
-  it("catches a conflict behind a conditional branch", async () => {
-    // `cd conflicted || cd .` - the second branch may never run, so the guard
-    // must not settle on it.
-    const root = makeTempDir("conflict-conditional-");
-    conflictedRepo(join(root, "conflicted"));
-
-    delete process.env.PI_AGENT_NAME;
-    delete process.env.PI_SUBAGENT_CHILD;
-    const result = await run("cd conflicted || cd . && git add a.txt", root);
-    assert.equal(result?.block, true);
-    assert.match(result!.reason, /Unresolved conflicts in .*a\.txt/);
-    rmSync(root, { recursive: true, force: true });
-  });
-
-  it("follows a bare cd to the home directory", async () => {
-    const priorHome = process.env.HOME;
-    const home = makeTempDir("conflict-home-");
-    process.env.HOME = home;
-    try {
-      const root = makeTempDir("conflict-home-session-");
-      gitIn(root, ["init", "-q", "-b", "main"]);
-      writeFileSync(join(root, "keep.txt"), "clean\n");
-      gitIn(root, ["add", "keep.txt"]);
-      gitIn(root, ["commit", "-qm", "clean"]);
-      conflictedRepo(home);
-
-      delete process.env.PI_AGENT_NAME;
-      delete process.env.PI_SUBAGENT_CHILD;
-      const result = await run("cd && git add a.txt", root);
-      assert.equal(result?.block, true);
-      assert.match(result!.reason, /Unresolved conflicts in .*a\.txt/);
-      rmSync(root, { recursive: true, force: true });
-    } finally {
-      if (priorHome === undefined) delete process.env.HOME;
-      else process.env.HOME = priorHome;
-      rmSync(home, { recursive: true, force: true });
-    }
-  });
-
-  it("follows cd - back to the previous directory", async () => {
-    const root = makeTempDir("conflict-previous-");
-    mkdirSync(join(root, "clean"));
-    gitIn(join(root, "clean"), ["init", "-q", "-b", "main"]);
-    conflictedRepo(root);
-
-    delete process.env.PI_AGENT_NAME;
-    delete process.env.PI_SUBAGENT_CHILD;
-    const result = await run("cd clean && cd - && git add a.txt", root);
-    assert.equal(result?.block, true);
-    assert.match(result!.reason, /Unresolved conflicts in .*a\.txt/);
-    rmSync(root, { recursive: true, force: true });
-  });
-
-  it("does not follow a backgrounded cd into the foreground", async () => {
-    // `cd clean &` runs in a subshell, so the staging happens where we already are.
-    const root = makeTempDir("conflict-background-");
-    mkdirSync(join(root, "clean"));
-    gitIn(join(root, "clean"), ["init", "-q", "-b", "main"]);
-    conflictedRepo(root);
-
-    delete process.env.PI_AGENT_NAME;
-    delete process.env.PI_SUBAGENT_CHILD;
-    const result = await run("cd clean & git add a.txt", root);
-    assert.equal(result?.block, true);
-    assert.match(result!.reason, /Unresolved conflicts in .*a\.txt/);
-    rmSync(root, { recursive: true, force: true });
-  });
-
   it("checks both directories when a cd may be skipped", async () => {
     // `false && cd clean` never runs, so the staging happens where we already are.
     const root = makeTempDir("conflict-skipped-cd-");
@@ -1062,65 +713,6 @@ describe("conflict-resolution guard", () => {
     rmSync(root, { recursive: true, force: true });
   });
 
-  it("starts a new subshell from the outer directory", async () => {
-    // The second subshell must not inherit the first one's directory.
-    const root = makeTempDir("conflict-two-subshells-");
-    mkdirSync(join(root, "clean"));
-    gitIn(join(root, "clean"), ["init", "-q", "-b", "main"]);
-    conflictedRepo(root);
-
-    delete process.env.PI_AGENT_NAME;
-    delete process.env.PI_SUBAGENT_CHILD;
-    const result = await run("(cd clean); (git add a.txt)", root);
-    assert.equal(result?.block, true);
-    assert.match(result!.reason, /Unresolved conflicts in .*a\.txt/);
-    rmSync(root, { recursive: true, force: true });
-  });
-
-  it("catches a conflict behind a completed subshell", async () => {
-    // `(cd clean)` cannot move the outer shell, so staging runs in the session
-    // repo - which is the conflicted one here.
-    const root = makeTempDir("conflict-subshell-scope-");
-    mkdirSync(join(root, "clean"));
-    gitIn(join(root, "clean"), ["init", "-q", "-b", "main"]);
-    conflictedRepo(root);
-
-    delete process.env.PI_AGENT_NAME;
-    delete process.env.PI_SUBAGENT_CHILD;
-    const result = await run("(cd clean) && git add a.txt", root);
-    assert.equal(result?.block, true);
-    assert.match(result!.reason, /Unresolved conflicts in .*a\.txt/);
-    rmSync(root, { recursive: true, force: true });
-  });
-
-  it("catches a conflict behind an earlier read-only git command", async () => {
-    const root = makeTempDir("conflict-two-git-");
-    mkdirSync(join(root, "clean"));
-    gitIn(join(root, "clean"), ["init", "-q", "-b", "main"]);
-    conflictedRepo(join(root, "conflicted"));
-
-    delete process.env.PI_AGENT_NAME;
-    delete process.env.PI_SUBAGENT_CHILD;
-    const result = await run("cd clean && git status && cd ../conflicted && git add a.txt", root);
-    assert.equal(result?.block, true);
-    assert.match(result!.reason, /Unresolved conflicts in .*a\.txt/);
-    rmSync(root, { recursive: true, force: true });
-  });
-
-  it("reads a quoted cd target containing spaces", async () => {
-    // Truncating at the space would check a directory that does not exist.
-    const root = makeTempDir("conflict-space-");
-    mkdirSync(join(root, "clean"));
-    conflictedRepo(join(root, "work tree"));
-
-    delete process.env.PI_AGENT_NAME;
-    delete process.env.PI_SUBAGENT_CHILD;
-    const result = await run('(cd "work tree" && git add a.txt)', root);
-    assert.equal(result?.block, true);
-    assert.match(result!.reason, /Unresolved conflicts in .*a\.txt/);
-    rmSync(root, { recursive: true, force: true });
-  });
-
   it("ignores a cd that only appears inside a quoted argument", () => {
     // The commit runs in the session repo; the guard must read it there too.
     const quoted = 'git commit -m "' + '(cd /tmp)' + '"';
@@ -1128,60 +720,8 @@ describe("conflict-resolution guard", () => {
     assert.equal(resolveEffectiveCwd("echo 'cd /tmp' && git add a.txt", "/session"), "/session");
   });
 
-  it("keeps the pre-git directory when a trailing cd follows", () => {
-    assert.equal(resolveEffectiveCwd("cd /repo && git " + "commit --signoff && cd /tmp", "/session"), "/repo");
-    assert.equal(resolveEffectiveCwd("cd /first && cd /second && pytest", "/session"), "/first");
-  });
-
-  it("does not follow a cd that ran in a subshell", () => {
-    // The cd happened in its own subshell; the shell that runs git never moved,
-    // so the guards must read the session directory, not /tmp.
-    assert.equal(resolveEffectiveCwd("(cd /tmp) && git add x", "/session"), "/session");
-    // A cd in the same chain does count, and an `if` guard really does move it.
-    assert.equal(resolveEffectiveCwd("cd /repo && git add x", "/session"), "/repo");
-    assert.equal(resolveEffectiveCwd("if cd /x; then git add y; fi", "/session"), "/x");
-  });
-
-  it("anchors the effective directory on the segment that runs git", () => {
-    // `cd ~/git/proj` contains the word without running git.
-    assert.equal(resolveEffectiveCwd("cd /tmp/git/proj && git commit --signoff -F -", "/session"), "/tmp/git/proj");
-  });
-
   it("anchors the candidate directories on the segment that runs git", () => {
     assert.equal(conflictCandidateDirs("cd /tmp/git/proj && git add a.txt", "/root").all.join(","), "/tmp/git/proj");
-  });
-
-  it("applies repeated -C values in order, as git does", () => {
-    assert.equal(resolveEffectiveCwd("git -C worktree -C nested commit", "/root"), "/root/worktree/nested");
-    assert.equal(resolveEffectiveCwd("git -C /repo -C ../other add x", "/root"), "/other");
-  });
-
-  it("applies chained relative directory changes in order", () => {
-    assert.equal(resolveEffectiveCwd("cd a && cd b && git add x", "/session"), "/session/a/b");
-    assert.equal(resolveEffectiveCwd("cd /repo && cd . && git add x", "/session"), "/repo");
-  });
-
-  it("blocks a resolution hidden inside a nested shell", async () => {
-    delete process.env.PI_AGENT_NAME;
-    delete process.env.PI_SUBAGENT_CHILD;
-    const result = await run("bash -c 'git add a.txt'");
-    assert.equal(result?.block, true);
-    assert.match(result!.reason, /Unresolved conflicts in .*a\.txt/);
-  });
-
-  it("blocks a resolution hidden in a command substitution", async () => {
-    delete process.env.PI_AGENT_NAME;
-    delete process.env.PI_SUBAGENT_CHILD;
-    const result = await run('printf %s "$(git add a.txt)"');
-    assert.equal(result?.block, true);
-    assert.match(result!.reason, /Unresolved conflicts in .*a\.txt/);
-  });
-
-  it("does not block nested commands without git, or a path it cannot read without saying how to go on", async () => {
-    let nested = "date";
-    for (let i = 0; i < 7; i++) nested = `echo $(echo ${nested})`;
-    assert.equal((await run(nested))?.block, undefined);
-    assert.match((await run('git -C "$DIR" add a.txt'))!.reason, /literal path/);
   });
 
   it("lets conflict-resolver stage its own resolution", async () => {

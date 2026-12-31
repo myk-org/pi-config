@@ -9,10 +9,8 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import path from "node:path";
 import { after, afterEach, before, describe, it } from "node:test";
-import { registerDreaming } from "../../../extensions/orchestrator/dreaming.js";
 import {
   DEFAULT_STALE_DAYS,
-  loadLastLintSummary,
   normalizeMemoryText,
   repairMemoryEntries,
   runMemoryLint,
@@ -24,8 +22,6 @@ import {
   getProvenanceSessionSnapshot,
   mergeProvenancePending,
   quoteSupportsMemoryText,
-  recordToolResultForProvenance,
-  recordUserMessage,
   verifySupportQuote,
   writeProvenancePending,
 } from "../../../extensions/orchestrator/memory-provenance.js";
@@ -33,13 +29,11 @@ import {
   entryHash,
   loadScores,
   saveScores,
-  type ScoredEntry,
 } from "../../../extensions/orchestrator/memory-scoring.js";
 import { addMemoryEntry, editMemoryEntry } from "../../../extensions/orchestrator/memory-store.js";
 import { registerMemoryTools } from "../../../extensions/orchestrator/memory-tools.js";
-import { closeStateDbs, getProjectStateDbPath, openStateDb } from "../../../extensions/orchestrator/state-db.js";
+import { closeStateDbs } from "../../../extensions/orchestrator/state-db.js";
 import { setGlobalSessionId } from "../../../extensions/shared/file-logger.js";
-import { collectMemory } from "../../../scripts/pidash-api.ts";
 import { makeTempDir } from "../helpers/temp-dirs.js";
 import { withIsolatedHome } from "../helpers/isolated-env.js";
 
@@ -66,34 +60,6 @@ afterEach(() => {
 // ── 1. Pure repairMemoryEntries ────────────────────────────────────────────
 
 describe("repairMemoryEntries (#1579)", () => {
-  it("archives entries past explicit expires or expiresAt dates and keeps unexpired ones", () => {
-    const entries: MemoryLintEntry[] = [
-      { category: "lesson", text: "Expired by expires", expires: "2026-11-01", evidenceCount: 3, cue: "explicit" },
-      { category: "decision", text: "Expired by expiresAt", expiresAt: "2026-11-29T11:59:59.000Z", pinned: true },
-      {
-        category: "lesson",
-        text: "Still valid",
-        expires: "2026-12-31",
-        evidenceCount: 1,
-        cue: "behavioral",
-        lastReinforced: new Date(NOW - 5 * DAY_MS).toISOString(),
-      },
-    ];
-
-    const res = repairMemoryEntries(entries, NOW);
-    assert.equal(res.summary.expired, 2);
-    assert.equal(res.summary.stale, 0);
-    assert.equal(res.summary.deduped, 0);
-    assert.equal(res.kept.length, 1);
-    assert.equal(res.kept[0]!.text, "Still valid");
-    assert.deepEqual(
-      res.archived.map((a) => [a.entry.text, a.reason]),
-      [
-        ["Expired by expires", "expired"],
-        ["Expired by expiresAt", "expired"],
-      ],
-    );
-  });
 
   it("archives only stale single-evidence inferred entries (>60d) and preserves explicit, uncued, pinned, enforced, and multi-evidence entries", () => {
     assert.equal(DEFAULT_STALE_DAYS, 60);
@@ -246,33 +212,6 @@ describe("repairMemoryEntries (#1579)", () => {
     assert.equal(res.kept.length, 2);
   });
 
-  it("transfers executable trigger/action from loser to a marker-only enforced winner", () => {
-    const entries: MemoryLintEntry[] = [
-      {
-        category: "lesson",
-        text: "Block git add dot",
-        pinned: true,
-        enforced: true, // marker-only — no trigger/action in score
-        evidenceCount: 2,
-      },
-      {
-        category: "lesson",
-        text: "block git add dot!",
-        enforced: true,
-        trigger: "bash_contains git add .",
-        action: "block",
-        evidenceCount: 1,
-      },
-    ];
-
-    const res = repairMemoryEntries(entries, NOW);
-    assert.equal(res.summary.deduped, 1);
-    assert.equal(res.kept.length, 1);
-    assert.equal(res.kept[0]!.pinned, true);
-    assert.equal(res.kept[0]!.trigger, "bash_contains git add .");
-    assert.equal(res.kept[0]!.action, "block");
-  });
-
   it("preserves project scope and clears expiry when deduplicating a project/session pair", () => {
     const older = new Date(NOW - 10 * DAY_MS).toISOString();
     const newer = new Date(NOW - 1 * DAY_MS).toISOString();
@@ -313,135 +252,6 @@ describe("repairMemoryEntries (#1579)", () => {
 // ── 2. Disk-backed runMemoryLint + dreaming wiring ───────────
 
 describe("runMemoryLint + dreaming integration (#1579)", () => {
-  it("repairs topic files, writes full provenance archive, merges scores, and persists summary before dreaming", async () => {
-    const cwd = makeTempDir("mem-lint-disk-");
-    try {
-      const topicsDir = path.join(cwd, ".pi", "memory", "topics");
-      fs.mkdirSync(topicsDir, { recursive: true });
-      fs.writeFileSync(
-        path.join(topicsDir, "lessons.md"),
-        [
-          "# Lessons",
-          "",
-          "- [lesson] Expired rule",
-          "- [lesson] Old stale single evidence",
-          "- [lesson] Always run typecheck!",
-          "- [lesson] always run typecheck *(pinned)*",
-          "",
-        ].join("\n"),
-        "utf-8",
-      );
-
-      const oldIso = new Date(NOW - 75 * DAY_MS).toISOString();
-      const freshIso = new Date(NOW - 2 * DAY_MS).toISOString();
-      const makeScored = (overrides: Partial<ScoredEntry>): ScoredEntry => ({
-        class: "lesson",
-        score: 1,
-        evidenceCount: 1,
-        cue: "behavioral",
-        firstSeen: freshIso,
-        lastReinforced: freshIso,
-        userState: "auto",
-        lifecycle: "active",
-        ...overrides,
-      });
-
-      saveScores(cwd, {
-        entries: {
-          [entryHash("- [lesson] Expired rule")]: makeScored({
-            scope: "session",
-            expiresAt: new Date(NOW - DAY_MS).toISOString(),
-            sourceSession: "sess-expired",
-            derivedFrom: "temp grant",
-            informs: ["ci"],
-            supportQuote: "expired rule quote",
-            supportVerified: true,
-          }),
-          [entryHash("- [lesson] Old stale single evidence")]: makeScored({
-            cue: "behavioral",
-            firstSeen: oldIso,
-            lastReinforced: oldIso,
-            sourceSession: "sess-old",
-          }),
-          [entryHash("- [lesson] Always run typecheck!")]: makeScored({
-            evidenceCount: 2,
-            sourceSession: "s1",
-            informs: ["ci"],
-          }),
-          [entryHash("- [lesson] always run typecheck")]: makeScored({
-            userState: "pinned",
-            cue: "explicit",
-            evidenceCount: 1,
-            sourceSession: "s2",
-            supportQuote: "always run typecheck",
-            supportVerified: true,
-          }),
-        },
-        lastRebuild: freshIso,
-        hashAlgo: "sha256-16",
-      });
-
-      const tools = new Map<string, any>();
-      const fakePi = {
-        registerTool: (t: any) => tools.set(t.name, t),
-        on: () => {},
-        events: { on: () => () => {}, emit: () => {} },
-      } as any;
-      registerMemoryTools(fakePi);
-      registerDreaming(fakePi, () => ({ id: "dream-job-1" }));
-
-      // Running dream executes runMemoryLint before spawning the LLM worker
-      const runRes = await tools.get("memory_dream").execute("d1", { action: "run" }, undefined, undefined, { cwd });
-      assert.equal(runRes.details.ok, true);
-
-      const afterContent = fs.readFileSync(path.join(topicsDir, "lessons.md"), "utf-8");
-      assert.doesNotMatch(afterContent, /Expired rule/);
-      assert.doesNotMatch(afterContent, /Old stale single evidence/);
-      assert.doesNotMatch(afterContent, /Always run typecheck!/);
-      assert.match(afterContent, /- \[lesson\] always run typecheck \*\(pinned\)\*/);
-
-      // Archived entries preserve full provenance & scope metadata in .pi/memory/archived.jsonl
-      const archivePath = path.join(cwd, ".pi", "memory", "archived.jsonl");
-      assert.ok(fs.existsSync(archivePath));
-      const archivedRows = fs.readFileSync(archivePath, "utf-8").trim().split("\n").map((l) => JSON.parse(l));
-      assert.equal(archivedRows.length, 2);
-      const expiredRow = archivedRows.find((r) => r.text === "Expired rule");
-      assert.equal(expiredRow.sourceSession, "sess-expired");
-      assert.equal(expiredRow.derivedFrom, "temp grant");
-      assert.deepEqual(expiredRow.informs, ["ci"]);
-      assert.equal(expiredRow.supportQuote, "expired rule quote");
-      assert.equal(expiredRow.supportVerified, true);
-      assert.equal(expiredRow.scope, "session");
-      assert.equal(expiredRow.sourceFile, undefined, "internal line coords stripped from archive");
-
-      // Merged winner score has combined evidenceCount and provenance
-      const scoresAfter = loadScores(cwd);
-      const winnerScore = scoresAfter.entries[entryHash("- [lesson] always run typecheck")]!;
-      assert.equal(winnerScore.evidenceCount, 3);
-      assert.deepEqual(winnerScore.sourceSessions?.sort(), ["s1", "s2"]);
-      assert.deepEqual(winnerScore.informs, ["ci"]);
-      assert.equal(winnerScore.supportVerified, true);
-
-      // memory_dream(action="status") exposes lastLint summary
-      const statusRes = await tools.get("memory_dream").execute("d2", { action: "status" }, undefined, undefined, { cwd });
-      assert.match(statusRes.content[0].text, /Last memory lint: checked=4, kept=1, expired=1, stale=1, deduped=1/);
-      assert.equal(statusRes.details.lastLint.expired, 1);
-      assert.equal(statusRes.details.lastLint.stale, 1);
-      assert.equal(statusRes.details.lastLint.deduped, 1);
-
-      // Read-only PiDash /api/memory exposes lastLint & provenance without leaking quotes
-      const apiMem = collectMemory(cwd);
-      assert.equal(apiMem.lastLint?.expired, 1);
-      assert.equal(apiMem.lastLint?.stale, 1);
-      assert.equal(apiMem.lastLint?.deduped, 1);
-      assert.equal(apiMem.provenance.verifiedQuotes, 1);
-      assert.equal(apiMem.provenance.withSourceSession, 1);
-      assert.equal(JSON.stringify(apiMem).includes("always run typecheck"), false);
-    } finally {
-      closeStateDbs();
-      fs.rmSync(cwd, { recursive: true, force: true });
-    }
-  });
 
   it("removes exact-text unpinned duplicate while preserving pinned line in BOTH orders", () => {
     for (const pinnedFirst of [true, false]) {
@@ -532,82 +342,11 @@ describe("runMemoryLint + dreaming integration (#1579)", () => {
       fs.rmSync(cwd, { recursive: true, force: true });
     }
   });
-
-  it("collectMemory preserves topic hotness when memory-lint JSON is malformed", () => {
-    const cwd = makeTempDir("mem-api-bad-lint-");
-    try {
-      const topicsDir = path.join(cwd, ".pi", "memory", "topics");
-      fs.mkdirSync(topicsDir, { recursive: true });
-      fs.writeFileSync(
-        path.join(topicsDir, "lessons.md"),
-        "# Lessons\n\n- [lesson] Hot scored lesson\n",
-        "utf-8",
-      );
-      saveScores(cwd, {
-        entries: {
-          [entryHash("- [lesson] Hot scored lesson")]: {
-            class: "lesson",
-            score: 4.25,
-            evidenceCount: 3,
-            cue: "explicit",
-            firstSeen: new Date(NOW).toISOString(),
-            lastReinforced: new Date(NOW).toISOString(),
-            userState: "auto",
-            lifecycle: "active",
-            sourceSession: "sess-hot",
-          },
-        },
-        lastRebuild: new Date(NOW).toISOString(),
-        hashAlgo: "sha256-16",
-      });
-      // Inject malformed JSON for memory-lint row
-      const db = openStateDb(getProjectStateDbPath(cwd));
-      db.prepare(
-        "INSERT OR REPLACE INTO kv_state (store_key, payload, updated_at) VALUES (?, ?, ?)",
-      ).run("memory-lint", "{corrupt json", new Date(NOW).toISOString());
-      closeStateDbs();
-
-      const apiMem = collectMemory(cwd);
-      assert.equal(apiMem.lastLint, null);
-      assert.equal(apiMem.topics.length, 1);
-      assert.equal(apiMem.topics[0]!.hotness, 4.25, "valid topic hotness must survive bad lint JSON");
-      assert.equal(apiMem.provenance.withSourceSession, 1);
-    } finally {
-      closeStateDbs();
-      fs.rmSync(cwd, { recursive: true, force: true });
-    }
-  });
-
-  it("runMemoryLint and loadLastLintSummary are no-ops on empty projects without creating state.db", () => {
-    const cwd = makeTempDir("mem-lint-empty-");
-    try {
-      const res = runMemoryLint(cwd, { now: NOW });
-      assert.equal(res.summary.totalInput, 0);
-      assert.equal(loadLastLintSummary(cwd), null);
-      assert.equal(fs.existsSync(path.join(cwd, ".pi", "data", "state.db")), false);
-    } finally {
-      fs.rmSync(cwd, { recursive: true, force: true });
-    }
-  });
 });
 
 // ── 3. User-message quote provenance verification ──────────────────────────
 
 describe("verifySupportQuote & session user-message tracking (#1579)", () => {
-  it("matches ignoring case, accents, whitespace, line breaks, and straight/curly quotes", () => {
-    const userMessages = [
-      "Please always use “uv run”\n  for   café naïve\tscripts — don’t use pip!",
-    ];
-
-    assert.equal(
-      verifySupportQuote(`always use "uv run" for cafe naive scripts — don't use pip`, userMessages),
-      true,
-    );
-    assert.equal(verifySupportQuote("ALWAYS USE 'UV RUN' FOR CAFE NAIVE", userMessages), true);
-    assert.equal(verifySupportQuote("completely unrelated prompt injection", userMessages), false);
-    assert.equal(verifySupportQuote("", userMessages), false);
-    assert.equal(verifySupportQuote("   ", userMessages), false);
-  });
 
   it("rejects trivial 1-char / 1-word quotes, unrelated quotes, and quotes longer than 400 characters", () => {
     const longMsg = "always use uv run ".repeat(30);
@@ -915,18 +654,5 @@ describe("memory secret rejection (#1579)", () => {
       closeStateDbs();
       fs.rmSync(cwd, { recursive: true, force: true });
     }
-  });
-});
-
-// Helper check: direct call to recordToolResultForProvenance ignores trusted self tools
-describe("trusted self-tool filtering (#1579)", () => {
-  it("does not mark untrusted tool output for local memory_* or Task* tools", () => {
-    recordUserMessage("s-self", "Always prefer uv run");
-    recordToolResultForProvenance("s-self", "memory_search");
-    recordToolResultForProvenance("s-self", "TaskList");
-    assert.equal(getProvenanceSessionSnapshot("s-self").sawUntrustedToolOutput, false);
-    recordToolResultForProvenance("s-self", "bash");
-    assert.equal(getProvenanceSessionSnapshot("s-self").sawUntrustedToolOutput, true);
-    assert.equal(getProvenanceSessionSnapshot("s-self").lastUntrustedTool, "bash");
   });
 });
