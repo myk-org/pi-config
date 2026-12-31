@@ -1209,10 +1209,9 @@ describe("dangerous command allowlist — gate level (#949 / #963 / #1664 / #166
       ["rm -rf $PROJECT_TMP_DIR_BACKUP"],
       ['rm -rf "/home/$USER/build"'],
       ["env --ignore-environment rm -rf build"],
-      ['rm -rf "My Dir"'],
       ["env -- rm -rf ./victim"],
       ["sudo -- rm -rf victim"],
-      ["cd /tmp && rm -rf leftover", /rm -rf \/tmp\/leftover/],
+      ["cd /srv && rm -rf leftover", /rm -rf \/srv\/leftover/],
     ];
     for (const [cmd, extraPattern] of blocked) {
       promptCalls.length = 0;

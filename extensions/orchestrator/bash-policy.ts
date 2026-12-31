@@ -30,6 +30,7 @@ import {
 import { resolveTierModels } from "./model-tiers.js";
 import { type CodeLanguage, codeWritesTarget } from "./interpreter-writes.js";
 import { runsOwnSkillScript } from "./own-skill-script.js";
+import type { ReadDeletes } from "./project-deletes.js";
 import { type SettingsTargetJudge, settingsTargetJudge, writtenWords } from "./settings-target.js";
 import {
   type AllowlistSettingKey,
@@ -12951,7 +12952,10 @@ async function checkDangerousCommands(
   sessionId: string | null,
   ui?: BashPolicyUi | null,
   podmanSandbox?: { containerName: string; comsDir?: string } | null,
+  unsaved: readonly string[] = [],
 ): Promise<EnforcementResult> {
+  const lost = unsaved.length === 0 ? "" :
+    ` Files that exist nowhere else: ${unsaved.slice(0, 5).join(", ")}${unsaved.length > 5 ? ` and ${unsaved.length - 5} more` : ""}.`;
   const statements = splitBashStatementsForClassification(command);
   const dangerousStatements = splitBashStatementsForClassification(command, { includeSubstitutions: true });
   const dangerousRawStatements = dangerousStatements.filter((stmt) => {
@@ -13093,7 +13097,7 @@ async function checkDangerousCommands(
     return {
       block: true,
       reason:
-        `Dangerous command blocked (no UI for confirmation).${describeMatchedDangerousRules(unapproved)} ` +
+        `Dangerous command blocked (no UI for confirmation).${describeMatchedDangerousRules(unapproved)}${lost} ` +
         "Do NOT retry with an equivalent command (e.g., find -delete, perl, python os.remove). Stop and report this block to the user.",
     };
   }
@@ -13183,7 +13187,7 @@ async function checkDangerousCommands(
       };
     }
 
-    const promptTitle = `⚠️ Dangerous statement${remaining.length > 1 ? "s" : ""} (of the full command):\n${commandBlock}\n${details}${scopeNote}`;
+    const promptTitle = `⚠️ Dangerous statement${remaining.length > 1 ? "s" : ""} (of the full command):\n${commandBlock}\n${lost ? `⚠️${lost}\n` : ""}${details}${scopeNote}`;
     let parentPersisted: SelectPersistResult | null = null;
     const ok = await ui.select(promptTitle, options, {
       ...(Object.keys(persistOptions).length > 0
@@ -13325,6 +13329,8 @@ export type BashStageAResult = { action: "block"; reason: string } | BashStageAC
  */
 export async function handleDecisionFlaggedDangerousBash(opts: {
   command: string;
+  /** What the model judged: `command` without the deletes that lose no work. */
+  deletes?: ReadDeletes;
   rawCommand?: string;
   cwd: string;
   sessionId: string | null;
@@ -13337,7 +13343,8 @@ export async function handleDecisionFlaggedDangerousBash(opts: {
   // First check whether the static dangerous-command checker matches concrete statements.
   // If so, reuse the full statement-level allowlist / Podman sandbox / `.pi/tmp` / interactive flow
   // and annotate any block reason with decision-model attribution.
-  const statements = splitBashStatementsForClassification(opts.command, { includeSubstitutions: true });
+  const judged = opts.deletes?.command ?? opts.command;
+  const statements = splitBashStatementsForClassification(judged, { includeSubstitutions: true });
   // The model has nothing to add about a script the user owns when the rest of the command cannot do harm.
   const others = statements.filter((stmt) => !isOwnSkillScript(stmt, opts.command, opts.cwd));
   const isHarmless = (stmt: string) => /^(?:cd|echo|head|tail)(?:\s[^$`<>()]*)?$/.test(normalizeDangerousStatement(stmt));
@@ -13357,11 +13364,12 @@ export async function handleDecisionFlaggedDangerousBash(opts: {
         }
       : opts.ui;
     const staticRes = await checkDangerousCommands(
-      opts.command,
+      judged,
       opts.cwd,
       opts.sessionId,
       wrappedUi,
       opts.podmanSandbox,
+      opts.deletes?.unsaved,
     );
     if (staticRes && "block" in staticRes) {
       return { block: true, reason: `${staticRes.reason} ${denyAttr}` };
@@ -15868,6 +15876,7 @@ export async function evaluateBashStageA(input: BashPolicyInput): Promise<BashSt
 export async function evaluateBashStageBStatic(
   input: BashPolicyInput,
   stageA: BashStageAContinue,
+  deletes?: ReadDeletes,
 ): Promise<BashPolicyDecision> {
   const remoteCheck = checkRemoteExecBlock(input.command.trim().toLowerCase());
   if (remoteCheck && "block" in remoteCheck) {
@@ -15883,11 +15892,12 @@ export async function evaluateBashStageBStatic(
 
   const dangerCheck = await checkDangerousCommands(
     // Stage A already put these forms into the command that runs.
-    withMktempPaths(withAbsoluteRmTargets(withProjectMktemp(input.command, input.cwd), input.cwd), input.cwd),
+    withMktempPaths(withAbsoluteRmTargets(withProjectMktemp(deletes?.command ?? input.command, input.cwd), input.cwd), input.cwd),
     input.cwd,
     stageA.sessionId,
     input.ui,
     stageA.podmanSandbox,
+    deletes?.unsaved,
   );
   if (dangerCheck && "block" in dangerCheck) {
     return { action: "block", reason: dangerCheck.reason };
