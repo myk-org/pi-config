@@ -24,7 +24,6 @@ import {
   getSetting,
   getSettingsPath,
   nearestRealPath,
-  resolveEffectiveOutsideCwdAccess,
   resolveProjectSettingsRoots,
   resolveSetting,
   resolveSettingForScope,
@@ -255,45 +254,6 @@ describe("bottom-to-top project-settings inheritance (#1790)", () => {
     assert.match(pushRes.reason, /Cannot push to 'main'/);
   });
 
-  it("enforces most-restrictive-wins for outside_cwd_access across all ancestor project layers", () => {
-    const gp = makeTempDir("pi-inherit-outside-");
-    initRepo(gp);
-    const gpFile = writeProjectSettings(gp, { outside_cwd_access: "deny" });
-
-    const parent = join(gp, "parent");
-    initRepo(parent);
-    writeProjectSettings(parent, { outside_cwd_access: "ask" });
-
-    const nested = join(parent, "nested");
-    initRepo(nested);
-    writeProjectSettings(nested, { outside_cwd_access: "allow" });
-
-    const resolved = resolveSetting(nested, "outside_cwd_access", { verifyFresh: true });
-    assert.equal(resolved?.value, "deny");
-    assert.equal(resolved?.source, "P");
-    assert.equal(realpathSync(resolved?.path ?? ""), realpathSync(gpFile));
-    assert.equal(resolveEffectiveOutsideCwdAccess(nested, {}), "deny");
-  });
-
-  it("lets global deny beat weaker ancestor outside_cwd_access settings", () => {
-    const globalDir = makeTempDir("pi-inherit-outside-global-");
-    const globalFile = join(globalDir, "pi-config-settings.json");
-    writeFileSync(globalFile, JSON.stringify({ outside_cwd_access: "deny" }));
-    setGlobalSettingsPath(globalFile);
-
-    const parent = makeTempDir("pi-inherit-outside-g2-");
-    initRepo(parent);
-    writeProjectSettings(parent, { outside_cwd_access: "ask" });
-    const nested = join(parent, "nested");
-    initRepo(nested);
-    writeProjectSettings(nested, { outside_cwd_access: "allow" });
-
-    const resolved = resolveSetting(nested, "outside_cwd_access", { verifyFresh: true });
-    assert.equal(resolved?.value, "deny");
-    assert.equal(resolved?.source, "G");
-    assert.equal(resolveEffectiveOutsideCwdAccess(nested, {}), "deny");
-  });
-
   it("ignores global_only keys in ancestor project settings", () => {
     const parent = makeTempDir("pi-inherit-globalonly-");
     initRepo(parent);
@@ -319,14 +279,12 @@ describe("bottom-to-top project-settings inheritance (#1790)", () => {
     writeProjectSettings(enclosing, {
       allow_push_to_protected_branches: true,
       dco: true,
-      outside_cwd_access: "deny",
     });
 
     const tmpNested = join(enclosing, ".pi", "tmp", "run-1", "subrepo");
     initRepo(tmpNested);
     assert.equal(getSetting(tmpNested, "allow_push_to_protected_branches"), false);
     assert.equal(getSetting(tmpNested, "dco"), false);
-    assert.equal(resolveEffectiveOutsideCwdAccess(tmpNested, {}), "allow");
 
     const sandboxNested = join(enclosing, ".pi", "sandboxes", "peer-1", "workspace");
     initRepo(sandboxNested);
@@ -664,30 +622,6 @@ describe("bottom-to-top project-settings inheritance (#1790)", () => {
     }
   });
 
-  it("rejects prototype keys such as constructor in PI_OUTSIDE_CWD_ACCESS for buildSettingBreakdown", () => {
-    const repo = makeTempDir("pi-inherit-proto-");
-    initRepo(repo);
-
-    const prevAccess = process.env.PI_OUTSIDE_CWD_ACCESS;
-    const prevBoundary = process.env.PI_CWD_BOUNDARY_MODE;
-    const prevSubagent = process.env.PI_SUBAGENT_CHILD;
-    try {
-      process.env.PI_OUTSIDE_CWD_ACCESS = "constructor";
-      process.env.PI_SUBAGENT_CHILD = "1";
-      process.env.PI_CWD_BOUNDARY_MODE = "deny";
-      const breakdown = buildSettingBreakdown(repo, "outside_cwd_access");
-      assert.equal(breakdown?.effective, "deny");
-      assert.equal(breakdown?.source, "E");
-    } finally {
-      if (prevAccess === undefined) delete process.env.PI_OUTSIDE_CWD_ACCESS;
-      else process.env.PI_OUTSIDE_CWD_ACCESS = prevAccess;
-      if (prevBoundary === undefined) delete process.env.PI_CWD_BOUNDARY_MODE;
-      else process.env.PI_CWD_BOUNDARY_MODE = prevBoundary;
-      if (prevSubagent === undefined) delete process.env.PI_SUBAGENT_CHILD;
-      else process.env.PI_SUBAGENT_CHILD = prevSubagent;
-    }
-  });
-
   it("still migrates a repo's own legacy .jsonc when session starts inside an ordinary subfolder", () => {
     const repo = makeTempDir("pi-inherit-own-migrate-");
     initRepo(repo);
@@ -811,23 +745,23 @@ describe("bottom-to-top project-settings inheritance (#1790)", () => {
     assert.equal(existsSync(join(parentPi, "pi-config-settings.json")), true);
   });
 
-  it("detects a redirected working-directory symlink immediately on verifyFresh outside_cwd_access checks", () => {
+  it("detects a redirected working-directory symlink immediately on verifyFresh checks", () => {
     const base = makeTempDir("pi-inherit-symlink-redirect-");
-    const repoAllow = join(base, "repo-allow");
-    const repoDeny = join(base, "repo-deny");
-    initRepo(repoAllow);
-    initRepo(repoDeny);
-    writeProjectSettings(repoAllow, { outside_cwd_access: "allow" });
-    writeProjectSettings(repoDeny, { outside_cwd_access: "deny" });
+    const repoOff = join(base, "repo-off");
+    const repoOn = join(base, "repo-on");
+    initRepo(repoOff);
+    initRepo(repoOn);
+    writeProjectSettings(repoOff, { dco: false });
+    writeProjectSettings(repoOn, { dco: true });
 
     const linkCwd = join(base, "active-cwd");
-    symlinkSync(repoAllow, linkCwd, "dir");
-    assert.equal(resolveEffectiveOutsideCwdAccess(linkCwd, {}), "allow");
+    symlinkSync(repoOff, linkCwd, "dir");
+    assert.equal(resolveSetting(linkCwd, "dco", { verifyFresh: true })?.value, false);
 
-    // Redirect symlink from repoAllow -> repoDeny without clearing cache.
+    // Redirect symlink from repoOff -> repoOn without clearing cache.
     rmSync(linkCwd);
-    symlinkSync(repoDeny, linkCwd, "dir");
-    assert.equal(resolveEffectiveOutsideCwdAccess(linkCwd, {}), "deny");
+    symlinkSync(repoOn, linkCwd, "dir");
+    assert.equal(resolveSetting(linkCwd, "dco", { verifyFresh: true })?.value, true);
   });
 
   it("resolves submodule primary checkout when core.worktree lives in config.worktree with extensions.worktreeConfig=yes", () => {
@@ -915,13 +849,13 @@ describe("bottom-to-top project-settings inheritance (#1790)", () => {
     }
   });
 
-  it("recomputes outside_cwd_access immediately when a GIT_CEILING_DIRECTORIES symlink is retargeted", () => {
+  it("recomputes a setting immediately when a GIT_CEILING_DIRECTORIES symlink is retargeted", () => {
     const base = makeTempDir("pi-inherit-ceil-retarget-");
     const parent = join(base, "parent");
     const unrelated = join(base, "unrelated");
     initRepo(parent);
     mkdirSync(unrelated, { recursive: true });
-    writeProjectSettings(parent, { outside_cwd_access: "deny" });
+    writeProjectSettings(parent, { dco: true });
 
     const nested = join(parent, "nested");
     initRepo(nested);
@@ -929,13 +863,19 @@ describe("bottom-to-top project-settings inheritance (#1790)", () => {
     const ceilLink = join(base, "ceil-link");
     symlinkSync(parent, ceilLink, "dir");
 
-    const env: NodeJS.ProcessEnv = { ...process.env, GIT_CEILING_DIRECTORIES: ceilLink };
-    assert.equal(resolveEffectiveOutsideCwdAccess(nested, env), "allow");
+    const prevCeiling = process.env.GIT_CEILING_DIRECTORIES;
+    process.env.GIT_CEILING_DIRECTORIES = ceilLink;
+    try {
+      assert.equal(resolveSetting(nested, "dco", { verifyFresh: true })?.value, false);
 
-    // Retarget ceiling symlink away from parent without clearing cache: parent's deny must apply immediately.
-    rmSync(ceilLink);
-    symlinkSync(unrelated, ceilLink, "dir");
-    assert.equal(resolveEffectiveOutsideCwdAccess(nested, env), "deny");
+      // Retarget ceiling symlink away from parent without clearing cache: parent's value must apply immediately.
+      rmSync(ceilLink);
+      symlinkSync(unrelated, ceilLink, "dir");
+      assert.equal(resolveSetting(nested, "dco", { verifyFresh: true })?.value, true);
+    } finally {
+      if (prevCeiling === undefined) delete process.env.GIT_CEILING_DIRECTORIES;
+      else process.env.GIT_CEILING_DIRECTORIES = prevCeiling;
+    }
   });
 
   it("excludes a project settings file symlinked to legacy global .jsonc so env overrides still win", () => {
@@ -1014,18 +954,17 @@ describe("bottom-to-top project-settings inheritance (#1790)", () => {
     }
   });
 
-  it("exposes inherited project settings and outside_cwd_access most-restrictive-wins via /api/settings", () => {
+  it("exposes inherited project settings via /api/settings", () => {
     const parent = makeTempDir("pi-inherit-api-");
     initRepo(parent);
     writeProjectSettings(parent, {
       allow_push_to_protected_branches: true,
       dco: true,
-      outside_cwd_access: "deny",
     });
 
     const nested = join(parent, "services", "app");
     initRepo(nested);
-    writeProjectSettings(nested, { dco: false, outside_cwd_access: "allow" });
+    writeProjectSettings(nested, { dco: false });
 
     const apiPayload = collectSettings(nested, null, null);
     const byKey = new Map(apiPayload.settings.map((s) => [s.key, s]));
@@ -1034,8 +973,6 @@ describe("bottom-to-top project-settings inheritance (#1790)", () => {
     assert.equal(byKey.get("allow_push_to_protected_branches")?.source, "P");
     assert.equal(byKey.get("dco")?.effective, false);
     assert.equal(byKey.get("dco")?.source, "P");
-    assert.equal(byKey.get("outside_cwd_access")?.effective, "deny");
-    assert.equal(byKey.get("outside_cwd_access")?.source, "P");
   });
 
   it("merges effective project layers via getEffectiveSettingsLayers", () => {
@@ -1044,62 +981,15 @@ describe("bottom-to-top project-settings inheritance (#1790)", () => {
     writeProjectSettings(parent, {
       allow_push_to_protected_branches: true,
       dco: true,
-      outside_cwd_access: "deny",
     });
 
     const nested = join(parent, "services", "app");
     initRepo(nested);
-    writeProjectSettings(nested, { dco: false, outside_cwd_access: "allow" });
+    writeProjectSettings(nested, { dco: false });
 
     const effectiveLayers = getEffectiveSettingsLayers(nested, { verifyFresh: true });
     assert.equal(effectiveLayers.project.allow_push_to_protected_branches, true);
     assert.equal(effectiveLayers.project.dco, false);
-    assert.equal(effectiveLayers.project.outside_cwd_access, "deny");
-  });
-
-  it("gates PI_CWD_BOUNDARY_MODE to child sessions and parses PI_OUTSIDE_CWD_ACCESS case-insensitively in buildSettingBreakdown", () => {
-    const repo = makeTempDir("pi-inherit-breakdown-");
-    initRepo(repo);
-
-    const prevBoundary = process.env.PI_CWD_BOUNDARY_MODE;
-    const prevAccess = process.env.PI_OUTSIDE_CWD_ACCESS;
-    const prevSubagent = process.env.PI_SUBAGENT_CHILD;
-    const prevPeer = process.env.PI_COMS_SUPERVISED_PEER;
-    try {
-      delete process.env.PI_OUTSIDE_CWD_ACCESS;
-      delete process.env.PI_SUBAGENT_CHILD;
-      delete process.env.PI_COMS_SUPERVISED_PEER;
-      process.env.PI_CWD_BOUNDARY_MODE = "deny";
-
-      // Top-level session ignores PI_CWD_BOUNDARY_MODE.
-      const topLevel = buildSettingBreakdown(repo, "outside_cwd_access");
-      assert.equal(topLevel?.effective, "allow");
-      assert.equal(topLevel?.source, "D");
-
-      // Subagent child honors PI_CWD_BOUNDARY_MODE.
-      process.env.PI_SUBAGENT_CHILD = "1";
-      const child = buildSettingBreakdown(repo, "outside_cwd_access");
-      assert.equal(child?.effective, "deny");
-      assert.equal(child?.source, "E");
-
-      // Mixed-case operator env override is honored case-insensitively.
-      delete process.env.PI_SUBAGENT_CHILD;
-      delete process.env.PI_CWD_BOUNDARY_MODE;
-      process.env.PI_OUTSIDE_CWD_ACCESS = "ASK";
-      const mixedCase = buildSettingBreakdown(repo, "outside_cwd_access");
-      assert.equal(mixedCase?.effective, "ask");
-      assert.equal(mixedCase?.source, "E");
-      assert.equal(mixedCase?.scopes.env, "ask");
-    } finally {
-      if (prevBoundary === undefined) delete process.env.PI_CWD_BOUNDARY_MODE;
-      else process.env.PI_CWD_BOUNDARY_MODE = prevBoundary;
-      if (prevAccess === undefined) delete process.env.PI_OUTSIDE_CWD_ACCESS;
-      else process.env.PI_OUTSIDE_CWD_ACCESS = prevAccess;
-      if (prevSubagent === undefined) delete process.env.PI_SUBAGENT_CHILD;
-      else process.env.PI_SUBAGENT_CHILD = prevSubagent;
-      if (prevPeer === undefined) delete process.env.PI_COMS_SUPERVISED_PEER;
-      else process.env.PI_COMS_SUPERVISED_PEER = prevPeer;
-    }
   });
 
   it("does not migrate an enclosing ancestor's legacy .jsonc file during read-only nested lookups", () => {

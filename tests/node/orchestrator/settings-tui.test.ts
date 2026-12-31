@@ -616,20 +616,20 @@ describe("settings TUI union P+G display (#1866)", () => {
   });
 
   it("shows both sources and the unioned count in project scope while global scope stays strictly isolated", () => {
-    writeFileSync(join(globalDir, "pi-config-settings.json"), JSON.stringify({ outside_cwd_allowlist: ["/srv/global-a"] }));
-    writeFileSync(join(projectDir, ".pi", "pi-config-settings.json"), JSON.stringify({ outside_cwd_allowlist: ["/srv/project-x"] }));
+    writeFileSync(join(globalDir, "pi-config-settings.json"), JSON.stringify({ dangerous_command_allowlist: ["/srv/global-a"] }));
+    writeFileSync(join(projectDir, ".pi", "pi-config-settings.json"), JSON.stringify({ dangerous_command_allowlist: ["/srv/project-x"] }));
     clearSettingsCache();
 
-    const idx = CATEGORIES.findIndex((c) => c.keys.includes("outside_cwd_allowlist"));
+    const idx = CATEGORIES.findIndex((c) => c.keys.includes("dangerous_command_allowlist"));
     assert.ok(idx >= 0);
 
     const projItem = buildCategoryItems(idx, projectDir, "project", mockTheme).find(
-      (i) => i.id === "outside_cwd_allowlist",
+      (i) => i.id === "dangerous_command_allowlist",
     )!;
     assert.deepEqual([projItem.source, projItem.currentValue], ["P+G", "2 entries"]);
 
     const globItem = buildCategoryItems(idx, projectDir, "global", mockTheme).find(
-      (i) => i.id === "outside_cwd_allowlist",
+      (i) => i.id === "dangerous_command_allowlist",
     )!;
     assert.deepEqual([globItem.source, globItem.currentValue], ["G", "1 entry"]);
   });

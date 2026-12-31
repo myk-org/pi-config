@@ -124,9 +124,6 @@ describe("browser-ops settings", () => {
   const securitySettingCases: Array<{ key: string; valid: unknown; invalid: unknown }> = [
     { key: "dangerous_command_allowlist", valid: ["git push --force"], invalid: "not-a-list" },
     { key: "restricted_folders", valid: ["secrets/prod"], invalid: 123 },
-    { key: "outside_cwd_access", valid: "deny", invalid: "bogus" },
-    { key: "outside_cwd_allowlist", valid: ["/opt/shared"], invalid: { bad: true } },
-    { key: "outside_symlinks_cwd_allowlist", valid: [".pi/skills/demo -> /opt/demo"], invalid: 42 },
     {
       key: "tool_permissions",
       valid: { "mcp__*": "ask", fetch_content: { "*": "ask", "github.com": "allow" } },

@@ -439,30 +439,6 @@
     "default": {},
     "group": "Permissions & Security"
   },
-  "outside_cwd_access": {
-    "description": "Control access to paths outside the current working directory (cwd): allow (unrestricted, default), ask (prompt on outside paths), or deny (block outside paths). Enforced at the tool layer across read/write/edit/grep/find/ls, explicit bash paths, subagent, and coms_peer_spawn on all platforms; opaque scripts are not kernel-contained (opt into `coms_peer_sandbox: \"podman\"` for OS-level container isolation; `coms_peer_spawn` launches a native host process by default). Global-vs-project precedence is most-restrictive-wins (deny > ask > allow)",
-    "type": "string",
-    "enum": [
-      "allow",
-      "ask",
-      "deny"
-    ],
-    "env": "PI_OUTSIDE_CWD_ACCESS",
-    "default": "allow",
-    "group": "Permissions & Security"
-  },
-  "outside_cwd_allowlist": {
-    "description": "Explicit external paths/directories outside cwd allowed under outside_cwd_access (global always applies; project applies only when untracked; agent-edit protected)",
-    "type": "string_list",
-    "default": [],
-    "group": "Permissions & Security"
-  },
-  "outside_symlinks_cwd_allowlist": {
-    "description": "Allowlisted symlinks inside cwd whose targets point outside cwd (supports '<symlink-path>' or target-pinned '<symlink-path> -> <target>'; global always applies; project applies only when untracked; agent-edit protected)",
-    "type": "string_list",
-    "default": [],
-    "group": "Permissions & Security"
-  },
   "restricted_folders": {
     "description": "Folder paths requiring explicit user approval before read, write, edit, search, or bash cwd access (symlink-resolved, boundary-safe; agent-edit protected)",
     "type": "string_list",

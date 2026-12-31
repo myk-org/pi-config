@@ -1118,13 +1118,7 @@ def _extract_file_value(source: dict[str, Any], key: str, meta: dict[str, Any]) 
     return value
 
 
-_OUTSIDE_CWD_MODE_RANK: dict[str, int] = {"allow": 0, "ask": 1, "deny": 2}
-
-_TRUST_GATED_UNION_LIST_KEYS: frozenset[str] = frozenset({
-    "outside_cwd_allowlist",
-    "outside_symlinks_cwd_allowlist",
-    "dangerous_command_allowlist",
-})
+_TRUST_GATED_UNION_LIST_KEYS: frozenset[str] = frozenset({"dangerous_command_allowlist"})
 _UNCONDITIONAL_UNION_LIST_KEYS: frozenset[str] = frozenset({"restricted_folders"})
 _UNIONED_SECURITY_LIST_KEYS: frozenset[str] = _TRUST_GATED_UNION_LIST_KEYS | _UNCONDITIONAL_UNION_LIST_KEYS
 
@@ -1201,7 +1195,7 @@ def _is_repo_project_trusted(ctx: _SettingsContext) -> bool:
 
 
 def _resolve_unioned_security_list(key: str, ctx: _SettingsContext) -> list[str]:
-    """Resolve one of the 4 unioned security `string_list` keys (matching TS `resolveUnionedSecurityList`)."""
+    """Resolve a unioned security `string_list` key (matching TS `resolveUnionedSecurityList`)."""
     trim = key != "dangerous_command_allowlist"
     global_entries = _extract_string_list_entries(ctx.global_settings.get(key), trim=trim)
     raw_project_entries = _extract_string_list_entries(ctx.repo_project.get(key), trim=trim)
@@ -1235,62 +1229,13 @@ def _resolve_unioned_security_list(key: str, ctx: _SettingsContext) -> list[str]
     return combined
 
 
-def _resolve_outside_cwd_access(ctx: _SettingsContext) -> str:
-    """Resolve `outside_cwd_access` using most-restrictive-wins precedence (deny > ask > allow)."""
-    meta = SETTINGS_KEYS["outside_cwd_access"]
-    env_val = _resolve_env("outside_cwd_access", meta)
-    if isinstance(env_val, str) and env_val in _OUTSIDE_CWD_MODE_RANK:
-        effective = env_val
-    else:
-        global_val = _extract_file_value(ctx.global_settings, "outside_cwd_access", meta)
-        g_mode = global_val if isinstance(global_val, str) and global_val in _OUTSIDE_CWD_MODE_RANK else "allow"
-        p_mode = "allow"
-        winning_path: Path | None = None
-        winning_idx = -1
-        for idx, (layer_path, layer_dict) in enumerate(ctx.project_layers):
-            layer_val = _extract_file_value(layer_dict, "outside_cwd_access", meta)
-            if not (isinstance(layer_val, str) and layer_val in _OUTSIDE_CWD_MODE_RANK):
-                continue
-            if winning_idx == -1 or _OUTSIDE_CWD_MODE_RANK[layer_val] > _OUTSIDE_CWD_MODE_RANK[p_mode]:
-                p_mode = layer_val
-                winning_path = layer_path
-                winning_idx = idx
-        global_wins = (
-            isinstance(global_val, str)
-            and global_val in _OUTSIDE_CWD_MODE_RANK
-            and global_val != "allow"
-            and _OUTSIDE_CWD_MODE_RANK[g_mode] >= _OUTSIDE_CWD_MODE_RANK[p_mode]
-        )
-        if not global_wins and winning_idx > 0 and winning_path is not None:
-            log.debug(
-                "setting_inherited_from_ancestor key=outside_cwd_access cwd=%s inherited_from=%s",
-                ctx.root,
-                winning_path,
-            )
-        effective = g_mode if _OUTSIDE_CWD_MODE_RANK[g_mode] >= _OUTSIDE_CWD_MODE_RANK[p_mode] else p_mode
-    if os.environ.get("PI_SUBAGENT_CHILD") == "1" or os.environ.get("PI_COMS_SUPERVISED_PEER") == "1":
-        inherited = (os.environ.get("PI_CWD_BOUNDARY_MODE") or "").strip().lower()
-        if (
-            inherited in _OUTSIDE_CWD_MODE_RANK
-            and _OUTSIDE_CWD_MODE_RANK[inherited] > _OUTSIDE_CWD_MODE_RANK[effective]
-        ):
-            effective = inherited
-    return effective
-
-
 def _resolve_key(key: str, ctx: _SettingsContext) -> SettingValue:
     """Resolve one setting: project (with bounded ancestors, skipped for global_only) → env → global → default.
 
-    Special cases:
-    - `outside_cwd_access` uses most-restrictive-wins (`deny > ask > allow`) so a project
-      setting can never weaken a stricter global, ancestor, or env restriction.
-    - Unioned security `string_list` keys (`outside_cwd_allowlist`,
-      `outside_symlinks_cwd_allowlist`, `dangerous_command_allowlist`, `restricted_folders`)
-      union global + immediate repo-root project entries (trust-gated for the 3 allowlists,
-      unconditional for `restricted_folders`).
+    Special case: unioned security `string_list` keys (`dangerous_command_allowlist`, `restricted_folders`)
+    union global + immediate repo-root project entries (trust-gated for `dangerous_command_allowlist`,
+    unconditional for `restricted_folders`).
     """
-    if key == "outside_cwd_access":
-        return _resolve_outside_cwd_access(ctx)
     if key in _UNIONED_SECURITY_LIST_KEYS:
         return _resolve_unioned_security_list(key, ctx)
 

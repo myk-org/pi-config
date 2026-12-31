@@ -541,8 +541,8 @@ export default function (pi: ExtensionAPI) {
   // (issue #2068 E2E: direct `git push` never surfaced "read skill before publishing").
   const mandatorySkills = registerMandatorySkills(pi);
   const enforcement = registerEnforcement(pi, IN_CONTAINER, { obfuscateToolResult: secretObfuscation.obfuscateToolResult });
-  // Read tracking must run AFTER enforcement's tool_result hook so a rejected pinned-skill
-  // read (isError replacement) never unlocks the gate.
+  // Read tracking must run AFTER enforcement's tool_result hook so a result that
+  // enforcement turned into an error never unlocks the gate.
   mandatorySkills.registerSkillReadTracking();
   // A rejected-before-run tool call must force a retry, not end the turn silently.
   registerToolArgGuard(pi);

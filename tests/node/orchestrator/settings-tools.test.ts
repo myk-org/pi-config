@@ -609,16 +609,12 @@ describe("unioned security lists & P+G source (#1866)", () => {
     rmSync(globalDir, { recursive: true, force: true });
   });
 
-  it("unions global + untracked project entries as P+G with set_in [project, global] for all four security lists", async () => {
+  it("unions global + untracked project entries as P+G with set_in [project, global] for both security lists", async () => {
     const globalVals: Record<string, string[]> = {
-      outside_cwd_allowlist: ["/srv/shared", "/srv/global-a"],
-      outside_symlinks_cwd_allowlist: ["/sym/shared", "/sym/global-a"],
       dangerous_command_allowlist: ["sudo global-*"],
       restricted_folders: ["/rf/shared", "/rf/global-a"],
     };
     const projectVals: Record<string, string[]> = {
-      outside_cwd_allowlist: ["/srv/shared", "/srv/project-x"],
-      outside_symlinks_cwd_allowlist: ["/sym/shared", "/sym/project-x"],
       dangerous_command_allowlist: ["sudo project-*", "sudo global-*"],
       restricted_folders: ["/rf/shared", "/rf/project-x"],
     };
@@ -648,14 +644,10 @@ describe("unioned security lists & P+G source (#1866)", () => {
 
   it("excludes TRACKED project allowlist entries from effective while restricted_folders stays unioned", async () => {
     const projectVals = {
-      outside_cwd_allowlist: ["/srv/project-x"],
-      outside_symlinks_cwd_allowlist: ["/sym/project-x"],
       dangerous_command_allowlist: ["sudo project-*"],
       restricted_folders: ["/rf/project-x"],
     };
-    // Global sets two of the three trust-gated lists (NOT outside_cwd_allowlist) + restricted_folders.
     writeGlobal({
-      outside_symlinks_cwd_allowlist: ["/sym/global-a"],
       dangerous_command_allowlist: ["sudo global-*"],
       restricted_folders: ["/rf/global-a"],
     });
@@ -668,24 +660,22 @@ describe("unioned security lists & P+G source (#1866)", () => {
     const tool = tools.get("settings_get");
 
     // Trust-gated list with global set -> source G, effective = global only, scopes.project keeps file value
-    for (const key of ["outside_symlinks_cwd_allowlist", "dangerous_command_allowlist"] as const) {
-      const entry = JSON.parse(
-        (await tool.execute(`t-${key}`, { key }, undefined, undefined, { cwd: projectDir })).content[0].text,
-      ).setting;
-      assert.equal(entry.source, "G", `${key} source`);
-      const globalEntries = key === "outside_symlinks_cwd_allowlist" ? ["/sym/global-a"] : ["sudo global-*"];
-      assert.deepEqual(entry.effective, globalEntries, `${key} effective`);
-      assert.deepEqual(entry.scopes.project, projectVals[key], `${key} scopes.project still reflects file value`);
-      assert.ok(entry.set_in.includes("project"), `${key} set_in includes project`);
-    }
+    const readAllowlist = async () => JSON.parse(
+      (await tool.execute("t-dca", { key: "dangerous_command_allowlist" }, undefined, undefined, { cwd: projectDir })).content[0].text,
+    ).setting;
+    const withGlobal = await readAllowlist();
+    assert.equal(withGlobal.source, "G");
+    assert.deepEqual(withGlobal.effective, ["sudo global-*"]);
+    assert.deepEqual(withGlobal.scopes.project, projectVals.dangerous_command_allowlist, "scopes.project still reflects file value");
+    assert.ok(withGlobal.set_in.includes("project"));
 
     // Trust-gated list with global unset -> source D, effective empty
-    const oca = JSON.parse(
-      (await tool.execute("t-oca", { key: "outside_cwd_allowlist" }, undefined, undefined, { cwd: projectDir })).content[0].text,
-    ).setting;
-    assert.equal(oca.source, "D");
-    assert.deepEqual(oca.effective, []);
-    assert.deepEqual(oca.scopes.project, ["/srv/project-x"]);
+    writeGlobal({ restricted_folders: ["/rf/global-a"] });
+    clearSettingsCache();
+    const withoutGlobal = await readAllowlist();
+    assert.equal(withoutGlobal.source, "D");
+    assert.deepEqual(withoutGlobal.effective, []);
+    assert.deepEqual(withoutGlobal.scopes.project, ["sudo project-*"]);
 
     // restricted_folders unions unconditionally even when the project file is tracked
     const rf = JSON.parse(
@@ -712,8 +702,6 @@ describe("unioned security lists & P+G source (#1866)", () => {
 
   it("does not inherit the parent repo's allowlists or restricted_folders into a nested git repo", () => {
     writeProject({
-      outside_cwd_allowlist: ["/srv/project-x"],
-      outside_symlinks_cwd_allowlist: ["/sym/project-x"],
       dangerous_command_allowlist: ["sudo project-*"],
       restricted_folders: ["/rf/project-x"],
       dco: true,
@@ -728,12 +716,10 @@ describe("unioned security lists & P+G source (#1866)", () => {
     const layers = getEffectiveSettingsLayers(nestedDir);
     assert.equal(layers.project.dco, true);
     // ...but repo-anchored security lists never leak from the parent repo.
-    assert.equal(layers.project.outside_cwd_allowlist, undefined);
-    assert.equal(layers.project.outside_symlinks_cwd_allowlist, undefined);
     assert.equal(layers.project.dangerous_command_allowlist, undefined);
     assert.equal(layers.project.restricted_folders, undefined);
 
-    for (const key of ["outside_cwd_allowlist", "restricted_folders"] as const) {
+    for (const key of ["dangerous_command_allowlist", "restricted_folders"] as const) {
       const entry = buildSettingBreakdown(nestedDir, key)!;
       assert.equal(entry.source, "D", `${key} source`);
       assert.deepEqual(entry.effective, [], `${key} effective`);
@@ -741,46 +727,46 @@ describe("unioned security lists & P+G source (#1866)", () => {
     }
   });
 
-  it("settings_set on global outside_cwd_allowlist reports unioned effective and P+G source while untracked project also defines it (#1866)", async () => {
-    writeProject({ outside_cwd_allowlist: ["/srv/project-x"] });
+  it("settings_set on global dangerous_command_allowlist reports unioned effective and P+G source while untracked project also defines it (#1866)", async () => {
+    writeProject({ dangerous_command_allowlist: ["sudo project-x"] });
     const { tools } = createToolHarness();
     const tool = tools.get("settings_set");
     const approveCtx = { cwd: projectDir, hasUI: true, mode: "tui", ui: { select: async () => SETTINGS_APPROVAL_APPROVE } };
 
     // Reset no-op on an unset global key returns the unioned breakdown (project-only so far)
     const noop = JSON.parse(
-      (await tool.execute("u-noop", { action: "reset", key: "outside_cwd_allowlist", scope: "global" }, undefined, undefined, approveCtx)).content[0].text,
+      (await tool.execute("u-noop", { action: "reset", key: "dangerous_command_allowlist", scope: "global" }, undefined, undefined, approveCtx)).content[0].text,
     );
     assert.equal(noop.ok, true);
     assert.equal(noop.changed, false);
     assert.equal(noop.source, "P");
-    assert.deepEqual(noop.effective, ["/srv/project-x"]);
+    assert.deepEqual(noop.effective, ["sudo project-x"]);
 
     // Updating global returns the unioned effective array with P+G source
     const set = JSON.parse(
-      (await tool.execute("u-set", { action: "set", key: "outside_cwd_allowlist", scope: "global", value: ["/srv/global-y"] }, undefined, undefined, approveCtx)).content[0].text,
+      (await tool.execute("u-set", { action: "set", key: "dangerous_command_allowlist", scope: "global", value: ["sudo global-y"] }, undefined, undefined, approveCtx)).content[0].text,
     );
     assert.equal(set.ok, true);
     assert.equal(set.source, "P+G");
-    assert.deepEqual(set.effective, ["/srv/global-y", "/srv/project-x"]);
+    assert.deepEqual(set.effective, ["sudo global-y", "sudo project-x"]);
     assert.deepEqual(
-      JSON.parse(readFileSync(globalSettingsFile, "utf8")).outside_cwd_allowlist,
-      ["/srv/global-y"],
+      JSON.parse(readFileSync(globalSettingsFile, "utf8")).dangerous_command_allowlist,
+      ["sudo global-y"],
     );
 
     // Resetting the project key falls back to the global-only union, and a second reset is a no-op
     const reset = JSON.parse(
-      (await tool.execute("u-reset", { action: "reset", key: "outside_cwd_allowlist", scope: "project" }, undefined, undefined, approveCtx)).content[0].text,
+      (await tool.execute("u-reset", { action: "reset", key: "dangerous_command_allowlist", scope: "project" }, undefined, undefined, approveCtx)).content[0].text,
     );
     assert.equal(reset.ok, true);
     assert.equal(reset.source, "G");
-    assert.deepEqual(reset.effective, ["/srv/global-y"]);
+    assert.deepEqual(reset.effective, ["sudo global-y"]);
     const noop2 = JSON.parse(
-      (await tool.execute("u-noop2", { action: "reset", key: "outside_cwd_allowlist", scope: "project" }, undefined, undefined, approveCtx)).content[0].text,
+      (await tool.execute("u-noop2", { action: "reset", key: "dangerous_command_allowlist", scope: "project" }, undefined, undefined, approveCtx)).content[0].text,
     );
     assert.equal(noop2.changed, false);
     assert.equal(noop2.source, "G");
-    assert.deepEqual(noop2.effective, ["/srv/global-y"]);
+    assert.deepEqual(noop2.effective, ["sudo global-y"]);
   });
 
   it("preserves pinned monotonic restricted_folders floor in buildSettingBreakdown after external unattested shrink", () => {

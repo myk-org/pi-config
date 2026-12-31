@@ -80,7 +80,7 @@ Declares what is actually code-enforced versus prompt-only. A tier is about
   exit/abort/phantom/timeout/kill/shutdown, scrubbed from inherited env in `buildSubagentChildSpec`,
   and stripped from child `process.env` into closure memory on adapter init so LLM `bash`
   subprocesses never inherit credentials. Subagent `enforcement.ts` security prompts (`bash`
-  dangerous commands, `outside_cwd_access`, `restricted_folders`, `tool_permissions`) forward to the
+  dangerous commands, `restricted_folders`, `tool_permissions`) forward to the
   parent's `bridgedUi.select(..., { blockedKind: "permission" })` through a FIFO queue showing child
   `agent`, `mode`, and `cwd`, re-checking live `hasInteractiveTui` and `getAfkState` both before and
   after prompting, and returning parent AFK deferral notes. Bridge setup errors degrade cleanly to
@@ -89,7 +89,7 @@ Declares what is actually code-enforced versus prompt-only. A tier is about
 - Remote script exec blocks (`remote_script_exec` in Stage B `bash-decision-stage.ts`, with deterministic static
   fallback `checkRemoteExecBlock` in `bash-policy.ts` via `evaluateBashStageBStatic` when `decision_model_enabled: false`
   or on decision-model error/timeout/malformed answer): when `decision_model_enabled: true`, the Stage B decision model
-  verdict for `remote_script_exec` is authoritative on success (matching `outside_cwd`, `dangerous_command`, and
+  verdict for `remote_script_exec` is authoritative on success (matching `dangerous_command` and
   `settings_or_restricted` so static regexes never override semantic classification; honest limit: an adversarial or
   erroneous model miss at `p < 0.5` is not second-guessed by the static regex path). When running static
   `checkRemoteExecBlock`, blocks `curl \| bash`, `eval $(curl)`, nested `$(bash -c "$(curl)")`, shell-executed
@@ -102,21 +102,13 @@ Declares what is actually code-enforced versus prompt-only. A tier is about
   `bun -e/-p`, `deno eval`) when the inline code is statically free of dynamic-execution or process-spawn constructs
   (still blocking bare stdin execution, `sudo`, shell pipes, process substitutions, and inline `eval`/`exec`/`Function`/
   `vm`/`subprocess`/`child_process`/backtick/pipe-`open` bypasses)
-- Working-directory boundary (`outside_cwd_access`, `outside_cwd_allowlist`, `outside_symlinks_cwd_allowlist`
-  in `cwd-boundary.ts`, wired through `enforcement.ts`, `bash-decision-stage.ts`, and `subagent-child-spec.ts`): governed by
-  `outside_cwd_access` (`"allow"` default, `"ask"`, `"deny"`, env `PI_OUTSIDE_CWD_ACCESS`; most-restrictive-wins
-  `deny > ask > allow` between global and project layers; all three keys are agent-edit
-  protected, with project allowlists honored only when `.pi/pi-config-settings.json` is untracked).
-  Direct file/non-bash tools (`read`, `write`, `edit`, `grep`, `find`, `ls`, `subagent`, `coms_peer_spawn`, local-file
-  `fetch_content`) always run deterministic Stage-A `realpathSync` (`evaluateCwdBoundaryStageAForFileTools`).
-  `bash` tool calls run through `evaluateBashTwoStage` (`bash-decision-stage.ts`): Stage A always executes deterministic
-  0 ms mechanics (rewrites, HMAC-SHA256 SQLite grants, allowlists, exact protected-branch/conflict/storage guards, and
-  `buildEscapingSymlinkMap` + `augmentEscapingSymlinkMapForCommand` returning `inside_cwd: false` entries with `realpath`,
-  `dangling`, and `allowlist_mode`); Stage B runs static bash scanning when `decision_model_enabled: false` (default) or
-  one bundled 5-question decision call (`outside_cwd`, `dangerous_command`, `settings_or_restricted`,
-  `blocked_agent_routing`, `remote_script_exec`) when `decision_model_enabled: true`, with automatic fallback to static Stage B on any error
-  or timeout and `[decision-model: <provider>/<model>]` attribution on every approve/deny verdict. `secret-obfuscation.ts`
-  and `stream-loop-guard.ts` remain 100% local/static.
+- 2-stage `bash` checks (`evaluateBashTwoStage` in `bash-decision-stage.ts`): Stage A always executes deterministic
+  0 ms mechanics (rewrites, HMAC-SHA256 SQLite grants, allowlists, exact protected-branch/conflict/storage guards);
+  Stage B runs static bash scanning when `decision_model_enabled: false` (default) or one bundled 4-question decision
+  call (`dangerous_command`, `settings_or_restricted`, `blocked_agent_routing`, `remote_script_exec`) when
+  `decision_model_enabled: true`, with automatic fallback to static Stage B on any error or timeout and
+  `[decision-model: <provider>/<model>]` attribution on every approve/deny verdict. `secret-obfuscation.ts` and
+  `stream-loop-guard.ts` remain 100% local/static.
 - Indirect prompt-injection scanner (`untrusted-content.ts`): wraps external web/MCP/nested-`codemode` outputs in
   delimiter-neutralized `<untrusted_tool_result>` fences (`untrusted_tool_fencing`, default `true`). When
   `decision_model_enabled: true`, scans untrusted text with `prompt_injection` (`bool`/`noul`), injecting
@@ -125,7 +117,7 @@ Declares what is actually code-enforced versus prompt-only. A tier is about
   External scripts, `SKILL.md`, and `postinstall` hooks can also be pre-screened via `classifyExternalCodeRisk()`
   (`external-code-risk.ts`, 0–3 rubric) alongside — never replacing — full `security-auditor` reviews.
 - Unified settings-mutation authority (`extensions/orchestrator/settings-authority.ts`, wired across `settings-tui.ts`,
-  `settings-tools.ts`, `browser-ops.ts`, `pidash.ts`, `coms-wrapper.ts`, `cwd-boundary.ts`, `bash-policy.ts`,
+  `settings-tools.ts`, `browser-ops.ts`, `pidash.ts`, `coms-wrapper.ts`, `bash-policy.ts`,
   `pidash-server.ts`, `ws-hub/runtime-handler.ts`, and `ws-hub/machines-handler.ts`): low-level writers in
   `project-settings.ts` are unexported and single-sealed via `bindSettingsAuthorityWriters()` at module load; all
   runtime writes to `pi-config-settings.json` pass through `mutateSetting()` / `mutateSettingsTransaction()` with a
@@ -162,19 +154,11 @@ Declares what is actually code-enforced versus prompt-only. A tier is about
   cannot be told apart safely: put such test code in a file with the `write` tool. Honest limits: the check
   reads the code as text, so it misses a file name put together from parts of the name, a renamed function
   (`w = fs.writeFileSync`), `eval`, scripts that are already on disk, and other languages such as Perl and Ruby.
-- Working-directory boundary exemptions & limits:
-  Pi's own folders (`pi-own-paths.ts`) stay usable: global skills, agents, prompts and the project's memory for
-  reading and changing; logs, installed packages, extensions and the project's own sessions for reading and running
-  scripts. Skill and agent files an agent writes there act in later sessions of every project. Logins, settings and
-  other projects' sessions stay guarded. Enforcement is tool-layer + explicit `bash` path checks on all platforms — no
-  OS-level or kernel containment at this layer. Honest limits: opaque scripts/programs launched by
-  `bash` (anything whose effects aren't captured by explicit argument/path checks) are not
-  kernel-contained on the host — they can still write files outside `cwd` (including
-  `.pi/pi-config-settings.json` inside `cwd` or host files) or contact host daemons (D-Bus, Docker,
-  Podman) via default endpoints without naming an external path. For stronger OS-level isolation,
-  users must explicitly opt into `coms_peer_sandbox: "podman"` (`coms_peer_spawn` launches a
-  native host process by default), and even Podman peers retain writable mounts for the workspace,
-  shared `.pi/{memory,data}`, and peer coordination state.
+- No containment of `bash` on the host: opaque scripts and programs started by `bash` can write any file the user can
+  (including `.pi/pi-config-settings.json`) and contact host daemons (D-Bus, Docker, Podman). The checks only read
+  the text of the command. For OS-level isolation, users must explicitly opt into `coms_peer_sandbox: "podman"`
+  (`coms_peer_spawn` launches a native host process by default), and even Podman peers retain writable mounts for the
+  workspace, shared `.pi/{memory,data}`, and peer coordination state.
 - Runaway loop guards: blocking of open-ended `while`/`until` sleep loops and of very long sleeps in `bash-policy.ts`
   (`enforcement_loop_sleep_threshold_s` / `enforcement_sleep_threshold_s`, orchestrator only) and streaming
   repetition / missing-`<EOS>` hallucinated role-turn abort in `stream-loop-guard.ts`; repeated identical bash

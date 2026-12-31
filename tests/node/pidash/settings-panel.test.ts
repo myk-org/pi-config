@@ -121,27 +121,27 @@ describe("PiDash settings payload scope isolation (#1473)", () => {
     assert.equal(getCopyableSettingValue(snapKey, false), "true");
   });
 
-  it("unions global + untracked project outside_cwd_allowlist in project payload while global scope stays isolated (#1866)", () => {
+  it("unions global + untracked project dangerous_command_allowlist in project payload while global scope stays isolated (#1866)", () => {
     writeFileSync(
       join(globalDir, "pi-config-settings.json"),
-      JSON.stringify({ outside_cwd_allowlist: ["/srv/global-a"] }),
+      JSON.stringify({ dangerous_command_allowlist: ["/srv/global-a"] }),
       "utf8",
     );
     writeFileSync(
       join(projectDir, ".pi", "pi-config-settings.json"),
-      JSON.stringify({ outside_cwd_allowlist: ["/srv/project-x"] }),
+      JSON.stringify({ dangerous_command_allowlist: ["/srv/project-x"] }),
       "utf8",
     );
     clearSettingsCache();
 
     const projPayload = buildSettingsPayload(projectDir, "project");
-    const projKey = projPayload.keys.find((k) => k.key === "outside_cwd_allowlist")!;
+    const projKey = projPayload.keys.find((k) => k.key === "dangerous_command_allowlist")!;
     assert.equal(projKey.source, "P+G");
     assert.deepEqual(projKey.effective, ["/srv/global-a", "/srv/project-x"]);
     assert.deepEqual(projKey.stored, ["/srv/project-x"], "stored stays strictly scoped to the project file");
 
     const globalPayload = buildSettingsPayload(projectDir, "global");
-    const globKey = globalPayload.keys.find((k) => k.key === "outside_cwd_allowlist")!;
+    const globKey = globalPayload.keys.find((k) => k.key === "dangerous_command_allowlist")!;
     assert.equal(globKey.source, "G");
     assert.deepEqual(globKey.effective, ["/srv/global-a"]);
     assert.deepEqual(globKey.stored, ["/srv/global-a"]);
@@ -856,14 +856,14 @@ describe("PiDash SettingsPanel global_only parity (#1491)", () => {
           group: "Security",
         },
         {
-          key: "outside_cwd_access",
+          key: "enforce_agent_routing",
           type: "string",
-          enum: ["allow", "ask", "deny"],
-          default: "allow",
-          stored: "ask",
-          effective: "ask",
+          enum: ["off", "overrides", "all"],
+          default: "overrides",
+          stored: "all",
+          effective: "all",
           source: scope === "project" ? "P" : "G",
-          description: "Control access to paths outside cwd",
+          description: "Block test commands the orchestrator runs itself",
           group: "Security",
         },
         {
@@ -972,16 +972,16 @@ describe("PiDash SettingsPanel global_only parity (#1491)", () => {
     assert.ok(copyBtn && !copyBtn.hasAttribute("disabled"));
   });
 
-  it("updates outside_cwd_access enum in Project scope (#1854)", async () => {
+  it("updates enforce_agent_routing enum in Project scope (#1854)", async () => {
     const view = await mountWithPayload(securitySettingsPayload("project"));
     const enumSelect = elements(view.container, "select").find(
-      (el) => el.getAttribute("aria-label") === "outside_cwd_access",
+      (el) => el.getAttribute("aria-label") === "enforce_agent_routing",
     ) as HTMLSelectElement | undefined;
     assert.ok(enumSelect && !enumSelect.hasAttribute("disabled"));
-    await act(async () => { triggerReactChange(enumSelect!, "deny"); });
+    await act(async () => { triggerReactChange(enumSelect!, "off"); });
     assert.deepEqual(view.sent.at(-1), {
       command: "settings-set",
-      extra: { scope: "project", key: "outside_cwd_access", value: "deny" },
+      extra: { scope: "project", key: "enforce_agent_routing", value: "off" },
     });
   });
 
@@ -1300,13 +1300,13 @@ describe("PiDash SettingsPanel global_only parity (#1491)", () => {
       settingsPath: scope === "project" ? "/repo/.pi/pi-config-settings.json" : "/home/.pi/pi-config-settings.json",
       keys: [
         {
-          key: "outside_cwd_allowlist",
+          key: "dangerous_command_allowlist",
           type: "string_list",
           default: [],
           stored: scope === "project" ? ["/srv/project-x"] : ["/srv/global-a"],
           effective: scope === "project" ? ["/srv/global-a", "/srv/project-x"] : ["/srv/global-a"],
           source: scope === "project" ? "P+G" : "G",
-          description: "Explicit external paths allowed outside cwd",
+          description: "Dangerous commands that need no question",
           group: "Enforcement",
         },
       ],
@@ -1317,7 +1317,7 @@ describe("PiDash SettingsPanel global_only parity (#1491)", () => {
     assert.ok(badge, "the source badge must render");
     assert.equal(badge!.getAttribute("title"), "Unioned project + global setting");
     const summary = elements(view.container, "span").find(
-      (el) => el.getAttribute("data-testid") === "effective-union-outside_cwd_allowlist",
+      (el) => el.getAttribute("data-testid") === "effective-union-dangerous_command_allowlist",
     );
     assert.ok(summary, "effective-union summary must render for P+G rows");
     assert.match(summary!.textContent!, /effective \(2\)/);
@@ -1336,7 +1336,7 @@ describe("PiDash SettingsPanel global_only parity (#1491)", () => {
     );
     assert.equal(
       elements(view.container, "span").some(
-        (el) => el.getAttribute("data-testid") === "effective-union-outside_cwd_allowlist",
+        (el) => el.getAttribute("data-testid") === "effective-union-dangerous_command_allowlist",
       ),
       false,
       "global scope must not render the effective-union summary",

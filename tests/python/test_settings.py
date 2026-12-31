@@ -43,8 +43,6 @@ def _isolated_settings(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     monkeypatch.setattr(Path, "home", lambda: home)
     for env_name in ENV_BY_KEY.values():
         monkeypatch.delenv(env_name, raising=False)
-    for boundary_env in ("PI_CWD_BOUNDARY_MODE", "PI_CWD_BOUNDARY_ROOT"):
-        monkeypatch.delenv(boundary_env, raising=False)
     return repo
 
 
@@ -1180,30 +1178,6 @@ def test_agent_overrides_supports_independent_e2e_testing_specialists(_isolated_
     assert get_setting("agent_overrides", cwd=_isolated_settings) == overrides
 
 
-def test_outside_cwd_access_uses_most_restrictive_wins_precedence(
-    _isolated_settings: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    monkeypatch.delenv("PI_OUTSIDE_CWD_ACCESS", raising=False)
-    monkeypatch.delenv("PI_CWD_BOUNDARY_MODE", raising=False)
-    monkeypatch.delenv("PI_SUBAGENT_CHILD", raising=False)
-    global_pi = Path.home() / ".pi"
-    global_pi.mkdir(exist_ok=True)
-    global_file = global_pi / "pi-config-settings.json"
-
-    global_file.write_text(json.dumps({"outside_cwd_access": "deny"}), encoding="utf-8")
-    _write_project_setting(_isolated_settings, "outside_cwd_access", "allow")
-    assert get_setting("outside_cwd_access", cwd=_isolated_settings) == "deny"
-
-    global_file.write_text(json.dumps({"outside_cwd_access": "ask"}), encoding="utf-8")
-    _write_project_setting(_isolated_settings, "outside_cwd_access", "allow")
-    assert get_setting("outside_cwd_access", cwd=_isolated_settings) == "ask"
-
-    global_file.write_text(json.dumps({"outside_cwd_access": "allow"}), encoding="utf-8")
-    _write_project_setting(_isolated_settings, "outside_cwd_access", "deny")
-    assert get_setting("outside_cwd_access", cwd=_isolated_settings) == "deny"
-
-
 def test_statuspage_refresh_interval_minutes_validation(
     _isolated_settings: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -1285,8 +1259,6 @@ def _nested_settings(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     for env_name in ENV_BY_KEY.values():
         monkeypatch.delenv(env_name, raising=False)
     for extra in (
-        "PI_CWD_BOUNDARY_MODE",
-        "PI_CWD_BOUNDARY_ROOT",
         "PI_SUBAGENT_CHILD",
         "PI_COMS_SUPERVISED_PEER",
         "GIT_CEILING_DIRECTORIES",
@@ -1372,31 +1344,6 @@ def test_nested_repo_explicit_false_overrides_parent_true(_nested_settings: Path
     _init_repo(nested)
     _write_project_settings(nested, {"allow_push_to_protected_branches": False})
     assert get_setting("allow_push_to_protected_branches", cwd=nested) is False
-
-
-def test_nested_repo_outside_cwd_access_most_restrictive_wins(_nested_settings: Path) -> None:
-    grandparent = _nested_settings / "grandparent"
-    _init_repo(grandparent)
-    _write_project_settings(grandparent, {"outside_cwd_access": "deny"})
-    parent = grandparent / "parent"
-    _init_repo(parent)
-    _write_project_settings(parent, {"outside_cwd_access": "ask"})
-    nested = parent / "nested"
-    _init_repo(nested)
-    _write_project_settings(nested, {"outside_cwd_access": "allow"})
-    assert get_setting("outside_cwd_access", cwd=nested) == "deny"
-
-    # Global "deny" beats weaker ancestor layers "ask"/"allow"
-    global_pi = Path.home() / ".pi"
-    global_pi.mkdir(parents=True, exist_ok=True)
-    (global_pi / "pi-config-settings.json").write_text(json.dumps({"outside_cwd_access": "deny"}), encoding="utf-8")
-    parent2 = _nested_settings / "parent2"
-    _init_repo(parent2)
-    _write_project_settings(parent2, {"outside_cwd_access": "ask"})
-    nested2 = parent2 / "nested"
-    _init_repo(nested2)
-    _write_project_settings(nested2, {"outside_cwd_access": "allow"})
-    assert get_setting("outside_cwd_access", cwd=nested2) == "deny"
 
 
 def test_nested_repo_ignores_global_only_keys_in_ancestors(_nested_settings: Path) -> None:
@@ -1863,27 +1810,21 @@ def test_ancestor_inheritance_emits_debug_log(
 ) -> None:
     parent = _nested_settings / "parent"
     _init_repo(parent)
-    _write_project_settings(parent, {"dco": True, "outside_cwd_access": "deny"})
+    _write_project_settings(parent, {"dco": True})
     nested = parent / "nested"
     _init_repo(nested)
 
     with caplog.at_level(logging.DEBUG, logger="myk_pi_tools.settings.commands"):
         assert get_setting("dco", cwd=nested) is True
-        assert get_setting("outside_cwd_access", cwd=nested) == "deny"
 
     messages = [r.getMessage() for r in caplog.records if r.levelno == logging.DEBUG]
     assert any("setting_inherited_from_ancestor key=dco" in m for m in messages)
-    assert any("setting_inherited_from_ancestor key=outside_cwd_access" in m for m in messages)
 
 
 # --- Issue #1866: unioned security lists (TS `resolveUnionedSecurityList` parity) ---
 
 _UNIONED_KEYS = tuple(sorted(_UNIONED_SECURITY_LIST_KEYS))
-_TRUST_GATED_KEYS = (
-    "outside_cwd_allowlist",
-    "outside_symlinks_cwd_allowlist",
-    "dangerous_command_allowlist",
-)
+_TRUST_GATED_KEYS = ("dangerous_command_allowlist",)
 
 
 def _clean_git_env() -> dict[str, str]:
@@ -1932,8 +1873,6 @@ def test_unioned_security_list_unions_global_then_untracked_project(
 @pytest.mark.parametrize(
     ("key", "expected"),
     [
-        ("outside_cwd_allowlist", ["/entry"]),
-        ("outside_symlinks_cwd_allowlist", ["/entry"]),
         ("restricted_folders", ["/entry"]),
         # dangerous_command_allowlist preserves raw entries: only truly empty strings are dropped.
         ("dangerous_command_allowlist", ["  /entry  ", "   "]),
@@ -1952,8 +1891,6 @@ def test_unioned_security_list_trims_all_but_dangerous_commands(
 @pytest.mark.parametrize(
     ("key", "expected"),
     [
-        ("outside_cwd_allowlist", ["/global-first", "/shared"]),
-        ("outside_symlinks_cwd_allowlist", ["/global-first", "/shared"]),
         ("dangerous_command_allowlist", ["/global-first", "/shared"]),
         # restricted_folders unions global + tracked project entries unconditionally.
         ("restricted_folders", ["/global-first", "/shared", "/project-only"]),

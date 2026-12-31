@@ -2,7 +2,10 @@ import assert from "node:assert/strict";
 import { afterEach, describe, it } from "node:test";
 import type { Api, AssistantMessage, AssistantMessageEvent, Message, Model, SimpleStreamOptions, Tool } from "@earendil-works/pi-ai";
 import { ClaudeSessions } from "../../../extensions/claude-sdk/stream.js";
+import { useMemoryFileSystem } from "../helpers/memory-file-system.js";
 import { createFakeClaude, type Reply } from "./fake-claude.js";
+
+useMemoryFileSystem();
 
 const model = {
   id: "claude-opus-5-6", name: "Opus", api: "claude-agent-sdk", provider: "claude-sdk", baseUrl: "", reasoning: true, input: ["text"],

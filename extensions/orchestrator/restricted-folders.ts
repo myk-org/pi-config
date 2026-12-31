@@ -1180,6 +1180,24 @@ export function matchRestrictedFolder(
   return null;
 }
 
+/**
+ * Does one of `targets` reach a restricted folder under another name than the configured one, because of a link? A
+ * decision model gets only the command and the configured names, so it cannot know that.
+ */
+export function reachesRestrictedFolderThroughLink(
+  targets: readonly ExtractedTarget[],
+  cwd: string,
+  folders: readonly string[],
+  homeDir = homedir(),
+): boolean {
+  return targets.some((target) => {
+    const match = matchRestrictedFolder(target.path, cwd, folders, target.isDirectoryHint, homeDir);
+    if (!match) return false;
+    const named = resolve(cwd, expandHomePath(target.path, homeDir));
+    return !isPathInsideFolder(named, resolve(cwd, expandHomePath(match.configuredFolder, homeDir)));
+  });
+}
+
 // ── Tool Target Extraction ─────────────────────────────────────────────────
 
 export interface ExtractedTarget {
@@ -1241,6 +1259,14 @@ function looksLikePathToken(token: string): boolean {
     token.startsWith("./") ||
     token.startsWith("../")
   );
+}
+
+function isLink(file: string): boolean {
+  try {
+    return lstatSync(file).isSymbolicLink();
+  } catch {
+    return false; // Most words of a command are no file, and some are too long to be one.
+  }
 }
 
 const NESTED_SHELL_NAMES = new Set(["sh", "bash", "zsh", "dash", "ksh", "ash"]);
@@ -1514,7 +1540,8 @@ function collectBashTargets(
 
       const unquoted = stripOuterQuotes(candidate);
       const varExpanded = expandKnownVars(unquoted, vars);
-      if (!looksLikePathToken(varExpanded)) continue;
+      // A plain word is a file name only when it is a link here: everything else in this folder is covered by the folder.
+      if (!looksLikePathToken(varExpanded) && !(canonicalFolders.length > 0 && isLink(resolve(activeCwd, varExpanded)))) continue;
 
       if (DYNAMIC_EXPANSION_RE.test(varExpanded)) {
         // Check whether the static prefix before the first expansion character could reach a restricted folder.

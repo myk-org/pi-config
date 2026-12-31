@@ -59,6 +59,8 @@ and `scripts/check-test-isolation.mjs`) so missing mocks can never touch real ho
    `homedir()` writes, unisolated child envs/git subprocesses, real-repo writes, `unguarded-process-kill`
    (`pkill`/`killall`), `unguarded-ws-hub-register` (`registerWsHub`/`wsHubExtension` lacking `stopProcessFn`
    and isolated `PI_WS_LOCKFILE`), and `real-reload-flag-write` (honoring `test-isolation-ok: <reason>`).
+   Folders in `IN_MEMORY_AREAS` must not go back to real files, programs or ports (`real-resource-in-memory-area`): use
+   `useMemoryFileSystem()`. Loading the sources under test from the repository, by import or `readFileSync`, is allowed.
 
 ## Packaging & Published-Install Invariants
 

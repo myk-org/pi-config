@@ -1923,7 +1923,7 @@ export const BASH_MANAGED_VAR_RE =
  * assignment or `for` header the caller is looking at is the only thing that can set it. Works on
  * text with quotes removed, so code inside `eval '...'`, functions and nested shells counts too.
  */
-export function isShellVarSetOnce(command: string, name: string): boolean {
+function isShellVarSetOnce(command: string, name: string): boolean {
   if (BASH_MANAGED_VAR_RE.test(name)) return false;
   const script = preprocessAnsiCQuotes(command);
   const plain = withoutQuoteMarks(script);
@@ -2150,7 +2150,7 @@ function matchMktempAssignment(script: string, start: number): RegExpExecArray |
  * skipped, so the uses must be harmless then: `$NAME` as a whole word, or `$NAME/file.ext`. A folder
  * change anywhere gives null, as the template may be relative.
  */
-export function mktempAssignment(script: string, start: number): { name: string; template: string; text: string } | null {
+function mktempAssignment(script: string, start: number): { name: string; template: string; text: string } | null {
   const m = matchMktempAssignment(script, start);
   if (!m || /(?:^|\/)\.\.(?:\/|$)/.test(m[4]!)) return null;
   const name = m[1]!;
@@ -2779,7 +2779,7 @@ export function stripHeredocBodiesPreservingOpeners(
  * Extract active `$(...)`, `<(...)`, `>(...)`, and backtick substitutions along
  * with their start offset in `initialText` while preserving inner quotes.
  */
-export function extractCommandSubstitutionsWithOffsets(
+function extractCommandSubstitutionsWithOffsets(
   initialText: string,
   initialHonorOuterQuotes = true,
 ): Array<{ text: string; offset: number }> {
@@ -2893,7 +2893,7 @@ export function extractCommandSubstitutionsPreservingQuotes(
  * shell keywords, env assignments, leading redirections, and transparent
  * wrappers (`command`, `env`, `sudo`, `nice`, `stdbuf`, `timeout`, `rtk`, etc.).
  */
-export function resolveWriteSegmentCommand(
+function resolveWriteSegmentCommand(
   initialTokens: string[],
 ): { tokens: string[]; idx: number; word: string } | null {
   let tokens = initialTokens;

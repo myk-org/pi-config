@@ -49,15 +49,10 @@ export type SettingsMutationChannel =
 
 export type SettingsRpcAuthChannel = "interactive_tui" | "pidash_browser_ui";
 
-export type AllowlistSettingKey =
-  | "dangerous_command_allowlist"
-  | "outside_cwd_allowlist"
-  | "outside_symlinks_cwd_allowlist";
+export type AllowlistSettingKey = "dangerous_command_allowlist";
 
 export const ALLOWLIST_SETTING_KEYS: ReadonlySet<string> = new Set<AllowlistSettingKey>([
   "dangerous_command_allowlist",
-  "outside_cwd_allowlist",
-  "outside_symlinks_cwd_allowlist",
 ]);
 
 export interface SettingsMutationProof {

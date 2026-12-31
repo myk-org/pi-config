@@ -447,15 +447,12 @@ __SHARED_THEME_CSS__
     color: var(--ok); font: 600 12px var(--mono); cursor: pointer;
   }
   .usage-refresh-btn:disabled { opacity: 0.6; cursor: wait; }
-  #refresh, #pidash-link, .auto-refresh-chip {
+  #refresh, .auto-refresh-chip {
     display: inline-flex; align-items: center; padding: 5px 10px; border-radius: 6px;
     font: 600 12px/1.25 var(--mono); white-space: nowrap; margin: 0;
   }
   #refresh {
     border: 1px solid color-mix(in srgb, var(--ok) 40%, transparent); background: var(--ok-soft); color: var(--ok); cursor: pointer;
-  }
-  #pidash-link {
-    border: 1px solid color-mix(in srgb, var(--info) 40%, transparent); background: var(--info-soft); color: var(--info); text-decoration: none;
   }
   .auto-refresh-chip {
     border: 1px solid var(--border); background: var(--surface-2); color: var(--text-3);
@@ -598,7 +595,6 @@ themeToggle.addEventListener("click", () => {
         <div class="meta" id="meta">__META__</div>
         <div class="meta-actions" id="status-meta-actions" style="display:flex;align-items:center;flex-wrap:wrap;gap:8px">
           <button id="refresh" title="Regenerate now">refresh now</button>
-          <a id="pidash-link" href="#" target="_blank" rel="noopener" style="display:none" title="Open PiDash web dashboard">PiDash ↗</a>
           <span id="auto-refresh-status" class="auto-refresh-chip" style="display:none" title="Automatic zero-LLM background refresh"></span>
         </div>
       </div>
@@ -1601,18 +1597,6 @@ function render(data) {
 
   const daemons = currentData.daemons || null;
   renderServices();
-  const pidashLink = document.getElementById("pidash-link");
-  if (pidashLink) {
-    const pd = daemons && daemons.pidash;
-    const pdUrl = pd && pd.running ? rewriteLoopbackDaemonUrl(pd.url, pd.port, pd.bind) : "";
-    if (pdUrl) {
-      const shownRepo = activeRepoEntry();
-      pidashLink.href = shownRepo && shownRepo.path ? `${pdUrl}/?worktree=${encodeURIComponent(shownRepo.path)}` : pdUrl;
-      pidashLink.style.display = "inline-flex";
-    } else {
-      pidashLink.style.display = "none";
-    }
-  }
 
   const qodoApproved = s.qodo_approved ?? prs.filter((p) => p.qodo_approved).length;
   const crApproved = prs.filter((p) => {
