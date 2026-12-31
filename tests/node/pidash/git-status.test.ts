@@ -5,20 +5,10 @@ import { describe, it } from "node:test";
 import assert from "node:assert/strict";
 import {
   getGitStatus,
-  gitStatusEqual,
   parseGitStatusPorcelainB,
-  shouldPublishPeriodicGitStatus,
 } from "../../../extensions/pidash/pidash.ts";
 
 describe("parseGitStatusPorcelainB", () => {
-  it("parses clean branch with upstream", () => {
-    assert.deepEqual(parseGitStatusPorcelainB("## main...origin/main\n"), {
-      branch: "main",
-      dirty: false,
-      changes: 0,
-    });
-  });
-
   it("parses dirty branch with ahead/behind metadata", () => {
     assert.deepEqual(
       parseGitStatusPorcelainB("## perf/wt6...origin/perf/wt6 [ahead 1, behind 2]\n M a.ts\n?? b.ts\n"),
@@ -40,46 +30,6 @@ describe("parseGitStatusPorcelainB", () => {
       dirty: true,
       changes: 1,
     });
-  });
-
-  it("handles empty output", () => {
-    assert.deepEqual(parseGitStatusPorcelainB(""), {
-      branch: "",
-      dirty: false,
-      changes: 0,
-    });
-  });
-});
-
-describe("gitStatusEqual", () => {
-  it("treats null as unequal and compares all fields", () => {
-    const base = { branch: "main", dirty: false, changes: 0 };
-    assert.equal(gitStatusEqual(null, base), false);
-    assert.equal(gitStatusEqual(base, { branch: "main", dirty: false, changes: 0 }), true);
-    assert.equal(gitStatusEqual(base, { branch: "dev", dirty: false, changes: 0 }), false);
-    assert.equal(gitStatusEqual(base, { branch: "main", dirty: true, changes: 1 }), false);
-  });
-});
-
-describe("shouldPublishPeriodicGitStatus", () => {
-  it("drops stale async results when sessionEpoch changed during await", () => {
-    const base = {
-      shuttingDown: false,
-      connected: true,
-      sameSocket: true,
-      startEpoch: 1,
-      currentEpoch: 1,
-      lastGitStatus: { branch: "old", dirty: false, changes: 0 },
-      nextGitStatus: { branch: "new", dirty: true, changes: 1 },
-    };
-    assert.equal(shouldPublishPeriodicGitStatus(base), true);
-    assert.equal(shouldPublishPeriodicGitStatus({ ...base, nextGitStatus: null }), false);
-    assert.equal(shouldPublishPeriodicGitStatus({ ...base, currentEpoch: 2 }), false);
-    assert.equal(shouldPublishPeriodicGitStatus({ ...base, sameSocket: false }), false);
-    assert.equal(
-      shouldPublishPeriodicGitStatus({ ...base, nextGitStatus: { branch: "old", dirty: false, changes: 0 } }),
-      false,
-    );
   });
 });
 

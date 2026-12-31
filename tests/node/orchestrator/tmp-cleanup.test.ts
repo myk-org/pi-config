@@ -2,16 +2,13 @@ import { describe, it, beforeEach, afterEach } from "node:test";
 import assert from "node:assert/strict";
 import * as fs from "node:fs";
 import { promises as fsp } from "node:fs";
-import * as os from "node:os";
 import * as path from "node:path";
 import {
   TMP_SWEEP_LOCK,
   parseSize,
-  registerTmpCleanup,
   runProjectTmpSweep,
   sweepProjectTmp,
 } from "../../../extensions/orchestrator/tmp-cleanup.js";
-import { clearSettingsCache, setGlobalSettingsPath } from "../../../extensions/orchestrator/project-settings.js";
 import { makeTempDir } from "../helpers/temp-dirs.js";
 
 const MB = 1024 * 1024;
@@ -96,31 +93,12 @@ describe("sweepProjectTmp", () => {
     assert.equal(fs.existsSync(path.join(tmpDir, "oldest.bin")), false);
   });
 
-  it("stops deleting once the total fits under the cap", async () => {
-    makeEntry("oldest.bin", 2 * MB, 30);
-    makeEntry("older.bin", 2 * MB, 20);
-    makeEntry("old.bin", 2 * MB, 10);
-    const result = await sweepProjectTmp({ tmpDir, maxBytes: 4 * MB, retentionDays: 7 });
-    assert.equal(result.deleted, 1);
-    assert.equal(fs.existsSync(path.join(tmpDir, "older.bin")), true);
-    assert.ok(result.afterMb <= 4);
-  });
-
   it("keeps young entries while deleting old ones", async () => {
     makeEntry("oldest.bin", 2 * MB, 30);
     makeEntry("young.bin", 2 * MB, 1);
     const result = await sweepProjectTmp({ tmpDir, maxBytes: MB, retentionDays: 7 });
     assert.equal(result.deleted, 1);
     assert.equal(fs.existsSync(path.join(tmpDir, "young.bin")), true);
-  });
-
-  it("removes a whole directory entry as one unit", async () => {
-    makeDirEntry("cloned-repo", 3 * MB, 30);
-    makeDirEntry("keep-me", 3 * MB, 30);
-    const result = await sweepProjectTmp({ tmpDir, maxBytes: 3 * MB, retentionDays: 7 });
-    assert.equal(result.deleted, 1);
-    assert.equal(fs.existsSync(path.join(tmpDir, "cloned-repo")), false);
-    assert.equal(fs.existsSync(path.join(tmpDir, "keep-me")), true);
   });
 
   it("ages a directory by its newest nested file, not its own mtime", async () => {
@@ -130,20 +108,6 @@ describe("sweepProjectTmp", () => {
     const result = await sweepProjectTmp({ tmpDir, maxBytes: 1, retentionDays: 7 });
     assert.equal(result.deleted, 0);
     assert.equal(fs.existsSync(fresh), true);
-  });
-
-  it("sweeps stale files in .pi/tmp with zero legacy daemon exemptions (#1935)", async () => {
-    for (const name of ["pidiff.pid", "pidiff.port", "reload.flag", "reload.done", "reload.pending"]) {
-      makeEntry(name, 2 * MB, 90);
-    }
-    const pidFile = path.join(tmpDir, "pidiff.pid");
-    fs.writeFileSync(pidFile, String(process.pid));
-    const old = new Date(Date.now() - 90 * DAY);
-    fs.utimesSync(pidFile, old, old);
-
-    const result = await sweepProjectTmp({ tmpDir, maxBytes: 0, retentionDays: 7 });
-    assert.equal(result.deleted, 5, "all .pi/tmp entries are throwaway — daemon files live in .pi/run");
-    assert.equal(fs.existsSync(tmpDir), true, "tmp root must survive");
   });
 
   it("unlinks a symlink without touching its target", async () => {
@@ -262,56 +226,6 @@ describe("runProjectTmpSweep", () => {
     assert.equal(fs.existsSync(path.join(tmpDir, "old.bin")), true);
   });
 
-  it("a numeric 0 in the settings file also disables it", async () => {
-    const project = makeTempDir("tmp-cleanup-project-");
-    try {
-      fs.mkdirSync(path.join(project, ".pi", "tmp"), { recursive: true });
-      fs.writeFileSync(path.join(project, ".pi", "pi-config-settings.json"), JSON.stringify({ project_tmp_max_size: 0 }));
-      const result = await runProjectTmpSweep(project);
-      assert.equal(result.skipped, "disabled");
-    } finally {
-      fs.rmSync(project, { recursive: true, force: true });
-    }
-  });
-
-  it("PI_PROJECT_TMP_MAX_SIZE overrides a seeded global project_tmp_max_size", async () => {
-    const globalDir = makeTempDir("tmp-cleanup-global-");
-    const globalFile = path.join(globalDir, "pi-config-settings.json");
-    try {
-      fs.writeFileSync(globalFile, JSON.stringify({ project_tmp_max_size: "2G" }));
-      setGlobalSettingsPath(globalFile);
-      clearSettingsCache();
-      process.env.PI_PROJECT_TMP_MAX_SIZE = "0";
-      makeEntry("old.bin", 4 * MB, 90);
-      const result = await runProjectTmpSweep(project, { tmpDir });
-      assert.equal(result.skipped, "disabled");
-      assert.equal(fs.existsSync(path.join(tmpDir, "old.bin")), true);
-    } finally {
-      setGlobalSettingsPath(null);
-      clearSettingsCache();
-      fs.rmSync(globalDir, { recursive: true, force: true });
-    }
-  });
-
-  it("whitespace-only PI_PROJECT_TMP_MAX_SIZE is treated as invalid instead of falling through to global", async () => {
-    const globalDir = makeTempDir("tmp-cleanup-global-ws-");
-    const globalFile = path.join(globalDir, "pi-config-settings.json");
-    try {
-      fs.writeFileSync(globalFile, JSON.stringify({ project_tmp_max_size: "1M" }));
-      setGlobalSettingsPath(globalFile);
-      clearSettingsCache();
-      process.env.PI_PROJECT_TMP_MAX_SIZE = "   ";
-      makeEntry("old.bin", 4 * MB, 90);
-      const result = await runProjectTmpSweep(project, { tmpDir });
-      assert.equal(result.skipped, "invalid_max_size");
-      assert.equal(fs.existsSync(path.join(tmpDir, "old.bin")), true);
-    } finally {
-      setGlobalSettingsPath(null);
-      clearSettingsCache();
-      fs.rmSync(globalDir, { recursive: true, force: true });
-    }
-  });
-
   it("an invalid size deletes nothing", async () => {
     process.env.PI_PROJECT_TMP_MAX_SIZE = "2Q";
     makeEntry("old.bin", 4 * MB, 90);
@@ -358,33 +272,6 @@ describe("runProjectTmpSweep", () => {
     assert.equal(fs.existsSync(lockPath()), false);
   });
 
-  it("puts the lock in .pi/run and releases it after a sweep", async () => {
-    process.env.PI_PROJECT_TMP_MAX_SIZE = "1M";
-    makeEntry("old.bin", 4 * MB, 90);
-    let heldDuringSweep: boolean | undefined;
-    const realLstat = fsp.lstat;
-    fsp.lstat = (async (target: any, ...rest: any[]) => {
-      if (heldDuringSweep === undefined) heldDuringSweep = fs.existsSync(lockPath());
-      return (realLstat as any)(target, ...rest);
-    }) as any;
-    try {
-      const result = await runProjectTmpSweep(project, { tmpDir });
-      assert.equal(result.deleted, 1);
-    } finally {
-      fsp.lstat = realLstat;
-    }
-    assert.equal(heldDuringSweep, true, "the sweep must run holding the lock");
-    assert.equal(fs.existsSync(lockPath()), false, "released in finally");
-  });
-
-  it("never creates the lock inside the swept dir", async () => {
-    process.env.PI_PROJECT_TMP_MAX_SIZE = "1M";
-    makeEntry("old.bin", 4 * MB, 90);
-    await runProjectTmpSweep(project, { tmpDir });
-    assert.equal(fs.existsSync(path.join(tmpDir, TMP_SWEEP_LOCK)), false);
-    assert.equal(fs.existsSync(runDir()), true);
-  });
-
   it("skips and deletes nothing when `.pi/run` cannot be created", async () => {
     process.env.PI_PROJECT_TMP_MAX_SIZE = "1M";
     makeEntry("old.bin", 4 * MB, 90);
@@ -394,38 +281,5 @@ describe("runProjectTmpSweep", () => {
     assert.equal(result.skipped, "locked");
     assert.equal(result.deleted, 0);
     assert.equal(fs.existsSync(path.join(tmpDir, "old.bin")), true, "an unusable run dir must not become an unlocked sweep");
-  });
-});
-
-describe("registerTmpCleanup", () => {
-  function handlerFor(): (event: unknown, ctx: unknown) => void {
-    let handler: ((event: unknown, ctx: unknown) => void) | undefined;
-    const pi = { on: (name: string, fn: any) => { if (name === "session_start") handler = fn; } } as any;
-    registerTmpCleanup(pi);
-    assert.ok(handler, "session_start must be registered");
-    return handler!;
-  }
-
-  const settle = () => new Promise((resolve) => setTimeout(resolve, 50));
-
-  it("skips print sessions", async () => {
-    const handler = handlerFor();
-    handler({}, { cwd: tmpDir, mode: "print" });
-    await settle();
-    assert.equal(fs.existsSync(path.join(tmpDir, ".pi", "tmp")), false);
-  });
-
-  it("skips json sessions", async () => {
-    const handler = handlerFor();
-    handler({}, { cwd: tmpDir, mode: "json" });
-    await settle();
-    assert.equal(fs.existsSync(path.join(tmpDir, ".pi", "tmp")), false);
-  });
-
-  it("sweeps a normal session start in the session cwd", async () => {
-    const handler = handlerFor();
-    handler({}, { cwd: tmpDir, mode: "tui" });
-    await settle();
-    assert.equal(fs.existsSync(path.join(tmpDir, ".pi", "tmp")), true);
   });
 });

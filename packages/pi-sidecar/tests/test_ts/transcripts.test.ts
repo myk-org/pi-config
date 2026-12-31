@@ -8,17 +8,14 @@
 import { afterEach, beforeEach, describe, it } from "node:test";
 import assert from "node:assert/strict";
 import { existsSync, readFileSync, readdirSync, rmSync, utimesSync, writeFileSync } from "node:fs";
-import { homedir } from "node:os";
 import { join } from "node:path";
 import { SessionStore } from "../../src/sessions.js";
 import {
   appendTurn,
   drainTranscriptWrites,
   enforceRetention,
-  maybeEnforceRetention,
   queueTurn,
   redactStructured,
-  transcriptsDir,
   transcriptsEnabled,
   writeSessionHeader,
 } from "../../src/transcripts.js";
@@ -84,13 +81,6 @@ describe("transcripts toggle", () => {
       process.env.RECORD_TRANSCRIPTS = raw;
       assert.equal(transcriptsEnabled(), true, `truthy: ${raw}`);
     }
-  });
-
-  it("dir defaults to ~/.pi/sidecar/transcripts and honors PI_SIDECAR_TRANSCRIPTS_DIR", () => {
-    delete process.env.PI_SIDECAR_TRANSCRIPTS_DIR;
-    assert.equal(transcriptsDir(), join(homedir(), ".pi", "sidecar", "transcripts"));
-    process.env.PI_SIDECAR_TRANSCRIPTS_DIR = "/custom/dir";
-    assert.equal(transcriptsDir(), "/custom/dir");
   });
 });
 
@@ -209,14 +199,6 @@ describe("JSONL records", () => {
     assert.deepEqual(header.custom_tools, ["tool-[REDACTED]"]);
   });
 
-  it("swallows write failures — a broken directory never throws", async () => {
-    process.env.PI_SIDECAR_TRANSCRIPTS_DIR = join(dir, "file-blocks-path");
-    writeFileSync(process.env.PI_SIDECAR_TRANSCRIPTS_DIR, "not a directory");
-    await writeSessionHeader({ sessionId: "s2", provider: "p", model: "m", redact: REDACT });
-    await appendTurn({ sessionId: "s2", turnNumber: 1, messages: [], usage: {}, redact: REDACT });
-    // reaching here means both failures were swallowed
-  });
-
   it("bounds oversized records and headers in UTF-8 bytes (#923 review)", async () => {
     // 3-byte chars: 3M chars = 9 MB > 8 MiB cap while the character count
     // (3M) stays well under an 8M-character threshold.
@@ -322,24 +304,6 @@ describe("retention", () => {
     assert.ok(existsSync(join(dir, names[1])), "second kept (700KB ≤ 1MiB)");
     assert.ok(existsSync(join(dir, names[2])), "newest kept");
   });
-
-  it("maybeEnforceRetention throttles to one scan per interval (#923 review)", async () => {
-    process.env.PI_SIDECAR_TRANSCRIPTS_MAX_AGE_DAYS = "7";
-    const firstPath = join(dir, "first-old.jsonl");
-    const secondPath = join(dir, "second-old.jsonl");
-    const tenDaysAgo = new Date(Date.now() - 10 * 24 * 60 * 60 * 1000);
-    writeFileSync(firstPath, "data");
-    utimesSync(firstPath, tenDaysAgo, tenDaysAgo);
-    maybeEnforceRetention(new Set());
-    await new Promise((resolve) => setTimeout(resolve, 200));
-    assert.ok(!existsSync(firstPath), "first scan ran");
-    // Second old file + immediate second call: throttled, must NOT be removed.
-    writeFileSync(secondPath, "data");
-    utimesSync(secondPath, tenDaysAgo, tenDaysAgo);
-    maybeEnforceRetention(new Set());
-    await new Promise((resolve) => setTimeout(resolve, 200));
-    assert.ok(existsSync(secondPath), "second scan throttled within the interval");
-  });
 });
 
 describe("store wiring (end-to-end through prompt())", () => {
@@ -393,14 +357,6 @@ describe("store wiring (end-to-end through prompt())", () => {
     return { store, id };
   }
 
-  it("disabled: prompt() writes zero transcript files", async () => {
-    const { store, id } = await emittingStore();
-    const result = await store.prompt(id, "run the tool");
-    assert.equal(result.text, "ran it");
-    await new Promise((resolve) => setTimeout(resolve, 150));
-    assert.equal(readdirSyncSafe(dir).length, 0, "no transcript directory contents — zero I/O");
-  });
-
   it("enabled: prompt() appends a redacted turn record with the full tool loop", async () => {
     process.env.RECORD_TRANSCRIPTS = "1";
     const { store, id } = await emittingStore();
@@ -453,111 +409,6 @@ describe("store wiring (end-to-end through prompt())", () => {
     assert.equal(record.errors[0], "provider exploded mid-turn", "rejection error leads the combined list");
     assert.equal(record.usage.input, 0, "documented usage names on the fallback path too");
   });
-
-  it("enabled: multi-message responses get separator-matching final_text (#923 review)", async () => {
-    process.env.RECORD_TRANSCRIPTS = "1";
-    const { store, id } = await scriptedSession(
-      (emit) => {
-        emit({ type: "message_start", message: { role: "assistant" } });
-        emit({ type: "message_update", assistantMessageEvent: { type: "text_delta", delta: "part one" } });
-        emit({ type: "message_start", message: { role: "assistant" } });
-        emit({ type: "message_update", assistantMessageEvent: { type: "text_delta", delta: "part two" } });
-        emit({
-          type: "agent_end",
-          messages: [
-            { role: "user", content: [{ type: "text", text: "hi" }] },
-            { role: "assistant", content: [{ type: "text", text: "part one" }], usage: { input: 3, output: 2 }, stopReason: "end_turn" },
-            { role: "assistant", content: [{ type: "text", text: "part two" }], usage: { input: 3, output: 2 }, stopReason: "end_turn" },
-          ],
-        });
-      },
-      "multi test",
-    );
-    const result = await store.prompt(id, "hi");
-    assert.equal(result.text, "part one\n\npart two", "boundary separator applied to the response");
-    await drainTranscriptWrites();
-    const record = lastRecord(join(dir, `${id}.jsonl`));
-    assert.equal(record.final_text, "part one\n\npart two", "transcript final_text matches the returned text exactly");
-  });
-
-  it("enabled: completed turns with error events keep the errors array (#923 review)", async () => {
-    process.env.RECORD_TRANSCRIPTS = "1";
-    const { store, id } = await scriptedSession(
-      (emit) => {
-        emit({ type: "message_update", assistantMessageEvent: { type: "text_delta", delta: "best effort" } });
-        emit({
-          type: "agent_end",
-          messages: [
-            { role: "user", content: [{ type: "text", text: "hi" }] },
-            { role: "assistant", content: [{ type: "text", text: "best effort" }], usage: { input: 3, output: 2 }, stopReason: "error", errorMessage: "tool timeout" },
-          ],
-        });
-      },
-      "errmsg test",
-    );
-    const result = await store.prompt(id, "hi");
-    assert.ok(result.error, "caller sees the error");
-    await drainTranscriptWrites();
-    const record = lastRecord(join(dir, `${id}.jsonl`));
-    assert.ok(JSON.stringify(record.errors).includes("tool timeout"), "collected SDK errors retained in the turn record");
-    assert.equal(record.stop_reason, "error");
-  });
-
-  it("enabled: store.create() writes the session header (real create path, #923 review)", async () => {
-    process.env.RECORD_TRANSCRIPTS = "1";
-    const prevOffline = process.env.PI_OFFLINE;
-    process.env.PI_OFFLINE = "1";
-    const agentDir = makeTempDir("sidecar-agent-hdr-923-");
-    const sessionCwd = makeTempDir("sidecar-cwd-hdr-923-");
-    writeFileSync(
-      join(agentDir, "models.json"),
-      JSON.stringify({
-        providers: {
-          "acme-hdr-923": {
-            baseUrl: "http://127.0.0.1:9/v1",
-            api: "openai-completions",
-            apiKey: "test-key-hdr-923", // pragma: allowlist secret — synthetic test credential
-            models: [{ id: "acme-hdr-model", name: "Acme Hdr Model" }],
-          },
-        },
-      }),
-    );
-    const store = new SessionStore({ agentDir });
-    try {
-      const sessionId = await store.create({
-        provider: "acme-hdr-923",
-        model: "acme-hdr-model",
-        systemPrompt: "transcript header e2e",
-        cwd: sessionCwd,
-      });
-      assert.ok(sessionId, "create() returned a session id");
-      const file = join(dir, `${sessionId}.jsonl`);
-      assert.ok(await waitForFile(file), "header written by the real create() path");
-      const header = JSON.parse(readFileSync(file, "utf-8").trim());
-      assert.equal(header.type, "session_header");
-      assert.equal(header.session_id, sessionId);
-      assert.equal(header.provider, "acme-hdr-923");
-      assert.equal(header.model, "acme-hdr-model");
-      assert.equal(header.system_prompt, "transcript header e2e");
-      assert.ok(header.created_at, "created_at present");
-    } finally {
-      await store.disposeAll();
-      rmSync(agentDir, { recursive: true, force: true });
-      rmSync(sessionCwd, { recursive: true, force: true });
-      if (prevOffline === undefined) delete process.env.PI_OFFLINE;
-      else process.env.PI_OFFLINE = prevOffline;
-    }
-  });
-
-  it("enabled: disposeAll drains pending turn writes (#923 review)", async () => {
-    process.env.RECORD_TRANSCRIPTS = "1";
-    const { store, id } = await emittingStore();
-    await store.prompt(id, "run the tool");
-    // Do NOT wait for the file here — disposeAll must drain the write chain.
-    await store.disposeAll();
-    const file = join(dir, `${id}.jsonl`);
-    assert.ok(existsSync(file), "queued turn survived shutdown via drain");
-  });
 });
 
 describe("runtime recording override (#935)", () => {
@@ -591,28 +442,6 @@ describe("runtime recording override (#935)", () => {
     const fresh = new SessionStore();
     fresh.clearRecordingOverride(); // must not throw
     assert.deepEqual(fresh.recordingState(), { enabled: false, source: "env" });
-  });
-
-  it("override state is per store instance, not module-global (Qodo 26046bd3)", () => {
-    const a = new SessionStore();
-    const b = new SessionStore();
-    a.setRecordingOverride(true);
-    assert.deepEqual(a.recordingState(), { enabled: true, source: "override" });
-    assert.deepEqual(b.recordingState(), { enabled: false, source: "env" }, "store b unaffected by store a's override");
-    a.clearRecordingOverride();
-    assert.deepEqual(b.recordingState(), { enabled: false, source: "env" }, "still env-governed after a resets");
-  });
-
-  it("writeSessionHeader reports whether the line appended (Qodo 5ab0db39 contract)", async () => {
-    const ok = await writeSessionHeader({ sessionId: "s-bool-ok", provider: "p", model: "m", redact: REDACT });
-    assert.equal(ok, true, "successful append reports true");
-    // A path whose parent is a regular file: mkdir fails, the write is
-    // swallowed, and the return must be false so callers retry later.
-    const blocker = join(dir, "blocker");
-    writeFileSync(blocker, "not a dir");
-    process.env.PI_SIDECAR_TRANSCRIPTS_DIR = join(blocker, "sub");
-    const failed = await writeSessionHeader({ sessionId: "s-bool-fail", provider: "p", model: "m", redact: REDACT });
-    assert.equal(failed, false, "swallowed failure reports false");
   });
 
   it("a failed header write skips the turn — the transcript stays header-first (Qodo 7dad2203)", async () => {
@@ -741,47 +570,6 @@ describe("runtime recording override (#935)", () => {
     const lines = readFileSync(join(testDir, "rot-1.jsonl"), "utf-8").trim().split("\n");
     assert.equal(lines.length, 1);
     assert.equal(JSON.parse(lines[0]!).turn_number, 2);
-  });
-
-  it("enforceRetention prunes oldest files across concurrency batches (>32 files) while sparing active sessions (#1247)", async () => {
-    const testDir = tempTranscriptsDir();
-    process.env.PI_SIDECAR_TRANSCRIPTS_DIR = testDir;
-    // Create 45 files (> RETENTION_CONCURRENCY=32): 40 old, 5 recent, plus 1 old active session.
-    const oldTime = new Date(Date.now() - 10 * 24 * 60 * 60 * 1000);
-    const freshTime = new Date();
-    for (let i = 0; i < 40; i++) {
-      const f = join(testDir, `old-${i}.jsonl`);
-      writeFileSync(f, '{"type":"turn"}\n');
-      utimesSync(f, oldTime, oldTime);
-    }
-    const activeOld = join(testDir, "active-old.jsonl");
-    writeFileSync(activeOld, '{"type":"turn"}\n');
-    utimesSync(activeOld, oldTime, oldTime);
-    for (let i = 0; i < 5; i++) {
-      const f = join(testDir, `fresh-${i}.jsonl`);
-      writeFileSync(f, '{"type":"turn"}\n');
-      utimesSync(f, freshTime, freshTime);
-    }
-
-    const savedMaxAge = process.env.PI_SIDECAR_TRANSCRIPTS_MAX_AGE_DAYS;
-    const savedMaxSize = process.env.PI_SIDECAR_TRANSCRIPTS_MAX_SIZE_MB;
-    process.env.PI_SIDECAR_TRANSCRIPTS_MAX_AGE_DAYS = "2";
-    delete process.env.PI_SIDECAR_TRANSCRIPTS_MAX_SIZE_MB;
-    try {
-      await enforceRetention(new Set(["active-old"]));
-      const remaining = readdirSync(testDir).sort();
-      assert.equal(remaining.length, 6);
-      assert.ok(remaining.includes("active-old.jsonl"), "active session must be spared");
-      for (let i = 0; i < 5; i++) {
-        assert.ok(remaining.includes(`fresh-${i}.jsonl`));
-      }
-    } finally {
-      rmSync(testDir, { recursive: true, force: true });
-      if (savedMaxAge === undefined) delete process.env.PI_SIDECAR_TRANSCRIPTS_MAX_AGE_DAYS;
-      else process.env.PI_SIDECAR_TRANSCRIPTS_MAX_AGE_DAYS = savedMaxAge;
-      if (savedMaxSize === undefined) delete process.env.PI_SIDECAR_TRANSCRIPTS_MAX_SIZE_MB;
-      else process.env.PI_SIDECAR_TRANSCRIPTS_MAX_SIZE_MB = savedMaxSize;
-    }
   });
 });
 

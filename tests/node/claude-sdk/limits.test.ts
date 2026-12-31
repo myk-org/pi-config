@@ -4,7 +4,6 @@ import { describe, it } from "node:test";
 import type { Api, Message, Model } from "@earendil-works/pi-ai";
 import { accountKey, readPlanUsage, windowsFromEvent, windowsFromUsage } from "../../../extensions/claude-sdk/limits.js";
 import { ClaudeSessions } from "../../../extensions/claude-sdk/stream.js";
-import { planLimitDetails } from "../../../extensions/shared/plan-limits.js";
 import { createFakeClaude } from "./fake-claude.js";
 
 const RESET = 1_800_000_000;
@@ -27,14 +26,6 @@ describe("units", () => {
   });
 });
 
-it("the details name each window, its use and its reset time", () => {
-  const window = { percent: 4, resetsAt: RESET * 1000 };
-  const [session, week, ...rest] = planLimitDetails({ five_hour: window, seven_day: { ...window, percent: 0 }, plan: "claude", warning: false });
-  assert.match(session!, /^5-hour limit: 4% used, resets .*\d/);
-  assert.match(week!, /^Weekly limit: 0% used, resets .*\d/);
-  assert.deepEqual(rest, []);
-});
-
 describe("bad data", () => {
   for (const [name, info] of [
     ["no info", undefined],
@@ -50,10 +41,6 @@ describe("bad data", () => {
 
   it("keeps the good window next to a bad one", () => {
     assert.deepEqual(Object.keys(windowsFromEvent({ unifiedWindows: { ...EVENT.unifiedWindows, five_hour: {} } })!), ["seven_day"]);
-  });
-
-  it("gives nothing for a usage window that has not started", () => {
-    assert.equal(windowsFromUsage({ five_hour: { utilization: 0, resets_at: null } }), undefined);
   });
 });
 

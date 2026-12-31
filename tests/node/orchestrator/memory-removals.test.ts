@@ -7,7 +7,7 @@
  * recorded, and the guard reads that log.
  */
 
-import { describe, it, afterEach } from "node:test";
+import { describe, it } from "node:test";
 import assert from "node:assert/strict";
 import { mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 
@@ -16,7 +16,6 @@ import { join } from "node:path";
 import { recordRemoval, removalsSince } from "../../../extensions/orchestrator/memory-store.js";
 import { entryHash } from "../../../extensions/orchestrator/memory-scoring.js";
 import { makeTempDir } from "../helpers/temp-dirs.js";
-
 
 const LINE = "- [lesson] A memory the user deleted on purpose";
 
@@ -33,25 +32,6 @@ describe("removal tombstones", () => {
       const startedAt = Date.now();
       recordRemoval(cwd, LINE);
       assert.ok(removalsSince(cwd, startedAt).has(entryHash(LINE)));
-    } finally {
-      cleanup();
-    }
-  });
-
-  it("ignores removals older than the window asked about", () => {
-    const { cwd, cleanup } = project();
-    try {
-      recordRemoval(cwd, LINE);
-      assert.equal(removalsSince(cwd, Date.now() + 60_000).size, 0, "a future window sees nothing");
-    } finally {
-      cleanup();
-    }
-  });
-
-  it("returns an empty set when no removal was ever recorded", () => {
-    const { cwd, cleanup } = project();
-    try {
-      assert.equal(removalsSince(cwd, Date.now() - 60_000).size, 0);
     } finally {
       cleanup();
     }

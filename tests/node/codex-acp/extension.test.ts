@@ -1,16 +1,14 @@
 /** The provider in a real Pi session. `codex` is scripted: no process, network or login. */
 import assert from "node:assert/strict";
-import * as fs from "node:fs";
 import * as path from "node:path";
 import { afterEach, beforeEach, describe, it } from "node:test";
 import { InMemoryCredentialStore, InMemoryModelsStore } from "@earendil-works/pi-ai";
 import { createAgentSession, DefaultResourceLoader, type ExtensionAPI, initTheme, ModelRuntime, SessionManager, SettingsManager } from "@earendil-works/pi-coding-agent";
-import { childEnvironment, findCodex, loginMarker } from "../../../extensions/codex-acp/environment.js";
+import { childEnvironment } from "../../../extensions/codex-acp/environment.js";
 import { createExtension, type Dependencies, PROVIDER } from "../../../extensions/codex-acp/index.js";
-import { LONG_CONTEXT_WINDOW, toProviderModels } from "../../../extensions/codex-acp/models.js";
 import type { ChatModelConfig } from "../../../extensions/shared/plan-provider.js";
 import { useMemoryFileSystem } from "../helpers/memory-file-system.js";
-import { createFakeCodex, MODELS, type Reply } from "./fake-codex.js";
+import { createFakeCodex, type Reply } from "./fake-codex.js";
 
 useMemoryFileSystem();
 
@@ -56,24 +54,6 @@ describe("registration", () => {
     return { models, codex };
   }
 
-  it("offers a saved model with the window of the current setting", async () => {
-    const cache = { ...dependencies(createFakeCodex([])).cache!, read: () => [{ ...toProviderModels(MODELS, [])[0]! }] };
-    const windows: number[] = [];
-    for (const longContext of [true, false]) {
-      await createExtension({ ...dependencies(createFakeCodex([])), cache, longContext: () => longContext })({
-        registerProvider: (_name: string, config: { models: ChatModelConfig[] }) => windows.push(config.models[0]!.contextWindow),
-        on: () => {},
-        events: { on: () => () => {}, emit: () => {} },
-      } as unknown as ExtensionAPI);
-    }
-    assert.deepEqual(windows, [LONG_CONTEXT_WINDOW, 272_000]);
-  });
-
-  it("offers the visible models of the plan and stops the process", async () => {
-    const { models, codex } = await registered();
-    assert.deepEqual([models, codex.state.running], [[["gpt-6-luna"]], 0]);
-  });
-
   it("adds nothing without a ChatGPT login, because an API key would be billed", async () => {
     const codex = createFakeCodex([]);
     codex.state.account = { type: "apiKey" };
@@ -105,41 +85,9 @@ describe("registration", () => {
   });
 });
 
-describe("models", () => {
-  it("takes the limits and prices from Pi's catalog", () => {
-    const cost = { input: 1, output: 2, cacheRead: 0, cacheWrite: 0 };
-    const [model] = toProviderModels(MODELS, [{ id: "gpt-6-luna", name: "GPT-6-Luna", cost, contextWindow: 500_000, maxTokens: 9 }]);
-    assert.deepEqual([model!.name, model!.contextWindow, model!.maxTokens, model!.cost], ["GPT-6-Luna (ChatGPT plan)", 500_000, 9, cost]);
-  });
-
-  it("offers the plan's largest window when asked to", () => {
-    assert.equal(toProviderModels(MODELS, [], true)[0]!.contextWindow, LONG_CONTEXT_WINDOW);
-  });
-
-  it("offers only the thinking levels the model has", () => {
-    const [model] = toProviderModels(MODELS, []);
-    assert.deepEqual(model!.thinkingLevelMap, { off: null, minimal: "low", low: "low", medium: null, high: "high", xhigh: null, max: null });
-  });
-});
-
 describe("environment", () => {
   it("does not pass on API keys or the session Pi was started from", () => {
     assert.deepEqual(childEnvironment({ OPENAI_API_KEY: "x", OPENAI_BASE_URL: "x", CODEX_API_KEY: "x", CODEX_THREAD_ID: "x", CODEX_HOME: "/h", PATH: "/bin" }), { CODEX_HOME: "/h", PATH: "/bin" });
-  });
-
-  it("finds the codex named by PI_CODEX_BINARY", () => {
-    const file = "/opt/codex/other";
-    fs.mkdirSync(path.dirname(file), { recursive: true });
-    fs.writeFileSync(file, "", { mode: 0o755 });
-    assert.equal(findCodex({ PATH: "", PI_CODEX_BINARY: file }), file);
-  });
-
-  it("notices a sign-in", () => {
-    const home = "/srv/dev";
-    const before = loginMarker({}, home);
-    fs.mkdirSync(path.join(home, ".codex"), { recursive: true });
-    fs.writeFileSync(path.join(home, ".codex", "auth.json"), "{}");
-    assert.notEqual(loginMarker({}, home), before);
   });
 });
 

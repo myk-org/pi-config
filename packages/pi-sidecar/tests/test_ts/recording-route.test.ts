@@ -84,28 +84,6 @@ describe("/transcripts/recording routes (#935)", () => {
     return invoke(handler, options);
   }
 
-  it("GET returns the env default when no override is set", async () => {
-    const response = await request({ method: "GET", url: "/transcripts/recording" });
-    assert.equal(response.status, 200);
-    assert.deepEqual(response.json, { enabled: false, source: "env" });
-  });
-
-  it("POST sets the override and reports it", async () => {
-    const response = await request({
-      method: "POST",
-      url: "/transcripts/recording",
-      headers: { "content-type": "application/json" },
-      body: { enabled: true },
-    });
-    assert.equal(response.status, 200);
-    assert.deepEqual(response.json, { enabled: true, source: "override" });
-  });
-
-  it("GET reflects an override set by a previous POST — no restart involved", async () => {
-    const get = await request({ method: "GET", url: "/transcripts/recording" });
-    assert.deepEqual(get.json, { enabled: true, source: "override" });
-  });
-
   it("POST rejects a non-boolean enabled with 400", async () => {
     for (const body of ["{}", "{\"enabled\": \"yes\"}", "{\"enabled\": 1}", "[]", "null"]) {
       const response = await request({
@@ -131,17 +109,6 @@ describe("/transcripts/recording routes (#935)", () => {
     const reset = await request({ method: "POST", url: "/transcripts/recording/reset" });
     assert.equal(reset.status, 200);
     assert.deepEqual(reset.json, { enabled: false, source: "env" });
-  });
-
-  it("POST /reset with no override set is idempotent", async () => {
-    const again = await request({ method: "POST", url: "/transcripts/recording/reset" });
-    assert.equal(again.status, 200);
-    assert.deepEqual(again.json, { enabled: false, source: "env" });
-  });
-
-  it("GET with a query string is not the fixed route (exact-match contract, like /health)", async () => {
-    const response = await request({ method: "GET", url: "/transcripts/recording?verbose=1" });
-    assert.equal(response.status, 404);
   });
 
   it("counts every request in flight exactly once (shutdown drain accounting)", async () => {

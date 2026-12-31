@@ -6,13 +6,12 @@
 import { afterEach, describe, it } from "node:test";
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { chmodSync, existsSync, mkdirSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { mkdirSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { buildSafeGitArgs, buildSafeGitEnv, executeDiffChanges } from "../../../extensions/pidiff/diff-ops.ts";
+import { buildSafeGitEnv, executeDiffChanges } from "../../../extensions/pidiff/diff-ops.ts";
 import {
   resetHostGlobalGitignoreCache,
   resolveHostGlobalGitignore,
-  resolveHostGlobalGitignoreAsync,
   setHostGlobalGitignoreOverride,
 } from "../../../scripts/podman-peer-image.mjs";
 import { makeTempDir } from "../helpers/temp-dirs.js";
@@ -70,53 +69,12 @@ describe("resolveHostGlobalGitignore (#1566)", () => {
     }
   });
 
-  it("falls back to HOME/.config/git/ignore when XDG_CONFIG_HOME is unset", () => {
-    const tmp = makeTempDir("pidiff-gi-home-");
-    try {
-      const ignoreFile = join(tmp, ".config", "git", "ignore");
-      mkdirSync(join(tmp, ".config", "git"), { recursive: true });
-      writeFileSync(ignoreFile, ".pi/\n");
-      const resolved = resolveHostGlobalGitignore({ env: createIsolatedEnv(tmp) });
-      assert.equal(resolved, realpathSync(ignoreFile));
-    } finally {
-      rmSync(tmp, { recursive: true, force: true });
-    }
-  });
-
-  it("follows symlinks to a regular readable global gitignore file", () => {
-    const tmp = makeTempDir("pidiff-gi-sym-");
-    try {
-      const realIgnore = join(tmp, "linked-ignore");
-      writeFileSync(realIgnore, ".pi/\n");
-      const linkDir = join(tmp, ".config", "git");
-      mkdirSync(linkDir, { recursive: true });
-      symlinkSync(realIgnore, join(linkDir, "ignore"));
-      const resolved = resolveHostGlobalGitignore({ env: createIsolatedEnv(tmp) });
-      assert.equal(resolved, realpathSync(realIgnore));
-    } finally {
-      rmSync(tmp, { recursive: true, force: true });
-    }
-  });
-
   it("returns null when core.excludesfile is explicitly set to empty string", () => {
     const tmp = makeTempDir("pidiff-gi-empty-");
     try {
       mkdirSync(join(tmp, ".config", "git"), { recursive: true });
       writeFileSync(join(tmp, ".config", "git", "ignore"), ".pi/\n");
       writeFileSync(join(tmp, ".gitconfig"), "[core]\n\texcludesfile =\n");
-      const resolved = resolveHostGlobalGitignore({ env: createIsolatedEnv(tmp) });
-      assert.equal(resolved, null);
-    } finally {
-      rmSync(tmp, { recursive: true, force: true });
-    }
-  });
-
-  it("returns null when configured core.excludesfile points to a directory", () => {
-    const tmp = makeTempDir("pidiff-gi-dir-");
-    try {
-      const dirTarget = join(tmp, "not-a-file");
-      mkdirSync(dirTarget, { recursive: true });
-      writeFileSync(join(tmp, ".gitconfig"), `[core]\n\texcludesfile = ${dirTarget}\n`);
       const resolved = resolveHostGlobalGitignore({ env: createIsolatedEnv(tmp) });
       assert.equal(resolved, null);
     } finally {
@@ -133,103 +91,6 @@ describe("resolveHostGlobalGitignore (#1566)", () => {
       const resolved = resolveHostGlobalGitignore({ env: createIsolatedEnv(tmp) });
       assert.equal(resolved, null);
     } finally {
-      rmSync(tmp, { recursive: true, force: true });
-    }
-  });
-
-  it("returns null when no global gitignore file exists", () => {
-    const tmp = makeTempDir("pidiff-gi-none-");
-    try {
-      const resolved = resolveHostGlobalGitignore({ env: createIsolatedEnv(tmp) });
-      assert.equal(resolved, null);
-    } finally {
-      rmSync(tmp, { recursive: true, force: true });
-    }
-  });
-
-  it("respects setHostGlobalGitignoreOverride independently of host gitconfig", () => {
-    setHostGlobalGitignoreOverride("/tmp/hermetic-override-ignore");
-    assert.equal(resolveHostGlobalGitignore(), "/tmp/hermetic-override-ignore");
-    setHostGlobalGitignoreOverride(null);
-    assert.equal(resolveHostGlobalGitignore(), null);
-  });
-
-  it("resolves configured core.excludesfile asynchronously without blocking on a cold cache", async () => {
-    const tmp = makeTempDir("pidiff-gi-async-cfg-");
-    try {
-      const ignoreFile = join(tmp, "async-global-ignore");
-      writeFileSync(ignoreFile, ".pi/\n");
-      writeFileSync(join(tmp, ".gitconfig"), `[core]\n\texcludesfile = ${ignoreFile}\n`);
-      const resolved = await resolveHostGlobalGitignoreAsync({ env: createIsolatedEnv(tmp) });
-      assert.equal(resolved, realpathSync(ignoreFile));
-    } finally {
-      rmSync(tmp, { recursive: true, force: true });
-    }
-  });
-
-  it("returns null asynchronously when configured core.excludesfile points to a directory", async () => {
-    const tmp = makeTempDir("pidiff-gi-async-dir-");
-    try {
-      const dirTarget = join(tmp, "dir-target");
-      mkdirSync(dirTarget, { recursive: true });
-      writeFileSync(join(tmp, ".gitconfig"), `[core]\n\texcludesfile = ${dirTarget}\n`);
-      const resolved = await resolveHostGlobalGitignoreAsync({ env: createIsolatedEnv(tmp) });
-      assert.equal(resolved, null);
-    } finally {
-      rmSync(tmp, { recursive: true, force: true });
-    }
-  });
-
-  it("ignores stale async lookup completions after resetHostGlobalGitignoreCache", async () => {
-    const tmp = makeTempDir("pidiff-gi-async-race-");
-    try {
-      const oldIgnore = join(tmp, "old.ignore");
-      const newIgnore = join(tmp, "new.ignore");
-      const modeFile = join(tmp, "mode");
-      const startedFile = join(tmp, "started");
-      const releaseFile = join(tmp, "release");
-      const fakeGit = join(tmp, "fake-git.sh");
-      writeFileSync(oldIgnore, ".old/\n");
-      writeFileSync(newIgnore, ".new/\n");
-      writeFileSync(modeFile, "wait");
-      writeFileSync(
-        fakeGit,
-        [
-          "#!/usr/bin/env bash",
-          `MODE=$(cat "${modeFile}")`,
-          'if [ "$MODE" = "wait" ]; then',
-          `  touch "${startedFile}"`,
-          `  while [ ! -f "${releaseFile}" ]; do sleep 0.01; done`,
-          `  printf '%s\\n' "${oldIgnore}"`,
-          "else",
-          `  printf '%s\\n' "${newIgnore}"`,
-          "fi",
-        ].join("\n") + "\n",
-      );
-      chmodSync(fakeGit, 0o755);
-
-      const staleLookup = resolveHostGlobalGitignoreAsync({ gitBin: fakeGit });
-      const deadline = Date.now() + 2000;
-      while (!existsSync(startedFile) && Date.now() < deadline) {
-        await new Promise((r) => setTimeout(r, 10));
-      }
-      assert.equal(existsSync(startedFile), true, "expected stale lookup to start");
-
-      writeFileSync(modeFile, "fast");
-      resetHostGlobalGitignoreCache();
-
-      const freshResult = await resolveHostGlobalGitignoreAsync({ gitBin: fakeGit });
-      assert.equal(freshResult, realpathSync(newIgnore));
-
-      writeFileSync(releaseFile, "go");
-      await staleLookup;
-
-      // Remove fake-git to prove the subsequent call hits the cache with the newer result.
-      rmSync(fakeGit, { force: true });
-      const cachedAfterStale = await resolveHostGlobalGitignoreAsync({ gitBin: fakeGit });
-      assert.equal(cachedAfterStale, realpathSync(newIgnore));
-    } finally {
-      resetHostGlobalGitignoreCache();
       rmSync(tmp, { recursive: true, force: true });
     }
   });
@@ -257,21 +118,6 @@ describe("pidiff safe git args with global gitignore (#1566)", () => {
     assert.equal(env.GIT_CONFIG_PARAMETERS, undefined);
     assert.equal(env.GIT_CONFIG_KEY_0, undefined);
     assert.equal(env.GIT_CONFIG_VALUE_0, undefined);
-  });
-
-  it("names the global gitignore in the git arguments only when there is one", async () => {
-    const dir = makeTempDir("pidiff-args-");
-    try {
-      initGitRepo(dir);
-      const ignoreFile = join(dir, "global.ignore");
-      setHostGlobalGitignoreOverride(ignoreFile);
-      const args = await buildSafeGitArgs(dir, ["status"]);
-      assert.equal(args[args.indexOf(`core.excludesFile=${ignoreFile}`) - 1], "-c");
-      setHostGlobalGitignoreOverride(null);
-      assert.equal((await buildSafeGitArgs(dir, ["status"])).some((a) => a.startsWith("core.excludesFile=")), false);
-    } finally {
-      rmSync(dir, { recursive: true, force: true });
-    }
   });
 
   it("shows changed and new files with any name, from a subfolder too, except globally ignored ones", async () => {

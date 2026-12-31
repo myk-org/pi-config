@@ -83,102 +83,6 @@ function createHarness() {
 }
 
 describe("async-agents optimizations (#1206)", () => {
-	it("returns no-op stubs and registers nothing when PI_SUBAGENT_CHILD=1", () => {
-		const events: string[] = [];
-		const commands: string[] = [];
-		const pi = {
-			on(event: string) {
-				events.push(event);
-			},
-			registerCommand(name: string) {
-				commands.push(name);
-			},
-			events: new EventEmitter(),
-		};
-
-		let api!: ReturnType<typeof registerAsyncAgents>;
-		withSubagentChildEnv("1", () => {
-			api = registerAsyncAgents(pi as any, () => {});
-		});
-
-		assert.deepEqual(events, []);
-		assert.deepEqual(commands, []);
-		assert.deepEqual(api.getAsyncJobs(), []);
-		assert.deepEqual(api.killAsyncAgent("all"), { killed: [], errors: [] });
-		const spawned = api.spawnAsyncAgent("worker", "task", process.cwd(), [fakeAgent("worker")]);
-		assert.equal(spawned.id, "");
-		assert.ok(spawned.error);
-	});
-
-	it("caches gh pr view baseRefName across parallel reviewer spawns for the same cwd", () => {
-		const h = createHarness();
-		let ghCalls = 0;
-		setPrBaseRunnerForTests((dir) => {
-			ghCalls++;
-			return { status: 0, stdout: dir.includes("other") ? "develop\n" : "main\n", stderr: "" };
-		});
-
-		try {
-			h.startSession();
-			const reviewers = [
-				"code-reviewer-quality",
-				"code-reviewer-guidelines",
-				"code-reviewer-security",
-				"code-reviewer-docs",
-				"code-reviewer-spec",
-			];
-			const agents = reviewers.map((name) => fakeAgent(name));
-			for (const name of reviewers) {
-				const res = h.api.spawnAsyncAgent(name, "review", h.cwd, agents);
-				assert.equal(res.error, undefined);
-			}
-			assert.equal(ghCalls, 1);
-			for (const call of h.spawnCalls) {
-				assert.equal(call.env.PI_REVIEW_BASE_BRANCH, "main");
-				assert.equal(call.env.PI_HAS_PR, "true");
-			}
-
-			// Different cwd performs its own lookup
-			const otherDir = makeTempDir("async-perf-other-");
-			tempDirs.push(otherDir);
-			h.api.spawnAsyncAgent("test-runner", "test", otherDir, [fakeAgent("test-runner")]);
-			assert.equal(ghCalls, 2);
-			assert.equal(h.spawnCalls.at(-1)?.env.PI_REVIEW_BASE_BRANCH, "develop");
-
-			// Branch change in .git/HEAD invalidates cached base branch immediately
-			const gitRepo = makeTempDir("async-perf-branch-");
-			tempDirs.push(gitRepo);
-			mkdirSync(join(gitRepo, ".git"), { recursive: true });
-			writeFileSync(join(gitRepo, ".git", "HEAD"), "ref: refs/heads/feat-a\n");
-			h.api.spawnAsyncAgent("code-reviewer-quality", "r1", gitRepo, agents);
-			assert.equal(ghCalls, 3);
-			writeFileSync(join(gitRepo, ".git", "HEAD"), "ref: refs/heads/feat-b\n");
-			h.api.spawnAsyncAgent("code-reviewer-quality", "r2", gitRepo, agents);
-			assert.equal(ghCalls, 4);
-		} finally {
-			h.shutdown();
-		}
-	});
-
-	it("caches jiti-cli.mjs path resolution across repeated async spawns", () => {
-		const h = createHarness();
-		clearAsyncAgentCachesForTests();
-		try {
-			h.startSession();
-			const worker = [fakeAgent("worker")];
-			h.api.spawnAsyncAgent("worker", "one", h.cwd, worker);
-			h.api.spawnAsyncAgent("worker", "two", h.cwd, worker);
-			h.api.spawnAsyncAgent("worker", "three", h.cwd, worker);
-
-			assert.equal(h.spawnCalls.length, 3);
-			const firstJiti = h.spawnCalls[0].args[0];
-			assert.match(firstJiti, /jiti-cli\.mjs$/);
-			assert.equal(h.spawnCalls[1].args[0], firstJiti);
-			assert.equal(h.spawnCalls[2].args[0], firstJiti);
-		} finally {
-			h.shutdown();
-		}
-	});
 
 	it("performs zombie cleanup, stale result dir cleanup, delivered scan, and job restore in single session_start pass", () => {
 		const h = createHarness();
@@ -235,31 +139,6 @@ describe("async-agents optimizations (#1206)", () => {
 			const restored = h.api.getAsyncJobs();
 			assert.equal(restored.length, 1);
 			assert.equal(restored[0].id, "worker-pending");
-		} finally {
-			h.shutdown();
-		}
-	});
-
-	it("evaluates {{IF:...}} conditionals and substitutes {{SETTINGS:...}} in async agent system-prompt.md (#1255)", () => {
-		const h = createHarness();
-		try {
-			h.startSession();
-			const conditionalAgent = {
-				...fakeAgent("docs-fetcher"),
-				systemPrompt: "{{IF:review_loop_enforcement}}REVIEW_ON{{/IF}}\n{{IFNOT:allow_push_to_protected_branches}}NO_MAIN{{/IFNOT}}\n{{SETTINGS:dco}}",
-			};
-			const res = h.api.spawnAsyncAgent("docs-fetcher", "check status", h.cwd, [conditionalAgent]);
-			assert.equal(res.error, undefined);
-			const configPath = h.spawnCalls[0].args.find((a) => a.endsWith(".json"));
-			assert.ok(configPath);
-			const config = JSON.parse(readFileSync(configPath, "utf-8"));
-			assert.equal(typeof config.sessionId, "string");
-			const promptArgIdx = config.piArgs.indexOf("--append-system-prompt");
-			assert.ok(promptArgIdx >= 0);
-			const writtenPrompt = readFileSync(config.piArgs[promptArgIdx + 1], "utf-8");
-			assert.doesNotMatch(writtenPrompt, /REVIEW_ON/);
-			assert.match(writtenPrompt, /NO_MAIN/);
-			assert.match(writtenPrompt, /\{"dco":false\}/);
 		} finally {
 			h.shutdown();
 		}

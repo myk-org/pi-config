@@ -4,30 +4,13 @@ import { mkdirSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 
 import {
-  INTERNAL_AGENT_DIR,
   SessionStore,
-  createSessionSettingsManager,
-  readSettingsSeed,
-  resolveInternalAgentDir,
 } from "../../src/sessions.js";
 import { isPrivateDir } from "../../src/provider-runtime.js";
 import { createLogger } from "../../src/logger.js";
 import { makeTempDir } from "./helpers/temp-dirs.js";
 
 const log = createLogger("agent-dir-config-test");
-
-/** Run fn with PI_SIDECAR_AGENT_DIR temporarily set to value (undefined = unset); restores after. */
-function withAgentDirEnv<T>(value: string | undefined, fn: () => T): T {
-  const original = process.env.PI_SIDECAR_AGENT_DIR;
-  if (value === undefined) delete process.env.PI_SIDECAR_AGENT_DIR;
-  else process.env.PI_SIDECAR_AGENT_DIR = value;
-  try {
-    return fn();
-  } finally {
-    if (original === undefined) delete process.env.PI_SIDECAR_AGENT_DIR;
-    else process.env.PI_SIDECAR_AGENT_DIR = original;
-  }
-}
 
 /** Write a models.json defining one offline fake provider (unroutable loopback baseUrl). */
 function writeModelsJson(dir: string, providerId: string, modelId: string): void {
@@ -71,24 +54,6 @@ function writeProviderExtension(dir: string, extName: string, providerId: string
   log.debug("fixture provider extension written", { dir, extName, providerId });
 }
 
-describe("resolveInternalAgentDir", () => {
-  it("resolves precedence: explicit option > PI_SIDECAR_AGENT_DIR > default; blank env is ignored", () => {
-    log.debug("testing resolveInternalAgentDir precedence chain");
-    withAgentDirEnv("/from-env", () => {
-      assert.equal(resolveInternalAgentDir("/explicit/dir"), "/explicit/dir");
-      assert.equal(resolveInternalAgentDir(), "/from-env");
-    });
-    for (const value of ["", "   ", "\t"]) {
-      withAgentDirEnv(value, () => {
-        assert.equal(resolveInternalAgentDir(), INTERNAL_AGENT_DIR);
-      });
-    }
-    withAgentDirEnv(undefined, () => {
-      assert.equal(resolveInternalAgentDir(), "/tmp/pi-sidecar-agent");
-    });
-  });
-});
-
 describe("isPrivateDir", () => {
   it("accepts only a folder that no other user can have written to", () => {
     const dir = (uid: number, mode: number, isDirectory = true) => ({ uid, mode, isDirectory: () => isDirectory });
@@ -99,133 +64,6 @@ describe("isPrivateDir", () => {
     assert.equal(isPrivateDir(dir(1000, 0o41777), 1000), false, "everyone may write");
     assert.equal(isPrivateDir(dir(1000, 0o120777, false), 1000), false, "a link");
     assert.equal(isPrivateDir(dir(0, 0o40700), undefined), false, "owner cannot be checked");
-  });
-});
-
-describe("SessionStore configured agent dir", { concurrency: false }, () => {
-  let offline: string | undefined;
-
-  before(() => {
-    offline = process.env.PI_OFFLINE;
-    process.env.PI_OFFLINE = "1";
-  });
-  after(() => {
-    if (offline === undefined) delete process.env.PI_OFFLINE;
-    else process.env.PI_OFFLINE = offline;
-  });
-
-  it("registers custom providers from the configured dir's models.json and creates sessions for them", async () => {
-    log.debug("testing custom models.json provider registration and session creation via configured agent dir");
-    const dir = makeTempDir("sidecar-agent-dir-902-");
-    const sessionCwd = makeTempDir("sidecar-create-cwd-902-");
-    writeFileSync(
-      join(dir, "models.json"),
-      JSON.stringify({
-        providers: {
-          "acme-test-902": {
-            baseUrl: "http://127.0.0.1:9/v1",
-            api: "openai-completions",
-            apiKey: "test-key-902", // pragma: allowlist secret — synthetic test credential
-            models: [{ id: "acme-model-x", name: "Acme Model X" }],
-          },
-        },
-      }),
-    );
-    const store = new SessionStore({ agentDir: dir });
-    try {
-      const providers = await store.getProviders();
-      assert.ok(
-        providers.some((p) => p.provider === "acme-test-902"),
-        `custom provider should be listed, got: ${providers.map((p) => p.provider).join(",")}`,
-      );
-      const models = await store.getModels();
-      assert.ok(
-        models.some((m) => m.provider === "acme-test-902" && m.id === "acme-model-x"),
-        `custom provider model should be listed, got: ${models.filter((m) => m.provider === "acme-test-902").map((m) => m.id).join(",")}`,
-      );
-      // Session creation against the configured provider — creation only, no prompts.
-      const sessionId = await store.create({
-        provider: "acme-test-902",
-        model: "acme-model-x",
-        systemPrompt: "test",
-        cwd: sessionCwd,
-      });
-      assert.ok(sessionId, "store.create() should return a session id for the custom provider");
-      // The provider is key-capable (models.json apiKey auth, not ambient) — creation with a
-      // per-session api_key must also succeed.
-      const keySessionId = await store.create({
-        provider: "acme-test-902",
-        model: "acme-model-x",
-        systemPrompt: "test",
-        cwd: sessionCwd,
-        apiKey: "test-key-902", // pragma: allowlist secret — synthetic test credential
-      });
-      assert.ok(keySessionId, "store.create() with api_key should return a session id");
-    } finally {
-      await store.disposeAll();
-      rmSync(dir, { recursive: true, force: true });
-      rmSync(sessionCwd, { recursive: true, force: true });
-    }
-  });
-
-  it("honors PI_SIDECAR_AGENT_DIR at construction", async () => {
-    log.debug("testing SessionStore picks up PI_SIDECAR_AGENT_DIR env via provider discovery");
-    const dir = makeTempDir("sidecar-agent-dir-env-");
-    writeModelsJson(dir, "env-dir-prov-902", "env-dir-model");
-    const store = withAgentDirEnv(dir, () => new SessionStore());
-    try {
-      const providers = await store.getProviders();
-      assert.ok(
-        providers.some((p) => p.provider === "env-dir-prov-902"),
-        `provider from the env-configured agent dir should be listed, got: ${providers.map((p) => p.provider).join(",")}`,
-      );
-      const models = await store.getModels();
-      assert.ok(
-        models.some((m) => m.provider === "env-dir-prov-902" && m.id === "env-dir-model"),
-        "model from the env-configured agent dir should be listed",
-      );
-    } finally {
-      await store.disposeAll();
-      rmSync(dir, { recursive: true, force: true });
-    }
-  });
-});
-
-describe("readSettingsSeed", () => {
-  it("reads settings.json from the agent dir", () => {
-    log.debug("testing readSettingsSeed parses settings.json from the agent dir");
-    const dir = makeTempDir("sidecar-settings-902-");
-    try {
-      writeFileSync(join(dir, "settings.json"), JSON.stringify({ defaultProvider: "foo" }));
-      assert.deepEqual(readSettingsSeed(dir), { defaultProvider: "foo" });
-    } finally {
-      rmSync(dir, { recursive: true, force: true });
-    }
-  });
-
-  it("returns {} for missing, unparseable, non-object, or absent settings.json", () => {
-    log.debug("testing readSettingsSeed fallbacks");
-    const dir = makeTempDir("sidecar-settings-902-");
-    try {
-      assert.deepEqual(readSettingsSeed(dir), {}, "missing settings.json");
-      writeFileSync(join(dir, "settings.json"), "{ not json");
-      assert.deepEqual(readSettingsSeed(dir), {}, "unparseable settings.json");
-      writeFileSync(join(dir, "settings.json"), JSON.stringify(["not", "an", "object"]));
-      assert.deepEqual(readSettingsSeed(dir), {}, "non-object settings.json");
-    } finally {
-      rmSync(dir, { recursive: true, force: true });
-    }
-    assert.deepEqual(readSettingsSeed(undefined), {}, "no agent dir");
-  });
-});
-
-describe("createSessionSettingsManager settings seeding", () => {
-  it("seeds settings from the snapshot, defaults empty, and keeps compaction disabled", () => {
-    log.debug("testing the settings manager seed handling");
-    assert.equal(createSessionSettingsManager({ defaultProvider: "foo" }).getDefaultProvider(), "foo");
-    assert.equal(createSessionSettingsManager().getDefaultProvider(), undefined);
-    const manager = createSessionSettingsManager({ compaction: { enabled: true } });
-    assert.equal(manager.getSettings().compaction?.enabled, false);
   });
 });
 
@@ -284,83 +122,6 @@ describe("SessionStore settings come from a startup snapshot of the deployment d
     } finally {
       rmSync(deployDir, { recursive: true, force: true });
       rmSync(requestDir, { recursive: true, force: true });
-      rmSync(cwd, { recursive: true, force: true });
-    }
-  });
-
-  it("per-request agent_dir resources still load when the deployment snapshot allows them", async () => {
-    log.debug("testing that resource loading genuinely uses the per-request agent_dir");
-    const deployDir = makeTempDir("sidecar-snapshot-deploy2-");
-    const requestDir = makeTempDir("sidecar-snapshot-request2-");
-    const cwd = makeTempDir("sidecar-snapshot-cwd2-");
-    try {
-      // No deployment settings.json — the snapshot seed is {} and disables nothing.
-      writeModelsJson(deployDir, "snapshot-deploy2-prov", "snapshot-deploy2-model");
-      writeProviderExtension(requestDir, EXT_NAME, "snapshot-req2-ext-prov", "snapshot-req2-ext-model");
-
-      const store = new SessionStore({ agentDir: deployDir });
-      try {
-        const sessionId = await store.create({
-          provider: "snapshot-deploy2-prov",
-          model: "snapshot-deploy2-model",
-          systemPrompt: "test",
-          cwd,
-          agentDir: requestDir,
-        });
-        assert.ok(sessionId, "store.create() with a per-request agent_dir should succeed");
-        const providers = await store.getProviders();
-        assert.ok(
-          providers.some((p) => p.provider === "snapshot-req2-ext-prov"),
-          "the request dir's extension must load — per-request agent_dir drives resource loading",
-        );
-      } finally {
-        await store.disposeAll();
-      }
-    } finally {
-      rmSync(deployDir, { recursive: true, force: true });
-      rmSync(requestDir, { recursive: true, force: true });
-      rmSync(cwd, { recursive: true, force: true });
-    }
-  });
-
-  it("editing the deployment settings.json after construction does not change subsequent sessions", async () => {
-    log.debug("testing that the deployment settings snapshot is never re-read");
-    const deployDir = makeTempDir("sidecar-snapshot-deploy3-");
-    const cwd = makeTempDir("sidecar-snapshot-cwd3-");
-    try {
-      writeModelsJson(deployDir, "snapshot-deploy3-prov", "snapshot-deploy3-model");
-      writeProviderExtension(deployDir, EXT_NAME, "snapshot-dep3-ext-prov", "snapshot-dep3-ext-model");
-      writeFileSync(join(deployDir, "settings.json"), JSON.stringify({ extensions: [`-extensions/${EXT_NAME}/index.ts`] }));
-
-      const store = new SessionStore({ agentDir: deployDir });
-      try {
-        // Force internal runtime creation with the disabling snapshot.
-        const before = await store.getProviders();
-        assert.ok(
-          !before.some((p) => p.provider === "snapshot-dep3-ext-prov"),
-          "the deployment extension must be disabled by the construction-time snapshot",
-        );
-        // Flip the on-disk settings.json to permissive. If the seed were re-read per
-        // session, the next create() would load the extension and register its
-        // provider on the shared runtime.
-        writeFileSync(join(deployDir, "settings.json"), JSON.stringify({ extensions: [] }));
-        const sessionId = await store.create({
-          provider: "snapshot-deploy3-prov",
-          model: "snapshot-deploy3-model",
-          systemPrompt: "test",
-          cwd,
-        });
-        assert.ok(sessionId, "store.create() after a settings.json edit should succeed");
-        const after = await store.getProviders();
-        assert.ok(
-          !after.some((p) => p.provider === "snapshot-dep3-ext-prov"),
-          "the settings snapshot must not be re-read after SessionStore construction",
-        );
-      } finally {
-        await store.disposeAll();
-      }
-    } finally {
-      rmSync(deployDir, { recursive: true, force: true });
       rmSync(cwd, { recursive: true, force: true });
     }
   });

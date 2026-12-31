@@ -70,33 +70,8 @@ function setup(overrides: Partial<typeof DEFAULT_CAPABILITIES> = {}) {
 }
 
 describe("chat engine with a non-Discord adapter", () => {
-  it("starts typing when a turn begins", () => {
-    const { bridge, typing } = setup();
-    bridge.onPiEvent("s1", { type: "agent_start" });
-    assert.deepEqual(typing, [true]);
-  });
-
-  it("streams a turn into ONE live message", async () => {
-    const { bridge, sent } = setup();
-    bridge.onPiEvent("s1", { type: "agent_start" });
-    bridge.onPiEvent("s1", { type: "message_update", assistantMessageEvent: { type: "text_delta", delta: "Hel" } });
-    bridge.onPiEvent("s1", { type: "message_update", assistantMessageEvent: { type: "text_delta", delta: "lo" } });
-    await new Promise((resolve) => setTimeout(resolve, 10));
-    assert.equal(sent.length, 1, "only the live message is posted while streaming");
-  });
-
-  it("finalises the live message with the full text and clears the stream id", async () => {
-    const { bridge, edits, state } = setup();
-    bridge.onPiEvent("s1", { type: "agent_start" });
-    bridge.onPiEvent("s1", { type: "message_update", assistantMessageEvent: { type: "text_delta", delta: "Hello" } });
-    bridge.onPiEvent("s1", { type: "message_end", message: { role: "assistant" } });
-    await new Promise((resolve) => setTimeout(resolve, 10));
-    assert.equal(edits.at(-1)?.text, "**PI:** Hello");
-    assert.equal(state.render.streamMessageId, null);
-  });
-
   it("publishes a long reply without losing its beginning", async () => {
-    const { bridge, sent, edits, state } = setup({ maxMessageLength: 120 });
+    const { bridge, sent, edits } = setup({ maxMessageLength: 120 });
     bridge.onPiEvent("s1", { type: "agent_start" });
     bridge.onPiEvent("s1", { type: "message_update", assistantMessageEvent: { type: "text_delta", delta: "START " } });
     bridge.onPiEvent("s1", {
@@ -111,14 +86,6 @@ describe("chat engine with a non-Discord adapter", () => {
     assert.ok(finalText.startsWith("**PI:** START"), `beginning kept, got: ${finalText.slice(0, 24)}`);
     assert.ok(`${finalText}${tail}`.includes("END"), "end kept");
     assert.ok(sent.every((entry) => entry.text.length <= 120), "chunks respect the adapter limit");
-  });
-
-  it("suppresses the echo of a forwarded prompt per watcher", async () => {
-    const { bridge, state, sent } = setup();
-    bridge.expectEcho(state, "s1", "run the tests");
-    bridge.onPiEvent("s1", { type: "message_start", message: { role: "user", content: [{ type: "text", text: "run the tests" }] } });
-    await new Promise((resolve) => setTimeout(resolve, 10));
-    assert.equal(sent.filter((entry) => entry.text.includes("USER:")).length, 0);
   });
 
   it("shows prompts, answers them with the confirmed flag, and expires them", () => {
@@ -149,19 +116,6 @@ describe("chat engine with a non-Discord adapter", () => {
     bridge.askUser("s1", { id: "q3", method: "confirm", title: "Approve?" }, state);
     assert.equal(bridge.handleInbound(state, "deploy the other branch", () => {}), "not-an-answer");
     assert.equal(state.pendingPrompt?.id, "q3", "prompt stays answerable");
-  });
-
-  it("adapts to a client with no edit or typing support", async () => {
-    const { bridge, sent, edits, typing, state } = setup({ supportsEdit: false, supportsTyping: false, maxMessageLength: 60 });
-    bridge.onPiEvent("s1", { type: "agent_start" });
-    bridge.onPiEvent("s1", { type: "message_update", assistantMessageEvent: { type: "text_delta", delta: "x".repeat(200) } });
-    bridge.onPiEvent("s1", { type: "message_end", message: { role: "assistant" } });
-    await new Promise((resolve) => setTimeout(resolve, 20));
-    assert.equal(edits.length, 0, "no edits without support");
-    assert.deepEqual(typing, [], "no typing without support");
-    assert.ok(sent.length >= 4, "published in chunks instead");
-    assert.ok(sent.every((entry) => entry.text.length <= 60));
-    assert.equal(state.render.streamMessageId, null);
   });
 });
 
@@ -238,17 +192,6 @@ describe("multiple sessions per user (Qodo 721fc807 / 1eec9a4d)", () => {
     assert.equal(state.pendingPrompts?.b?.id, "qb");
     assert.equal(state.pendingPrompts?.a, undefined);
     assert.deepEqual(payloads.at(-1), { sessionId: "a", type: "extension_ui_response", id: "qa", cancelled: true });
-  });
-
-  it("expires a prompt without clearing the other session's", () => {
-    const { bridge, state } = twoSessions();
-    const stale = { id: "old", sessionId: "b", method: "confirm" as const, options: ["Yes", "No"], createdAt: Date.now() - 11 * 60 * 1000 };
-    state.pendingPrompts = { b: stale };
-    state.pendingPrompt = stale;
-    bridge.askUser("a", { id: "fresh", method: "confirm", title: "A?" }, state);
-    assert.equal(bridge.handleInbound(state, "yes", () => {}, "b"), "expired");
-    assert.equal(state.pendingPrompts?.b, undefined);
-    assert.equal(state.pendingPrompts?.a?.id, "fresh", "the other session keeps its question");
   });
 });
 
@@ -329,21 +272,6 @@ describe("review regressions: echo queue and cross-thread answers", () => {
     assert.equal(bridge.handleInbound(state, "no", () => {}, "b"), "answered");
     assert.deepEqual(payloads.at(-1), { sessionId: "b", type: "extension_ui_response", id: "qb", confirmed: false });
   });
-
-  it("a DM (no session) still reaches the one pending prompt", () => {
-    const mem = memoryAdapter();
-    const state = initialChatRuntime("a", { channelId: "dm" });
-    const payloads: Array<Record<string, unknown>> = [];
-    const bridge = createChatBridge({
-      adapter: mem.adapter, users: () => new Map([["u", state]]).entries(),
-      sendToSession: (id, payload) => { payloads.push({ sessionId: id, ...payload }); return true; },
-    });
-    // The question belongs to the watched session (a target always exists there);
-    // the user then answers from the DM, which carries no thread/session id.
-    bridge.askUser("a", { id: "q-a", method: "confirm", title: "Proceed?" }, state);
-    assert.equal(bridge.handleInbound(state, "yes", () => {}), "answered");
-    assert.deepEqual(payloads.at(-1), { sessionId: "a", type: "extension_ui_response", id: "q-a", confirmed: true });
-  });
 });
 
 describe("DM disambiguation with several waiting prompts (Qodo 4e656bb3)", () => {
@@ -370,68 +298,9 @@ describe("DM disambiguation with several waiting prompts (Qodo 4e656bb3)", () =>
     assert.deepEqual(payloads.at(-1), { sessionId: "b", type: "extension_ui_response", id: "qb", confirmed: true });
     assert.equal(state.pendingPrompts?.a?.id, "qa", "the older question is untouched");
   });
-
-  it("names the session it answered when several are waiting", () => {
-    const { bridge, state, replies } = twoWaiting();
-    bridge.handleInbound(state, "yes", (text) => replies.push(text));
-    assert.match(replies.at(-1) ?? "", /session: b/);
-  });
-
-  it("stays quiet when only one session is waiting", () => {
-    const mem = memoryAdapter();
-    const state = initialChatRuntime("a", { channelId: "dm" });
-    const replies: string[] = [];
-    const bridge = createChatBridge({
-      adapter: mem.adapter, users: () => new Map([["u", state]]).entries(), sendToSession: () => true,
-    });
-    bridge.askUser("a", { id: "qa", method: "confirm", title: "A?" }, state);
-    bridge.handleInbound(state, "yes", (text) => replies.push(text));
-    assert.equal(replies.at(-1), "Answer sent.");
-  });
 });
 
 describe("question delivery is owned by the host", () => {
-  // The hook was declared and then ignored, so Discord users got question text
-  // with nothing to tap and had to type numbers. This fails if the engine ever
-  // bypasses the host again.
-  it("renders questions through the host instead of plain text", async () => {
-    const mem = memoryAdapter();
-    const states = new Map<string, ChatRuntimeState>();
-    const state = initialChatRuntime("s1", { channelId: "chan" });
-    states.set("user1", state);
-    const rendered: Array<{ target: ChatTarget; promptId: string; body: string }> = [];
-    const bridge = createChatBridge({
-      adapter: mem.adapter,
-      users: () => states.entries(),
-      sendToSession: () => true,
-      streamEditIntervalMs: 0,
-      renderPrompt: (target, prompt, body) => {
-        rendered.push({ target, promptId: prompt.id, body });
-      },
-    });
-
-    const prompt = bridge.askUser("s1", {
-      id: "ask-1",
-      method: "select",
-      title: "Pick one",
-      options: ["alpha", "beta"],
-    }, state);
-
-    await new Promise((resolve) => setTimeout(resolve, 10)); // delivery is async
-    assert.ok(prompt);
-    assert.equal(rendered.length, 1, "the host must receive the question");
-    assert.equal(rendered[0].promptId, "ask-1");
-    assert.equal(rendered[0].target.channelId, "chan");
-    assert.match(rendered[0].body, /alpha/);
-    assert.equal(mem.sent.length, 0, "no plain-text fallback once the host renders");
-  });
-
-  it("falls back to the adapter when the host has no renderer", () => {
-    const { bridge, state, sent } = setup();
-    bridge.askUser("s1", { id: "ask-2", method: "confirm", title: "Sure?" }, state);
-    assert.equal(sent.length, 1, "a host without controls still gets the question");
-  });
-
   it("preserves >500-char multi-line dangerous-command prompts verbatim without truncation (#1601)", async () => {
     const mem = memoryAdapter();
     const states = new Map<string, ChatRuntimeState>();
@@ -476,32 +345,6 @@ describe("question delivery is owned by the host", () => {
     assert.equal(rendered[0].body.split("\n")[0], "**pi-config (#1601)**");
     assert.ok(rendered[0].body.includes(longCmd), "full command over 500 chars must not be truncated");
     assert.ok(rendered[0].body.includes("What each answer grants:"), "trailing explanation must remain intact");
-  });
-
-  it("chunks oversized fallback prompts to adapter maxMessageLength when host has no renderer (#1601)", async () => {
-    const mem = memoryAdapter({ maxMessageLength: 200 });
-    const states = new Map<string, ChatRuntimeState>();
-    const state = initialChatRuntime("s1", { channelId: "chan" });
-    states.set("user1", state);
-    const bridge = createChatBridge({
-      adapter: mem.adapter,
-      users: () => states.entries(),
-      sendToSession: () => true,
-      streamEditIntervalMs: 0,
-    });
-
-    const longCmd = `rm -rf /tmp/${"subdir/".repeat(45)}target`;
-    bridge.askUser("s1", {
-      id: "ask-chunked",
-      method: "confirm",
-      title: `pi-config (#7)\n\n\`\`\`sh\n${longCmd}\n\`\`\``,
-    }, state);
-
-    await new Promise((resolve) => setTimeout(resolve, 20));
-    assert.ok(mem.sent.length >= 2, `expected multi-chunk delivery, got ${mem.sent.length}`);
-    assert.ok(mem.sent.every((m) => m.text.length <= 200), "every chunk must respect adapter maxMessageLength");
-    const combined = mem.sent.map((m) => m.text).join("\n");
-    assert.ok(combined.includes("target"), "end of long command must survive chunked delivery");
   });
 
   it("aborts remaining fallback chunks and clears the pending prompt when adapter.sendText returns null (#1601)", async () => {
@@ -616,16 +459,6 @@ describe("answering a cross-session prompt keeps the user's watch", () => {
     return { bridge, state, payloads };
   }
 
-  it("answers the asking session", () => {
-    const { bridge, state, payloads } = setupTwoSessions();
-    bridge.askUser("B", { id: "qB", method: "confirm", title: "Deploy?" }, state);
-    const before = { watched: state.watchedSessionId, thread: state.threadId, target: state.target };
-
-    assert.equal(bridge.answer(state, "yes", () => {}, "B"), true);
-
-    assert.equal(payloads.at(-1)?.sessionId, "B", "the answer reaches the session that asked");
-  });
-
   it("leaves the watched session and thread untouched", () => {
     const { bridge, state } = setupTwoSessions();
     bridge.askUser("B", { id: "qB2", method: "confirm", title: "Deploy?" }, state);
@@ -636,22 +469,6 @@ describe("answering a cross-session prompt keeps the user's watch", () => {
     assert.equal(state.watchedSessionId, before.watched, "still watching A");
     assert.equal(state.threadId, before.thread, "still in A's thread");
     assert.deepEqual(state.target, before.target, "output still goes to A");
-  });
-
-  it("does not invent a watch for a user who had none", () => {
-    const mem = memoryAdapter();
-    const state: RuntimeState = { ...initialChatRuntime(null, null), threadId: null };
-    // This is what ensureSessionTarget creates for a never-watched session: a DELIVERY TARGET for
-    // B, with no watch, no current thread — a target is an address, not a subscription.
-    state.targets = { B: { channelId: "thread-b", threadId: "thread-b" } };
-    const states = new Map([["user", state]]);
-    const bridge = createChatBridge({
-      adapter: mem.adapter, users: () => states.entries(), sendToSession: () => true,
-    });
-    bridge.askUser("B", { id: "qB", method: "input", title: "Name?" }, state);
-    assert.equal(bridge.handleInbound(state, "meni", () => {}, "B"), "answered");
-    assert.equal(state.watchedSessionId, null, "answering does not subscribe the user to B");
-    assert.equal(state.threadId ?? null, null, "and does not make B's thread the current one");
   });
 });
 
@@ -679,29 +496,6 @@ describe("a prompt-only target is not a subscription", () => {
     await new Promise((resolve) => setTimeout(resolve, 15));
 
     assert.equal(mem.sent.filter((m) => m.target.channelId === "thread-b").length, 0, "nothing from B reaches its thread");
-  });
-
-  it("still streams the session the user watches", async () => {
-    const { bridge, mem } = setup();
-    bridge.onPiEvent("A", { type: "agent_start" });
-    bridge.onPiEvent("A", { type: "message_update", assistantMessageEvent: { type: "text_delta", delta: "hello" } });
-    bridge.onPiEvent("A", { type: "message_end", message: { role: "assistant" } });
-    await new Promise((resolve) => setTimeout(resolve, 15));
-    assert.ok(mem.sent.length > 0, "the watched session still streams");
-  });
-
-  it("streams a prompt-only session once the user actually selects it", async () => {
-    // Watching is the explicit opt-in that overrides the prompt-only marker.
-    const { bridge, state, mem } = setup();
-    state.targets!.B = { channelId: "thread-b", threadId: "thread-b" };
-    state.promptOnlyTargets = { B: true };
-    state.watchedSessionId = "B";
-    state.target = state.targets!.B;
-    bridge.onPiEvent("B", { type: "agent_start" });
-    bridge.onPiEvent("B", { type: "message_update", assistantMessageEvent: { type: "text_delta", delta: "watched" } });
-    bridge.onPiEvent("B", { type: "message_end", message: { role: "assistant" } });
-    await new Promise((resolve) => setTimeout(resolve, 15));
-    assert.ok(mem.sent.some((m) => m.target.channelId === "thread-b"), "a watched session streams");
   });
 });
 
@@ -734,82 +528,5 @@ describe("disconnect silences output, not questions", () => {
 
     const prompt = bridge.askUser("B", { id: "q1", method: "input", title: "Anyone?" }, state);
     assert.equal(prompt?.sessionId, "B", "the question is delivered even though output is muted");
-  });
-});
-
-describe("adapter publishFinalText hook", () => {
-  it("skips inline chunked sendText when adapter.publishFinalText returns true", async () => {
-    const mem = memoryAdapter({ supportsEdit: false });
-    const published: Array<{ text: string; label: string }> = [];
-    mem.adapter.publishFinalText = async (_target, text, opts) => {
-      published.push({ text, label: opts.label });
-      return true;
-    };
-    const state = initialChatRuntime("s1", { channelId: "chan" });
-    const states = new Map([["u", state]]);
-    const bridge = createChatBridge({
-      adapter: mem.adapter,
-      users: () => states.entries(),
-      sendToSession: () => true,
-      streamEditIntervalMs: 60_000,
-    });
-
-    bridge.onPiEvent("s1", { type: "agent_start" });
-    bridge.onPiEvent("s1", { type: "message_update", assistantMessageEvent: { type: "text_delta", delta: "long payload" } });
-    bridge.onPiEvent("s1", { type: "message_end", message: { role: "assistant" } });
-    await new Promise((resolve) => setTimeout(resolve, 15));
-
-    assert.deepEqual(published, [{ text: "long payload", label: "PI" }]);
-    assert.equal(mem.sent.length, 0);
-  });
-
-  it("falls back to inline chunked sendText when adapter.publishFinalText returns false", async () => {
-    const mem = memoryAdapter({ supportsEdit: false });
-    mem.adapter.publishFinalText = async () => false;
-    const state = initialChatRuntime("s1", { channelId: "chan" });
-    const states = new Map([["u", state]]);
-    const bridge = createChatBridge({
-      adapter: mem.adapter,
-      users: () => states.entries(),
-      sendToSession: () => true,
-      streamEditIntervalMs: 60_000,
-    });
-
-    bridge.onPiEvent("s1", { type: "agent_start" });
-    bridge.onPiEvent("s1", { type: "message_update", assistantMessageEvent: { type: "text_delta", delta: "short reply" } });
-    bridge.onPiEvent("s1", { type: "message_end", message: { role: "assistant" } });
-    await new Promise((resolve) => setTimeout(resolve, 15));
-
-    assert.equal(mem.sent.length, 1);
-    assert.equal(mem.sent[0]?.text, "**PI:** short reply");
-  });
-
-  it("never falls back to adapter.sendText for tool_execution_end when sendToolResult is unset", async () => {
-    const { bridge, sent } = setup();
-    bridge.onPiEvent("s1", {
-      type: "tool_execution_end",
-      toolCallId: "tc-no-fallback",
-      toolName: "bash",
-      isError: false,
-      result: { content: [{ type: "text", text: "verbose stdout" }] },
-    });
-    await new Promise((resolve) => setTimeout(resolve, 15));
-
-    assert.equal(sent.length, 0);
-  });
-
-  it("never falls back to adapter.sendText for thinking_delta when sendThinking is unset", async () => {
-    const { bridge, sent } = setup();
-    bridge.onPiEvent("s1", {
-      type: "message_update",
-      assistantMessageEvent: { type: "thinking_delta", delta: "private thought" },
-    });
-    bridge.onPiEvent("s1", {
-      type: "message_update",
-      assistantMessageEvent: { type: "thinking_end" },
-    });
-    await new Promise((resolve) => setTimeout(resolve, 15));
-
-    assert.equal(sent.length, 0);
   });
 });

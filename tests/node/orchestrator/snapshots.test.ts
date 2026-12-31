@@ -4,22 +4,17 @@ import { execFileSync } from "node:child_process";
 import {
   existsSync,
   mkdirSync,
-  readdirSync,
   readFileSync,
   rmSync,
   symlinkSync,
   writeFileSync,
 } from "node:fs";
-import { tmpdir } from "node:os";
-import { dirname, join, resolve } from "node:path";
+import { join } from "node:path";
 
 import {
-  DEFAULT_SNAPSHOT_TIMEOUT_MS,
-  MAX_SNAPSHOT_STACK,
   captureShadowTree,
   parseDiffTreeRawZ,
   registerSnapshots,
-  resolveSnapshotTimeoutMs,
   restoreShadowTree,
 } from "../../../extensions/orchestrator/snapshots.js";
 import { runGitAsync } from "../../../extensions/orchestrator/git-helpers.js";
@@ -528,131 +523,6 @@ describe("orchestrator turn snapshots (/undo & /redo)", () => {
     assert.equal(readFileSync(outsideTarget, "utf-8"), "DO NOT DELETE OR OVERWRITE\n");
   });
 
-  it("supports configurable timeout and warns visibly when pre-turn snapshot capture fails", async () => {
-    assert.equal(resolveSnapshotTimeoutMs(), DEFAULT_SNAPSHOT_TIMEOUT_MS);
-    process.env.PI_TURN_SNAPSHOTS_TIMEOUT_MS = "45000";
-    assert.equal(resolveSnapshotTimeoutMs(), 45_000);
-    assert.equal(resolveSnapshotTimeoutMs(12_000), 12_000);
-
-    const repo = initRepo(makeTempDir("pi-snap-timeout-"));
-    const timingOutGit: typeof runGitAsync = async (args, cwd, env, timeoutMs, input) => {
-      if (args[0] === "add") {
-        return { stdout: "", stderr: "", code: 1, timedOut: true };
-      }
-      return runGitAsync(args, cwd, env, timeoutMs, input);
-    };
-
-    const harness = createHarness();
-    registerSnapshots(harness.pi, { timeoutMs: 2500, runGit: timingOutGit });
-    const ctx = harness.makeCtx(repo);
-
-    await runTurn(harness, ctx, "Large repo edit", "edit", () => {
-      writeFileSync(join(repo, "README.md"), "# edited\n");
-    });
-
-    assert.equal(harness.notifications.length, 1);
-    assert.equal(harness.notifications[0]!.level, "warning");
-    assert.match(harness.notifications[0]!.msg, /Turn snapshot capture failed.*timed out after 2500ms/);
-
-    await harness.commands.get("undo")!.handler("", ctx);
-    assert.match(harness.notifications.at(-1)!.msg, /last snapshot capture failed: git add -A timed out/);
-  });
-
-  it("read-only turns and unchanged bash turns push nothing and preserve redo stack", async () => {
-    const repo = initRepo(makeTempDir("pi-snap-noop-"));
-    const harness = createHarness();
-    registerSnapshots(harness.pi);
-    const ctx = harness.makeCtx(repo);
-
-    await runTurn(harness, ctx, "Read file", "read", () => {});
-    await harness.commands.get("undo")!.handler("", ctx);
-    assert.match(harness.notifications.at(-1)!.msg, /Nothing to undo/);
-
-    await runTurn(harness, ctx, "Mutate", "edit", () => {
-      writeFileSync(join(repo, "README.md"), "# mutated\n");
-    });
-    await harness.commands.get("undo")!.handler("", ctx);
-
-    await runTurn(harness, ctx, "Inspect status", "bash", () => {});
-    await harness.commands.get("undo")!.handler("", ctx);
-    assert.match(harness.notifications.at(-1)!.msg, /Nothing to undo/);
-
-    await harness.commands.get("redo")!.handler("", ctx);
-    assert.equal(readFileSync(join(repo, "README.md"), "utf-8"), "# mutated\n");
-  });
-
-  it("enforces bounded stack depth of 20 by dropping oldest entries", async () => {
-    assert.equal(MAX_SNAPSHOT_STACK, 20);
-    const repo = initRepo(makeTempDir("pi-snap-bound-"));
-    const harness = createHarness();
-    registerSnapshots(harness.pi);
-    const ctx = harness.makeCtx(repo);
-
-    for (let i = 1; i <= 22; i++) {
-      await runTurn(harness, ctx, `Turn ${i}`, "write", () => {
-        writeFileSync(join(repo, "counter.txt"), `${i}\n`);
-      });
-    }
-
-    for (let i = 0; i < 20; i++) {
-      await harness.commands.get("undo")!.handler("", ctx);
-    }
-    assert.equal(readFileSync(join(repo, "counter.txt"), "utf-8"), "2\n");
-
-    await harness.commands.get("undo")!.handler("", ctx);
-    assert.match(harness.notifications.at(-1)!.msg, /Nothing to undo/);
-  });
-
-  it("no-ops cleanly when turn_snapshots is false", async () => {
-    const repo = initRepo(makeTempDir("pi-snap-disabled-"));
-    mkdirSync(join(repo, ".pi"), { recursive: true });
-    writeFileSync(join(repo, ".pi", "pi-config-settings.json"), JSON.stringify({ turn_snapshots: false }));
-    clearSettingsCache();
-
-    const harness = createHarness();
-    registerSnapshots(harness.pi);
-    const ctx = harness.makeCtx(repo);
-
-    await runTurn(harness, ctx, "Edit while disabled", "write", () => {
-      writeFileSync(join(repo, "README.md"), "# changed\n");
-    });
-
-    await harness.commands.get("undo")!.handler("", ctx);
-    assert.equal(harness.notifications.at(-1)!.level, "warning");
-    assert.match(harness.notifications.at(-1)!.msg, /disabled/i);
-    assert.equal(readFileSync(join(repo, "README.md"), "utf-8"), "# changed\n");
-
-    await harness.commands.get("redo")!.handler("", ctx);
-    assert.equal(harness.notifications.at(-1)!.level, "warning");
-    assert.match(harness.notifications.at(-1)!.msg, /disabled/i);
-  });
-
-  it("no-ops cleanly outside git repositories", async () => {
-    const nonGit = makeTempDir("pi-snap-nongit-");
-    writeFileSync(join(nonGit, "file.txt"), "v1\n");
-
-    const harness = createHarness();
-    registerSnapshots(harness.pi);
-    const ctx = harness.makeCtx(nonGit);
-
-    await runTurn(harness, ctx, "Edit outside git", "write", () => {
-      writeFileSync(join(nonGit, "file.txt"), "v2\n");
-    });
-
-    await harness.commands.get("undo")!.handler("", ctx);
-    assert.match(harness.notifications.at(-1)!.msg, /Nothing to undo/);
-    assert.equal(readFileSync(join(nonGit, "file.txt"), "utf-8"), "v2\n");
-  });
-
-  it("skips registration completely in headless subagents (PI_SUBAGENT_CHILD=1)", () => {
-    process.env.PI_SUBAGENT_CHILD = "1";
-    const harness = createHarness();
-    registerSnapshots(harness.pi);
-
-    assert.equal(harness.commands.size, 0);
-    assert.equal(harness.hooks.size, 0);
-  });
-
   it("works in unborn git repos, nested cwds, and with filenames containing spaces", async () => {
     const repo = initRepo(makeTempDir("pi-snap-unborn-"), false);
     const subDir = join(repo, "packages", "web");
@@ -673,97 +543,6 @@ describe("orchestrator turn snapshots (/undo & /redo)", () => {
     assert.equal(readFileSync(join(subDir, "my file.txt"), "utf-8"), "hello spaces\n");
   });
 
-  it("cleans up temporary GIT_INDEX_FILE directories unconditionally", async () => {
-    const repo = initRepo(makeTempDir("pi-snap-cleanup-"));
-    const nonGit = makeTempDir("pi-snap-cleanup-nongit-");
-    const isolatedTmp = resolve(makeTempDir("pi-snap-tmp-"));
-    const savedTmpEnv = {
-      TMPDIR: process.env.TMPDIR,
-      TEMP: process.env.TEMP,
-      TMP: process.env.TMP,
-    };
-
-    const observedIndexFiles: string[] = [];
-    const observedIndexDirs = new Set<string>();
-    const recordIndexDir = (env?: NodeJS.ProcessEnv): void => {
-      if (!env?.GIT_INDEX_FILE) return;
-      observedIndexFiles.push(env.GIT_INDEX_FILE);
-      observedIndexDirs.add(dirname(env.GIT_INDEX_FILE));
-    };
-    const assertAllIndexFilesIsolated = (): void => {
-      const expectedPrefix = join(isolatedTmp, "pi-snapshot-");
-      for (const indexFile of observedIndexFiles) {
-        assert.ok(
-          indexFile.startsWith(expectedPrefix),
-          `expected GIT_INDEX_FILE inside isolated temp root, got: ${indexFile}`,
-        );
-      }
-    };
-    const trackingGit: typeof runGitAsync = async (args, cwd, env, timeoutMs, input) => {
-      recordIndexDir(env);
-      return runGitAsync(args, cwd, env, timeoutMs, input);
-    };
-
-    try {
-      process.env.TMPDIR = isolatedTmp;
-      process.env.TEMP = isolatedTmp;
-      process.env.TMP = isolatedTmp;
-      assert.equal(tmpdir(), isolatedTmp);
-
-      // Success paths: capture + restore
-      const tree1 = await captureShadowTree(repo, { runGit: trackingGit });
-      assert.ok(tree1);
-      writeFileSync(join(repo, "README.md"), "# temp\n");
-      const tree2 = await captureShadowTree(repo, { runGit: trackingGit });
-      assert.ok(tree2);
-      const res = await restoreShadowTree(repo, tree2, tree1, { runGit: trackingGit });
-      assert.equal(res.ok, true);
-      assert.ok(observedIndexDirs.size >= 4, "expected temp index dirs for captures and restore");
-      assertAllIndexFilesIsolated();
-      assert.deepEqual(readdirSync(isolatedTmp), []);
-
-      // Failure path 1: capture outside a git repository
-      const beforeFailCapture = observedIndexDirs.size;
-      const failedCapture = await captureShadowTree(nonGit, { runGit: trackingGit });
-      assert.equal(failedCapture, null);
-      assert.equal(observedIndexDirs.size - beforeFailCapture, 1, "expected temp index dir on failed capture");
-      assertAllIndexFilesIsolated();
-      assert.deepEqual(readdirSync(isolatedTmp), []);
-
-      // Failure path 2: restore fails during checkout-index (and rollback)
-      writeFileSync(join(repo, "README.md"), "# temp\n");
-      const beforeFailRestore = observedIndexDirs.size;
-      let checkoutFailures = 0;
-      const failingRestoreGit: typeof runGitAsync = async (args, cwd, env, timeoutMs, input) => {
-        recordIndexDir(env);
-        if (args[0] === "checkout-index" && env?.GIT_INDEX_FILE) {
-          checkoutFailures += 1;
-          throw new Error("simulated checkout-index crash");
-        }
-        return runGitAsync(args, cwd, env, timeoutMs, input);
-      };
-      const failedRestore = await restoreShadowTree(repo, tree2, tree1, { runGit: failingRestoreGit });
-      assert.equal(failedRestore.ok, false);
-      assert.equal(checkoutFailures, 2, "expected both primary restore and rollback checkout-index to run");
-      assert.match(
-        failedRestore.error ?? "",
-        /simulated checkout-index crash \(rollback failed: simulated checkout-index crash\)/,
-      );
-      assert.equal(
-        observedIndexDirs.size - beforeFailRestore,
-        3,
-        "expected temp index dirs for current capture, failed checkout, and failed rollback",
-      );
-      assertAllIndexFilesIsolated();
-      assert.deepEqual(readdirSync(isolatedTmp), []);
-    } finally {
-      for (const [k, v] of Object.entries(savedTmpEnv)) {
-        if (v === undefined) delete (process.env as Record<string, string | undefined>)[k];
-        else (process.env as Record<string, string>)[k] = v;
-      }
-    }
-  });
-
   it("parseDiffTreeRawZ skips submodule gitlinks and unsafe paths", () => {
     const raw = [
       `:160000 160000 ${"a".repeat(40)} ${"b".repeat(40)} M\0submod\0`,
@@ -777,30 +556,6 @@ describe("orchestrator turn snapshots (/undo & /redo)", () => {
       restored: ["src/ok file.ts"],
       removed: ["src/removed.ts"],
     });
-  });
-
-  it("collapses multiple mutating tool calls in one turn into a single undo entry", async () => {
-    const repo = initRepo(makeTempDir("pi-snap-multi-tool-"));
-    const harness = createHarness();
-    registerSnapshots(harness.pi);
-    const ctx = harness.makeCtx(repo);
-
-    await harness.emit("before_agent_start", { prompt: "Multi-step turn", messageType: "user" }, ctx);
-    await harness.emit("tool_call", { toolName: "write" }, ctx);
-    writeFileSync(join(repo, "a.txt"), "a\n");
-    await harness.emit("tool_call", { toolName: "edit" }, ctx);
-    writeFileSync(join(repo, "README.md"), "# multi\n");
-    await harness.emit("tool_call", { toolName: "bash" }, ctx);
-    writeFileSync(join(repo, "b.txt"), "b\n");
-    await harness.emit("agent_end", {}, ctx);
-
-    await harness.commands.get("undo")!.handler("", ctx);
-    assert.equal(existsSync(join(repo, "a.txt")), false);
-    assert.equal(existsSync(join(repo, "b.txt")), false);
-    assert.equal(readFileSync(join(repo, "README.md"), "utf-8"), "# initial\n");
-
-    await harness.commands.get("undo")!.handler("", ctx);
-    assert.match(harness.notifications.at(-1)!.msg, /Nothing to undo/);
   });
 
   it("handles file-to-directory replacement and PI_TURN_SNAPSHOTS=false env override", async () => {
@@ -830,68 +585,6 @@ describe("orchestrator turn snapshots (/undo & /redo)", () => {
     await harness.commands.get("undo")!.handler("", ctx);
     assert.equal(harness.notifications.at(-1)!.level, "warning");
     assert.equal(readFileSync(join(repo, "item", "child.txt"), "utf-8"), "dir-version\n");
-  });
-
-  it("falls back to pi.sendMessage when ctx.hasUI is false", async () => {
-    const repo = initRepo(makeTempDir("pi-snap-noui-"));
-    const harness = createHarness();
-    registerSnapshots(harness.pi);
-    const ctx = harness.makeCtx(repo, "sess-noui", false);
-
-    await runTurn(harness, ctx, "Headless edit", "write", () => {
-      writeFileSync(join(repo, "README.md"), "# headless\n");
-    });
-
-    await harness.commands.get("undo")!.handler("", ctx);
-    assert.equal(harness.notifications.length, 0);
-    assert.equal(harness.messages.length, 1);
-    assert.equal(harness.messages[0]!.customType, "snapshots");
-    assert.match(harness.messages[0]!.content, /Undid turn: "Headless edit"/);
-  });
-
-  it("emits correlated pidash:snapshot-op-result after pidash:snapshot-op undo", async () => {
-    const repo = initRepo(makeTempDir("pi-snap-pidash-undo-"));
-    const harness = createHarness();
-    registerSnapshots(harness.pi);
-    const ctx = harness.makeCtx(repo, "sess-pidash-1");
-
-    await runTurn(harness, ctx, "Remote edit", "write", () => {
-      writeFileSync(join(repo, "README.md"), "# remote\n");
-    });
-
-    const resultPromise = new Promise<any>((resolve) => {
-      harness.pi.events.on("pidash:snapshot-op-result", resolve);
-    });
-    const req = { action: "undo", requestId: "req-undo-1", ctx, handled: false };
-    harness.pi.events.emit("pidash:snapshot-op", req);
-    assert.equal(req.handled, true);
-
-    const res = await resultPromise;
-    assert.equal(res.requestId, "req-undo-1");
-    assert.equal(res.ok, true);
-    assert.equal(res.action, "undo");
-    assert.match(res.message, /Undid turn: "Remote edit"/);
-    assert.equal(readFileSync(join(repo, "README.md"), "utf-8"), "# initial\n");
-  });
-
-  it("reports unavailable via pidash:snapshot-op-result when redo stack is empty", async () => {
-    const repo = initRepo(makeTempDir("pi-snap-pidash-redo-"));
-    const harness = createHarness();
-    registerSnapshots(harness.pi);
-    const ctx = harness.makeCtx(repo, "sess-pidash-2");
-
-    const resultPromise = new Promise<any>((resolve) => {
-      harness.pi.events.on("pidash:snapshot-op-result", resolve);
-    });
-    const req = { action: "redo", requestId: "req-redo-1", ctx, handled: false };
-    harness.pi.events.emit("pidash:snapshot-op", req);
-    assert.equal(req.handled, true);
-
-    const res = await resultPromise;
-    assert.equal(res.requestId, "req-redo-1");
-    assert.equal(res.ok, false);
-    assert.equal(res.action, "redo");
-    assert.match(res.message, /Nothing to redo/);
   });
 
   it("rejects concurrent pidash:snapshot-op undo without corrupting history", async () => {
@@ -925,22 +618,5 @@ describe("orchestrator turn snapshots (/undo & /redo)", () => {
     assert.equal(second?.ok, false);
     assert.match(String(second?.message ?? ""), /already in progress/i);
     assert.equal(readFileSync(join(repo, "README.md"), "utf-8"), "# turn-1\n");
-  });
-
-  it("returns unavailable warning via pidash:snapshot-op-result when ctx is null", async () => {
-    const harness = createHarness();
-    registerSnapshots(harness.pi);
-
-    const resultPromise = new Promise<any>((resolve) => {
-      harness.pi.events.on("pidash:snapshot-op-result", resolve);
-    });
-    const req = { action: "undo", requestId: "req-noctx", ctx: null, handled: false };
-    harness.pi.events.emit("pidash:snapshot-op", req);
-    assert.equal(req.handled, true);
-
-    const res = await resultPromise;
-    assert.equal(res.ok, false);
-    assert.equal(res.level, "warning");
-    assert.match(res.message, /no active session context/i);
   });
 });

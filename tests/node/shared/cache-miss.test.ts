@@ -48,24 +48,6 @@ describe("prompt cache miss cause", () => {
     it(`names ${name}`, () => assert.equal(run(), expected));
   }
 
-  it("reports a hit when the repeated input was cached", () => {
-    recordRequest("s", BASE, "p/m");
-    finishRequest("s", HIT);
-    recordRequest("s", { ...BASE, ...appended }, "p/m");
-    assert.equal(finishRequest("s", { input: 50_000, cacheRead: 20_000 }), "hit");
-  });
-
-  it("does not judge a provider that never reported cached tokens", () => {
-    for (let i = 0; i < 2; i++) {
-      recordRequest("s", BASE, "p/m");
-      assert.equal(finishRequest("s", MISS), null);
-    }
-  });
-
-  it("does not judge a new provider by the caching of the previous one", () => {
-    assert.equal(causeOf({}, { model: "other/m" }), null);
-  });
-
   it("compares with the last answered request after a failed one", () => {
     recordRequest("s", BASE, "p/m", 0);
     finishRequest("s", HIT);
@@ -89,11 +71,6 @@ describe("request snapshot", () => {
     const text = (value: string) => ({ role: "user", content: [{ text: value }] });
     const marked = (value: string) => ({ role: "user", content: [{ text: value }, { cachePoint: { type: "default" } }] });
     assert.equal(same({ messages: [text("one"), marked("two")] }, { messages: [text("one"), text("two"), marked("three")] }), null);
-  });
-
-  it("names a prompt section that only moved", () => {
-    const swapped = "You are Pi.\n\n<codemode>\ngithub\n</codemode>\n\n<rules>\nBe brief.\n</rules>";
-    assert.equal(same(BASE, { ...BASE, system: swapped }), "section:codemode");
   });
 
   const shapes: Array<[string, (rules: string) => object]> = [

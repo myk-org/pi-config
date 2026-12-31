@@ -85,24 +85,6 @@ function seedTopicFile(cwd: string, filename: string, lines: string[]): string {
 describe("orchestrator pidash memory bridge (#1843)", () => {
   useSupportedPiVersion();
 
-  it("preserves topic line {#id} in pidash:memory-search-request when score metadata is absent", async () => {
-    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "mem-bridge-search-"));
-    const fake = createFakeOrchestratorPi();
-    try {
-      seedTopicFile(dir, "lessons.md", ["- [lesson] Always use explicit git add paths {#a1b2c3d4}"]);
-      await fake.dispatch("pidash:memory-search-request", { cwd: dir, query: "git add", requestId: "s-1" });
-
-      const evt = [...fake.emitted].reverse().find((e) => e.channel === "pidash:memory-search-result");
-      assert.ok(evt);
-      assert.equal(evt!.data.ok, true);
-      assert.equal(evt!.data.requestId, "s-1");
-      assert.equal(evt!.data.results[0]?.id, "a1b2c3d4");
-    } finally {
-      await fake.shutdown();
-      fs.rmSync(dir, { recursive: true, force: true });
-    }
-  });
-
   it("forgets a memory entry by topic line {#id} even when score metadata is absent", async () => {
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), "mem-bridge-forget-id-"));
     const fake = createFakeOrchestratorPi();

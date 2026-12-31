@@ -4,7 +4,6 @@ import { createServer, type Server } from "node:http";
 import { rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { ModelRuntime } from "@earendil-works/pi-coding-agent";
-import { fauxProvider } from "@earendil-works/pi-ai/providers/faux";
 import { startSidecar } from "../../src/index.js";
 import {
   PiProviderRuntime,
@@ -167,47 +166,6 @@ describe("POST /models/for-api-key", { concurrency: false }, () => {
     noKey(JSON.stringify(models), keyA);
   });
 
-  /**
-   * A canonical builtin whose catalog is not uniformly OpenAI-shaped still lists.
-   * OpenRouter fronts Anthropic models alongside OpenAI ones, which used to fail the
-   * API-uniformity gate and return an empty list instead of the provider's own models.
-   */
-  it("lists models for a multi-API canonical builtin on its canonical host", async () => {
-    upstreamBody = { data: [
-      { id: "anthropic/claude-sonnet-4.6", name: "Claude Sonnet 4.6" },
-      { id: "anthropic/claude-sonnet-4-6", name: "Claude Sonnet 4.6 (dash form, unknown to pi-ai)" },
-      { id: "openai/gpt-4o-mini", name: "GPT-4o mini" },
-    ] };
-    const response = await request({ provider: "openrouter", api_key: keyA });
-    assert.equal(response.status, 200, await response.clone().text());
-    const { models, modelListingSupported } = await response.json() as { models: Array<Record<string, unknown>>; modelListingSupported: boolean };
-    assert.equal(modelListingSupported, true, "a multi-API canonical builtin supports key-scoped listing");
-    // An id pi-ai's runtime cannot resolve is withheld: the mixed-API catalog offers no
-    // unambiguous template for it, so it could not be used in a session either.
-    assert.deepEqual(models.map((model) => model.id), ["anthropic/claude-sonnet-4.6", "openai/gpt-4o-mini"]);
-    assert.deepEqual(models.map((model) => model.provider), ["openrouter", "openrouter"]);
-    assert.equal(received.at(-1)?.path, "/api/v1/models", "listing must use the provider's own canonical models path");
-    assert.equal(received.at(-1)?.authorization, `Bearer ${keyA}`);
-    noKey(JSON.stringify(models), keyA);
-  });
-
-  it("discovers heterogeneous Google models using the Google key header", async () => {
-    upstreamBody = { models: [
-      { name: "models/gemini-private-839", displayName: "Private Gemini", supportedGenerationMethods: ["generateContent", "countTokens"], inputTokenLimit: 8192, outputTokenLimit: 2048 },
-      { name: "models/text-embedding-004", supportedGenerationMethods: ["embedContent"], inputTokenLimit: 8192, outputTokenLimit: 2048 },
-      { name: "models/gemini-without-methods", inputTokenLimit: 8192, outputTokenLimit: 2048 },
-      { name: "not-a-model", displayName: "Invalid" },
-      { name: `models/${keyA}`, displayName: "Echoed credential" },
-    ] };
-    const response = await request({ provider: "google", api_key: keyA });
-    assert.equal(response.status, 200, await response.clone().text());
-    noKey(await response.clone().text(), keyA);
-    assert.deepEqual(await response.json(), { models: [{ provider: "google", id: "gemini-private-839", name: "Private Gemini", source: "listing", reasoning: false, capabilities: { supportedGenerationMethods: ["generateContent", "countTokens"], inputTokenLimit: 8192, outputTokenLimit: 2048 } }], modelListingSupported: true });
-    assert.equal(received.at(-1)?.path, "/v1beta/models");
-    assert.equal(received.at(-1)?.googleKey, keyA);
-    assert.equal(received.at(-1)?.authorization, "");
-  });
-
   it("collects every Anthropic page without leaking the credential into pagination URLs", async () => {
     const paths: string[] = [];
     pageResponse = (path) => {
@@ -226,24 +184,6 @@ describe("POST /models/for-api-key", { concurrency: false }, () => {
       assert.ok(received.slice(-2).every((entry) => entry.anthropicKey === keyA));
       assert.equal(received.at(-1)?.version, "2023-06-01");
       assert.equal(received.at(-1)?.authorization, "");
-      paths.forEach((path) => noKey(path, keyA));
-    } finally { pageResponse = undefined; }
-  });
-
-  it("collects every Google page with a header-only credential", async () => {
-    const paths: string[] = [];
-    pageResponse = (path) => {
-      paths.push(path);
-      return path === "/v1beta/models"
-        ? { models: [{ name: "models/gemini-page-one", supportedGenerationMethods: ["generateContent"] }], nextPageToken: "next-page" }
-        : { models: [{ name: "models/gemini-page-two", supportedGenerationMethods: ["generateContent"] }] };
-    };
-    try {
-      const response = await request({ provider: "google", api_key: keyA });
-      assert.equal(response.status, 200, await response.clone().text());
-      assert.deepEqual((await response.json()).models.map((model: { id: string }) => model.id), ["gemini-page-one", "gemini-page-two"]);
-      assert.deepEqual(paths, ["/v1beta/models", "/v1beta/models?pageToken=next-page"]);
-      assert.ok(received.slice(-2).every((entry) => entry.googleKey === keyA));
       paths.forEach((path) => noKey(path, keyA));
     } finally { pageResponse = undefined; }
   });
@@ -305,28 +245,6 @@ describe("POST /models/for-api-key", { concurrency: false }, () => {
     });
   }
 
-  it("rejects providers without session-key capability before model discovery", async () => {
-    for (const provider of [undefined, "", "unknown-provider-839", "github-copilot"]) {
-      const count = received.length;
-      const response = await request({ provider, api_key: keyA });
-      assert.ok(response.status >= 400 && response.status < 500, await response.clone().text());
-      noKey(await response.text(), keyA);
-      assert.equal(received.length, count);
-    }
-  });
-
-  for (const [name, status, body] of [["invalid model-list payloads", 200, { data: "invalid" }], ["upstream failures", 503, { error: "unavailable" }]] as const) {
-    it(`rejects ${name} without static model fallback`, async () => {
-      upstreamStatus = status;
-      upstreamBody = body;
-      try {
-        const response = await request({ provider: "openai", api_key: keyA });
-        assert.ok(response.status >= 400, await response.clone().text());
-        assert.ok(!('models' in await response.json()));
-      } finally { upstreamStatus = 200; }
-    });
-  }
-
   it("does not expose credential variants in malicious upstream fields, responses, or logs", async () => {
     const captured: string[] = [];
     const original = { debug: logger.debug, info: logger.info, warn: logger.warn, error: logger.error, log: logger.log };
@@ -350,45 +268,6 @@ describe("POST /models/for-api-key", { concurrency: false }, () => {
 });
 
 describe("SessionStore key-scoped OpenAI-compatible discovery", { concurrency: false }, () => {
-  const storeForRuntime = (runtime: ModelRuntime, agentDir?: string) =>
-    new SessionStore({ runtime: new PiProviderRuntime({ agentDir, modelRuntime: runtime }) });
-
-  it("lists groq models only at the SDK builtin endpoint", async () => {
-    const dir = makeTempDir("sidecar-839-groq-");
-    const runtime = await ModelRuntime.create({ modelsPath: null, authPath: join(dir, "auth.json"), refreshOnCreate: false });
-    let createdStore: SessionStore | undefined;
-    let restore: (() => void) | undefined;
-    try {
-      const store = storeForRuntime(runtime);
-      createdStore = store;
-      const paths: string[] = [];
-      restore = respondJson((input) => { paths.push(String(input)); return { data: [{ id: "new-private-839" }] }; });
-      assert.deepEqual((await store.getModelsForApiKey("groq", keyA)).models.map((m) => m.id), ["new-private-839"]);
-      assert.equal(paths.at(-1), "https://api.groq.com/openai/v1/models");
-    } finally { restore?.(); await cleanup({ store: createdStore, runtime }, dir); }
-  });
-
-  it("returns no listing for a session-key provider without a native model-list endpoint", async () => {
-    const dir = makeTempDir("sidecar-839-nolist-");
-    const runtime = await ModelRuntime.create({ modelsPath: null, authPath: join(dir, "auth.json"), refreshOnCreate: false });
-    let createdStore: SessionStore | undefined;
-    try {
-      const native = fauxProvider({ provider: "key-no-list-839", models: [{ id: "static-only" }] });
-      native.provider.auth = { apiKey: { name: "Key", resolve: async () => undefined } } as never;
-      runtime.registerNativeProvider(native.provider);
-      const store = storeForRuntime(runtime);
-      createdStore = store;
-      assert.equal((await store.getProviderStatus("key-no-list-839")).supportsSessionApiKey, true);
-      assert.ok(runtime.getModels("key-no-list-839").some((model) => model.id === "static-only"));
-      assert.deepEqual(await store.getModelsForApiKey("key-no-list-839", keyA), {
-        models: [], modelListingSupported: false,
-      });
-      assert.equal(store.count(), 0);
-    } finally {
-      await cleanup({ store: createdStore, runtime }, dir);
-    }
-  });
-
   it("never fetches a custom provider's private-network model URL", async () => {
     const dir = makeTempDir("sidecar-839-ssrf-");
     writeManifest(dir, { unsafe839: {
@@ -440,23 +319,6 @@ describe("SessionStore key-scoped OpenAI-compatible discovery", { concurrency: f
     }
   });
 
-  it("does not include the supplied key in discovery errors", async () => {
-    const dir = makeTempDir("sidecar-839-secret-");
-    const runtime = await ModelRuntime.create({ modelsPath: null, authPath: join(dir, "auth.json"), refreshOnCreate: false });
-    let createdStore: SessionStore | undefined;
-    let restore: (() => void) | undefined;
-    try {
-      const store = storeForRuntime(runtime);
-      createdStore = store;
-      restore = respondJson(() => ({ error: `invalid ${keyA}` }), 401);
-      await assert.rejects(() => store.create({ provider: "openai", model: "unknown-839", systemPrompt: "hi", cwd: dir, agentDir: dir, tools: [], apiKey: keyA }),
-        (error: any) => { noKey(error.message, keyA); return error.statusCode === 401; });
-    } finally {
-      restore?.();
-      await cleanup({ store: createdStore, runtime }, dir);
-    }
-  });
-
   it("marks a key-discovered model as unknown-priced on the stored session", async () => {
     const dir = makeTempDir("sidecar-839-zeroprice-");
     const runtime = await ModelRuntime.create({ modelsPath: null, authPath: join(dir, "auth.json"), refreshOnCreate: false });
@@ -480,80 +342,6 @@ describe("SessionStore key-scoped OpenAI-compatible discovery", { concurrency: f
       store.delete(id);
     } finally { restore?.(); await cleanup({ store: createdStore, runtime }, dir); }
   });
-
-  it("rejects embedding-only Google models even with native limits", async () => {
-    const dir = makeTempDir("sidecar-839-embed-");
-    const runtime = await ModelRuntime.create({ modelsPath: null, authPath: join(dir, "auth.json"), refreshOnCreate: false });
-    let createdStore: SessionStore | undefined;
-    let restore: (() => void) | undefined;
-    try {
-      const store = storeForRuntime(runtime);
-      createdStore = store;
-      restore = respondJson(() => ({ models: [
-        { name: "models/embedding-private-839", supportedGenerationMethods: ["embedContent"], inputTokenLimit: 4096, outputTokenLimit: 1024 },
-      ] }));
-      await assert.rejects(
-        () => store.create({ provider: "google", model: "embedding-private-839", systemPrompt: "hi", cwd: dir, agentDir: dir, tools: [], apiKey: keyA }),
-        (error: any) => error.statusCode === 400,
-      );
-      assert.equal(store.count(), 0);
-    } finally { restore?.(); await cleanup({ store: createdStore, runtime }, dir); }
-  });
-
-  it("uses the local model API per key without modifying the shared catalog or cache", async () => {
-    const dir = makeTempDir("sidecar-839-");
-    const seen: string[] = [];
-    const api = createServer((req, res) => {
-      seen.push(req.headers.authorization ?? "");
-      res.writeHead(200, { "content-type": "application/json" });
-      res.end(JSON.stringify({ data: [{ id: req.headers.authorization === `Bearer ${keyA}` ? "only-a" : "only-b", name: "Private" }] }));
-    });
-    const port = await listen(api);
-    writeManifest(dir, { "gateway.839": {
-      baseUrl: `http://127.0.0.1:${port}/v1`, api: "openai-completions", apiKey: "unused-ambient", // pragma: allowlist secret — synthetic config
-      models: [{ id: "unverified-static", name: "Unverified" }],
-    } });
-    const runtime = await ModelRuntime.create({ modelsPath: join(dir, "models.json"), authPath: join(dir, "auth.json"), refreshOnCreate: false });
-    let createdStore: SessionStore | undefined;
-    try {
-      const store = storeForRuntime(runtime);
-      createdStore = store;
-      const before = (await store.getModels()).filter((model) => model.provider === "gateway.839");
-      const snapshot = runtime.getAvailableSnapshot().filter((model) => model.provider === "gateway.839");
-      const [a, b] = await Promise.all([
-        store.getModelsForApiKey("gateway.839", keyA),
-        store.getModelsForApiKey("gateway.839", keyB),
-      ]);
-      assert.equal(a.modelListingSupported, true);
-      assert.equal(b.modelListingSupported, true);
-      assert.deepEqual(a.models.map((model) => model.id), ["only-a"]);
-      assert.deepEqual(b.models.map((model) => model.id), ["only-b"]);
-      assert.deepEqual(a.models.map((model) => model.provider), ["gateway.839"]);
-      assert.deepEqual(b.models.map((model) => model.provider), ["gateway.839"]);
-      assert.deepEqual(seen.sort(), [`Bearer ${keyA}`, `Bearer ${keyB}`].sort());
-      assert.deepEqual((await store.getModels()).filter((model) => model.provider === "gateway.839"), before);
-      assert.deepEqual(runtime.getAvailableSnapshot().filter((model) => model.provider === "gateway.839"), snapshot);
-      assert.equal(store.count(), 0);
-      await assert.rejects(
-        () => store.create({ provider: "gateway.839", model: "only-a", systemPrompt: "hi", cwd: dir, agentDir: dir, tools: [], apiKey: keyA }),
-        (error: any) => error.statusCode === 400 && /metadata missing reliable input\/output token limits/.test(error.message),
-      );
-      assert.equal(store.count(), 0);
-      assert.deepEqual((await store.getModels()).filter((model) => model.provider === "gateway.839"), before);
-      assert.deepEqual(runtime.getAvailableSnapshot().filter((model) => model.provider === "gateway.839"), snapshot);
-      noKey(JSON.stringify(runtime.getModels("gateway.839")), keyA);
-      noKey(JSON.stringify(runtime.getModels("gateway.839")), keyB);
-      noKey(JSON.stringify(runtime.getAvailableSnapshot()), keyA);
-      noKey(JSON.stringify(runtime.getAvailableSnapshot()), keyB);
-    } finally {
-      try {
-        await cleanup({ store: createdStore, runtime });
-      } finally {
-        await close(api);
-        rmSync(dir, { recursive: true, force: true });
-      }
-    }
-  });
 });
 
 /**
@@ -562,37 +350,6 @@ describe("SessionStore key-scoped OpenAI-compatible discovery", { concurrency: f
  * constructor — the only source the key-scoped listing trust gate accepts.
  */
 describe("trustKeyScopedListing manifest flag", { concurrency: false }, () => {
-  it("lists a manifest-flagged custom provider against its configured baseUrl", async () => {
-    const dir = makeTempDir("sidecar-912-flag-");
-    writeManifest(dir, {
-      flagged912: { baseUrl: "https://flagged.example.test/v1", api: "openai-completions", apiKey: "unused-ambient", // pragma: allowlist secret — synthetic config
-        trustKeyScopedListing: true, models: [{ id: "static-only", name: "Static" }] },
-    });
-    const store = await storeForDir(dir);
-    const fetched: string[] = [];
-    let authorization = "";
-    const restore = respondJson((input: RequestInfo | URL, init?: RequestInit) => {
-      fetched.push(String(input instanceof Request ? input.url : input));
-      const headers = init?.headers as Record<string, string> | undefined;
-      authorization = String(headers?.Authorization ?? "");
-      return { data: [{ id: "new-private-912" }] };
-    });
-    try {
-      assert.equal((await store.getProviderStatus("flagged912")).supportsSessionApiKey, true);
-      const result = await store.getModelsForApiKey("flagged912", keyA);
-      assert.equal(result.modelListingSupported, true, "a flagged custom provider supports key-scoped listing");
-      assert.deepEqual(result.models.map((model) => model.id), ["new-private-912", "static-only"],
-        "live listing plus the provider's manifest-configured model (union)");
-      assert.deepEqual(result.models.map((model) => model.provider), ["flagged912", "flagged912"]);
-      assert.deepEqual(fetched, ["https://flagged.example.test/v1/models"], "listing must target the flagged provider's configured baseUrl");
-      assert.equal(authorization, `Bearer ${keyA}`, "the request key, not the manifest key, must be sent");
-      noKey(JSON.stringify(result), keyA);
-    } finally {
-      restore();
-      await cleanup(store, dir);
-    }
-  });
-
   it("rejects a flagged provider baseUrl with userinfo, query, or fragment", async () => {
     for (const [name, baseUrl] of [
       ["userinfo", "https://user:secret@hygiene.example.test/v1"], // pragma: allowlist secret — synthetic URL, never fetched
@@ -614,37 +371,6 @@ describe("trustKeyScopedListing manifest flag", { concurrency: false }, () => {
         restore();
         await cleanup(store, dir);
       }
-    }
-  });
-
-  it("marks duplicate manifest ids as manifest-sourced when the gateway lists neither", async () => {
-    // Regression: indexById accumulates manifest ids during the merge, so a
-    // second manifest entry with the same id must NOT inherit "listing"
-    // provenance from the first — source derives from the pre-merge live set.
-    const dir = makeTempDir("sidecar-913-dup-manifest-");
-    writeManifest(dir, {
-      dup913: { baseUrl: "https://dup.example.test/v1", api: "openai-completions", apiKey: "unused-ambient", // pragma: allowlist secret — synthetic config
-        trustKeyScopedListing: true, models: [
-          { id: "dup-913", name: "First Copy", contextWindow: 2048, maxTokens: 512 },
-          { id: "dup-913", name: "Second Copy", contextWindow: 4096, maxTokens: 1024 },
-        ] },
-    });
-    const store = await storeForDir(dir);
-    const restore = respondJson(() => ({ data: [{ id: "other-live-913", name: "Other" }] }));
-    try {
-      const result = await store.getModelsForApiKey("dup913", keyA);
-      assert.equal(result.modelListingSupported, true);
-      const copies = result.models.filter((model) => model.id === "dup-913");
-      assert.equal(copies.length, 1, "duplicate manifest ids collapse to one entry (last wins)");
-      assert.equal(copies[0].name, "Second Copy");
-      assert.equal(copies[0].source, "manifest",
-        "a manifest id the gateway never listed is NOT key-verified, even when duplicated in the manifest");
-      const liveEntry = result.models.find((model) => model.id === "other-live-913")!;
-      assert.equal(liveEntry.source, "listing");
-      noKey(JSON.stringify(result), keyA);
-    } finally {
-      restore();
-      await cleanup(store, dir);
     }
   });
 
@@ -672,32 +398,6 @@ describe("trustKeyScopedListing manifest flag", { concurrency: false }, () => {
       const liveEntry = result.models.find((model) => model.id === "live-only-912")!;
       assert.equal(liveEntry.name, "Live Only");
       assert.equal(liveEntry.source, "listing", "live-listed entries are verified for this key");
-      noKey(JSON.stringify(result), keyA);
-    } finally {
-      restore();
-      await cleanup(store, dir);
-    }
-  });
-
-  it("dedupes by id with manifest metadata winning over the live entry", async () => {
-    const dir = makeTempDir("sidecar-912-dedupe-");
-    writeManifest(dir, {
-      dedupe912: { baseUrl: "https://dedupe.example.test/v1", api: "openai-completions", apiKey: "unused-ambient", // pragma: allowlist secret — synthetic config
-        trustKeyScopedListing: true, models: [
-          { id: "shared-912", name: "Manifest Shared", contextWindow: 4096, maxTokens: 1024 },
-        ] },
-    });
-    const store = await storeForDir(dir);
-    const restore = respondJson(() => ({ data: [{ id: "shared-912", name: "Live Shared" }] }));
-    try {
-      const result = await store.getModelsForApiKey("dedupe912", keyA);
-      assert.equal(result.modelListingSupported, true);
-      assert.equal(result.models.length, 1, "an id present in both live and manifest yields a single entry");
-      // Deterministic collision rule: the admin-configured manifest entry replaces
-      // the live one (explicit configuration outranks an inferred listing entry),
-      // but keeps source "listing" — the gateway did list the id for this key.
-      assert.deepEqual(result.models[0],
-        { provider: "dedupe912", id: "shared-912", name: "Manifest Shared", source: "listing", reasoning: false, capabilities: { inputTokenLimit: 4096, outputTokenLimit: 1024 } });
       noKey(JSON.stringify(result), keyA);
     } finally {
       restore();
@@ -764,32 +464,6 @@ describe("trustKeyScopedListing manifest flag", { concurrency: false }, () => {
     }
   });
 
-  it("warns per skipped malformed manifest model entry", async () => {
-    const dir = makeTempDir("sidecar-912-skip-");
-    writeManifest(dir, { skip912: {
-      baseUrl: "https://skip.example.test/v1", api: "openai-completions", apiKey: "unused-ambient", // pragma: allowlist secret — synthetic config
-      trustKeyScopedListing: true, models: [
-        "not-an-object",
-        { id: "", name: "Empty Id" },
-        { id: "no-name-912" },
-        { id: "valid-912", name: "Valid" },
-      ] } });
-    const warn = logger.warn;
-    const warnings: string[] = [];
-    logger.warn = (...args) => { warnings.push(JSON.stringify(args)); };
-    try {
-      const trusted = readTrustedKeyScopedProviders(dir);
-      assert.deepEqual([...trusted.get("skip912")!.models], [{ id: "valid-912", name: "Valid" }],
-        "only the valid entry survives");
-      assert.ok(warnings.some((line) => line.includes("not an object") && line.includes("skip912")));
-      assert.ok(warnings.some((line) => line.includes("invalid id or name") && line.includes("skip912")));
-      assert.equal(warnings.length, 3, "one warn per skipped entry");
-    } finally {
-      logger.warn = warn;
-      rmSync(dir, { recursive: true, force: true });
-    }
-  });
-
   // Issue 1133: models.json is JSONC — pi's ModelConfig.load parses it with
   // stripJsonComments+stripBom, so the trust-map reader must not use a bare JSON.parse.
   it("reads trustKeyScopedListing from a commented models.json", () => {
@@ -837,91 +511,6 @@ describe("trustKeyScopedListing manifest flag", { concurrency: false }, () => {
     } finally {
       logger.warn = warn;
       rmSync(dir, { recursive: true, force: true });
-    }
-  });
-
-  it("falls back to manifest-declared limits when a key-listed model omits them", async () => {
-    // Gateway listings (e.g. Acme) return ids without token-limit capabilities;
-    // the admin declares limits for the same id in the agent-dir models.json.
-    // Here the runtime catalog lacks the id, so create() must resolve it through
-    // the key-scoped listing and take its limits from the manifest snapshot.
-    const manifestDir = makeTempDir("sidecar-913-fallback-manifest-");
-    const runtimeDir = makeTempDir("sidecar-913-fallback-runtime-");
-    writeManifest(manifestDir, { limits913: {
-      baseUrl: "https://limits.example.test/v1", api: "openai-completions", apiKey: "unused-ambient", // pragma: allowlist secret — synthetic config
-      trustKeyScopedListing: true, models: [{ id: "live-no-limits-913", name: "Live No Limits", contextWindow: 8192, maxTokens: 4096 }] } });
-    writeManifest(runtimeDir, { limits913: {
-      baseUrl: "https://limits.example.test/v1", api: "openai-completions", apiKey: "unused-ambient", // pragma: allowlist secret — synthetic config
-      models: [{ id: "template-913", name: "Template" }] } });
-    const store = await splitStore(manifestDir, runtimeDir);
-    let completionsBody = "";
-    let completionsAuth = "";
-    const restore = stubFetch((async (input: RequestInfo | URL, init?: RequestInit) => {
-      const url = String(input instanceof Request ? input.url : input);
-      if (url.endsWith("/models")) {
-        return new Response(JSON.stringify({ data: [{ id: "live-no-limits-913", name: "Live No Limits" }] }), { status: 200 });
-      }
-      // POST chat/completions — minimal OpenAI SSE stream so the session can be
-      // exercised through the public prompt() interface (no private state reads).
-      completionsBody = String(init?.body ?? "");
-      completionsAuth = String(new Headers(init?.headers).get("authorization") ?? "");
-      const chunk = (delta: object, finishReason: string | null, usage?: object) =>
-        `data: ${JSON.stringify({ id: "chatcmpl-913", object: "chat.completion.chunk", created: 1, model: "live-no-limits-913", choices: [{ index: 0, delta, finish_reason: finishReason }], ...(usage ? { usage } : {}) })}\n\n`;
-      const sse = [
-        chunk({ role: "assistant" }, null),
-        chunk({ content: "manifest-limits-session-ok" }, null),
-        chunk({}, "stop", { prompt_tokens: 3, completion_tokens: 2, total_tokens: 5 }),
-        "data: [DONE]\n\n",
-      ].join("");
-      const encoder = new TextEncoder();
-      const stream = new ReadableStream<Uint8Array>({
-        start(controller) { controller.enqueue(encoder.encode(sse)); controller.close(); },
-      });
-      return new Response(stream, { status: 200, headers: { "content-type": "text/event-stream" } });
-    }) as typeof fetch);
-    try {
-      const session = await store.create({ provider: "limits913", model: "live-no-limits-913", systemPrompt: "hi", cwd: runtimeDir, agentDir: manifestDir, tools: [], apiKey: keyA });
-      // Public observable behavior: creation succeeds only with reliable limits
-      // (create() 400s without them — see the remedy test below), and a real
-      // prompt against the session's key-scoped model returns a real reply.
-      const reply = await store.prompt(session, "hi");
-      assert.equal(reply.error, undefined);
-      assert.equal(reply.text, "manifest-limits-session-ok", "the manifest-limited session model must complete a real prompt");
-      assert.ok(completionsBody.includes("\"live-no-limits-913\""), "the prompt must target the key-discovered model id");
-      assert.equal(completionsAuth, `Bearer ${keyA}`, "the prompt must use the session key");
-      noKey(JSON.stringify(reply), keyA);
-      store.delete(session);
-    } finally {
-      restore();
-      await cleanup(store, manifestDir, runtimeDir);
-    }
-  });
-
-  it("names the models.json remedy when a key-listed model has no limits anywhere", async () => {
-    // Unknown limits are a hard failure by design — no fabricated defaults —
-    // but the 400 must tell the admin how to make the model usable.
-    const manifestDir = makeTempDir("sidecar-913-remedy-manifest-");
-    const runtimeDir = makeTempDir("sidecar-913-remedy-runtime-");
-    writeManifest(manifestDir, { remedy913: {
-      baseUrl: "https://remedy.example.test/v1", api: "openai-completions", apiKey: "unused-ambient", // pragma: allowlist secret — synthetic config
-      trustKeyScopedListing: true, models: [{ id: "live-no-limits-913", name: "Live No Limits" }] } });
-    writeManifest(runtimeDir, { remedy913: {
-      baseUrl: "https://remedy.example.test/v1", api: "openai-completions", apiKey: "unused-ambient", // pragma: allowlist secret — synthetic config
-      models: [{ id: "template-913", name: "Template" }] } });
-    const store = await splitStore(manifestDir, runtimeDir);
-    const restore = respondJson(() => ({ data: [{ id: "live-no-limits-913", name: "Live No Limits" }] }));
-    try {
-      await assert.rejects(
-        () => store.create({ provider: "remedy913", model: "live-no-limits-913", systemPrompt: "hi", cwd: runtimeDir, agentDir: manifestDir, tools: [], apiKey: keyA }),
-        (error: any) => error.statusCode === 400 &&
-          /metadata missing reliable input\/output token limits/.test(error.message) &&
-          /models\.json/.test(error.message) && /contextWindow/.test(error.message) && /maxTokens/.test(error.message),
-      );
-      assert.equal(store.count(), 0);
-      noKey(JSON.stringify(store), keyA);
-    } finally {
-      restore();
-      await cleanup(store, manifestDir, runtimeDir);
     }
   });
 

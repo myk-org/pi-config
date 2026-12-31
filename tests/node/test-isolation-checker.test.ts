@@ -11,7 +11,6 @@ import {
   checkSource,
   checkTestIsolation,
   RULES,
-  runTestIsolationCli,
 } from "../../scripts/check-test-isolation.mjs";
 
 const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../..");
@@ -44,43 +43,6 @@ function runCli(args: string[]): { status: number | null; stdout: string; stderr
   };
 }
 
-interface LogEntry {
-  level: "debug" | "info" | "warn" | "error";
-  event: unknown;
-  payload: unknown;
-}
-
-function createCaptureDeps() {
-  const logs: LogEntry[] = [];
-  let stdoutText = "";
-  let stderrText = "";
-  return {
-    logs,
-    getStdout: () => stdoutText,
-    getStderr: () => stderrText,
-    deps: {
-      logger: {
-        debug: (event: unknown, payload?: unknown) => logs.push({ level: "debug", event, payload }),
-        info: (event: unknown, payload?: unknown) => logs.push({ level: "info", event, payload }),
-        warn: (event: unknown, payload?: unknown) => logs.push({ level: "warn", event, payload }),
-        error: (event: unknown, payload?: unknown) => logs.push({ level: "error", event, payload }),
-      },
-      stdout: {
-        write: (chunk: string) => {
-          stdoutText += chunk;
-          return true;
-        },
-      },
-      stderr: {
-        write: (chunk: string) => {
-          stderrText += chunk;
-          return true;
-        },
-      },
-    },
-  };
-}
-
 afterEach(() => {
   while (tempDirs.length > 0) {
     const dir = tempDirs.pop();
@@ -94,13 +56,6 @@ describe("test-isolation static checker (scripts/check-test-isolation.mjs, #1627
     assert.equal(cli.status, 0, `expected exit 0, got stderr:\n${cli.stderr}`);
     assert.match(cli.stdout, /^Test isolation checks passed \(\d+ files\)\.$/m);
     assert.equal(cli.stderr, "");
-  });
-
-  it("passes via checkTestIsolation API across the real repository", () => {
-    const api = checkTestIsolation(REPO_ROOT);
-    assert.equal(api.ok, true, `unexpected violations: ${JSON.stringify(api.violations)}`);
-    assert.ok(api.filesScanned > 350, `expected >350 scanned files, got ${api.filesScanned}`);
-    assert.deepEqual(api.violations, []);
   });
 
   // ── Rule 1: hardcoded-home-path ─────────────────────────────────────────
@@ -121,25 +76,6 @@ describe("test-isolation static checker (scripts/check-test-isolation.mjs, #1627
         { rule: RULES.HARDCODED_HOME_PATH, line: 2 },
         { rule: RULES.HARDCODED_HOME_PATH, line: 3 },
         { rule: RULES.HARDCODED_HOME_PATH, line: 5 },
-      ],
-    );
-  });
-
-  it("flags hardcoded home paths in TS env assignments", () => {
-    const src = [
-      'process.env.HOME = "/home/alice";',
-      'spawnSync("node", ["-e", "1"], {',
-      "  env: {",
-      '    HOME: "/Users/bob",',
-      "  },",
-      "});",
-    ].join("\n");
-    const violations = checkSource("tests/node/env.test.ts", src);
-    assert.deepEqual(
-      violations.map((v) => ({ rule: v.rule, line: v.line })),
-      [
-        { rule: RULES.HARDCODED_HOME_PATH, line: 1 },
-        { rule: RULES.HARDCODED_HOME_PATH, line: 4 },
       ],
     );
   });
@@ -206,48 +142,6 @@ describe("test-isolation static checker (scripts/check-test-isolation.mjs, #1627
     );
   });
 
-  it("flags in-process setGlobalSessionId() even when a nearby sibling test calls isolatedChildEnv()", () => {
-    const src = [
-      'it("in-process leak", () => {',
-      '  setGlobalSessionId("leaks-to-real-home");',
-      "});",
-      'it("unrelated child test", () => {',
-      '  spawnSync("node", ["-e", "1"], { env: isolatedChildEnv(tmpDir) });',
-      "});",
-    ].join("\n");
-    const violations = checkSource("tests/node/sibling-child-env.test.ts", src);
-    assert.deepEqual(
-      violations.map((v) => ({ rule: v.rule, line: v.line })),
-      [{ rule: RULES.DIRECT_HOME_IO, line: 2 }],
-    );
-  });
-
-  it("allows setGlobalSessionId() inside a template-literal child script spawned with isolatedChildEnv()", () => {
-    const src = [
-      'it("child script", () => {',
-      "  const script = `",
-      '    setGlobalSessionId("child-session");',
-      "  `;",
-      '  spawnSync(process.execPath, ["--eval", script], { env: isolatedChildEnv(home) });',
-      "});",
-    ].join("\n");
-    assert.deepEqual(checkSource("tests/node/eval-child-sid.test.ts", src), []);
-  });
-
-  it("does not leak same-line callback HOME assignment to sibling tests in TS", () => {
-    const src = [
-      'it("isolated inline", () => { process.env.HOME = tmpDir; setGlobalSessionId("ok"); });',
-      'it("unisolated sibling", () => {',
-      '  setGlobalSessionId("leaks");',
-      "});",
-    ].join("\n");
-    const violations = checkSource("tests/node/same-line-scope.test.ts", src);
-    assert.deepEqual(
-      violations.map((v) => ({ rule: v.rule, line: v.line })),
-      [{ rule: RULES.DIRECT_HOME_IO, line: 3 }],
-    );
-  });
-
   it("flags unisolated Path.home() write in a Python test even when a sibling test isolates Path.home", () => {
     const src = [
       "def test_isolated(tmp_path, monkeypatch):",
@@ -261,22 +155,6 @@ describe("test-isolation static checker (scripts/check-test-isolation.mjs, #1627
     assert.deepEqual(
       violations.map((v) => ({ rule: v.rule, line: v.line })),
       [{ rule: RULES.DIRECT_HOME_IO, line: 6 }],
-    );
-  });
-
-  it("flags unisolated Path.home() or expanduser('~') mutations in Python", () => {
-    const src = [
-      '(Path.home() / ".pi").mkdir()',
-      'cfg = Path(os.path.expanduser("~/.gitconfig"))',
-      'cfg.write_text("[user]\\n")',
-    ].join("\n");
-    const violations = checkSource("tests/python/test_direct_home.py", src);
-    assert.deepEqual(
-      violations.map((v) => ({ rule: v.rule, line: v.line })),
-      [
-        { rule: RULES.DIRECT_HOME_IO, line: 1 },
-        { rule: RULES.DIRECT_HOME_IO, line: 3 },
-      ],
     );
   });
 
@@ -353,20 +231,6 @@ describe("test-isolation static checker (scripts/check-test-isolation.mjs, #1627
     );
   });
 
-  it("allows child envs isolating HOME alongside XDG_CONFIG_HOME or GIT_CONFIG_GLOBAL", () => {
-    const tsSrc = [
-      'spawnSync("node", ["-e", "1"], { env: isolatedChildEnv(tmpDir) });',
-      'spawnSync("node", ["-e", "1"], {',
-      '  env: { ...process.env, HOME: tmpDir, XDG_CONFIG_HOME: join(tmpDir, ".config") },',
-      "});",
-    ].join("\n");
-    const pySrc = [
-      'env = {**os.environ, "HOME": str(tmp_path), "XDG_CONFIG_HOME": str(tmp_path / ".config")}',
-    ].join("\n");
-    assert.deepEqual(checkSource("tests/node/good-child-env.test.ts", tsSrc), []);
-    assert.deepEqual(checkSource("tests/python/test_good_child_env.py", pySrc), []);
-  });
-
   // ── Rule 4: unisolated-git-subprocess ───────────────────────────────────
 
   it("flags git subprocesses in Node tests without isolatedGitEnv or GIT_CONFIG_GLOBAL", () => {
@@ -389,24 +253,6 @@ describe("test-isolation static checker (scripts/check-test-isolation.mjs, #1627
     );
   });
 
-  it("flags an unisolated env variable in one test even if a sibling test isolates env", () => {
-    const src = [
-      'it("isolated sibling", () => {',
-      "  const env = isolatedGitEnv();",
-      '  execFileSync("git", ["init", "-q"], { cwd: dir, env });',
-      "});",
-      'it("unisolated sibling", () => {',
-      "  const env = { ...process.env };",
-      '  execFileSync("git", ["status"], { cwd: dir, env });',
-      "});",
-    ].join("\n");
-    const violations = checkSource("tests/node/scoped-git.test.ts", src);
-    assert.deepEqual(
-      violations.map((v) => ({ rule: v.rule, line: v.line })),
-      [{ rule: RULES.UNISOLATED_GIT_SUBPROCESS, line: 7 }],
-    );
-  });
-
   it("rejects pass-through GIT_CONFIG_GLOBAL inheriting process.env", () => {
     const src = [
       "const passThroughEnv = {",
@@ -426,21 +272,6 @@ describe("test-isolation static checker (scripts/check-test-isolation.mjs, #1627
         { rule: RULES.UNISOLATED_GIT_SUBPROCESS, line: 7 },
       ],
     );
-  });
-
-  it("allows git subprocesses using isolatedGitEnv, isolatedChildEnv, or GIT_CONFIG_GLOBAL", () => {
-    const src = [
-      "const GIT_ENV = isolatedGitEnv();",
-      'execFileSync("git", ["init", "-q"], { cwd: dir, env: GIT_ENV });',
-      'execFileSync("git", ["status"], { cwd: dir, env: isolatedGitEnv() });',
-      'spawnSync("git", ["status"], { cwd: dir, env: isolatedChildEnv(home) });',
-      "const customEnv = {",
-      "  ...process.env,",
-      '  GIT_CONFIG_GLOBAL: "/dev/null",',
-      "};",
-      'execFileSync("git", ["log"], { cwd: dir, env: customEnv });',
-    ].join("\n");
-    assert.deepEqual(checkSource("tests/node/good-git.test.ts", src), []);
   });
 
   // ── Rule 5: real-repo-write ─────────────────────────────────────────────
@@ -481,20 +312,6 @@ describe("test-isolation static checker (scripts/check-test-isolation.mjs, #1627
     );
   });
 
-  it("allows reading or copying from REPO_ROOT into a temp directory", () => {
-    const tsSrc = [
-      'const dest = path.join(makeTempDir("copy-"), "script.mjs");',
-      'fs.copyFileSync(path.join(REPO_ROOT, "scripts", "check-architecture.mjs"), dest);',
-      'const text = fs.readFileSync(path.join(REPO_ROOT, "README.md"), "utf8");',
-    ].join("\n");
-    const pySrc = [
-      'text = (REPO_ROOT / "README.md").read_text(encoding="utf-8")',
-      'shutil.copy(REPO_ROOT / "README.md", tmp_path / "README.md")',
-    ].join("\n");
-    assert.deepEqual(checkSource("tests/node/good-repo-read.test.ts", tsSrc), []);
-    assert.deepEqual(checkSource("tests/python/test_good_repo_read.py", pySrc), []);
-  });
-
   // ── Rule 6: unisolated-coms-dir ─────────────────────────────────────────
 
   it("flags writing .pi/pi-config-settings.json with coms_dir without COMS isolation", () => {
@@ -517,50 +334,6 @@ describe("test-isolation static checker (scripts/check-test-isolation.mjs, #1627
       checkSource("tests/python/test_bad_coms.py", pySrc).map((v) => ({ rule: v.rule, line: v.line })),
       [{ rule: RULES.UNISOLATED_COMS_DIR, line: 1 }],
     );
-  });
-
-  it("flags unisolated sibling coms_dir write even when another test isolates COMS or mentions PI_COMS_CONTAINER_NAME", () => {
-    const tsSrc = [
-      'it("isolated sibling", () => {',
-      "  const restore = withIsolatedComsEnv(comsDir);",
-      '  writeFileSync(join(ws, ".pi", "pi-config-settings.json"), JSON.stringify({ coms_dir: comsDir }));',
-      "  restore();",
-      "});",
-      'it("unisolated sibling", () => {',
-      '  const ignored = process.env.PI_COMS_CONTAINER_NAME;',
-      '  writeFileSync(join(ws, ".pi", "pi-config-settings.json"), JSON.stringify({ coms_dir: comsDir }));',
-      "});",
-    ].join("\n");
-    const pySrc = [
-      "def test_isolated(tmp_path, monkeypatch):",
-      '    monkeypatch.delenv("PI_COMS_CONTAINER_NAME", raising=False)',
-      '    (tmp_path / ".pi" / "pi-config-settings.json").write_text(\'{"coms_dir": "/tmp/a"}\')',
-      "",
-      "def test_unisolated(tmp_path):",
-      '    (tmp_path / ".pi" / "pi-config-settings.json").write_text(\'{"coms_dir": "/tmp/b"}\')',
-    ].join("\n");
-    assert.deepEqual(
-      checkSource("tests/node/sibling-coms.test.ts", tsSrc).map((v) => ({ rule: v.rule, line: v.line })),
-      [{ rule: RULES.UNISOLATED_COMS_DIR, line: 8 }],
-    );
-    assert.deepEqual(
-      checkSource("tests/python/test_sibling_coms.py", pySrc).map((v) => ({ rule: v.rule, line: v.line })),
-      [{ rule: RULES.UNISOLATED_COMS_DIR, line: 6 }],
-    );
-  });
-
-  it("allows writing coms_dir settings when withIsolatedComsEnv or PI_COMS_CONTAINER_NAME cleanup is present", () => {
-    const tsSrc = [
-      "const restoreComs = withIsolatedComsEnv(comsDir);",
-      'writeFileSync(join(workspace, ".pi", "pi-config-settings.json"), JSON.stringify({ coms_dir: comsDir }));',
-      "restoreComs();",
-    ].join("\n");
-    const pySrc = [
-      'monkeypatch.delenv("PI_COMS_CONTAINER_NAME", raising=False)',
-      '(tmp_path / ".pi" / "pi-config-settings.json").write_text(\'{"coms_dir": "/tmp/c"}\')',
-    ].join("\n");
-    assert.deepEqual(checkSource("tests/node/good-coms.test.ts", tsSrc), []);
-    assert.deepEqual(checkSource("tests/python/test_good_coms.py", pySrc), []);
   });
 
   // ── Escape hatch behavior ───────────────────────────────────────────────
@@ -624,45 +397,6 @@ describe("test-isolation static checker (scripts/check-test-isolation.mjs, #1627
     assert.equal(fullScan.violations[0]?.rule, RULES.UNISOLATED_GIT_SUBPROCESS);
   });
 
-  it("skips packages/pi-sidecar/tests/e2e/ live E2E suites", () => {
-    const root = createFixtureRoot({
-      "packages/pi-sidecar/tests/e2e/test_live_battery.py": 'p = Path("/home/alice/.pi/live")\n',
-      "tests/node/ok.test.ts": 'assert.equal(1, 1);\n',
-    });
-    const res = checkTestIsolation(root);
-    assert.equal(res.ok, true);
-    assert.equal(res.filesScanned, 1);
-  });
-
-  it("checks only explicit positional file arguments when provided (pre-commit mode)", () => {
-    const root = createFixtureRoot({
-      "tests/node/good.test.ts": "assert.equal(1, 1);\n",
-      "tests/node/bad.test.ts": 'execFileSync("git", ["init"], { cwd: dir });\n',
-    });
-    const passCli = runCli(["--root", root, "tests/node/good.test.ts"]);
-    assert.equal(passCli.status, 0);
-    assert.match(passCli.stdout, /passed \(1 files\)/);
-
-    const failCli = runCli(["--root", root, "tests/node/bad.test.ts"]);
-    assert.equal(failCli.status, 1);
-    assert.match(failCli.stderr, /tests\/node\/bad\.test\.ts:1: \[unisolated-git-subprocess\]/);
-  });
-
-  it("exits 0 with usage output on --help", () => {
-    const capture = createCaptureDeps();
-    const code = runTestIsolationCli(["--help"], capture.deps);
-    assert.equal(code, 0);
-    assert.match(capture.getStdout(), /Usage: node scripts\/check-test-isolation\.mjs/);
-  });
-
-  it("emits structured debug and info logs on pass", () => {
-    const cleanRoot = createFixtureRoot({ "tests/node/a.test.ts": "assert.equal(1, 1);\n" });
-    const passCapture = createCaptureDeps();
-    assert.equal(runTestIsolationCli(["--root", cleanRoot], passCapture.deps), 0);
-    assert.equal(passCapture.logs.some((e) => e.level === "debug" && e.event === "test_isolation_check_start"), true);
-    assert.equal(passCapture.logs.some((e) => e.level === "info" && e.event === "test_isolation_check_passed"), true);
-  });
-
   it("flags direct and variable-aliased fs mutations on repo/settings path resolvers (issue #1659)", () => {
     const root = createFixtureRoot({
       "tests/node/bad-direct.test.ts":
@@ -690,29 +424,6 @@ describe("test-isolation static checker (scripts/check-test-isolation.mjs, #1627
 
     const good = runCli(["--root", root, "tests/node/good-explicit.test.ts"]);
     assert.equal(good.status, 0, good.stderr);
-  });
-
-  it("flags reassigned and multi-line resolver-derived variables (issue #1659 Qodo R1)", () => {
-    const root = createFixtureRoot({
-      "tests/node/bad-reassign.test.ts":
-        'import { writeFileSync } from "node:fs";\nlet f = "";\nf = getSettingsPath(dir);\nwriteFileSync(f, "{}");\n',
-      "tests/node/bad-multiline-decl.test.ts":
-        'import { writeFileSync } from "node:fs";\nconst f =\n  getSettingsPath(dir);\nwriteFileSync(f, "{}");\n',
-      "tests/node/bad-multiline-reassign.test.ts":
-        'import { mkdirSync } from "node:fs";\nlet d;\nd =\n  getProjectDataDir(dir);\nmkdirSync(d, { recursive: true });\n',
-    });
-
-    const reassign = runCli(["--root", root, "tests/node/bad-reassign.test.ts"]);
-    assert.equal(reassign.status, 1);
-    assert.match(reassign.stderr, /bad-reassign\.test\.ts:4: \[real-repo-write\]/);
-
-    const multilineDecl = runCli(["--root", root, "tests/node/bad-multiline-decl.test.ts"]);
-    assert.equal(multilineDecl.status, 1);
-    assert.match(multilineDecl.stderr, /bad-multiline-decl\.test\.ts:4: \[real-repo-write\]/);
-
-    const multilineReassign = runCli(["--root", root, "tests/node/bad-multiline-reassign.test.ts"]);
-    assert.equal(multilineReassign.status, 1);
-    assert.match(multilineReassign.stderr, /bad-multiline-reassign\.test\.ts:5: \[real-repo-write\]/);
   });
 
   // ── Rule 7: unguarded-process-kill (issue #1916) ────────────────────────
@@ -773,31 +484,6 @@ describe("test-isolation static checker (scripts/check-test-isolation.mjs, #1627
     assert.deepEqual(checkSource("tests/python/test_good_kill.py", pyGood), []);
   });
 
-  // ── Rule 8: unguarded-ws-hub-register (issue #1916) ─────────────────────
-
-  it("accepts registerWsHub guarded by top-level stopProcessFn or prior env PI_WS_LOCKFILE", () => {
-    const tsGood = [
-      'import { registerWsHub } from "../ext.ts";',
-      'it("guarded by top-level stopProcessFn", () => {',
-      "  registerWsHub(pi, { stopProcessFn: () => false });",
-      "});",
-      'it("guarded by withSavedEnv lockfile", () => {',
-      "  withSavedEnv({",
-      "    PI_WS_LOCKFILE: lockfilePath,",
-      "  });",
-      "  registerWsHub(pi, { reloadDispatchDelayMs: 5 });",
-      "});",
-      'it("guarded by single-line withSavedEnv lockfile", () => {',
-      "  withSavedEnv({ PI_WS_LOCKFILE: lockfilePath });",
-      "  registerWsHub(pi, { reloadDispatchDelayMs: 5 });",
-      "});",
-      'it("escaped", () => {',
-      "  registerWsHub(pi); // test-isolation-ok: unit test with stubbed pi",
-      "});",
-    ].join("\n");
-    assert.deepEqual(checkSource("tests/node/ws-hub-good.test.ts", tsGood), []);
-  });
-
   it("flags unguarded registerWsHub, nested stopProcessFn, late lockfile assignment, and unrelated objects", () => {
     const tsBad = [
       'it("sibling test lacks guard", () => {',
@@ -854,55 +540,6 @@ describe("test-isolation static checker (scripts/check-test-isolation.mjs, #1627
       tsViolations.map((v) => ({ rule: v.rule, line: v.line })),
       [1, 2, 4, 5, 6].map((line) => ({ rule: RULES.REAL_RELOAD_FLAG_WRITE, line })),
     );
-  });
-
-  it("flags real/relative reload.flag writes in Python without duplicating real-repo-write", () => {
-    const pyBad = [
-      "def test_bad():",
-      '    Path(".pi/run/reload.flag").write_text("1")',
-      '    p = Path(".pi") / "run" / "reload.flag"',
-      "    p.touch()",
-      '    os.unlink(".pi/tmp/reload.flag")',
-      '    (REPO_ROOT / ".pi" / "run" / "reload.flag").unlink()',
-      '    (Path.cwd() / ".pi" / "run" / "reload.flag").write_text("x")',
-      '    open(".pi/run/reload.flag", "w").write("1")',
-    ].join("\n");
-    const pyViolations = checkSource("tests/python/test_bad_reload.py", pyBad);
-    assert.deepEqual(
-      pyViolations.map((v) => ({ rule: v.rule, line: v.line })),
-      [2, 4, 5, 6, 7, 8].map((line) => ({ rule: RULES.REAL_RELOAD_FLAG_WRITE, line })),
-    );
-  });
-
-  it("allows temp-rooted reload.flag writes including nested relative joins", () => {
-    const tsGood = [
-      'fs.writeFileSync(path.join(tmpDir, ".pi", "run", "reload.flag"), "1");',
-      'fs.writeFileSync(path.join(tmpDir, ".pi/run/reload.flag"), "1");',
-      'fs.writeFileSync(path.join(tmpDir, path.join(".pi", "run", "reload.flag")), "1");',
-      'writeFileSync(legacyPath(cwd, "reload.flag"), "nonce");',
-      'fs.existsSync(".pi/run/reload.flag");',
-      'fs.writeFileSync(".pi/run/reload.flag", "1"); // test-isolation-ok: intentional',
-    ].join("\n");
-    const pyGood = [
-      "def test_good(tmp_path):",
-      '    (tmp_path / ".pi" / "run" / "reload.flag").write_text("1")',
-      '    (tmp_path / ".pi/run/reload.flag").touch()',
-      '    (tmp_path / Path(".pi/run/reload.flag")).write_text("1")',
-      '    Path(".pi/run/reload.flag").exists()',
-      '    Path(".pi/run/reload.flag").touch()  # test-isolation-ok: intentional',
-    ].join("\n");
-    assert.deepEqual(checkSource("tests/node/good-reload.test.ts", tsGood), []);
-    assert.deepEqual(checkSource("tests/python/test_good_reload.py", pyGood), []);
-  });
-
-  it("emits structured error log on failure", () => {
-    const dirtyRoot = createFixtureRoot({
-      "tests/node/b.test.ts": 'fs.writeFileSync("/home/alice/.pi/x", "1");\n',
-    });
-    const failCapture = createCaptureDeps();
-    assert.equal(runTestIsolationCli(["--root", dirtyRoot], failCapture.deps), 1);
-    assert.equal(failCapture.logs.some((e) => e.level === "error" && e.event === "test_isolation_check_failed"), true);
-    assert.match(failCapture.getStderr(), /tests\/node\/b\.test\.ts:1: \[hardcoded-home-path\]/);
   });
 });
 

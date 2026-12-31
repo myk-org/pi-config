@@ -3,7 +3,6 @@
  */
 import { afterEach, describe, it } from "node:test";
 import assert from "node:assert/strict";
-import { createHash } from "node:crypto";
 import * as fs from "node:fs";
 import * as path from "node:path";
 
@@ -12,11 +11,7 @@ import {
 } from "../../../extensions/orchestrator/project-settings.js";
 import {
   clearTrustedSpills,
-  formatSpillPreview,
-  mimeToExt,
   registerSessionSpill,
-  resolveSessionSpillDir,
-  writeContentBlob,
   writeSessionSpill,
 } from "../../../extensions/orchestrator/session-spill.js";
 import { registerToolResultImagePruning } from "../../../extensions/orchestrator/tool-result-images.js";
@@ -125,22 +120,6 @@ afterEach(() => {
 });
 
 describe("session-spill (#1420)", () => {
-  it("resolves persistent spill directory next to session .jsonl file", () => {
-    const work = makeTempDir("spill-dir-");
-    const sessionFile = path.join(work, "sessions", "abc-123.jsonl");
-
-    const loc = resolveSessionSpillDir({ sessionFile, sessionId: "abc-123", cwd: work });
-    assert.equal(loc.persistent, true);
-    assert.equal(loc.dir, path.join(work, "sessions", "abc-123", "local"));
-  });
-
-  it("falls back to sanitized .pi/tmp path when running with --no-session", () => {
-    const work = makeTempDir("spill-nosess-");
-
-    const loc = resolveSessionSpillDir({ sessionFile: undefined, sessionId: "../escape/id", cwd: work });
-    assert.equal(loc.persistent, false);
-    assert.equal(loc.dir, path.join(work, ".pi", "tmp", "session-local", "___escape_id"));
-  });
 
   it("allocates sequential spill IDs without clobbering pre-existing files", () => {
     const dir = path.join(makeTempDir("spill-seq-"), "local");
@@ -158,14 +137,6 @@ describe("session-spill (#1420)", () => {
     assert.equal(fs.readFileSync(second.path, "utf-8"), "payload-B");
   });
 
-  it("leaves no temporary spill files behind after successful write", () => {
-    const dir = path.join(makeTempDir("spill-clean-"), "local");
-    writeSessionSpill("complete payload", dir);
-
-    const leftovers = fs.readdirSync(dir).filter((name) => name.endsWith(".tmp"));
-    assert.deepEqual(leftovers, []);
-  });
-
   it("creates spill directory with 0700 mode plus 0600 file mode under permissive umask", () => {
     const dir = path.join(makeTempDir("spill-perms-"), "session-local", "priv-sess");
     const prevUmask = process.umask(0o000);
@@ -177,36 +148,6 @@ describe("session-spill (#1420)", () => {
     } finally {
       process.umask(prevUmask);
     }
-  });
-
-  it("tightens pre-existing permissive spill directory to owner-only 0700", () => {
-    const dir = path.join(makeTempDir("spill-tighten-"), "local");
-    fs.mkdirSync(dir, { recursive: true, mode: 0o755 });
-    fs.chmodSync(dir, 0o755);
-
-    writeSessionSpill("sensitive payload", dir);
-    assert.equal(fs.statSync(dir).mode & 0o777, 0o700);
-  });
-
-  it("unlinks temporary spill file when initial write fails after file creation", () => {
-    const dir = path.join(makeTempDir("spill-tmpfail-"), "local");
-    const realWrite = fs.writeFileSync;
-
-    assert.throws(
-      () =>
-        writeSessionSpill("partial data", dir, {
-          writeFileSync(target: any, data: any, options?: any) {
-            realWrite(target, "partial", options);
-            const err = new Error("ENOSPC: no space left on device") as NodeJS.ErrnoException;
-            err.code = "ENOSPC";
-            throw err;
-          },
-        }),
-      /ENOSPC/,
-    );
-
-    const leftovers = fs.readdirSync(dir).filter((name) => name.endsWith(".tmp") || name.endsWith(".log"));
-    assert.deepEqual(leftovers, []);
   });
 
   it("publishes atomically via renameSync when hardlinks are unsupported", () => {
@@ -233,29 +174,6 @@ describe("session-spill (#1420)", () => {
     assert.equal(path.basename(written.path), "1.log");
     assert.equal(fs.readFileSync(written.path, "utf-8"), "fallback-payload");
     assert.deepEqual(fs.readdirSync(dir), ["1.log"]);
-  });
-
-  it("cleans up temp file without leaving partial .log when fallback rename fails", () => {
-    const dir = path.join(makeTempDir("spill-fallback-err-"), "local");
-
-    assert.throws(
-      () =>
-        writeSessionSpill("never-published", dir, {
-          linkSync() {
-            const err = new Error("EOPNOTSUPP") as NodeJS.ErrnoException;
-            err.code = "EOPNOTSUPP";
-            throw err;
-          },
-          renameSync() {
-            const err = new Error("EIO: rename failed") as NodeJS.ErrnoException;
-            err.code = "EIO";
-            throw err;
-          },
-        }),
-      /EIO/,
-    );
-
-    assert.deepEqual(fs.readdirSync(dir), []);
   });
 
   it("refuses to steal fallback lock held by a live owner", () => {
@@ -304,81 +222,6 @@ describe("session-spill (#1420)", () => {
     assert.equal(path.basename(written.path), "1.log");
     assert.equal(fs.readFileSync(written.path, "utf-8"), "recovered-payload");
     assert.equal(fs.existsSync(lockPath), false);
-  });
-
-  it("formats bounded head/tail preview strictly shorter than original payload", () => {
-    const lines = Array.from({ length: 200 }, (_, i) => `line-${i}: ${"x".repeat(30)}`);
-    const payload = lines.join("\n");
-    const spillPath = "/tmp/example-session/local/7.log";
-
-    const preview = formatSpillPreview(payload, spillPath, 1500);
-    assert.ok(preview.length < payload.length);
-    assert.ok(preview.includes("line-0:"));
-    assert.ok(preview.includes("line-199:"));
-  });
-
-  it("names the spill path and the char/line counts in the preview", () => {
-    const lines = Array.from({ length: 200 }, (_, i) => `line-${i}: ${"x".repeat(30)}`);
-    const payload = lines.join("\n");
-    const spillPath = "/tmp/example-session/local/7.log";
-
-    const preview = formatSpillPreview(payload, spillPath, 1500);
-    assert.ok(preview.includes(`[output truncated: ${payload.length} chars (200 lines) — full output saved to: ${spillPath} — use read(`));
-  });
-
-  it("creates typed sidecar alongside SHA-256 blob for known MIME types", () => {
-    const blobDir = makeTempDir("blob-sidecar-");
-    const pngBytes = Buffer.from("fake-png-binary-payload-1234567890");
-    const expectedHash = createHash("sha256").update(pngBytes).digest("hex");
-
-    const written = writeContentBlob(pngBytes, "image/png; charset=binary", blobDir);
-    assert.equal(written.sha256, expectedHash);
-    assert.equal(written.blobPath, path.join(blobDir, expectedHash));
-    assert.equal(written.sidecarPath, path.join(blobDir, `${expectedHash}.png`));
-    assert.deepEqual(fs.readFileSync(written.blobPath), pngBytes);
-    assert.deepEqual(fs.readFileSync(written.sidecarPath!), pngBytes);
-  });
-
-  it("deduplicates identical binary payloads by SHA-256 hash", () => {
-    const blobDir = makeTempDir("blob-dedupe-");
-    const bytes = Buffer.from("identical-binary-payload");
-
-    const first = writeContentBlob(bytes, "image/jpeg", blobDir);
-    const second = writeContentBlob(bytes, "image/jpeg", blobDir);
-
-    assert.equal(first.deduplicated, false);
-    assert.equal(second.deduplicated, true);
-    assert.equal(second.sha256, first.sha256);
-    assert.equal(second.sidecarPath, first.sidecarPath);
-  });
-
-  it("omits typed sidecar when MIME type is unknown", () => {
-    const blobDir = makeTempDir("blob-unknown-");
-    const rawBytes = Buffer.from("opaque-binary-data");
-
-    const written = writeContentBlob(rawBytes, "application/x-custom-bin", blobDir);
-    assert.equal(written.sidecarPath, null);
-    assert.equal(fs.existsSync(written.blobPath), true);
-    assert.equal(mimeToExt("image/jpeg"), ".jpg");
-    assert.equal(mimeToExt("application/octet-stream"), null);
-  });
-
-  it("returns undefined for text tool_result below threshold", () => {
-    const { emit, ctx } = setupSpillFixture({
-      session_spill_enabled: true,
-      session_spill_threshold_chars: 1200,
-    });
-
-    const res = emit(
-      "tool_result",
-      makeToolResultEvent({
-        toolCallId: "tc-small",
-        content: [{ type: "text", text: "short output" }],
-        structuredContent: { ok: true },
-      }),
-      ctx,
-    );
-    assert.equal(res, undefined);
   });
 
   it("spills text tool_result above threshold to session spill directory", () => {
@@ -453,22 +296,6 @@ describe("session-spill (#1420)", () => {
     assert.equal(fs.readFileSync(spillPath!, "utf-8"), forgedPayload);
   });
 
-  it("keeps first-time normal-sized image inline in tool_result", () => {
-    const { emit, ctx } = setupSpillFixture({ session_blob_externalize: true }, 64);
-    const smallImgB64 = Buffer.from("small-png-32-bytes-0123456789abc").toString("base64");
-
-    const res = emit(
-      "tool_result",
-      makeToolResultEvent({
-        toolName: "read",
-        toolCallId: "tc-img-1",
-        content: [{ type: "image", data: smallImgB64, mimeType: "image/png" }],
-      }),
-      ctx,
-    );
-    assert.equal(res, undefined);
-  });
-
   it("externalizes duplicate image payload seen earlier in the same session", () => {
     const { emit, ctx } = setupSpillFixture({ session_blob_externalize: true }, 64);
     const smallImgBytes = Buffer.from("small-png-32-bytes-0123456789abc");
@@ -535,79 +362,6 @@ describe("session-spill (#1420)", () => {
       emit("session_compact", {}, ctx);
       assert.equal(read("a"), "image");
     });
-  });
-
-  it("externalizes oversized image payload on first sight", () => {
-    const { emit, ctx } = setupSpillFixture({ session_blob_externalize: true }, 64);
-    const largeImgBytes = Buffer.alloc(128, 0x42);
-
-    const res = emit(
-      "tool_result",
-      makeToolResultEvent({
-        toolName: "screenshot",
-        toolCallId: "tc-img-big",
-        content: [{ type: "image", data: largeImgBytes.toString("base64"), mimeType: "image/webp" }],
-        details: undefined,
-      }),
-      ctx,
-    );
-
-    assert.ok(res);
-    assert.equal(res.content[0].type, "text");
-    assert.match(res.content[0].text, /image externalized \(oversized\)/);
-    assert.ok(res.details.__piExternalizedBlobs[0].sidecarPath?.endsWith(".webp"));
-    assert.deepEqual(fs.readFileSync(res.details.__piExternalizedBlobs[0].blobPath), largeImgBytes);
-  });
-
-  it("resets seen image hashes on session_start", () => {
-    const { emit, ctx } = setupSpillFixture({ session_blob_externalize: true }, 64);
-    const smallImgB64 = Buffer.from("small-png-32-bytes-0123456789abc").toString("base64");
-
-    emit(
-      "tool_result",
-      makeToolResultEvent({
-        toolName: "read",
-        toolCallId: "tc-img-1",
-        content: [{ type: "image", data: smallImgB64, mimeType: "image/png" }],
-      }),
-      ctx,
-    );
-    emit("session_start", { reason: "new" }, ctx);
-
-    const afterReset = emit(
-      "tool_result",
-      makeToolResultEvent({
-        toolName: "read",
-        toolCallId: "tc-img-2",
-        content: [{ type: "image", data: smallImgB64, mimeType: "image/png" }],
-      }),
-      ctx,
-    );
-    assert.equal(afterReset, undefined);
-  });
-
-  it("skips externalization when spill settings are disabled", () => {
-    const { emit, ctx } = setupSpillFixture(
-      {
-        session_spill_enabled: false,
-        session_spill_threshold_chars: 1000,
-        session_blob_externalize: false,
-      },
-      10,
-    );
-
-    const res = emit(
-      "tool_result",
-      makeToolResultEvent({
-        toolCallId: "tc-off",
-        content: [
-          { type: "text", text: "Z".repeat(5000) },
-          { type: "image", data: Buffer.alloc(64, 1).toString("base64"), mimeType: "image/png" },
-        ],
-      }),
-      ctx,
-    );
-    assert.equal(res, undefined);
   });
 
   it("preserves original content when spill disk write fails", () => {

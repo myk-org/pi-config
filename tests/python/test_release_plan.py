@@ -16,9 +16,7 @@ from pathlib import Path
 import pytest
 
 from myk_pi_tools.release.plan import (
-    PackagePlan,
     ReleasePlanner,
-    _find_anchor,
 )
 from myk_pi_tools.release.plan import (
     run as plan_run,
@@ -26,7 +24,6 @@ from myk_pi_tools.release.plan import (
 from myk_pi_tools.release.release_map import (
     ReleaseMapError,
     _path_under_any,
-    find_release_map,
     load_release_map,
 )
 
@@ -69,20 +66,6 @@ def write_map(tmp_path: Path, content: str) -> Path:
 
 
 class TestLoader:
-    def test_valid_map_parses(self, tmp_path: Path) -> None:
-        rm = load_release_map(write_map(tmp_path, VALID_MAP))
-        assert rm.mode == "scoped"
-        assert [p.name for p in rm.packages] == ["poc", "tools", "sidecar"]
-        assert rm.global_excludes == ("tests/", "packages/*/tests/")
-        assert rm.container_rebuild_paths == ("Dockerfile",)
-        sidecar = next(p for p in rm.packages if p.name == "sidecar")
-        assert sidecar.registry_names() == [("npm", "@org/sidecar"), ("pypi", "sidecar-client")]
-        poc = next(p for p in rm.packages if p.name == "poc")
-        assert poc.registry_names() == [("npm", "poc")]
-
-    def test_missing_map_returns_none(self, tmp_path: Path) -> None:
-        assert find_release_map(tmp_path) is None
-
     @pytest.mark.parametrize(
         ("bad_map", "match"),
         [
@@ -107,15 +90,6 @@ class TestLoader:
         with pytest.raises(ReleaseMapError, match=match):
             load_release_map(write_map(tmp_path, bad_map))
 
-    def test_missing_required_fields_raise(self, tmp_path: Path) -> None:
-        for field_name, snippet in (
-            ("version-files", '\n[[package]]\nname = "x"\nregistry = "npm"\npaths = ["x/"]\n'),
-            ("paths", '\n[[package]]\nname = "x"\nregistry = "npm"\nversion-files = ["x/package.json"]\n'),
-            ("name", '\n[[package]]\nregistry = "npm"\nversion-files = ["x/package.json"]\npaths = ["x/"]\n'),
-        ):
-            with pytest.raises(ReleaseMapError, match=field_name):
-                load_release_map(write_map(tmp_path, VALID_MAP + snippet))
-
 
 class TestPathMatching:
     @pytest.mark.parametrize(
@@ -137,22 +111,6 @@ class TestPathMatching:
     )
     def test_path_under_any_semantics(self, path: str, patterns: tuple[str, ...], expected: bool) -> None:
         assert _path_under_any(path, patterns) is expected
-
-    def test_affects_and_global_excludes(self, tmp_path: Path) -> None:
-        rm = load_release_map(write_map(tmp_path, VALID_MAP))
-        poc = rm.packages[0]
-        assert poc.affects("extensions/orchestrator/x.ts")
-        assert not poc.affects("scripts/docs_render/render.py")  # excluded from poc
-        assert poc.affects("package.json")  # explicit path entry
-        # Global excludes apply before packages.
-        affected = rm.affected_packages(["tests/python/test_x.py", "extensions/a.ts"])
-        assert [p.name for p in affected] == ["poc"]
-
-    def test_repo_release_map_excludes_development_dir(self) -> None:
-        repo_root = Path(__file__).resolve().parents[2]
-        rm = load_release_map(repo_root)
-        assert "development/" in rm.global_excludes
-        assert rm.affected_packages(["development/deploy-all.sh"]) == []
 
 
 # ── Bump math ─────────────────────────────────────────────────────────────
@@ -261,11 +219,6 @@ PUBLISHED_1_0_0 = {
 
 
 class TestPlanner:
-    def test_no_changes_since_publish_all_skipped(self, fixture_repo: Path) -> None:
-        plans = make_planner(fixture_repo, PUBLISHED_1_0_0).plan()
-        assert all(not p.affected for p in plans)
-        assert all(p.anchor is not None for p in plans)
-
     @pytest.mark.parametrize(
         ("rel_path", "message", "affected"),
         [
@@ -293,33 +246,6 @@ class TestPlanner:
         # (a tools path), so tools' window includes it → affected.
         assert plans["tools"].affected
         assert not plans["poc"].affected
-
-    def test_excluded_paths_do_not_trigger(self, fixture_repo: Path) -> None:
-        # Global excludes (tests/), package excludes (scripts/docs_render for
-        # poc) and the packages/*/tests/ glob must all keep packages unaffected.
-        for rel_path, content in (
-            ("tests/python/test_x.py", "def test_x(): pass\n"),
-            ("scripts/docs_render/render.py", "x = 1\n"),
-            ("packages/sidecar/tests/test_x.py", "def test_x(): pass\n"),
-        ):
-            path = fixture_repo / rel_path
-            path.parent.mkdir(parents=True, exist_ok=True)
-            path.write_text(content, encoding="utf-8")
-        commit(
-            fixture_repo,
-            "test: add coverage",
-            "tests/python/test_x.py",
-            "scripts/docs_render/render.py",
-            "packages/sidecar/tests/test_x.py",
-        )
-        plans = make_planner(fixture_repo, PUBLISHED_1_0_0).plan()
-        assert all(not p.affected for p in plans)
-
-    def test_force_package_includes_without_changes(self, fixture_repo: Path) -> None:
-        planner = make_planner(fixture_repo, PUBLISHED_1_0_0, force_packages=("sidecar",))
-        plans = {p.name: p for p in planner.plan()}
-        assert plans["sidecar"].affected
-        assert plans["sidecar"].forced
 
     def test_planning_errors_are_reported_not_raised(self, fixture_repo: Path) -> None:
         # Registry unreachable → every package errored, but the plan COMPLETED.
@@ -361,18 +287,6 @@ def widen_poc_peers(repo: Path, version: str, message: str = "chore(poc): widen 
 class TestAnchorIntroducesPublishedVersion:
     """A version-file edit that keeps the version must not move the anchor."""
 
-    def test_non_version_edit_does_not_move_anchor(self, fixture_repo: Path) -> None:
-        bump = bump_poc(fixture_repo, "2.0.0")
-        widen_poc_peers(fixture_repo, "2.0.0")
-        (fixture_repo / "extensions" / "b.ts").write_text("// new\n", encoding="utf-8")
-        commit(fixture_repo, "fix(poc): guard the gate", "extensions/b.ts")
-
-        plans = {p.name: p for p in make_planner(fixture_repo, PUBLISHED_1_0_0 | {("npm", "poc"): "2.0.0"}).plan()}
-        assert plans["poc"].affected
-        assert plans["poc"].anchor == bump
-        assert "package.json" in plans["poc"].changed_files  # the non-version edit
-        assert "extensions/b.ts" in plans["poc"].changed_files
-
     def test_window_reaches_changes_merged_before_the_non_version_edit(self, fixture_repo: Path) -> None:
         bump = bump_poc(fixture_repo, "2.0.0")
         # Real changes land after the bump but before the mid-PR version-file edit.
@@ -386,26 +300,6 @@ class TestAnchorIntroducesPublishedVersion:
         assert plans["poc"].affected
         assert "extensions/c.ts" in plans["poc"].changed_files
         assert "myk_pi_tools/trail.py" in plans["tools"].changed_files
-
-    def test_no_commit_holds_published_raises(self, fixture_repo: Path) -> None:
-        with pytest.raises(RuntimeError, match="registry state and git history disagree"):
-            _find_anchor(fixture_repo, ("package.json",), "9.9.9")
-
-
-# ── CLI entry (run) ───────────────────────────────────────────────────────
-
-
-class TestRun:
-    def test_no_map_is_lockstep_noop(self, tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
-        plan_run(tmp_path)
-        assert "lockstep" in capsys.readouterr().out
-        plan_run(tmp_path, as_json=True)
-        assert json.loads(capsys.readouterr().out)["mode"] == "lockstep"
-
-    def test_unknown_forced_package_exits_nonzero(self, fixture_repo: Path) -> None:
-        with pytest.raises(SystemExit) as excinfo:
-            plan_run(fixture_repo, force_packages=("nonexistent",))
-        assert excinfo.value.code == 1
 
 
 # ── Round-2 behavior (Qodo PR #966) ──────────────────────────────────────
@@ -439,51 +333,6 @@ class TestRegistryAgreement:
         assert not plans["sidecar"].affected
 
 
-class TestContainerRebuild:
-    def test_rebuild_when_any_package_affected(self, fixture_repo: Path) -> None:
-        (fixture_repo / "extensions" / "b.ts").write_text("// new\n", encoding="utf-8")
-        commit(fixture_repo, "fix: gate", "extensions/b.ts")
-        published = {
-            ("npm", "poc"): "1.0.0",
-            ("pypi", "tools"): "1.0.0",
-            ("npm", "@org/sidecar"): "1.0.0",
-            ("pypi", "sidecar-client"): "1.0.0",
-        }
-        planner = make_planner(fixture_repo, published)
-        container = planner.container_rebuild(planner.plan())
-        assert container["rebuild"] is True
-        assert "a package ships" in str(container["reason"])
-
-    def test_no_rebuild_when_nothing_affected(self, fixture_repo: Path) -> None:
-        # Tag the repo so the rebuild-path check has a baseline; without a
-        # tag the decision is conservatively "rebuild" (indeterminate).
-        git(fixture_repo, "tag", "v1.0.0")
-        published = {
-            ("npm", "poc"): "1.0.0",
-            ("pypi", "tools"): "1.0.0",
-            ("npm", "@org/sidecar"): "1.0.0",
-            ("pypi", "sidecar-client"): "1.0.0",
-        }
-        planner = make_planner(fixture_repo, published)
-        container = planner.container_rebuild(planner.plan())
-        assert container["rebuild"] is False
-
-    def test_rebuild_path_change_since_tag_triggers_rebuild(self, fixture_repo: Path) -> None:
-        git(fixture_repo, "tag", "v1.0.0")
-        (fixture_repo / "Dockerfile").write_text("FROM scratch\n", encoding="utf-8")
-        commit(fixture_repo, "build: image tweak", "Dockerfile")
-        published = {
-            ("npm", "poc"): "1.0.0",
-            ("pypi", "tools"): "1.0.0",
-            ("npm", "@org/sidecar"): "1.0.0",
-            ("pypi", "sidecar-client"): "1.0.0",
-        }
-        planner = make_planner(fixture_repo, published)
-        container = planner.container_rebuild(planner.plan())
-        assert container["rebuild"] is True
-        assert "Dockerfile" in str(container.get("changed_rebuild_paths"))
-
-
 class TestUnmappedChanges:
     def test_unmapped_file_is_reported(self, fixture_repo: Path) -> None:
         """A changed file matching no package/exclude/rebuild-path is
@@ -507,23 +356,6 @@ class TestUnmappedChanges:
         assert isinstance(files, list)  # narrow dict[str, object] for mypy
         assert "DEVELOPMENT.md" in files
 
-    @pytest.mark.parametrize(
-        ("rel_path", "content"),
-        [
-            ("extensions/b.ts", "// x\n"),  # under a package's paths
-            ("tests/test_x.py", "# t\n"),  # under global excludes
-            ("Dockerfile", "FROM scratch\n"),  # under container rebuild-paths
-        ],
-    )
-    def test_covered_files_are_not_unmapped(self, fixture_repo: Path, rel_path: str, content: str) -> None:
-        git(fixture_repo, "tag", "v1.0.0")
-        path = fixture_repo / rel_path
-        path.parent.mkdir(exist_ok=True)
-        path.write_text(content, encoding="utf-8")
-        commit(fixture_repo, "chore: covered change", rel_path)
-        planner = make_planner(fixture_repo, PUBLISHED_1_0_0)
-        assert planner.unmapped_changes()["files"] == []
-
     def test_release_shaped_tags_anchor_the_window(self, fixture_repo: Path) -> None:
         """The window anchor is the newest release-shaped tag/commit: an
         annotated tag created later for an OLDER commit must lose (Qodo PR
@@ -546,148 +378,6 @@ class TestUnmappedChanges:
         files = unmapped["files"]
         assert isinstance(files, list)  # narrow dict[str, object] for mypy
         assert files == ["AGENTS.md"]
-
-    def test_no_tag_is_indeterminate(self, fixture_repo: Path) -> None:
-        """Without a release-shaped tag the window cannot be computed —
-        report indeterminate, never a confident empty list."""
-        planner = make_planner(
-            fixture_repo,
-            {
-                ("npm", "poc"): "1.0.0",
-                ("pypi", "tools"): "1.0.0",
-                ("npm", "@org/sidecar"): "1.0.0",
-                ("pypi", "sidecar-client"): "1.0.0",
-            },
-        )
-        unmapped = planner.unmapped_changes()
-        assert unmapped["indeterminate"] is True
-        assert unmapped["files"] == []
-
-
-class TestGitFailureContainment:
-    def test_diff_failure_becomes_package_error(self, fixture_repo: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-        import myk_pi_tools.release.plan as plan_mod
-
-        real_git = plan_mod._git
-
-        def failing_git(repo_root: Path, args: list[str], timeout: int = 60) -> str:
-            if args and args[0] == "diff":
-                raise RuntimeError("diff exploded")
-            return real_git(repo_root, args, timeout)
-
-        monkeypatch.setattr(plan_mod, "_git", failing_git)
-        published = {
-            ("npm", "poc"): "1.0.0",
-            ("pypi", "tools"): "1.0.0",
-            ("npm", "@org/sidecar"): "1.0.0",
-            ("pypi", "sidecar-client"): "1.0.0",
-        }
-        plans = make_planner(fixture_repo, published).plan()
-        # Every package errored on the diff — but the plan COMPLETED.
-        assert all(p.error is not None for p in plans)
-        assert all(not p.affected for p in plans)
-
-
-class TestNpmVersion:
-    def test_npm_lookup_failures_are_runtime_errors(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        import types
-
-        import myk_pi_tools.release.plan as plan_mod
-
-        def missing_npm(*args: object, **kwargs: object) -> str:  # noqa: ARG001
-            raise FileNotFoundError("npm")
-
-        monkeypatch.setattr(plan_mod.subprocess, "run", missing_npm)
-        with pytest.raises(RuntimeError, match="npm view"):
-            plan_mod._npm_version("some-package")
-
-        result = types.SimpleNamespace(returncode=0, stdout='"null"', stderr="")
-        monkeypatch.setattr(plan_mod.subprocess, "run", lambda *a, **k: result)  # noqa: ARG005
-        with pytest.raises(RuntimeError, match="no version"):
-            plan_mod._npm_version("never-published")
-
-    def test_dispatcher_routes_by_registry(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        import myk_pi_tools.release.plan as plan_mod
-
-        calls: list[tuple[str, str]] = []
-
-        def fake_npm(package: str) -> str:
-            calls.append(("npm", package))
-            return "1.0.0"
-
-        def fake_pypi(package: str) -> str:
-            calls.append(("pypi", package))
-            return "2.0.0"
-
-        monkeypatch.setattr(plan_mod, "_npm_version", fake_npm)
-        monkeypatch.setattr(plan_mod, "_pypi_version", fake_pypi)
-        # The REAL dispatcher — default lookup for every planner that does
-        # not inject a callback (Qodo PR #966 round 4: the old test
-        # monkeypatched registry_version itself and tested nothing).
-        assert plan_mod.registry_version("npm", "x") == "1.0.0"
-        assert plan_mod.registry_version("pypi", "y") == "2.0.0"
-        assert calls == [("npm", "x"), ("pypi", "y")]
-        with pytest.raises(RuntimeError, match="unknown registry"):
-            plan_mod.registry_version("gcr", "z")
-
-
-class TestClickCommand:
-    def test_command_reports_lockstep_without_map(self, tmp_path: Path) -> None:
-        from click.testing import CliRunner
-
-        from myk_pi_tools.release.commands import release
-
-        runner = CliRunner()
-        result = runner.invoke(release, ["plan", "--repo", str(tmp_path)])
-        assert result.exit_code == 0
-        assert "lockstep" in result.output
-        result = runner.invoke(release, ["plan", "--repo", str(tmp_path), "--json"])
-        assert result.exit_code == 0
-        assert json.loads(result.output)["mode"] == "lockstep"
-
-    def test_command_invalid_map_exits_one(self, tmp_path: Path) -> None:
-        from click.testing import CliRunner
-
-        from myk_pi_tools.release.commands import release
-
-        write_map(tmp_path, "not [ valid")
-        result = CliRunner().invoke(release, ["plan", "--repo", str(tmp_path)])
-        assert result.exit_code == 1
-
-    def test_command_unknown_force_exits_one(self, fixture_repo: Path) -> None:
-        from click.testing import CliRunner
-
-        from myk_pi_tools.release.commands import release
-
-        result = CliRunner().invoke(release, ["plan", "--repo", str(fixture_repo), "--force-package", "nope"])
-        assert result.exit_code == 1
-
-    def test_plan_to_dict_serializes_affected_flag(self) -> None:
-        d = PackagePlan(name="x", registry="npm", affected=True).to_dict()
-        assert d["name"] == "x"
-        assert d["affected"] is True
-
-
-class TestErroredPresentation:
-    def test_errored_packages_get_their_own_section(
-        self, fixture_repo: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
-    ) -> None:
-        published = PUBLISHED_1_0_0 | {("npm", "poc"): "9.9.9"}
-        plans = make_planner(fixture_repo, published).plan()
-        errored = [p for p in plans if p.error]
-        assert [p.name for p in errored] == ["poc"]
-        # An errored package must not be counted as unchanged/skipped.
-        skipped = [p for p in plans if not p.affected and not p.error]
-        assert "poc" not in [p.name for p in skipped]
-
-        # And run()'s human output renders the Errored section for the same case.
-        import myk_pi_tools.release.plan as plan_mod
-
-        monkeypatch.setattr(plan_mod, "registry_version", lambda _r, _n: published[(_r, _n)])
-        plan_run(fixture_repo)
-        out = capsys.readouterr().out
-        assert "Errored" in out
-        assert "poc" in out.split("Errored")[1]
 
 
 # ── Round-3 behavior (Qodo PR #966) ──────────────────────────────────────

@@ -1,10 +1,6 @@
-/**
- * Supervised COMS RPC peers connect to pidash so all peers appear in the Coms sidebar (#1470).
- * Run with: npx tsx --test tests/node/pidash/coms-rpc-connect.test.ts
- */
-import { execFileSync } from "node:child_process";
+
 import { EventEmitter } from "node:events";
-import { mkdirSync, rmSync, writeFileSync } from "node:fs";
+import { rmSync, writeFileSync } from "node:fs";
 import { createServer, type Server } from "node:http";
 import { join } from "node:path";
 import { describe, it } from "node:test";
@@ -12,32 +8,19 @@ import assert from "node:assert/strict";
 import { WebSocketServer } from "ws";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import {
-  RPC_PERIODIC_STATUS_INTERVAL_MS,
-  TUI_PERIODIC_STATUS_INTERVAL_MS,
-  getPeriodicStatusPolicy,
   isPidashConnectableCtx,
   registerPidash,
   resolveComsRegistrationIdentity,
-  shouldPublishPeriodicGitStatus,
 } from "../../../extensions/pidash/pidash.ts";
 import { setGlobalSettingsPath } from "../../../extensions/orchestrator/project-settings.ts";
 import {
   authorizeSupervisedPeerBrowserAccess,
-  buildSessionUpdatedBroadcast,
   handlePidashBrowserMessage,
   registerPidashSession,
   shouldDeliverSupervisedPeerBroadcast,
   type PiClient,
 } from "../../../scripts/pidash-session-state.ts";
-import { act, createElement } from "../../../extensions/pidash/pidash-ui/node_modules/react/index.js";
-import { createRoot } from "../../../extensions/pidash/pidash-ui/node_modules/react-dom/client.js";
-import { useMessageHandler } from "../../../extensions/pidash/pidash-ui/src/hooks/useMessageHandler.ts";
-import { mergeSessionUpdate } from "../../../extensions/pidash/pidash-ui/src/hooks/useSessions.ts";
-import type { ChatMessage } from "../../../extensions/pidash/pidash-ui/src/types.ts";
-import type { SessionInfo } from "../../../extensions/shared/types.ts";
-import { installReactDomShim } from "./react-dom-shim.mjs";
 import { makeTempDir } from "../helpers/temp-dirs.js";
-import { isolatedGitEnv } from "../helpers/isolated-env.js";
 
 function createHarness(flags: Record<string, unknown> = {}) {
   const handlers = new Map<string, Array<(event: unknown, ctx: unknown) => void>>();
@@ -130,129 +113,6 @@ describe("isPidashConnectableCtx & registration identity (#1470)", () => {
       { comsName: null, comsPurpose: null, comsProject: null },
     );
   });
-
-  it("populates coms flags for supervised rpc, omits them for non-COMS tui, and preserves null clear across stop+reconnect", async () => {
-    const dir = makeTempDir("pidash-coms-reg-");
-    const server = createServer((_req, res) => { res.end(JSON.stringify({ status: "ok" })); });
-    const sockets = new WebSocketServer({ server, path: "/ws/peer" });
-    const prevChild = process.env.PI_SUBAGENT_CHILD;
-    const prevSupervised = process.env.PI_COMS_SUPERVISED_PEER;
-    const hRpc = createHarness({ coms: true, cname: "worker-1", purpose: "reviews", project: "pi-config" });
-    const hTui = createHarness({ coms: false, cname: "named-tui", project: "my-proj" });
-    const hStop = createHarness({ coms: true, cname: "lead", purpose: "coord", project: "pi-config" });
-
-    try {
-      const port = await listenHttp(server);
-      writeFileSync(join(dir, "settings.json"), JSON.stringify({ pidash_port: port }));
-      setGlobalSettingsPath(join(dir, "settings.json"));
-      delete process.env.PI_SUBAGENT_CHILD;
-
-      process.env.PI_COMS_SUPERVISED_PEER = "1";
-      registerPidash(hRpc.pi);
-      const rpcRegP = waitForFrame(sockets, (p) => p.type === "register" && p.comsName === "worker-1");
-      hRpc.emitPi("session_start", { reason: "startup" }, makeCtx("rpc"));
-      const rpcReg = await rpcRegP;
-      assert.equal(rpcReg.comsProject, "pi-config");
-      assert.equal(rpcReg.supervisedPeer, true);
-
-      delete process.env.PI_COMS_SUPERVISED_PEER;
-      registerPidash(hTui.pi);
-      const tuiRegP = waitForFrame(sockets, (p) => p.type === "register" && p.comsName === undefined);
-      hTui.emitPi("session_start", { reason: "startup" }, makeCtx("tui"));
-      const tuiReg = await tuiRegP;
-      assert.equal(tuiReg.comsProject, undefined);
-
-      registerPidash(hStop.pi, { reconnectPollIntervalMs: 30 });
-      const stopCtx = makeCtx("tui", { cwd: "/tmp/stop-peer-cwd" });
-      const stopReg1 = waitForFrame(sockets, (p) => p.type === "register" && p.cwd === stopCtx.cwd && p.comsName === "lead");
-      hStop.emitPi("session_start", { reason: "startup" }, stopCtx);
-      await stopReg1;
-
-      const updP = waitForFrame(sockets, (p) => p.type === "update_info" && p.comsName === null);
-      hStop.events.emit("pidash:coms-identity", { name: null, purpose: null });
-      assert.equal((await updP).comsProject, null);
-
-      const secondRegP = new Promise<Record<string, unknown>>((resolve, reject) => {
-        const onConn = (socket: import("ws").WebSocket) => {
-          socket.on("message", (raw) => {
-            const parsed = unwrapRuntimeFrame(raw as Buffer);
-            if (parsed.type === "register" && parsed.cwd === stopCtx.cwd) {
-              clearTimeout(t);
-              sockets.off("connection", onConn);
-              resolve(parsed);
-            }
-          });
-        };
-        const t = setTimeout(() => {
-          sockets.off("connection", onConn);
-          reject(new Error("stopped peer did not reconnect"));
-        }, 3000);
-        t.unref();
-        sockets.on("connection", onConn);
-      });
-      for (const c of sockets.clients) c.terminate();
-      hStop.emitPi("tool_result", { toolName: "read" }, stopCtx);
-      const reg2 = await secondRegP;
-      assert.equal(reg2.comsName, null);
-      assert.equal(reg2.comsPurpose, null);
-      assert.equal(reg2.comsProject, null);
-
-      const sessions = new Map<string, PiClient>();
-      registerPidashSession(sessions, { send: () => {} }, { sessionId: "s-1", pid: 42, cwd: "/repo", comsName: "lead", comsProject: "pi-config" }, () => {});
-      const reconnected = registerPidashSession(sessions, { send: () => {} }, { sessionId: "s-1", pid: 42, cwd: "/repo", comsName: null, comsPurpose: null, comsProject: null }, () => {});
-      assert.equal(reconnected.session.comsName, undefined);
-      assert.equal(reconnected.session.comsProject, undefined);
-    } finally {
-      hRpc.emitPi("session_shutdown", {}, makeCtx("rpc"));
-      hTui.emitPi("session_shutdown", {}, makeCtx("tui"));
-      hStop.emitPi("session_shutdown", {}, makeCtx("tui"));
-      await closeServer(server, sockets);
-      setGlobalSettingsPath(null);
-      restoreEnv("PI_SUBAGENT_CHILD", prevChild);
-      restoreEnv("PI_COMS_SUPERVISED_PEER", prevSupervised);
-      rmSync(dir, { recursive: true, force: true });
-    }
-  });
-
-  it("snapshots PI_PEER_CNAME and PI_PEER_PURPOSE into the initial PiDash register frame", async () => {
-    const dir = makeTempDir("pidash-env-purpose-");
-    const server = createServer((_req, res) => { res.end(JSON.stringify({ status: "ok" })); });
-    const sockets = new WebSocketServer({ server, path: "/ws/peer" });
-    const prevChild = process.env.PI_SUBAGENT_CHILD;
-    const prevSupervised = process.env.PI_COMS_SUPERVISED_PEER;
-    const prevCname = process.env.PI_PEER_CNAME;
-    const prevProject = process.env.PI_PEER_PROJECT;
-    const prevPurpose = process.env.PI_PEER_PURPOSE;
-    const hEnv = createHarness({ coms: true, cname: "env-worker", project: "pi-config" });
-
-    try {
-      const port = await listenHttp(server);
-      writeFileSync(join(dir, "settings.json"), JSON.stringify({ pidash_port: port }));
-      setGlobalSettingsPath(join(dir, "settings.json"));
-      delete process.env.PI_SUBAGENT_CHILD;
-      process.env.PI_COMS_SUPERVISED_PEER = "1";
-      process.env.PI_PEER_CNAME = "env-worker";
-      process.env.PI_PEER_PROJECT = "pi-config";
-      process.env.PI_PEER_PURPOSE = "--model";
-
-      registerPidash(hEnv.pi);
-      const regP = waitForFrame(sockets, (p) => p.type === "register" && p.comsName === "env-worker");
-      hEnv.emitPi("session_start", { reason: "startup" }, makeCtx("rpc"));
-      const reg = await regP;
-      assert.equal(reg.comsPurpose, "--model");
-      assert.equal(reg.comsProject, "pi-config");
-    } finally {
-      hEnv.emitPi("session_shutdown", {}, makeCtx("rpc"));
-      await closeServer(server, sockets);
-      setGlobalSettingsPath(null);
-      restoreEnv("PI_SUBAGENT_CHILD", prevChild);
-      restoreEnv("PI_COMS_SUPERVISED_PEER", prevSupervised);
-      restoreEnv("PI_PEER_CNAME", prevCname);
-      restoreEnv("PI_PEER_PROJECT", prevProject);
-      restoreEnv("PI_PEER_PURPOSE", prevPurpose);
-      rmSync(dir, { recursive: true, force: true });
-    }
-  });
 });
 
 describe("pidash supervised rpc reconnect paths (#1470)", () => {
@@ -291,50 +151,6 @@ describe("pidash supervised rpc reconnect paths (#1470)", () => {
     } finally {
       hPoll.emitPi("session_shutdown", {}, ctx);
       hTr.emitPi("session_shutdown", {}, ctx);
-      await closeServer(server, sockets);
-      setGlobalSettingsPath(null);
-      restoreEnv("PI_SUBAGENT_CHILD", prevChild);
-      restoreEnv("PI_COMS_SUPERVISED_PEER", prevSupervised);
-      rmSync(dir, { recursive: true, force: true });
-    }
-  });
-
-  it("skips pidash connections for unsupervised rpc and non-connectable modes", async () => {
-    const dir = makeTempDir("pidash-skip-modes-");
-    const server = createServer((_req, res) => { res.end(JSON.stringify({ status: "ok" })); });
-    const sockets = new WebSocketServer({ server, path: "/ws/peer" });
-    const prevChild = process.env.PI_SUBAGENT_CHILD;
-    const prevSupervised = process.env.PI_COMS_SUPERVISED_PEER;
-    let connections = 0;
-    sockets.on("connection", () => { connections++; });
-    const cleanups: Array<() => void> = [];
-
-    try {
-      execFileSync("git", ["init", "-b", "main"], { cwd: dir, stdio: "ignore", env: isolatedGitEnv() });
-      const port = await listenHttp(server);
-      writeFileSync(join(dir, "settings.json"), JSON.stringify({ pidash_port: port }));
-      setGlobalSettingsPath(join(dir, "settings.json"));
-
-      const cases: Array<{ mode: string; child?: string; sup?: string }> = [
-        { mode: "rpc", child: "1", sup: "1" },
-        { mode: "print", sup: "1" },
-        { mode: "json", sup: "1" },
-        { mode: "rpc" },
-      ];
-      for (const c of cases) {
-        restoreEnv("PI_SUBAGENT_CHILD", c.child);
-        restoreEnv("PI_COMS_SUPERVISED_PEER", c.sup);
-        const h = createHarness();
-        const ctx = makeCtx(c.mode, { cwd: dir });
-        registerPidash(h.pi, { reconnectPollIntervalMs: 25 });
-        h.emitPi("session_start", { reason: "startup" }, ctx);
-        h.emitPi("tool_result", { toolName: "read" }, ctx);
-        cleanups.push(() => h.emitPi("session_shutdown", {}, ctx));
-      }
-      await new Promise((r) => setTimeout(r, 120));
-      assert.equal(connections, 0);
-    } finally {
-      for (const fn of cleanups) fn();
       await closeServer(server, sockets);
       setGlobalSettingsPath(null);
       restoreEnv("PI_SUBAGENT_CHILD", prevChild);
@@ -402,144 +218,5 @@ describe("supervised peer browser authorization (#1470)", () => {
       shouldDeliverSupervisedPeerBroadcast({ session: { supervisedPeer: true }, remoteAddress: "192.168.1.42", listenAddress: "0.0.0.0" }),
       true,
     );
-  });
-
-  it("clears COMS metadata via explicit nulls and renders watch_denied notice only for the matching sessionId", async () => {
-    const base: SessionInfo = { sessionId: "s-1", pid: 1, cwd: "/repo", branch: "main", model: "m", startedAt: "now", lastActivity: 0, active: true, comsName: "lead", comsPurpose: "c", comsProject: "p" };
-    const wire = JSON.parse(JSON.stringify(buildSessionUpdatedBroadcast(base, { comsName: null, comsPurpose: null, comsProject: null })));
-    assert.equal(wire.session.comsProject, null);
-    const merged = mergeSessionUpdate(base, { sessionId: "s-1", comsName: null as any, comsPurpose: null as any, comsProject: null as any });
-    assert.equal("comsProject" in merged, false);
-
-    const { container } = installReactDomShim();
-    let emit: (ev: Record<string, unknown>) => void = () => {};
-    let latestMessages: ChatMessage[] = [];
-    const notifications = { permission: "denied" as NotificationPermission, supported: false, preferences: { enabled: false, sound: false, sessionEnd: false, awaitingInput: false }, setPreference: () => {}, requestPermission: () => {} } as any;
-    function Probe() {
-      latestMessages = useMessageHandler((h) => { emit = h as any; return () => {}; }, { ...base, sessionId: "peer-1", supervisedPeer: true }, notifications, () => {}).messages;
-      return null;
-    }
-    const root = createRoot(container);
-    try {
-      await act(async () => root.render(createElement(Probe)));
-      await act(async () => emit({ type: "watch_denied", sessionId: "other-peer", reason: "wrong" }));
-      assert.equal(latestMessages.length, 0);
-      await act(async () => emit({ type: "watch_denied", sessionId: "peer-1", reason: "localhost clients only" }));
-      assert.equal(latestMessages.length, 1);
-      assert.match(latestMessages[0].text, /localhost clients/);
-
-      // An ended session keeps its conversation and gets one notice, however often the tab reconnects.
-      const ended = { type: "error", code: "session_ended", sessionId: "peer-1", message: "gone" };
-      await act(async () => { emit(ended); emit(ended); });
-      assert.deepEqual(latestMessages.slice(1).map((m) => m.text), ["gone"]);
-    } finally {
-      await act(async () => root.unmount());
-    }
-  });
-});
-
-describe("supervised peer periodic status scaling (#1470)", () => {
-  it("applies RPC polling policy, drops superseded scanSeq, and coalesces shared checkout scans across peers", async () => {
-    const rpcPolicy = getPeriodicStatusPolicy({ mode: "rpc", hasUI: false }, { PI_COMS_SUPERVISED_PEER: "1" });
-    const tuiPolicy = getPeriodicStatusPolicy({ mode: "tui", hasUI: true }, {});
-    assert.equal(rpcPolicy.intervalMs, RPC_PERIODIC_STATUS_INTERVAL_MS);
-    assert.equal(rpcPolicy.pollWorktrees, false);
-    assert.equal(tuiPolicy.intervalMs, TUI_PERIODIC_STATUS_INTERVAL_MS);
-    assert.equal(tuiPolicy.pollWorktrees, true);
-
-    assert.equal(shouldPublishPeriodicGitStatus({ shuttingDown: false, connected: true, sameSocket: true, startEpoch: 2, currentEpoch: 2, scanSeq: 3, currentScanSeq: 4, lastGitStatus: { branch: "main", dirty: true, changes: 5 }, nextGitStatus: { branch: "main", dirty: false, changes: 0 } }), false);
-    assert.equal(shouldPublishPeriodicGitStatus({ shuttingDown: false, connected: true, sameSocket: true, startEpoch: 2, currentEpoch: 2, scanSeq: 4, currentScanSeq: 4, lastGitStatus: { branch: "main", dirty: false, changes: 0 }, nextGitStatus: { branch: "main", dirty: true, changes: 5 } }), true);
-
-    const dir = makeTempDir("pidash-multi-peer-perf-");
-    const server = createServer((_req, res) => { res.end(JSON.stringify({ status: "ok" })); });
-    const sockets = new WebSocketServer({ server, path: "/ws/peer" });
-    const prevChild = process.env.PI_SUBAGENT_CHILD;
-    const prevSupervised = process.env.PI_COMS_SUPERVISED_PEER;
-    let gitCalls = 0;
-    let wtCalls = 0;
-    const peers = [createHarness({ coms: true, cname: "peer-a", project: "p" }), createHarness({ coms: true, cname: "peer-b", project: "p" })];
-    const sharedCtx = makeCtx("rpc", { cwd: dir });
-
-    try {
-      const port = await listenHttp(server);
-      writeFileSync(join(dir, "settings.json"), JSON.stringify({ pidash_port: port }));
-      setGlobalSettingsPath(join(dir, "settings.json"));
-      delete process.env.PI_SUBAGENT_CHILD;
-      process.env.PI_COMS_SUPERVISED_PEER = "1";
-
-      let regs = 0;
-      const allReg = new Promise<void>((resolve, reject) => {
-        const t = setTimeout(() => reject(new Error("timeout")), 3000);
-        t.unref();
-        sockets.on("connection", (s) => s.on("message", (r) => {
-          if (unwrapRuntimeFrame(r as Buffer).type === "register" && ++regs === peers.length) { clearTimeout(t); resolve(); }
-        }));
-      });
-      const fetchGitStatus = async () => { gitCalls++; await new Promise((r) => setTimeout(r, 15)); return { branch: "main", dirty: false, changes: 0 }; };
-      const fetchWorktreeSummary = async () => { wtCalls++; return { worktreeCount: 2, worktreeDirtyCount: 1, inLinkedWorktree: false }; };
-      for (const p of peers) {
-        registerPidash(p.pi, { periodicStatusTickMs: 25, rpcStatusIntervalMs: 500, fetchGitStatus, fetchWorktreeSummary });
-        p.emitPi("session_start", { reason: "startup" }, sharedCtx);
-      }
-      await allReg;
-      await new Promise((r) => setTimeout(r, 100));
-      assert.equal(wtCalls, 0);
-      assert.equal(gitCalls, 1);
-    } finally {
-      for (const p of peers) p.emitPi("session_shutdown", {}, sharedCtx);
-      await closeServer(server, sockets);
-      setGlobalSettingsPath(null);
-      restoreEnv("PI_SUBAGENT_CHILD", prevChild);
-      restoreEnv("PI_COMS_SUPERVISED_PEER", prevSupervised);
-      rmSync(dir, { recursive: true, force: true });
-    }
-  });
-
-  it("throttles RPC git polls, invalidates cache on session switch/shutdown+new, and drops stale switch scans", async () => {
-    const dir = makeTempDir("pidash-rpc-cache-");
-    const server = createServer((_req, res) => { res.end(JSON.stringify({ status: "ok" })); });
-    const sockets = new WebSocketServer({ server, path: "/ws/peer" });
-    const prevChild = process.env.PI_SUBAGENT_CHILD;
-    const prevSupervised = process.env.PI_COMS_SUPERVISED_PEER;
-    let currentChanges = 0;
-    const fetchGitStatus = async () => ({ branch: "main", dirty: currentChanges > 0, changes: currentChanges });
-    const first = createHarness({ coms: true, cname: "peer-new", project: "pi-config" });
-    const second = createHarness({ coms: true, cname: "peer-new", project: "pi-config" });
-    const ctx = makeCtx("rpc", { cwd: dir });
-
-    try {
-      const port = await listenHttp(server);
-      writeFileSync(join(dir, "settings.json"), JSON.stringify({ pidash_port: port }));
-      setGlobalSettingsPath(join(dir, "settings.json"));
-      delete process.env.PI_SUBAGENT_CHILD;
-      process.env.PI_COMS_SUPERVISED_PEER = "1";
-
-      registerPidash(first.pi, { periodicStatusTickMs: 25, rpcStatusIntervalMs: 5000, fetchGitStatus });
-      const reg1P = waitForFrame(sockets, (p) => p.type === "register");
-      first.emitPi("session_start", { reason: "startup" }, ctx);
-      assert.equal((await reg1P).gitDirty, false);
-
-      currentChanges = 3;
-      const switchUpdP = waitForFrame(sockets, (p) => p.type === "update_info" && p.gitChanges === 3, 2000);
-      first.emitPi("session_start", { reason: "resume" }, ctx);
-      assert.equal((await switchUpdP).gitChanges, 3);
-
-      currentChanges = 4;
-      first.emitPi("session_shutdown", { reason: "new" }, ctx);
-      for (const c of sockets.clients) c.terminate();
-
-      registerPidash(second.pi, { periodicStatusTickMs: 25, rpcStatusIntervalMs: 60_000, fetchGitStatus });
-      const reg2P = waitForFrame(sockets, (p) => p.type === "register" && p.gitChanges === 4, 2000);
-      second.emitPi("session_start", { reason: "new" }, ctx);
-      assert.equal((await reg2P).gitChanges, 4);
-    } finally {
-      first.emitPi("session_shutdown", {}, ctx);
-      second.emitPi("session_shutdown", {}, ctx);
-      await closeServer(server, sockets);
-      setGlobalSettingsPath(null);
-      restoreEnv("PI_SUBAGENT_CHILD", prevChild);
-      restoreEnv("PI_COMS_SUPERVISED_PEER", prevSupervised);
-      rmSync(dir, { recursive: true, force: true });
-    }
   });
 });

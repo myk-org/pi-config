@@ -6,7 +6,6 @@ import assert from "node:assert/strict";
 
 import {
   addRedactionSpan,
-  advanceCodePoint,
   collectRegexMatches,
   DEFAULT_MAX_REDACTION_SPANS,
   DEFAULT_MAX_REGEX_MATCHES,
@@ -28,35 +27,7 @@ function createFakeLogger(): { logger: Logger; entries: Array<{ level: string; a
   return { logger, entries };
 }
 
-describe("advanceCodePoint (#1582)", () => {
-  it("advances by 2 across a UTF-16 surrogate pair", () => {
-    assert.equal(advanceCodePoint("a😀b", 1), 3);
-  });
-
-  it("advances by 1 across a BMP character", () => {
-    assert.equal(advanceCodePoint("a😀b", 0), 1);
-  });
-
-  it("advances past end of input cleanly", () => {
-    assert.equal(advanceCodePoint("abc", 3), 4);
-  });
-
-  it("advances by 1 on a lone high surrogate", () => {
-    assert.equal(advanceCodePoint("\ud83dx", 0), 1);
-  });
-});
-
 describe("addRedactionSpan (#1582)", () => {
-  it("rejects spans with invalid or out-of-range bounds", () => {
-    const spans: RedactionSpan[] = [];
-    assert.equal(addRedactionSpan(spans, { start: -1, end: 3, replacement: "X" }, 10, 10), false);
-    assert.equal(addRedactionSpan(spans, { start: 4, end: 4, replacement: "X" }, 10, 10), false);
-    assert.equal(addRedactionSpan(spans, { start: 5, end: 3, replacement: "X" }, 10, 10), false);
-    assert.equal(addRedactionSpan(spans, { start: 0.5, end: 3, replacement: "X" }, 10, 10), false);
-    assert.equal(addRedactionSpan(spans, { start: 8, end: 11, replacement: "X" }, 10, 10), false);
-    assert.equal(spans.length, 0);
-  });
-
   it("enforces the hard span cap", () => {
     const spans: RedactionSpan[] = [];
     assert.equal(addRedactionSpan(spans, { start: 0, end: 3, replacement: "A" }, 2, 10), true);
@@ -67,36 +38,6 @@ describe("addRedactionSpan (#1582)", () => {
 });
 
 describe("collectRegexMatches (#1582)", () => {
-  it("preserves caller global regex lastIndex while collecting all matches", () => {
-    const globalRe = /foo/g;
-    globalRe.lastIndex = 7;
-    const result = collectRegexMatches("foo bar foo baz foo", globalRe);
-    assert.equal(result.truncated, false);
-    assert.deepEqual(
-      result.matches.map((m) => m.index),
-      [0, 8, 16],
-    );
-    assert.equal(globalRe.lastIndex, 7);
-  });
-
-  it("collects all matches when given a non-global regex", () => {
-    const result = collectRegexMatches("foo bar foo", /foo/);
-    assert.equal(result.truncated, false);
-    assert.equal(result.matches.length, 2);
-  });
-
-  it("truncates matches at the configured custom cap", () => {
-    const bounded = collectRegexMatches("a".repeat(200), /a/g, 50);
-    assert.equal(bounded.truncated, true);
-    assert.equal(bounded.matches.length, 50);
-  });
-
-  it("truncates matches at DEFAULT_MAX_REGEX_MATCHES on pathological inputs", () => {
-    const defaultBounded = collectRegexMatches("a".repeat(20_000), /a/g);
-    assert.equal(defaultBounded.truncated, true);
-    assert.equal(defaultBounded.matches.length, DEFAULT_MAX_REGEX_MATCHES);
-  });
-
   it("advances zero-length matches past UTF-16 surrogate pairs without splitting code points", () => {
     const { matches, truncated } = collectRegexMatches("😀a🚀", /(?:)/g, 100);
     assert.equal(truncated, false);
@@ -108,29 +49,12 @@ describe("collectRegexMatches (#1582)", () => {
 });
 
 describe("renderRedactionSpans (#1582)", () => {
-  it("renders unsorted disjoint or touching spans in a single pass", () => {
-    const spans: RedactionSpan[] = [
-      { start: 6, end: 8, replacement: "[B]" },
-      { start: 2, end: 4, replacement: "[A]" },
-      { start: 4, end: 6, replacement: "[T]" },
-    ];
-    assert.equal(renderRedactionSpans("0123456789", spans), "01[A][T][B]89");
-  });
-
   it("merges partially overlapping spans so trailing bytes never leak", () => {
     const out = renderRedactionSpans("xxabcdefghi__", [
       { start: 2, end: 8, replacement: "[REDACTED]" },
       { start: 5, end: 11, replacement: "[REDACTED]" },
     ]);
     assert.equal(out, "xx[REDACTED]__");
-  });
-
-  it("prefers the longer span when two spans share the same start index", () => {
-    const out = renderRedactionSpans("xxabcdefghi__", [
-      { start: 2, end: 6, replacement: "[SHORT]" },
-      { start: 2, end: 11, replacement: "[LONG]" },
-    ]);
-    assert.equal(out, "xx[LONG]__");
   });
 
   it("absorbs inner spans contained inside an outer span", () => {

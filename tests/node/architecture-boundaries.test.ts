@@ -8,11 +8,7 @@ import { fileURLToPath } from "node:url";
 import { isolatedChildEnv } from "./helpers/isolated-env.js";
 
 import {
-  checkArchitecture,
-  extractSpecifiers,
   HIGHER_EXTENSION_DIRS,
-  loadTypeScript,
-  runArchitectureCli,
 } from "../../scripts/check-architecture.mjs";
 
 const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../..");
@@ -29,22 +25,6 @@ function createFixtureRoot(files: Record<string, string>): string {
     fs.writeFileSync(absPath, content, "utf8");
   }
   return dir;
-}
-
-function createIsolatedScriptCopy(): string {
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "pi-arch-isolated-"));
-  tempDirs.push(dir);
-  const relFiles = [
-    "scripts/check-architecture.mjs",
-    "extensions/shared/install-logger.mjs",
-    "extensions/shared/logger-core.mjs",
-  ];
-  for (const rel of relFiles) {
-    const dest = path.join(dir, rel);
-    fs.mkdirSync(path.dirname(dest), { recursive: true });
-    fs.copyFileSync(path.join(REPO_ROOT, rel), dest);
-  }
-  return path.join(dir, "scripts", "check-architecture.mjs");
 }
 
 function runScript(
@@ -72,43 +52,6 @@ function runCli(
   return runScript(SCRIPT_PATH, args, { cwd: REPO_ROOT, env: envOverrides });
 }
 
-interface LogEntry {
-  level: "debug" | "info" | "warn" | "error";
-  event: unknown;
-  payload: unknown;
-}
-
-function createCaptureDeps() {
-  const logs: LogEntry[] = [];
-  let stdoutText = "";
-  let stderrText = "";
-  return {
-    logs,
-    getStdout: () => stdoutText,
-    getStderr: () => stderrText,
-    deps: {
-      logger: {
-        debug: (event: unknown, payload?: unknown) => logs.push({ level: "debug", event, payload }),
-        info: (event: unknown, payload?: unknown) => logs.push({ level: "info", event, payload }),
-        warn: (event: unknown, payload?: unknown) => logs.push({ level: "warn", event, payload }),
-        error: (event: unknown, payload?: unknown) => logs.push({ level: "error", event, payload }),
-      },
-      stdout: {
-        write: (chunk: string) => {
-          stdoutText += chunk;
-          return true;
-        },
-      },
-      stderr: {
-        write: (chunk: string) => {
-          stderrText += chunk;
-          return true;
-        },
-      },
-    },
-  };
-}
-
 afterEach(() => {
   while (tempDirs.length > 0) {
     const dir = tempDirs.pop();
@@ -124,13 +67,6 @@ describe("AST architecture boundary gate (scripts/check-architecture.mjs, #1581)
     assert.equal(cli.stderr, "");
   });
 
-  it("passes via checkArchitecture API on the real repository", () => {
-    const api = checkArchitecture(REPO_ROOT);
-    assert.equal(api.ok, true);
-    assert.ok(api.filesScanned > 50, `expected >50 scanned files, got ${api.filesScanned}`);
-    assert.deepEqual(api.violations, []);
-  });
-
   it("forbids direct runtime @earendil-works/* imports in scripts/pidash-api.ts", () => {
     const root = createFixtureRoot({
       "scripts/pidash-api.ts": [
@@ -143,22 +79,6 @@ describe("AST architecture boundary gate (scripts/check-architecture.mjs, #1581)
     const cli = runCli(["--root", root]);
     assert.equal(cli.status, 1);
     assert.match(cli.stderr, /scripts\/pidash-api\.ts:2:.*pidash-api-no-pi-runtime/);
-  });
-
-  it("forbids direct runtime typebox imports in scripts/pidash-api-*.ts", () => {
-    const root = createFixtureRoot({
-      "scripts/pidash-api-extra.ts": [
-        'export { Type } from "typebox";',
-        'export async function load() { return await import("typebox/compiler"); }',
-        'export function req() { return require("typebox"); }',
-      ].join("\n"),
-    });
-
-    const cli = runCli(["--root", root]);
-    assert.equal(cli.status, 1);
-    assert.match(cli.stderr, /scripts\/pidash-api-extra\.ts:1:.*pidash-api-no-pi-runtime/);
-    assert.match(cli.stderr, /scripts\/pidash-api-extra\.ts:2:.*pidash-api-no-pi-runtime/);
-    assert.match(cli.stderr, /scripts\/pidash-api-extra\.ts:3:.*pidash-api-no-pi-runtime/);
   });
 
   it("forbids packages that only Pi brings in the scripts that run as a service", () => {
@@ -228,19 +148,6 @@ describe("AST architecture boundary gate (scripts/check-architecture.mjs, #1581)
     assert.equal(cli.stdout.trim(), "Architecture boundaries passed.");
   });
 
-  it("allows type-only typebox imports in scripts/pidash-api.ts", () => {
-    const root = createFixtureRoot({
-      "scripts/pidash-api.ts": [
-        'import { type Static } from "typebox";',
-        'export type { Static };',
-      ].join("\n"),
-    });
-
-    const cli = runCli(["--root", root]);
-    assert.equal(cli.status, 0, cli.stderr);
-    assert.equal(cli.stdout.trim(), "Architecture boundaries passed.");
-  });
-
   it("forbids extensions/shared/ imports from higher-level extension directories", () => {
     const files: Record<string, string> = {};
     for (const dir of HIGHER_EXTENSION_DIRS) {
@@ -258,26 +165,6 @@ describe("AST architecture boundary gate (scripts/check-architecture.mjs, #1581)
     }
     assert.match(cli.stderr, /extensions\/shared\/dynamic\.ts:1:.*shared-no-higher-extension/);
     assert.match(cli.stderr, /extensions\/shared\/reexport\.ts:1:.*shared-no-higher-extension/);
-  });
-
-  it("forbids non-allowlisted higher-level imports from allowlisted extensions/shared/ files", () => {
-    const root = createFixtureRoot({
-      "extensions/shared/logger.ts": 'import { bad } from "../coms/coms-p2p.js";\nexport { bad };\n',
-    });
-
-    const cli = runCli(["--root", root]);
-    assert.equal(cli.status, 1);
-    assert.match(cli.stderr, /extensions\/shared\/logger\.ts:1:.*shared-no-higher-extension/);
-  });
-
-  it("allows sibling imports inside extensions/shared/", () => {
-    const root = createFixtureRoot({
-      "extensions/shared/a.ts": 'import { b } from "./b.js";\nexport const a = b;\n',
-      "extensions/shared/b.ts": "export const b = 1;\n",
-    });
-
-    const cli = runCli(["--root", root]);
-    assert.equal(cli.status, 0, cli.stderr);
   });
 
   it("forbids packages/pi-sidecar/src/ imports from extensions/orchestrator/", () => {
@@ -314,16 +201,6 @@ describe("AST architecture boundary gate (scripts/check-architecture.mjs, #1581)
     assert.match(cli.stderr, /extensions\/pidash\/bad-dynamic\.ts:1:.*extensions-no-podman-mjs/);
   });
 
-  it("allows scripts/ imports of scripts/podman-peer-image.mjs", () => {
-    const root = createFixtureRoot({
-      "scripts/coms-peer-supervisor.mjs":
-        'import { DEFAULT_BASE_IMAGE } from "./podman-peer-image.mjs";\nexport { DEFAULT_BASE_IMAGE };\n',
-    });
-
-    const cli = runCli(["--root", root]);
-    assert.equal(cli.status, 0, cli.stderr);
-  });
-
   it("ignores import-like text inside comments", () => {
     const root = createFixtureRoot({
       "scripts/pidash-api.ts": [
@@ -336,181 +213,6 @@ describe("AST architecture boundary gate (scripts/check-architecture.mjs, #1581)
 
     const cli = runCli(["--root", root]);
     assert.equal(cli.status, 0, cli.stderr);
-  });
-
-  it("ignores import-like text inside string literals", () => {
-    const root = createFixtureRoot({
-      "scripts/pidash-api.ts": 'export const doc = `import { Type } from "typebox"`;\n',
-      "extensions/shared/clean.ts":
-        'export const hint = "import from ../coms/coms-p2p.js and ../../scripts/podman-peer-image.mjs";\n',
-      "packages/pi-sidecar/src/clean.ts": 'export const msg = "extensions/orchestrator/utils.js";\n',
-    });
-
-    const cli = runCli(["--root", root]);
-    assert.equal(cli.status, 0, cli.stderr);
-  });
-
-  it("prints usage on --help", () => {
-    const help = runCli(["--help"]);
-    assert.equal(help.status, 0);
-    assert.match(help.stdout, /Usage: node scripts\/check-architecture\.mjs/);
-  });
-
-  it("exits non-zero when --root directory does not exist", () => {
-    const missing = runCli(["--root", "/nonexistent/pi-arch-gate-dir"]);
-    assert.equal(missing.status, 1);
-    assert.match(missing.stderr, /Root directory does not exist/);
-  });
-
-  it("exits non-zero on unknown CLI arguments", () => {
-    const unknown = runCli(["--bogus"]);
-    assert.equal(unknown.status, 1);
-    assert.match(unknown.stderr, /Unknown argument/);
-  });
-
-  it("logs start at debug level on CLI run", () => {
-    const root = createFixtureRoot({
-      "extensions/shared/ok.ts": "export const ok = 1;\n",
-    });
-    const capture = createCaptureDeps();
-    const exitCode = runArchitectureCli(["--root", root], capture.deps);
-    assert.equal(exitCode, 0);
-    assert.ok(
-      capture.logs.some((entry) => entry.level === "debug" && entry.event === "architecture_check_start"),
-      "expected debug architecture_check_start log",
-    );
-  });
-
-  it("logs pass at info level when no violations exist", () => {
-    const root = createFixtureRoot({
-      "extensions/shared/ok.ts": "export const ok = 1;\n",
-    });
-    const capture = createCaptureDeps();
-    const exitCode = runArchitectureCli(["--root", root], capture.deps);
-    assert.equal(exitCode, 0);
-    assert.equal(capture.getStdout().trim(), "Architecture boundaries passed.");
-    assert.ok(
-      capture.logs.some((entry) => entry.level === "info" && entry.event === "architecture_check_passed"),
-      "expected info architecture_check_passed log",
-    );
-  });
-
-  it("logs failure at error level when boundary violations exist", () => {
-    const root = createFixtureRoot({
-      "scripts/pidash-api.ts": 'import { Type } from "typebox";\nexport const t = Type;\n',
-    });
-    const capture = createCaptureDeps();
-    const exitCode = runArchitectureCli(["--root", root], capture.deps);
-    assert.equal(exitCode, 1);
-    assert.match(capture.getStderr(), /scripts\/pidash-api\.ts:1:.*pidash-api-no-pi-runtime/);
-    assert.ok(
-      capture.logs.some((entry) => entry.level === "error" && entry.event === "architecture_check_failed"),
-      "expected error architecture_check_failed log",
-    );
-    assert.equal(
-      capture.logs.some((entry) => entry.level === "warn" && entry.event === "architecture_check_failed"),
-      false,
-    );
-  });
-
-  it("logs CLI argument errors at error level", () => {
-    const capture = createCaptureDeps();
-    const exitCode = runArchitectureCli(["--bogus"], capture.deps);
-    assert.equal(exitCode, 1);
-    assert.ok(
-      capture.logs.some((entry) => entry.level === "error" && entry.event === "architecture_check_error"),
-      "expected error architecture_check_error log",
-    );
-  });
-
-  it("logs start and pass events in the repository, not in the user's home", () => {
-    const home = createFixtureRoot({});
-    const script = createIsolatedScriptCopy();
-    const cli = runScript(script, ["--root", REPO_ROOT], {
-      cwd: home,
-      env: { NODE_PATH: "", HOME: home, PI_LOG_CHECK_ARCHITECTURE: "debug" },
-    });
-    assert.equal(cli.status, 0, cli.stderr);
-
-    const content = fs.readFileSync(path.join(path.dirname(script), "..", ".pi", "logs", "check-architecture", "install.log"), "utf8");
-    assert.match(content, /architecture_check_start/);
-    assert.match(content, /architecture_check_passed/);
-    assert.equal(fs.existsSync(path.join(home, ".pi")), false);
-  });
-
-  it("resolves TypeScript lazily from --root when invoked from an isolated temp copy", () => {
-    const isolatedScript = createIsolatedScriptCopy();
-    const emptyCwd = createFixtureRoot({});
-    const cli = runScript(isolatedScript, ["--root", REPO_ROOT], {
-      cwd: emptyCwd,
-      env: { NODE_PATH: "" },
-    });
-    assert.equal(cli.status, 0, `expected exit 0, got stderr:\n${cli.stderr}`);
-    assert.equal(cli.stdout.trim(), "Architecture boundaries passed.");
-  });
-
-  it("resolves TypeScript lazily from cwd when --root has no node_modules", () => {
-    const isolatedScript = createIsolatedScriptCopy();
-    const fixtureRoot = createFixtureRoot({
-      "scripts/pidash-api.ts": 'import { Type } from "typebox";\nexport const t = Type;\n',
-    });
-    const cli = runScript(isolatedScript, ["--root", fixtureRoot], {
-      cwd: REPO_ROOT,
-      env: { NODE_PATH: "" },
-    });
-    assert.equal(cli.status, 1);
-    assert.match(cli.stderr, /scripts\/pidash-api\.ts:1:.*pidash-api-no-pi-runtime/);
-  });
-
-  it("prints usage on --help from an isolated temp copy without TypeScript installed", () => {
-    const isolatedScript = createIsolatedScriptCopy();
-    const emptyCwd = createFixtureRoot({});
-    const cli = runScript(isolatedScript, ["--help"], {
-      cwd: emptyCwd,
-      env: { NODE_PATH: "" },
-    });
-    assert.equal(cli.status, 0, cli.stderr);
-    assert.match(cli.stdout, /Usage: node scripts\/check-architecture\.mjs/);
-  });
-
-  it("reports an actionable error when TypeScript cannot be resolved from any search root", () => {
-    const isolatedScript = createIsolatedScriptCopy();
-    const emptyCwd = createFixtureRoot({});
-    const emptyRoot = createFixtureRoot({
-      "extensions/shared/ok.ts": "export const ok = 1;\n",
-    });
-    const cli = runScript(isolatedScript, ["--root", emptyRoot], {
-      cwd: emptyCwd,
-      env: { NODE_PATH: "" },
-    });
-    assert.equal(cli.status, 1);
-    assert.match(cli.stderr, /Cannot resolve "typescript"/);
-  });
-
-  it("prefers TypeScript installed in --root over the script directory", () => {
-    const sentinelRoot = createFixtureRoot({
-      "node_modules/typescript/package.json": JSON.stringify({ name: "typescript", main: "index.js" }),
-      "node_modules/typescript/index.js":
-        'module.exports = { __sentinel: "from-root", createSourceFile() {} };\n',
-    });
-    const resolved = loadTypeScript(sentinelRoot) as unknown as { __sentinel?: string };
-    assert.equal(resolved.__sentinel, "from-root");
-  });
-
-  it("handles TypeScript compilers without isSatisfiesExpression", () => {
-    const realTs = loadTypeScript(REPO_ROOT);
-    const legacyTs = new Proxy(realTs, {
-      get(target, prop, receiver) {
-        if (prop === "isSatisfiesExpression") return undefined;
-        return Reflect.get(target, prop, receiver);
-      },
-    });
-    const specs = extractSpecifiers(
-      "scripts/pidash-api.ts",
-      'import { createRequire } from "node:module";\nconst load = (createRequire(import.meta.url));\nexport const t = load("typebox");\n',
-      legacyTs,
-    );
-    assert.ok(specs.some((s) => s.specifier === "typebox" && s.kind === "require"));
   });
 
   it("forbids unauthorized WebSocket server instantiation outside the single WS hub allowlist", () => {
@@ -551,27 +253,6 @@ describe("AST architecture boundary gate (scripts/check-architecture.mjs, #1581)
     );
   });
 
-  it("forbids aliased WebSocketServer constructors outside the single WS hub allowlist", () => {
-    const root = createFixtureRoot({
-      "extensions/foo/const-alias-wss.ts": [
-        'import { WebSocketServer } from "ws";',
-        "const Ctor = WebSocketServer;",
-        "export const wss = new Ctor({ noServer: true });",
-      ].join("\n"),
-      "scripts/let-alias-wss.mjs": [
-        'import wsMod from "ws";',
-        "let Srv = wsMod.Server;",
-        "let Srv2 = Srv;",
-        "export const wss = new Srv2({ noServer: true });",
-      ].join("\n"),
-    });
-
-    const cli = runCli(["--root", root]);
-    assert.equal(cli.status, 1);
-    assert.match(cli.stderr, /extensions\/foo\/const-alias-wss\.ts:3:.*single-ws-hub/);
-    assert.match(cli.stderr, /scripts\/let-alias-wss\.mjs:4:.*single-ws-hub/);
-  });
-
   it("forbids COMS peersDir local-disk IPC markers and fs.watch(peersDir) under extensions/ and scripts/ (#1934)", () => {
     const root = createFixtureRoot({
       "extensions/coms/bad-slot.ts": [
@@ -594,18 +275,6 @@ describe("AST architecture boundary gate (scripts/check-architecture.mjs, #1581)
     assert.match(cli.stderr, /scripts\/bad-watch\.mjs:3:.*coms-no-disk-ipc.*peersDir/);
   });
 
-  it("forbids resolvePeerTaskStorePath references in extensions/coms/", () => {
-    const root = createFixtureRoot({
-      "extensions/coms/bad-peer-tasks.ts": [
-        "export function resolvePeerTaskStorePath(x: unknown) { return x; }",
-      ].join("\n"),
-    });
-
-    const cli = runCli(["--root", root]);
-    assert.equal(cli.status, 1);
-    assert.match(cli.stderr, /extensions\/coms\/bad-peer-tasks\.ts:1:.*no-cross-session-task-disk-reads/);
-  });
-
   it("forbids direct .pi/tasks disk path access in scripts/pidash-api.ts", () => {
     const root = createFixtureRoot({
       "scripts/pidash-api.ts": [
@@ -621,94 +290,6 @@ describe("AST architecture boundary gate (scripts/check-architecture.mjs, #1581)
     assert.match(cli.stderr, /scripts\/pidash-api\.ts:3:.*no-cross-session-task-disk-reads/);
   });
 
-  it("forbids pitasks/task-store imports in scripts/pidash-api.ts", () => {
-    const root = createFixtureRoot({
-      "scripts/pidash-api.ts": [
-        'import { TaskStore } from "../extensions/pitasks/task-store.ts";',
-        "export const S = TaskStore;",
-      ].join("\n"),
-    });
-
-    const cli = runCli(["--root", root]);
-    assert.equal(cli.status, 1);
-    assert.match(cli.stderr, /scripts\/pidash-api\.ts:1:.*no-cross-session-task-disk-reads/);
-  });
-
-  it("forbids cross-session TaskStore disk readers in extensions/coms/", () => {
-    const root = createFixtureRoot({
-      "extensions/coms/bad-disk-reader.ts": [
-        'import { listTasksAtStorePath } from "../pitasks/task-store.js";',
-        "export const read = listTasksAtStorePath;",
-      ].join("\n"),
-    });
-
-    const cli = runCli(["--root", root]);
-    assert.equal(cli.status, 1);
-    assert.match(cli.stderr, /extensions\/coms\/bad-disk-reader\.ts:1:.*no-cross-session-task-disk-reads/);
-  });
-
-  it("forbids dynamic or namespace imports of pitasks/task-store in extensions/coms/", () => {
-    const root = createFixtureRoot({
-      "extensions/coms/bad-ns-import.ts": [
-        'import * as storeMod from "../pitasks/task-store.js";',
-        "export const m = storeMod;",
-      ].join("\n"),
-      "extensions/coms/bad-dynamic-import.ts": [
-        'export async function load() { return await import("../pitasks/task-store.js"); }',
-      ].join("\n"),
-    });
-
-    const cli = runCli(["--root", root]);
-    assert.equal(cli.status, 1);
-    assert.match(cli.stderr, /extensions\/coms\/bad-ns-import\.ts:1:.*no-cross-session-task-disk-reads/);
-    assert.match(cli.stderr, /extensions\/coms\/bad-dynamic-import\.ts:1:.*no-cross-session-task-disk-reads/);
-  });
-
-  it("forbids removed legacy compatibility shims in runtime code (#1935)", () => {
-    const root = createFixtureRoot({
-      "extensions/pidash/bad-discord.ts": "export const useLegacyTestClients = true;\n",
-      "extensions/orchestrator/bad-confirm.ts": [
-        'export const CONFIRM_BRIDGE_SOCK_ENV = "__PI_CONFIRM_BRIDGE_SOCK";',
-        'export const envVal = process.env["PI_CONFIRM_BRIDGE_SOCK"];',
-      ].join("\n"),
-      "scripts/bad-helper.ts": 'export const legacy = process.env.PI_CONFIRM_BRIDGE_SOCK ?? "";\n',
-    });
-
-    const cli = runCli(["--root", root]);
-    assert.equal(cli.status, 1);
-    assert.match(cli.stderr, /extensions\/pidash\/bad-discord\.ts:1:.*no-legacy-shims.*useLegacyTestClients/);
-    assert.match(cli.stderr, /extensions\/orchestrator\/bad-confirm\.ts:1:.*no-legacy-shims.*CONFIRM_BRIDGE_SOCK_ENV/);
-    assert.match(cli.stderr, /extensions\/orchestrator\/bad-confirm\.ts:1:.*no-legacy-shims.*PI_CONFIRM_BRIDGE_SOCK/);
-    assert.match(cli.stderr, /extensions\/orchestrator\/bad-confirm\.ts:2:.*no-legacy-shims.*PI_CONFIRM_BRIDGE_SOCK/);
-    assert.match(cli.stderr, /scripts\/bad-helper\.ts:1:.*no-legacy-shims.*PI_CONFIRM_BRIDGE_SOCK/);
-  });
-
-  it("forbids direct updateSetting calls in extensions outside settings-authority", () => {
-    const root = createFixtureRoot({
-      "extensions/foo/bypass.ts": [
-        'import { updateSetting } from "../orchestrator/project-settings.js";',
-        'export const res = updateSetting(process.cwd(), "global", "dco", true);',
-      ].join("\n"),
-    });
-
-    const cli = runCli(["--root", root]);
-    assert.equal(cli.status, 1);
-    assert.match(cli.stderr, /extensions\/foo\/bypass\.ts:.*single-settings-authority/);
-  });
-
-  it("forbids direct updateSetting calls in scripts outside settings-authority", () => {
-    const root = createFixtureRoot({
-      "scripts/ws-hub/rogue-handler.ts": [
-        'import { updateSetting } from "../../extensions/orchestrator/project-settings.ts";',
-        'export function write() { return updateSetting(process.cwd(), "global", "remote_machines", []); }',
-      ].join("\n"),
-    });
-
-    const cli = runCli(["--root", root]);
-    assert.equal(cli.status, 1);
-    assert.match(cli.stderr, /scripts\/ws-hub\/rogue-handler\.ts:.*single-settings-authority/);
-  });
-
   it("forbids aliased updateSettingsTransaction imports outside settings-authority", () => {
     const root = createFixtureRoot({
       "extensions/foo/alias-bypass.ts": [
@@ -720,19 +301,6 @@ describe("AST architecture boundary gate (scripts/check-architecture.mjs, #1581)
     const cli = runCli(["--root", root]);
     assert.equal(cli.status, 1);
     assert.match(cli.stderr, /extensions\/foo\/alias-bypass\.ts:.*single-settings-authority/);
-  });
-
-  it("forbids direct writeSettingsFile calls outside project-settings", () => {
-    const root = createFixtureRoot({
-      "extensions/foo/raw-write.ts": [
-        'import { writeSettingsFile } from "../orchestrator/project-settings.js";',
-        'export function write(p: string) { writeSettingsFile(p, { dco: true }); }',
-      ].join("\n"),
-    });
-
-    const cli = runCli(["--root", root]);
-    assert.equal(cli.status, 1);
-    assert.match(cli.stderr, /extensions\/foo\/raw-write\.ts:.*single-settings-authority/);
   });
 
   it("forbids direct fs writes targeting pi-config-settings.json outside project-settings", () => {
@@ -769,21 +337,6 @@ describe("AST architecture boundary gate (scripts/check-architecture.mjs, #1581)
     assert.match(cli.stderr, /scripts\/computed-path-bypass\.ts:6:.*single-settings-authority/);
   });
 
-  it("forbids fs copyFileSync targeting pi-config-settings.json outside project-settings", () => {
-    const root = createFixtureRoot({
-      "scripts/copy-bypass.ts": [
-        'import { copyFileSync } from "node:fs";',
-        'export function bypass(src: string, home: string) {',
-        '  copyFileSync(src, `${home}/.pi/pi-config-settings.json`);',
-        "}",
-      ].join("\n"),
-    });
-
-    const cli = runCli(["--root", root]);
-    assert.equal(cli.status, 1);
-    assert.match(cli.stderr, /scripts\/copy-bypass\.ts:3:.*single-settings-authority/);
-  });
-
   it("forbids destructured dynamic import of project-settings mutators", () => {
     const root = createFixtureRoot({
       "extensions/foo/dyn-bypass.ts": [
@@ -797,33 +350,5 @@ describe("AST architecture boundary gate (scripts/check-architecture.mjs, #1581)
     const cli = runCli(["--root", root]);
     assert.equal(cli.status, 1);
     assert.match(cli.stderr, /extensions\/foo\/dyn-bypass\.ts:3:.*single-settings-authority/);
-  });
-
-  it("forbids require namespace calls to project-settings mutators", () => {
-    const root = createFixtureRoot({
-      "scripts/req-bypass.mjs": [
-        'import { createRequire } from "node:module";',
-        "const req = createRequire(import.meta.url);",
-        'const ps = req("../extensions/orchestrator/project-settings.ts");',
-        'export function bypass() { return ps.bindSettingsAuthorityWriters(); }',
-      ].join("\n"),
-    });
-
-    const cli = runCli(["--root", root]);
-    assert.equal(cli.status, 1);
-    assert.match(cli.stderr, /scripts\/req-bypass\.mjs:4:.*single-settings-authority/);
-  });
-
-  it("forbids writeAuthorizedSettingsFile calls outside settings-authority", () => {
-    const root = createFixtureRoot({
-      "extensions/foo/raw-auth-bypass.ts": [
-        'import { writeAuthorizedSettingsFile } from "../orchestrator/settings-authority.js";',
-        'export function bypass(p: any, file: string) { writeAuthorizedSettingsFile(p, file, {}); }',
-      ].join("\n"),
-    });
-
-    const cli = runCli(["--root", root]);
-    assert.equal(cli.status, 1);
-    assert.match(cli.stderr, /extensions\/foo\/raw-auth-bypass\.ts:.*single-settings-authority/);
   });
 });

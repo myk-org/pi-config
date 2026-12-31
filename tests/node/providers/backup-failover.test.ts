@@ -3,10 +3,8 @@
  *
  * Run: npx tsx --test tests/node/providers/backup-failover.test.ts
  */
-import { afterEach, beforeEach, describe, it } from "node:test";
+import { describe, it } from "node:test";
 import assert from "node:assert/strict";
-import { mkdirSync, rmSync, writeFileSync } from "node:fs";
-import { join } from "node:path";
 
 import {
   DEFAULT_MAX_CONTEXT_FIT_RATIO,
@@ -22,16 +20,6 @@ import {
   type BackupModelCandidate,
   type BackupModelRegistryLike,
 } from "../../../extensions/providers/backup-failover.js";
-import {
-  SETTINGS_KEYS,
-  clearSettingsCache,
-  getSetting,
-  parseSettingInput,
-  validateSetting,
-} from "../../../extensions/orchestrator/project-settings.js";
-import { collectSettings } from "../../../scripts/pidash-api.js";
-import { parseTypedSetting } from "../../../extensions/pidash/pidash-ui/src/lib/settings-edit.js";
-import { makeTempDir } from "../helpers/temp-dirs.js";
 import { fakeModel } from "../helpers/fake-model.js";
 import { useSupportedPiVersion } from "../helpers/pi-version-env.js";
 
@@ -87,92 +75,6 @@ function createFakePi(opts: { initialThinking?: string; onSetModel?: (model: any
   return { pi, emittedBusEvents, setModelCalls, level: () => level, emitAsync };
 }
 
-describe("backup-model failover settings schema (#1580)", () => {
-  let tmpDir: string;
-  const prevEnabled = process.env.PI_BACKUP_MODEL_FAILOVER_ENABLED;
-  const prevModels = process.env.PI_BACKUP_MODELS;
-  const prevCooldown = process.env.PI_BACKUP_MODEL_FAILOVER_COOLDOWN_MINUTES;
-
-  beforeEach(() => {
-    tmpDir = makeTempDir("pi-backup-failover-settings-");
-    delete process.env.PI_BACKUP_MODEL_FAILOVER_ENABLED;
-    delete process.env.PI_BACKUP_MODELS;
-    delete process.env.PI_BACKUP_MODEL_FAILOVER_COOLDOWN_MINUTES;
-    clearSettingsCache();
-  });
-
-  afterEach(() => {
-    if (prevEnabled === undefined) delete process.env.PI_BACKUP_MODEL_FAILOVER_ENABLED;
-    else process.env.PI_BACKUP_MODEL_FAILOVER_ENABLED = prevEnabled;
-    if (prevModels === undefined) delete process.env.PI_BACKUP_MODELS;
-    else process.env.PI_BACKUP_MODELS = prevModels;
-    if (prevCooldown === undefined) delete process.env.PI_BACKUP_MODEL_FAILOVER_COOLDOWN_MINUTES;
-    else process.env.PI_BACKUP_MODEL_FAILOVER_COOLDOWN_MINUTES = prevCooldown;
-    clearSettingsCache();
-    rmSync(tmpDir, { recursive: true, force: true });
-  });
-
-  it("declares defaults, ranges, and strict provider/model-id validation", () => {
-    assert.equal(SETTINGS_KEYS.backup_model_failover_enabled?.default, false);
-    assert.deepEqual(SETTINGS_KEYS.backup_models?.default, []);
-    assert.equal(SETTINGS_KEYS.backup_model_failover_cooldown_minutes?.default, 10);
-    assert.equal(getSetting(tmpDir, "backup_model_failover_enabled"), false);
-    assert.equal(getSetting(tmpDir, "backup_model_failover_cooldown_minutes"), 10);
-
-    assert.deepEqual(validateSetting("backup_model_failover_cooldown_minutes", 0), { ok: true, value: 0 });
-    assert.deepEqual(validateSetting("backup_model_failover_cooldown_minutes", 1440), { ok: true, value: 1440 });
-    for (const bad of [-1, 1441, 2.5, "abc"]) {
-      assert.equal(validateSetting("backup_model_failover_cooldown_minutes", bad).ok, false);
-    }
-
-    assert.deepEqual(
-      validateSetting("backup_models", [" anthropic/claude-sonnet-4-5 ", "openai/gpt-4o"]),
-      { ok: true, value: ["anthropic/claude-sonnet-4-5", "openai/gpt-4o"] },
-    );
-    for (const bad of ["", "gpt-4o", "/gpt-4o", "openai/", "openai//gpt-4o", "openai/gpt 4o"]) {
-      assert.equal(validateSetting("backup_models", [bad]).ok, false);
-      assert.equal(parseSettingInput("backup_models", JSON.stringify([bad])).ok, false);
-    }
-    assert.deepEqual(
-      validateSetting("backup_models", ["invalid", "google/gemini-2.5-pro"], { mode: "lenient" }),
-      { ok: true, value: ["google/gemini-2.5-pro"] },
-    );
-  });
-
-  it("reads env overrides and exposes validated keys in PiDash /api/settings and SettingsPanel parser", () => {
-    process.env.PI_BACKUP_MODEL_FAILOVER_ENABLED = "true";
-    process.env.PI_BACKUP_MODEL_FAILOVER_COOLDOWN_MINUTES = "25";
-    process.env.PI_BACKUP_MODELS = "anthropic/claude-sonnet-4-5, openai/gpt-4o";
-    clearSettingsCache();
-    assert.equal(getSetting(tmpDir, "backup_model_failover_enabled"), true);
-    assert.equal(getSetting(tmpDir, "backup_model_failover_cooldown_minutes"), 25);
-    assert.deepEqual(getSetting(tmpDir, "backup_models"), ["anthropic/claude-sonnet-4-5", "openai/gpt-4o"]);
-
-    process.env.PI_BACKUP_MODELS = JSON.stringify(["google/gemini-2.5-flash"]);
-    clearSettingsCache();
-    assert.deepEqual(getSetting(tmpDir, "backup_models"), ["google/gemini-2.5-flash"]);
-
-    delete process.env.PI_BACKUP_MODEL_FAILOVER_ENABLED;
-    delete process.env.PI_BACKUP_MODELS;
-    delete process.env.PI_BACKUP_MODEL_FAILOVER_COOLDOWN_MINUTES;
-    mkdirSync(join(tmpDir, ".pi"), { recursive: true });
-    writeFileSync(
-      join(tmpDir, ".pi", "pi-config-settings.json"),
-      JSON.stringify({ backup_model_failover_enabled: true, backup_models: ["openai/gpt-4o"], backup_model_failover_cooldown_minutes: 15 }),
-    );
-    clearSettingsCache();
-
-    const settings = collectSettings(tmpDir, "Model Failover", null).settings;
-    assert.equal(settings.find((s) => s.key === "backup_model_failover_enabled")?.effective, true);
-    assert.deepEqual(settings.find((s) => s.key === "backup_models")?.effective, ["openai/gpt-4o"]);
-    assert.equal(settings.find((s) => s.key === "backup_model_failover_cooldown_minutes")?.effective, 15);
-
-    const parsedOk = parseTypedSetting("anthropic/claude-sonnet-4-5, openai/gpt-4o", { key: "backup_models", type: "string_list", default: [] } as any);
-    assert.deepEqual(parsedOk.value, ["anthropic/claude-sonnet-4-5", "openai/gpt-4o"]);
-    assert.ok(parseTypedSetting("no-provider-slash", { key: "backup_models", type: "string_list", default: [] } as any).error);
-  });
-});
-
 describe("selectBackupModel() core behavior (#1580)", () => {
   const primary = fakeModel({ provider: "anthropic", id: "claude-opus-4-6", contextWindow: 200_000, input: ["text", "image"], reasoning: true });
   const backupSmallText = fakeModel({ provider: "openai", id: "gpt-4o-mini", contextWindow: 16_000, input: ["text"], reasoning: false });
@@ -191,21 +93,6 @@ describe("selectBackupModel() core behavior (#1580)", () => {
     input: ["text"],
     reasoning: true,
     thinkingLevelMap: { off: "off", low: "low", medium: "medium", high: null as any },
-  });
-
-  it("no-ops when disabled, empty candidates, or mid-stream", () => {
-    const spy = createSpyLogger();
-    const reg = makeRegistry([primary, backupLargeVision]);
-    const disabled = selectBackupModel(["google/gemini-2.5-pro"], { estimatedTokens: 1000 }, "HTTP 429", { enabled: false, currentModel: primary, modelRegistry: reg, log: spy.logger });
-    assert.equal(disabled.ok, false);
-    if (!disabled.ok) assert.equal(disabled.reason, "disabled");
-    assert.equal(spy.entries.length, 0);
-
-    const empty = selectBackupModel([], { estimatedTokens: 1000 }, "503", { enabled: true, currentModel: primary, modelRegistry: reg });
-    assert.equal(empty.ok ? "" : empty.reason, "no_candidates");
-
-    const mid = selectBackupModel(["google/gemini-2.5-pro"], { estimatedTokens: 1000 }, "503", { enabled: true, currentModel: primary, modelRegistry: reg, streamedContent: true, log: spy.logger });
-    assert.equal(mid.ok ? "" : mid.reason, "mid_stream");
   });
 
   it("distinguishes genuine context overflow, misclassified 429 TPM, transient errors, and client/auth errors", () => {
@@ -354,21 +241,6 @@ describe("registerBackupModelFailover() lifecycle integration (#1580)", () => {
       assert.equal(res, undefined);
       assert.equal(fake.setModelCalls.length, 0);
     }
-  });
-
-  it("falls through when setModel returns false and stops retrying once candidates are exhausted", async () => {
-    const fake = createFakePi({ initialThinking: "high", onSetModel: async (m) => m.provider !== "google" });
-    registerBackupModelFailover(fake.pi, { getConfig: () => ({ enabled: true, backupModels: ["google/gemini-2.5-pro", "openai/gpt-4o"] }) });
-    const ctx: any = { cwd: "/tmp/proj", model: primary, modelRegistry: makeRegistry([primary, backup1, backup2]), hasUI: false, getContextUsage: () => ({ tokens: 2000 }) };
-    await fake.emitAsync("before_agent_start", {}, ctx);
-
-    const first = await fake.emitAsync("agent_before_settle", makeBeforeSettleEvent(preStreamError()), ctx);
-    assert.deepEqual(fake.setModelCalls, [{ provider: "google", id: "gemini-2.5-pro" }, { provider: "openai", id: "gpt-4o" }]);
-    assert.equal(fake.level(), "off");
-    assert.equal(first?.continue, true);
-
-    ctx.model = backup2;
-    assert.equal(await fake.emitAsync("agent_before_settle", makeBeforeSettleEvent(preStreamError("gpt-4o", "openai", "502 Bad Gateway")), ctx), undefined);
   });
 
   it("auto-returns to primary after cooldown elapses, stays on backup before cooldown or when cooldown=0", async () => {

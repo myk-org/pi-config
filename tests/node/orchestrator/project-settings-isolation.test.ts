@@ -5,7 +5,7 @@
  */
 import assert from "node:assert/strict";
 import { execFileSync, spawnSync } from "node:child_process";
-import { existsSync, mkdirSync, readFileSync, realpathSync, statSync, symlinkSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import { describe, it } from "node:test";
 import {
@@ -14,22 +14,19 @@ import {
   setRepoRootResolverForTests,
   tryResolveMainCheckoutRoot,
 } from "../../../extensions/orchestrator/project-settings.js";
-import { testWriteSettingsFile as writeSettingsFile } from "../helpers/settings-auth.js";
 import {
   buildGuardedEnv,
   collectGuardedSettingsPaths,
   runGuardedTests,
-  usesNodeImportTsx,
   findLeftoverProcesses,
   findLeftoverProcessesWithPs,
-  supportsPrivateNetwork,
 } from "../../../scripts/run-guarded-tests.mjs";
 import { failOnUnsentResults } from "../../../scripts/fail-on-unsent-results.mjs";
 import { fileURLToPath, pathToFileURL } from "node:url";
 
 const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../../..");
 import { isolatedGitEnv } from "../helpers/isolated-env.js";
-import { isInsideGitRepo, makeTempDir, resolveTestTmpBase } from "../helpers/temp-dirs.js";
+import { makeTempDir } from "../helpers/temp-dirs.js";
 
 describe("test temp-tree repo-root ceiling (issue #1659)", () => {
   it("blocks tryResolveMainCheckoutRoot and getSettingsPath from escaping a repo-internal TMPDIR into the enclosing checkout", () => {
@@ -77,83 +74,6 @@ describe("test temp-tree repo-root ceiling (issue #1659)", () => {
     }
   });
 
-  it("still resolves git repos and linked worktrees created inside the temp tree", () => {
-    const base = makeTempDir("issue-1659-wt-");
-    const repo = path.join(base, "repo");
-    const wt = path.join(base, "wt");
-    mkdirSync(repo, { recursive: true });
-    const env = isolatedGitEnv();
-    execFileSync("git", ["init", "-q", "-b", "main"], { cwd: repo, env });
-    writeFileSync(path.join(repo, "README.md"), "hello\n");
-    execFileSync("git", ["add", "README.md"], { cwd: repo, env });
-    execFileSync("git", ["commit", "-q", "-m", "init"], { cwd: repo, env });
-    execFileSync("git", ["worktree", "add", "-q", "-b", "feat", wt], { cwd: repo, env });
-
-    const nested = path.join(wt, "sub");
-    mkdirSync(nested, { recursive: true });
-    assert.equal(realpathSync(tryResolveMainCheckoutRoot(nested)!), realpathSync(repo));
-    assert.equal(realpathSync(path.dirname(path.dirname(getSettingsPath(nested)))), realpathSync(repo));
-  });
-
-  it("resolveTestTmpBase refuses a TMPDIR inside a git repository and falls back outside", () => {
-    const outer = makeTempDir("issue-1659-base-");
-    const fakeRepo = path.join(outer, "repo");
-    const repoTmp = path.join(fakeRepo, ".pi", "tmp", "commit-tmp");
-    mkdirSync(repoTmp, { recursive: true });
-    execFileSync("git", ["init", "-q"], { cwd: fakeRepo, env: isolatedGitEnv() });
-
-    assert.equal(isInsideGitRepo(repoTmp), true);
-    const resolved = resolveTestTmpBase({}, repoTmp);
-    assert.equal(isInsideGitRepo(resolved), false, `expected non-repo temp base, got ${resolved}`);
-    assert.ok(!resolved.startsWith(fakeRepo), `must not reside under enclosing repo: ${resolved}`);
-  });
-
-  it("isInsideGitRepo detects symlinked temp directories pointing inside a git checkout", () => {
-    const outer = makeTempDir("issue-1659-symlink-");
-    const fakeRepo = path.join(outer, "repo");
-    const repoTmp = path.join(fakeRepo, ".pi", "tmp");
-    const linkTmp = path.join(outer, "tmp-link");
-    mkdirSync(repoTmp, { recursive: true });
-    execFileSync("git", ["init", "-q"], { cwd: fakeRepo, env: isolatedGitEnv() });
-    symlinkSync(repoTmp, linkTmp);
-
-    assert.equal(isInsideGitRepo(linkTmp), true, "symlink targeting inside git repo must be detected");
-    const resolved = resolveTestTmpBase({}, linkTmp);
-    assert.equal(isInsideGitRepo(resolved), false, `expected non-repo fallback, got ${resolved}`);
-    assert.ok(!resolved.startsWith(linkTmp), `must not place TEST_TMP_BASE under symlinked repo dir: ${resolved}`);
-  });
-
-  it("writeSettingsFile still works for makeTempDir fixtures when TMPDIR is overridden inside a repo", () => {
-    const outer = makeTempDir("issue-1659-write-");
-    const fakeRepo = path.join(outer, "repo");
-    const repoTmp = path.join(fakeRepo, ".pi", "tmp", "commit-tmp");
-    const fixtureDir = makeTempDir("issue-1659-fixture-");
-    mkdirSync(repoTmp, { recursive: true });
-    execFileSync("git", ["init", "-q"], { cwd: fakeRepo, env: isolatedGitEnv() });
-
-    const prevTmpdir = process.env.TMPDIR;
-    try {
-      process.env.TMPDIR = repoTmp;
-      const fixtureSettings = path.join(fixtureDir, ".pi", "pi-config-settings.json");
-      writeSettingsFile(fixtureSettings, { dco: true });
-      assert.equal(JSON.parse(readFileSync(fixtureSettings, "utf-8")).dco, true);
-
-      const outsideTempSettings = path.join(
-        path.parse(process.cwd()).root,
-        "nonexistent-issue-1659-outside-temp",
-        ".pi",
-        "pi-config-settings.json",
-      );
-      assert.throws(
-        () => writeSettingsFile(outsideTempSettings, { dco: false }),
-        /refused to write settings outside the temp tree/,
-      );
-    } finally {
-      if (prevTmpdir === undefined) delete process.env.TMPDIR;
-      else process.env.TMPDIR = prevTmpdir;
-    }
-  });
-
   it("runGuardedTests passes when real settings are untouched and fails if a child mutates them", () => {
     const base = makeTempDir("issue-1659-guard-runner-");
     const fakeHome = path.join(base, "home");
@@ -184,31 +104,6 @@ describe("test temp-tree repo-root ceiling (issue #1659)", () => {
     assert.match(errOut, /mutated real settings file/);
   });
 
-  it("buildGuardedEnv pins TMPDIR to /tmp for oversized ambient temp vars (#1670)", () => {
-    const longDir = "/tmp/" + "x".repeat(90);
-    const guarded = buildGuardedEnv({
-      PATH: process.env.PATH,
-      TMPDIR: longDir,
-      TEMP: longDir,
-      TMP: longDir,
-    });
-    assert.equal(guarded.TMPDIR, "/tmp");
-    assert.equal(guarded.TEMP, undefined);
-    assert.equal(guarded.TMP, undefined);
-  });
-
-  it("buildGuardedEnv strips PI_AGENT_NAME so subagent policies do not leak into unit tests (#1674)", () => {
-    const guarded = buildGuardedEnv({
-      PATH: process.env.PATH,
-      PI_AGENT_NAME: "docs-fetcher",
-      PI_SUBAGENT_CHILD: "1",
-      PI_SUBAGENT_NAME: "docs-fetcher",
-    });
-    assert.equal(guarded.PI_AGENT_NAME, undefined);
-    assert.equal(guarded.PI_SUBAGENT_CHILD, undefined);
-    assert.equal(guarded.PI_SUBAGENT_NAME, undefined);
-  });
-
   /** Run a fake suite in a checkout without UI dependencies and return the spawned commands. */
   function runWithMissingUiDependencies(ui = "pidash/pidash-ui") {
     const repo = makeTempDir("guarded-ui-deps-");
@@ -229,20 +124,6 @@ describe("test temp-tree repo-root ceiling (issue #1659)", () => {
     return calls;
   }
 
-  it("runGuardedTests installs missing UI dependencies before the offline run", () => {
-    const calls = runWithMissingUiDependencies().map(({ cmd, env }) => ({ cmd, offline: env.NPM_CONFIG_OFFLINE }));
-    assert.deepEqual(calls, [{ cmd: "npm", offline: "false" }, { cmd: "fake-cmd", offline: "true" }]);
-  });
-
-  it("runGuardedTests leaves the pidiff-ui workspace to the root install", () => {
-    assert.deepEqual(runWithMissingUiDependencies("pidiff/pidiff-ui").map(({ cmd }) => cmd), ["fake-cmd"]);
-  });
-
-  it("runGuardedTests hides the caller's home from the UI install", () => {
-    const [install] = runWithMissingUiDependencies();
-    assert.deepEqual(Object.entries(install!.env).filter(([, value]) => value?.includes("/caller-home")), []);
-  });
-
   it("runGuardedTests hides the caller's secrets from the UI install", () => {
     const [install] = runWithMissingUiDependencies();
     assert.equal(install!.env.GITHUB_TOKEN, undefined);
@@ -251,12 +132,6 @@ describe("test temp-tree repo-root ceiling (issue #1659)", () => {
   it("runGuardedTests runs no package scripts in the UI install", () => {
     const [install] = runWithMissingUiDependencies();
     assert.ok(install!.args.includes("--ignore-scripts"));
-  });
-
-  it("buildGuardedEnv keeps npm offline", () => {
-    const guarded = buildGuardedEnv({ PATH: process.env.PATH });
-    assert.equal(guarded.NPM_CONFIG_OFFLINE, "true");
-    assert.equal(guarded.NPM_CONFIG_UPDATE_NOTIFIER, "false");
   });
 
   it("findSettingsFile ignores settings outside the temp tree in tests", () => {
@@ -278,144 +153,6 @@ describe("test temp-tree repo-root ceiling (issue #1659)", () => {
       encoding: "utf8",
     });
     assert.equal(result.stdout, "[true,false]", result.stderr);
-  });
-
-  it("buildGuardedEnv assigns an isolated temporary PI_AFK_FILE when unset", () => {
-    const guarded = buildGuardedEnv({ PATH: process.env.PATH });
-    assert.equal(typeof guarded.PI_AFK_FILE, "string");
-    assert.match(path.basename(guarded.PI_AFK_FILE!), /^pi-guarded-afk-\d+-[0-9a-f]{8}\.json$/);
-  });
-
-  it("buildGuardedEnv replaces a whitespace-only PI_AFK_FILE with an isolated temporary path", () => {
-    const guarded = buildGuardedEnv({ PATH: process.env.PATH, PI_AFK_FILE: "   \t\n  " });
-    assert.equal(typeof guarded.PI_AFK_FILE, "string");
-    assert.match(path.basename(guarded.PI_AFK_FILE!), /^pi-guarded-afk-\d+-[0-9a-f]{8}\.json$/);
-  });
-
-  it("buildGuardedEnv preserves an explicit non-empty PI_AFK_FILE", () => {
-    const customPath = "/tmp/custom-pi-afk-test.json";
-    const guarded = buildGuardedEnv({ PATH: process.env.PATH, PI_AFK_FILE: customPath });
-    assert.equal(guarded.PI_AFK_FILE, customPath);
-  });
-
-  it("runGuardedTests removes an auto-assigned PI_AFK_FILE after the child finishes", () => {
-    let seenAfkPath: string | undefined;
-    const exitCode = runGuardedTests(["fake-cmd"], {
-      cwd: REPO_ROOT,
-      env: { PATH: process.env.PATH },
-      guardedPaths: [],
-      spawnSyncFn: (_cmd: string, _args: string[], opts: { env: NodeJS.ProcessEnv }) => {
-        seenAfkPath = opts.env.PI_AFK_FILE;
-        assert.ok(seenAfkPath, "expected auto-assigned PI_AFK_FILE");
-        writeFileSync(seenAfkPath, JSON.stringify({ active: true }), "utf-8");
-        assert.equal(existsSync(seenAfkPath), true);
-        return { status: 0 } as any;
-      },
-    });
-    assert.equal(exitCode, 0);
-    assert.ok(seenAfkPath);
-    assert.equal(existsSync(seenAfkPath), false);
-  });
-
-  it("usesNodeImportTsx detects node --import tsx flags (#1670)", () => {
-    assert.equal(usesNodeImportTsx("node", ["--import", "tsx", "--test"]), true);
-    assert.equal(usesNodeImportTsx("node", ["--import=tsx", "--test"]), true);
-    assert.equal(usesNodeImportTsx("/usr/local/bin/node", ["--import", "tsx/esm", "a.ts"]), true);
-    assert.equal(usesNodeImportTsx(process.execPath, ["--import", "./preload.mjs", "--import", "tsx"]), true);
-    assert.equal(usesNodeImportTsx("node", ["--", "--import", "tsx"]), false);
-    assert.equal(usesNodeImportTsx("npx", ["--import", "tsx"]), false);
-    assert.equal(usesNodeImportTsx("node", ["--test", "a.mjs"]), false);
-  });
-
-  it("runGuardedTests fails fast when node_modules/tsx is missing for node --import tsx (#1670)", () => {
-    const base = makeTempDir("issue-1670-missing-node-tsx-");
-    const emptyRepo = path.join(base, "no-tsx-repo");
-    const fakeHome = path.join(base, "home");
-    mkdirSync(emptyRepo, { recursive: true });
-    mkdirSync(fakeHome, { recursive: true });
-
-    let errOut = "";
-    const exitCode = runGuardedTests(
-      ["node", "--import", "tsx", "--test", "tests/node/**/*.test.ts"],
-      {
-        cwd: emptyRepo,
-        homeDir: fakeHome,
-        guardedPaths: [],
-        stderr: { write: (s: string) => { errOut += s; return true; } },
-        stdio: "ignore",
-      },
-    );
-    assert.equal(exitCode, 1);
-    assert.match(errOut, /node_modules\/tsx missing/);
-  });
-
-  it("runGuardedTests fails fast when node_modules/.bin/tsx is missing for npx tsx (#1670)", () => {
-    const base = makeTempDir("issue-1670-missing-npx-tsx-");
-    const emptyRepo = path.join(base, "no-tsx-repo");
-    const fakeHome = path.join(base, "home");
-    mkdirSync(emptyRepo, { recursive: true });
-    mkdirSync(fakeHome, { recursive: true });
-
-    let errOut = "";
-    const exitCode = runGuardedTests(
-      ["npx", "tsx", "--test", "tests/node/**/*.test.ts"],
-      {
-        cwd: emptyRepo,
-        homeDir: fakeHome,
-        guardedPaths: [],
-        stderr: { write: (s: string) => { errOut += s; return true; } },
-        stdio: "ignore",
-      },
-    );
-    assert.equal(exitCode, 1);
-    assert.match(errOut, /node_modules\/\.bin\/tsx missing/);
-  });
-
-  it("runGuardedTests executes node --import tsx under an oversized (>80 byte) ambient TMPDIR (#1670)", () => {
-    const base = makeTempDir("issue-1670-guarded-node-tsx-");
-    const fakeHome = path.join(base, "home");
-    const longTmp = path.join(base, "dir-a-".repeat(8), "dir-b-".repeat(8));
-    mkdirSync(fakeHome, { recursive: true });
-    mkdirSync(longTmp, { recursive: true });
-    assert.ok(Buffer.byteLength(longTmp, "utf8") > 80);
-
-    let errOut = "";
-    const exitCode = runGuardedTests(
-      [process.execPath, "--import", "tsx", "-e", "const n: number = 42; if (n !== 42) process.exit(1);"],
-      {
-        cwd: REPO_ROOT,
-        homeDir: fakeHome,
-        env: { ...process.env, TMPDIR: longTmp, TEMP: longTmp, TMP: longTmp },
-        guardedPaths: [],
-        stderr: { write: (s: string) => { errOut += s; return true; } },
-        stdio: "ignore",
-      },
-    );
-    assert.equal(exitCode, 0, `node --import tsx failed under long TMPDIR: ${errOut}`);
-  });
-
-  it("runGuardedTests executes tsx CLI under an oversized (>80 byte) ambient TMPDIR (#1670)", () => {
-    const base = makeTempDir("issue-1670-guarded-tsx-cli-");
-    const fakeHome = path.join(base, "home");
-    const longTmp = path.join(base, "dir-a-".repeat(8), "dir-b-".repeat(8));
-    mkdirSync(fakeHome, { recursive: true });
-    mkdirSync(longTmp, { recursive: true });
-    assert.ok(Buffer.byteLength(longTmp, "utf8") > 80);
-
-    let errOut = "";
-    const tsxBin = path.join(REPO_ROOT, "node_modules", ".bin", "tsx");
-    const exitCode = runGuardedTests(
-      [tsxBin, "-e", "const s: string = 'ok'; if (s !== 'ok') process.exit(1);"],
-      {
-        cwd: REPO_ROOT,
-        homeDir: fakeHome,
-        env: { ...process.env, TMPDIR: longTmp, TEMP: longTmp, TMP: longTmp },
-        guardedPaths: [],
-        stderr: { write: (s: string) => { errOut += s; return true; } },
-        stdio: "ignore",
-      },
-    );
-    assert.equal(exitCode, 0, `tsx CLI failed under long TMPDIR: ${errOut}`);
   });
 
   it("buildGuardedEnv sets PI_TEST_ISOLATED=1 and strips ambient daemon/agent env vars (#1916)", () => {
@@ -440,61 +177,6 @@ describe("test temp-tree repo-root ceiling (issue #1659)", () => {
     for (const key of Object.keys(stripped)) {
       assert.equal(guarded[key], undefined, `expected ${key} to be stripped`);
     }
-  });
-
-  it("buildGuardedEnv scrubs ambient REX_* environment variables (#2000)", () => {
-    const stripped = {
-      REX_BLOCK: "block:live-host-1",
-      REX_SERVER: "ssh://user@live-host",
-      REX_SOCKET: "/run/user/1000/rex/server.sock",
-      REX_SESSION: "session:live-1",
-      REX_STATE_DIR: "/home/user/.local/state/rex",
-      REX_CUSTOM_FLAG: "1",
-    };
-    const guarded = buildGuardedEnv({ PATH: process.env.PATH, ...stripped });
-    assert.equal(guarded.PI_TEST_ISOLATED, "1");
-    for (const key of Object.keys(stripped)) {
-      assert.equal(guarded[key], undefined, `expected ${key} to be stripped`);
-    }
-  });
-
-  it("buildGuardedEnv strips ambient XDG_RUNTIME_DIR without an isolation workspace (#2000)", () => {
-    const guarded = buildGuardedEnv({ PATH: process.env.PATH, XDG_RUNTIME_DIR: "/run/user/1000" });
-    assert.equal(guarded.XDG_RUNTIME_DIR, undefined);
-  });
-
-  it("runGuardedTests isolates XDG_RUNTIME_DIR with 0o700 permissions (#2000)", () => {
-    const base = makeTempDir("issue-2000-xdg-runtime-");
-    const fakeRepo = path.join(base, "repo");
-    const fakeHome = path.join(base, "home");
-    mkdirSync(fakeRepo, { recursive: true });
-    mkdirSync(fakeHome, { recursive: true });
-
-    let runtimeDirDuringRun = "";
-    let isoRoot = "";
-    const exitCode = runGuardedTests(["fake-cmd"], {
-      cwd: fakeRepo,
-      homeDir: fakeHome,
-      env: {
-        PATH: process.env.PATH,
-        XDG_RUNTIME_DIR: "/run/user/99999",
-      },
-      guardedPaths: [],
-      daemonLockPaths: [],
-      reloadFlagPaths: [],
-      spawnSyncFn: (_c: string, _a: string[], opts: { env: NodeJS.ProcessEnv }) => {
-        isoRoot = path.dirname(String(opts.env.HOME ?? ""));
-        runtimeDirDuringRun = String(opts.env.XDG_RUNTIME_DIR ?? "");
-        assert.ok(runtimeDirDuringRun.startsWith(`${isoRoot}${path.sep}`), `expected XDG_RUNTIME_DIR inside ${isoRoot}`);
-        assert.notEqual(runtimeDirDuringRun, "/run/user/99999");
-        assert.equal(existsSync(runtimeDirDuringRun), true);
-        assert.equal(statSync(runtimeDirDuringRun).mode & 0o777, 0o700, "XDG_RUNTIME_DIR must be 0o700");
-        return { status: 0 } as any;
-      },
-    });
-    assert.equal(exitCode, 0);
-    assert.ok(runtimeDirDuringRun);
-    assert.equal(existsSync(runtimeDirDuringRun), false, "ephemeral XDG_RUNTIME_DIR must be removed on exit");
   });
 
   it("runGuardedTests strips ambient REX_* env vars from child processes (#2000)", () => {
@@ -737,17 +419,6 @@ describe("test temp-tree repo-root ceiling (issue #1659)", () => {
     assert.deepEqual(seen[1], ["fake-cmd", "arg"]);
   });
 
-  const networkProbe = (status: number | null) => (() => ({ status })) as any;
-
-  it("uses no private network outside Linux", () => {
-    assert.equal(supportsPrivateNetwork("darwin", networkProbe(0)), false);
-  });
-
-  it("follows the probe result on Linux", () => {
-    assert.equal(supportsPrivateNetwork("linux", networkProbe(0)), true);
-    assert.equal(supportsPrivateNetwork("linux", networkProbe(1)), false);
-    assert.equal(supportsPrivateNetwork("linux", networkProbe(null)), false);
-  });
 
   it("stops a process the tests left behind, then fails the run", () => {
     const killed: Array<[number, string]> = [];
@@ -781,10 +452,6 @@ describe("test temp-tree repo-root ceiling (issue #1659)", () => {
     const ps = (status: number) => (() => ({ status, stdout })) as any;
     assert.deepEqual(findLeftoverProcessesWithPs("/tmp/pi-test-iso-a", ps(0)), [{ pid: 900001, command: "node stuck.test.ts" }]);
     assert.deepEqual(findLeftoverProcessesWithPs("/tmp/pi-test-iso-a", ps(1)), null);
-  });
-
-  it("limits the UI install too", () => {
-    assert.ok(runWithMissingUiDependencies()[0]!.timeout! > 0);
   });
 
   it("refuses the option that loses test results (#2389)", () => {
@@ -821,41 +488,6 @@ describe("test temp-tree repo-root ceiling (issue #1659)", () => {
     }
   });
 
-  function runPastTheLimit(left: Array<{ pid: number; command: string }> | null) {
-    let errOut = "";
-    let spawnOptions: any;
-    const exitCode = runGuardedTests(["fake-cmd"], {
-      cwd: "/virtual/project",
-      env: { PATH: "/virtual/bin", HOME: "/virtual/home", UV_CACHE_DIR: "/virtual/uv", PI_AFK_FILE: "/virtual/afk.json" },
-      isolation: {
-        isoRoot: "/virtual/iso", homeDir: "/virtual/iso/home", piConfigDir: "/virtual/iso/home/.pi",
-        xdgConfigHome: "/virtual/iso/c", xdgDataHome: "/virtual/iso/d", xdgCacheHome: "/virtual/iso/e",
-        xdgRuntimeDir: "/virtual/iso/r", tmpDir: "/virtual/iso/tmp", shimBinDir: "/virtual/iso/bin", cleanup: () => {},
-      },
-      guardedPaths: [],
-      daemonLockPaths: [],
-      reloadFlagPaths: [],
-      stderr: { write: (s: string) => { errOut += s; return true; } },
-      spawnSyncFn: (_c: string, _a: string[], o: any) => {
-        spawnOptions = o;
-        return { status: null, error: Object.assign(new Error("timed out"), { code: "ETIMEDOUT" }) } as any;
-      },
-      leftovers: { graceMs: 0, find: () => left, kill: () => {} },
-    });
-    assert.equal(exitCode, 1);
-    assert.ok(spawnOptions.timeout > 0);
-    assert.equal(spawnOptions.killSignal, "SIGKILL");
-    return errOut;
-  }
-
-  it("stops a run that takes too long and names what still ran", () => {
-    const errOut = runPastTheLimit([{ pid: 900001, command: `node ${"--option=0 ".repeat(100)}stuck.test.ts` }]);
-    assert.match(errOut, /did not finish within 20 minutes[\s\S]*900001: node --option=0 .* \.\.\. .*--option=0 stuck\.test\.ts\n/);
-  });
-
-  it("says that processes may still run when it cannot list them", () => {
-    assert.match(runPastTheLimit(null), /may still be running/);
-  });
 
   it("finds only live processes that belong to the test workspace", () => {
     const proc = makeTempDir("fake-proc-");

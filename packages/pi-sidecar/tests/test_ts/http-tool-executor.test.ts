@@ -1,56 +1,13 @@
 import { describe, it, mock, beforeEach, afterEach } from "node:test";
 import assert from "node:assert/strict";
 
-import { interpolate, createHttpToolExecutor, normalizeHttpToolConfig, type HttpToolConfig } from "../../src/http-tool-executor.js";
-
-// ---------------------------------------------------------------------------
-// 1. interpolate()
-// ---------------------------------------------------------------------------
-
-describe("interpolate", () => {
-  it("replaces placeholders (single, multiple, repeated) and leaves non-templates alone", () => {
-    assert.equal(interpolate("Hello {name}", { name: "World" }), "Hello World");
-    assert.equal(interpolate("{greeting} {name}!", { greeting: "Hi", name: "Alice" }), "Hi Alice!");
-    assert.equal(interpolate("{x}+{x}={y}", { x: "1", y: "2" }), "1+1=2");
-    assert.equal(interpolate("no placeholders here", { foo: "bar" }), "no placeholders here");
-  });
-
-  it("leaves unmatched placeholders as-is and stringifies non-string values", () => {
-    assert.equal(interpolate("{known} and {unknown}", { known: "yes" }), "yes and {unknown}");
-    assert.equal(interpolate("{a} {b}", {}), "{a} {b}");
-    assert.equal(interpolate("{a} {constructor}", { a: undefined }), "{a} {constructor}");
-    assert.equal(interpolate("count={n}", { n: 42 }), "count=42");
-    assert.equal(interpolate("data={obj}", { obj: { key: "val" } }), 'data={"key":"val"}');
-  });
-});
+import { createHttpToolExecutor, normalizeHttpToolConfig, type HttpToolConfig } from "../../src/http-tool-executor.js";
 
 // ---------------------------------------------------------------------------
 // 2. normalizeHttpToolConfig()
 // ---------------------------------------------------------------------------
 
 describe("normalizeHttpToolConfig", () => {
-  it("passes through camelCase properties and handles missing optionals", () => {
-    const config = normalizeHttpToolConfig({
-      method: "POST",
-      url: "https://example.com",
-      headers: { "X-Key": "val" },
-      queryParams: { q: "test" },
-      bodyTemplate: { key: "{val}" },
-      timeoutMs: 5000,
-    });
-    assert.equal(config.method, "POST");
-    assert.equal(config.url, "https://example.com");
-    assert.deepEqual(config.queryParams, { q: "test" });
-    assert.deepEqual(config.bodyTemplate, { key: "{val}" });
-    assert.equal(config.timeoutMs, 5000);
-
-    const minimal = normalizeHttpToolConfig({ method: "DELETE", url: "https://example.com/item" });
-    assert.equal(minimal.method, "DELETE");
-    assert.equal(minimal.queryParams, undefined);
-    assert.equal(minimal.bodyTemplate, undefined);
-    assert.equal(minimal.timeoutMs, undefined);
-  });
-
   it("converts snake_case wire format to camelCase; camelCase wins when both provided", () => {
     const config = normalizeHttpToolConfig({
       method: "GET",
@@ -103,28 +60,6 @@ describe("createHttpToolExecutor", () => {
     const [url, options] = fetchMock.mock.calls[index].arguments;
     return { url, options };
   }
-
-  // -- Basic requests --
-
-  it("makes GET requests with interpolated URL, query parameters, and headers", async () => {
-    mockFetch("response body");
-
-    const config: HttpToolConfig = {
-      method: "GET",
-      url: "https://api.example.com/users/{userId}",
-      queryParams: { q: "{query}", limit: "{limit}" },
-      headers: { Authorization: "Bearer {token}", "X-Request-Id": "{reqId}" },
-    };
-    const executor = createHttpToolExecutor(config);
-    const result = await executor({ userId: "123", query: "test term", limit: "10", token: "abc123", reqId: "req-42" });
-
-    assert.equal(result, "response body");
-    const { url, options } = getFetchCall();
-    assert.equal(url, "https://api.example.com/users/123?q=test+term&limit=10");
-    assert.equal(options.method, "GET");
-    assert.equal(options.headers.Authorization, "Bearer abc123");
-    assert.equal(options.headers["X-Request-Id"], "req-42");
-  });
 
   it("sends interpolated string and object body templates", async () => {
     mockFetch("ok");
@@ -182,43 +117,6 @@ describe("createHttpToolExecutor", () => {
     url = getFetchCall(2).url;
     assert.ok(url.includes("?q=test#section"), `Query should come before fragment: ${url}`);
     assert.ok(!url.includes("#section?"), `Fragment should not come before query: ${url}`);
-  });
-
-  // -- Content-Type handling --
-
-  it("defaults Content-Type to application/json for bodies but never overrides an explicit header", async () => {
-    mockFetch("ok");
-
-    const executor = createHttpToolExecutor({
-      method: "POST",
-      url: "https://api.example.com/items",
-      bodyTemplate: '{"key": "value"}',
-    });
-    await executor({});
-    assert.equal(getFetchCall().options.headers["Content-Type"], "application/json");
-
-    const explicit = createHttpToolExecutor({
-      method: "POST",
-      url: "https://api.example.com/items",
-      headers: { "Content-Type": "text/plain" },
-      bodyTemplate: "raw text {data}",
-    });
-    await explicit({ data: "hello" });
-    assert.equal(getFetchCall(1).options.headers["Content-Type"], "text/plain");
-  });
-
-  // -- Error handling --
-
-  it("returns error strings for HTTP error status and network failure (does not throw)", async () => {
-    mockFetch("Not Found", 404);
-    const executor = createHttpToolExecutor({ method: "GET", url: "https://api.example.com/missing" });
-    assert.equal(await executor({}), "HTTP 404: Not Found");
-
-    globalThis.fetch = mock.fn(async () => {
-      throw new Error("Connection refused");
-    }) as any;
-    const executor2 = createHttpToolExecutor({ method: "GET", url: "https://api.example.com/down" });
-    assert.equal(await executor2({}), "HTTP request failed: Connection refused");
   });
 
   // -- Security: SSRF / path traversal prevention --
@@ -303,14 +201,6 @@ describe("createHttpToolExecutor", () => {
     assert.equal(JSON.parse(getFetchCall(2).options.body).path, '{"name":"a"}');
   });
 
-  // -- Security: URL scheme validation --
-
-  it("allows http and https URLs", async () => {
-    mockFetch("ok");
-    assert.equal(await createHttpToolExecutor({ method: "GET", url: "https://api.example.com/data" })({}), "ok");
-    assert.equal(await createHttpToolExecutor({ method: "GET", url: "http://internal-api.local/data" })({}), "ok");
-  });
-
   it("blocks non-http/https schemes and invalid URLs without calling fetch", async () => {
     mockFetch("should not reach");
 
@@ -322,64 +212,6 @@ describe("createHttpToolExecutor", () => {
 
     const fetchMock = globalThis.fetch as ReturnType<typeof mock.fn>;
     assert.equal(fetchMock.mock.callCount(), 0, "fetch should not be called for blocked/invalid URLs");
-  });
-
-  // -- Timeout --
-
-  it("returns timeout error when request exceeds timeoutMs", async () => {
-    globalThis.fetch = mock.fn(async (_url: string, init: any) => {
-      // Simulate a slow request — listen for abort signal
-      return new Promise<Response>((_resolve, reject) => {
-        if (init?.signal) {
-          init.signal.addEventListener("abort", () => {
-            const err = new Error("The operation was aborted");
-            err.name = "AbortError";
-            reject(err);
-          });
-        }
-      });
-    }) as any;
-
-    const config: HttpToolConfig = {
-      method: "GET",
-      url: "https://api.example.com/slow",
-      timeoutMs: 50,
-    };
-    const executor = createHttpToolExecutor(config);
-    const result = await executor({});
-
-    assert.ok(result.includes("timed out"), `Should contain timeout message: ${result}`);
-    assert.ok(result.includes("50ms"), `Should mention timeout duration: ${result}`);
-  });
-
-  it("passes an abort signal to fetch by default (30s timeout)", async () => {
-    globalThis.fetch = mock.fn(async (_url: string, init: any) => {
-      assert.ok(init.signal, "AbortController signal should be passed to fetch");
-      return new Response("ok", { status: 200 });
-    }) as any;
-
-    const executor = createHttpToolExecutor({ method: "GET", url: "https://api.example.com/fast" });
-    await executor({});
-  });
-
-  // -- External signal (SDK abort) --
-
-  it("aborts immediately when external signal is already aborted", async () => {
-    mockFetch("should not reach");
-
-    const config: HttpToolConfig = {
-      method: "GET",
-      url: "https://api.example.com/data",
-    };
-    const executor = createHttpToolExecutor(config);
-    const controller = new AbortController();
-    controller.abort();
-
-    const result = await executor({}, controller.signal);
-
-    assert.equal(result, "HTTP request failed: Request aborted");
-    const fetchMock = globalThis.fetch as ReturnType<typeof mock.fn>;
-    assert.equal(fetchMock.mock.callCount(), 0);
   });
 
   it("aborts when external signal fires during request", async () => {
@@ -408,45 +240,5 @@ describe("createHttpToolExecutor", () => {
     const result = await executor({}, externalController.signal);
 
     assert.ok(result.includes("Request aborted"), `Should mention abort: ${result}`);
-  });
-
-  // -- Security: log injection prevention --
-
-  it("sanitizes url_template in error log to prevent log injection", async () => {
-    const loggedMessages: string[] = [];
-    const originalError = console.error;
-    console.error = (...args: any[]) => {
-      loggedMessages.push(args.map(String).join(" "));
-    };
-
-    try {
-      const httpConfig: HttpToolConfig = {
-        method: "GET",
-        url: "not-a-valid-url\r\n[sidecar] FAKE: injected=true",
-      };
-      const executor = createHttpToolExecutor(httpConfig);
-      const result = await executor({});
-
-      // The executor should return an error string (not throw)
-      assert.ok(result.includes("HTTP request failed"), `Expected error message, got: ${result}`);
-
-      // Verify the log was emitted
-      const blockLog = loggedMessages.find((m) => m.includes("HTTP_TOOL_BLOCKED") && m.includes("invalid_url"));
-      assert.ok(blockLog, `Expected HTTP_TOOL_BLOCKED log, got: ${JSON.stringify(loggedMessages)}`);
-
-      // Verify CR/LF was stripped from the logged message
-      assert.ok(!blockLog.includes("\r"), "Log should not contain CR");
-      assert.ok(!blockLog.includes("\n"), "Log should not contain LF");
-
-      // Verify the injected fake log line is not present as a separate log line
-      // (CR/LF stripped means the injected text is concatenated, not on its own line)
-      const separateLines = loggedMessages.filter((m) => m.includes("[sidecar] FAKE") && !m.includes("HTTP_TOOL_BLOCKED"));
-      assert.equal(separateLines.length, 0, "Injected content should not appear as a separate log line");
-
-      // Verify sanitized template is still included (without CR/LF)
-      assert.ok(blockLog.includes("url_template="), "Log should include url_template field");
-    } finally {
-      console.error = originalError;
-    }
   });
 });

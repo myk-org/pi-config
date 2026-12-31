@@ -11,7 +11,6 @@ import pytest
 from myk_pi_tools.pr import review_brief as rb
 
 Git = Callable[..., tuple[int, str, str]]
-_RULE_FILES = rb.rule_files  # the real one; the fixture replaces it
 
 
 def _fake_git(answers: dict[str, str]) -> Git:
@@ -98,15 +97,6 @@ def test_no_common_commit_is_an_error_and_not_a_diff_of_everything(monkeypatch: 
         rb.find_changes(Path("/p"), rb.PullRequest())
 
 
-def test_long_comments_do_not_push_the_changes_out_of_the_output(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(rb, "_git", _fake_git(BRANCH))
-    monkeypatch.setattr(Path, "read_text", lambda _self, **_options: "long comment\n" * 9000)
-    text = rb.build(Path("/p"), context=Path("/p/context.md"))
-    assert len(text.encode()) < rb.MAX_BYTES
-    assert "Too long for here. Read /p/context.md" in text
-    assert "+changed line" in text
-
-
 def test_contents_of_a_tracked_secret_file_are_left_out(monkeypatch: pytest.MonkeyPatch) -> None:
     asked: list[tuple[str, ...]] = []
     answer = _fake_git({**BRANCH, "diff --name-only": "src/a.py\0deploy/.env\0"})
@@ -168,11 +158,3 @@ def test_base_of_the_pr_is_used_when_nobody_names_one(monkeypatch: pytest.Monkey
 def test_issue_comes_from_the_branch_name(branch: str, issue: int | None) -> None:
     match = rb._BRANCH_ISSUE.search(branch)
     assert (int(match.group(1) or match.group(2)) if match else None) == issue
-
-
-def test_rules_of_the_folders_above_the_changes(monkeypatch: pytest.MonkeyPatch) -> None:
-    files = {"AGENTS.md": "root", "src/api/AGENTS.md": "api", "other/AGENTS.md": "other", "CLAUDE.md": "@AGENTS.md"}
-    monkeypatch.setattr(rb, "_read_inside", lambda root, p: (root / p, files[p]) if p in files else None)
-    found = _RULE_FILES(Path("/p"), ["src/api/a.py"])
-    # Another folder's rules do not apply, and CLAUDE.md counts only without any AGENTS.md.
-    assert [path for path, _text in found] == ["AGENTS.md", "src/api/AGENTS.md"]

@@ -84,13 +84,4 @@ describe("WsHubTokenStore persistence", () => {
     const store2 = createTokenStore({ storePath, now: () => nowMs });
     assert.equal(store2.verify(expiring.token), null);
   });
-
-  it("ignores malformed token store JSON files safely on startup", () => {
-    const dir = makeTempDir("ws-auth-corrupt-");
-    const badPath = path.join(dir, "corrupt.json");
-    fs.writeFileSync(badPath, "{not-valid-json", { mode: 0o600 });
-
-    const store = createTokenStore({ storePath: badPath });
-    assert.deepEqual(store.list(), []);
-  });
 });

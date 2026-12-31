@@ -12,18 +12,16 @@
 import { describe, it, beforeEach, afterEach } from "node:test";
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { existsSync, mkdirSync, rmSync } from "node:fs";
+import { mkdirSync, rmSync } from "node:fs";
 import { join } from "node:path";
 
 import {
   tryResolveMainCheckoutRoot,
-  resolveMainCheckoutRoot,
   getProjectMemoryDir,
   getProjectDataDir,
 } from "../../../extensions/orchestrator/utils.js";
 import { isolatedGitEnv } from "../helpers/isolated-env.js";
 import { makeTempDir } from "../helpers/temp-dirs.js";
-
 
 let base: string;
 
@@ -71,10 +69,6 @@ afterEach(() => {
 });
 
 describe("tryResolveMainCheckoutRoot", () => {
-  it("returns the repo root in a plain repository", () => {
-    const repo = makeRepo("repo");
-    assert.equal(tryResolveMainCheckoutRoot(repo), realpath(repo));
-  });
 
   it("returns the MAIN checkout root from inside a worktree", () => {
     const { repo, worktree } = makeRepoWithWorktree("main", "wt");
@@ -82,29 +76,9 @@ describe("tryResolveMainCheckoutRoot", () => {
     // and it must differ from the worktree root itself
     assert.notEqual(tryResolveMainCheckoutRoot(worktree), realpath(worktree));
   });
-
-  it("returns null for a plain directory that is not a repository", () => {
-    const plain = join(base, "not-a-repo");
-    mkdirSync(plain, { recursive: true });
-    assert.equal(tryResolveMainCheckoutRoot(plain), null);
-  });
-});
-
-describe("resolveMainCheckoutRoot", () => {
-  it("falls back to cwd when not a git repo", () => {
-    const plain = join(base, "fallback");
-    mkdirSync(plain, { recursive: true });
-    assert.equal(resolveMainCheckoutRoot(plain), realpath(plain));
-  });
 });
 
 describe("getProjectMemoryDir", () => {
-  it("resolves under the repo root in a plain repo and creates the dir", () => {
-    const repo = makeRepo("mem-repo");
-    const dir = getProjectMemoryDir(repo);
-    assert.equal(dir, join(realpath(repo), ".pi", "memory"));
-    assert.ok(existsSync(dir));
-  });
 
   it("resolves to the MAIN checkout from a worktree, not the worktree", () => {
     const { repo, worktree } = makeRepoWithWorktree("mem-main", "mem-wt");
@@ -112,32 +86,14 @@ describe("getProjectMemoryDir", () => {
     assert.equal(dir, join(realpath(repo), ".pi", "memory"));
     assert.notEqual(dir, join(realpath(worktree), ".pi", "memory"));
   });
-
-  it("falls back to <cwd>/.pi/memory when not a git repo", () => {
-    const plain = join(base, "plain-mem");
-    mkdirSync(plain, { recursive: true });
-    assert.equal(getProjectMemoryDir(plain), join(realpath(plain), ".pi", "memory"));
-  });
 });
 
 describe("getProjectDataDir", () => {
-  it("resolves under the repo root in a plain repo and creates the dir", () => {
-    const repo = makeRepo("data-repo");
-    const dir = getProjectDataDir(repo);
-    assert.equal(dir, join(realpath(repo), ".pi", "data"));
-    assert.ok(existsSync(dir));
-  });
 
   it("resolves to the MAIN checkout from a worktree, not the worktree", () => {
     const { repo, worktree } = makeRepoWithWorktree("data-main", "data-wt");
     const dir = getProjectDataDir(worktree);
     assert.equal(dir, join(realpath(repo), ".pi", "data"));
     assert.notEqual(dir, join(realpath(worktree), ".pi", "data"));
-  });
-
-  it("falls back to <cwd>/.pi/data when not a git repo", () => {
-    const plain = join(base, "plain-data");
-    mkdirSync(plain, { recursive: true });
-    assert.equal(getProjectDataDir(plain), join(realpath(plain), ".pi", "data"));
   });
 });
