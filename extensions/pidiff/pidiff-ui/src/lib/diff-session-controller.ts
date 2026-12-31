@@ -16,7 +16,10 @@ const log = createLogger("pidiff-ui");
 
 const SESSION_STORAGE_KEY = "pidiff-session";
 const COMMENTS_STORAGE_KEY = "pidiff-comments";
-const DEFAULT_REQUEST_TIMEOUT_MS = 10_000;
+/** Longer than the server waits for a session (DIFF_RPC_TIMEOUT_MS), so its answer or error comes first. */
+const DEFAULT_REQUEST_TIMEOUT_MS = 60_000;
+const NOT_CONNECTED = "Not connected. The changes load when the connection is back.";
+const NO_ANSWER = "No answer yet. The changes show up here when they arrive.";
 
 export type RequestDiffsMessage = {
   type: "request-diffs";
@@ -45,6 +48,8 @@ export interface DiffSessionState {
   diffData: DiffData;
   mode: DiffMode;
   loading: boolean;
+  /** Why the changes on screen are missing or old, or "". */
+  loadError: string;
   refreshing: boolean;
   commits: GitCommit[] | null;
   commitFrom: string;
@@ -366,6 +371,7 @@ export function createDiffSessionController(
     diffData: { mode: "branch", files: [], branch: "" },
     mode: "branch",
     loading: false,
+    loadError: "",
     refreshing: false,
     commits: null,
     commitFrom: "",
@@ -405,7 +411,7 @@ export function createDiffSessionController(
       loadingTimer = null;
       if (!state.loading) return;
       log.warn("loading timeout expired");
-      commitState({ loading: false });
+      commitState({ loading: false, loadError: NO_ANSWER });
     }, timeoutMs);
   }
 
@@ -415,7 +421,7 @@ export function createDiffSessionController(
       refreshTimer = null;
       if (!state.refreshing) return;
       log.warn("refresh timeout expired");
-      commitState({ refreshing: false });
+      commitState({ refreshing: false, loadError: NO_ANSWER });
     }, timeoutMs);
   }
 
@@ -490,6 +496,7 @@ export function createDiffSessionController(
       editingCommentDraft: "",
       refreshing: false,
       loading: sent,
+      loadError: sent ? "" : NOT_CONNECTED,
     });
   }
 
@@ -517,6 +524,10 @@ export function createDiffSessionController(
       deepLinkProbeSentFor = null;
       if (sessionBound && state.activeSession?.sessionId) {
         log.debug("restore watch session", { sessionId: state.activeSession.sessionId });
+        if (state.loadError && state.mode === "branch") {
+          armLoadingTimer();
+          commitState({ loading: true, loadError: "" });
+        }
         send({ type: "watch", sessionId: state.activeSession.sessionId });
         if (state.activeWorktree?.path) {
           log.debug("restore watch worktree", { worktreePath: state.activeWorktree.path });
@@ -547,6 +558,7 @@ export function createDiffSessionController(
       diffData: { mode: "branch", files: [], branch: worktree.branch },
       refreshing: false,
       loading: sent,
+      loadError: sent ? "" : NOT_CONNECTED,
     });
   }
 
@@ -593,9 +605,10 @@ export function createDiffSessionController(
     if (!ev || typeof ev !== "object") return;
 
     switch (ev.type) {
+      case "diff_error":
       case "diff_update": {
         if (ev.mode && ev.mode !== state.mode) {
-          log.debug("ignoring diff_update for inactive mode", { incoming: ev.mode, active: state.mode });
+          log.debug("ignoring diff for inactive mode", { type: ev.type, incoming: ev.mode, active: state.mode });
           return;
         }
         const activePath = getActivePath();
@@ -605,12 +618,17 @@ export function createDiffSessionController(
           activePath &&
           !matchesPathWithAlias(ev.cwd, activePath, getActiveCanonicalPath())
         ) {
-          log.debug("ignoring diff_update for inactive path", { incoming: ev.cwd, active: activePath });
+          log.debug("ignoring diff for inactive path", { type: ev.type, incoming: ev.cwd, active: activePath });
+          return;
+        }
+        clearLoadingTimer();
+        clearRefreshTimer();
+        if (ev.type === "diff_error") {
+          log.warn("diff could not be loaded", { error: ev.error });
+          commitState({ loading: false, refreshing: false, loadError: `The changes could not be loaded: ${ev.error}` });
           return;
         }
         const allFiles = deduplicateDiffFiles(ev);
-        clearLoadingTimer();
-        clearRefreshTimer();
         // Don't clear stale here — only explicit Refresh clears it.
         commitState({
           diffData: {
@@ -621,6 +639,7 @@ export function createDiffSessionController(
             toRef: ev.toRef,
           },
           loading: false,
+          loadError: "",
           refreshing: false,
         });
         return;
@@ -756,6 +775,7 @@ export function createDiffSessionController(
             stale: false,
             refreshing: false,
             loading: false,
+            loadError: "",
             staleWorktrees: new Set<string>(),
             editingCommentIndex: null,
             editingCommentDraft: "",
@@ -816,6 +836,7 @@ export function createDiffSessionController(
                 editingCommentDraft: "",
                 refreshing: false,
                 loading: sent,
+                loadError: sent ? "" : NOT_CONNECTED,
               });
               return;
             }
@@ -852,8 +873,11 @@ export function createDiffSessionController(
     log.info("switchMode", { mode: nextMode });
     clearRefreshTimer();
     if (nextMode === "commits") {
+      clearLoadingTimer();
       commitState({
         mode: nextMode,
+        loading: false,
+        loadError: "",
         refreshing: false,
         editingCommentIndex: null,
         editingCommentDraft: "",
@@ -869,7 +893,7 @@ export function createDiffSessionController(
     const sent = sendRequestDiffs(nextMode, "", "");
     if (sent) armLoadingTimer();
     else clearLoadingTimer();
-    commitState({ mode: nextMode, refreshing: false, loading: sent, editingCommentIndex: null, editingCommentDraft: "" });
+    commitState({ mode: nextMode, refreshing: false, loading: sent, loadError: sent ? "" : NOT_CONNECTED, editingCommentIndex: null, editingCommentDraft: "" });
   }
 
   function setCommitFrom(hash: string): void {
@@ -895,7 +919,7 @@ export function createDiffSessionController(
     const sent = sendRequestDiffs("commits", state.commitFrom, state.commitTo);
     if (sent) {
       armLoadingTimer();
-      commitState({ loading: true, refreshing: false });
+      commitState({ loading: true, loadError: "", refreshing: false });
     }
     return sent;
   }

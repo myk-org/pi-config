@@ -296,6 +296,7 @@ export function App() {
     diffData,
     mode,
     loading,
+    loadError,
     commits,
     commitFrom,
     commitTo,
@@ -595,7 +596,7 @@ export function App() {
                 {activeSession ? sessionTitle(activeSession, formatSessionRepoLabel(activeSession)) : "PiDiff"}
               </h1>
               <div className="mt-0.5 flex min-w-0 items-center gap-1.5 text-muted-foreground">
-                {!activeSession || loading ? <span>&nbsp;</span> : empty ? <span>No changes</span> : (
+                {!activeSession || loading || (empty && loadError) ? <span>&nbsp;</span> : empty ? <span>No changes</span> : (
                   <>
                     <span className="truncate">{paths.length} file{paths.length === 1 ? "" : "s"} changed</span>
                     <LineCountsText {...totals} />
@@ -661,9 +662,9 @@ export function App() {
           />
         )}
 
-        {stale && (
+        {(stale || (loadError && !empty)) && (
           <div role="status" className="mx-3 mt-3 flex items-center justify-between gap-2 rounded-xl bg-amber-500/15 py-1.5 pl-3 pr-2 text-amber-800 dark:text-amber-300 md:mx-6">
-            <span>Files have changed since this diff was loaded</span>
+            <span>{loadError || "Files have changed since this diff was loaded"}</span>
             <RefreshButton slot="banner" button={refreshButton} onRefresh={controller.refresh}
               className="h-7 shrink-0 cursor-pointer rounded-lg border border-amber-500/40 px-2 font-medium" />
           </div>
@@ -680,7 +681,7 @@ export function App() {
             Loading…
           </Notice>
         ) : empty ? (
-          <Notice>{mode === "commits" && !diffData.fromRef ? "Select two commits to compare" : "No changes"}</Notice>
+          <Notice>{loadError ? <span role="alert">{loadError}</span> : mode === "commits" && !diffData.fromRef ? "Select two commits to compare" : "No changes"}</Notice>
         ) : (
           <main ref={scrollRef} className="min-w-0 flex-1 space-y-3.5 overflow-y-auto px-2 py-3 md:px-6">
             {preparedFiles.map(file => {
